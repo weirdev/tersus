@@ -40,6 +40,7 @@ import elaborate::state {
     Ty,
     TypeOutlivesBound,
     addTy,
+    addTyIn,
     allTrueFlags,
     argAt,
     argsLen,
@@ -117,7 +118,13 @@ import elaborate::state {
     typeErrorSStr,
     typeErrorCat
 };
-import elaborate::traits { checkBound, checkGenericConstEqs };
+import elaborate::traitresolve { AssocOwnerStatus, assocOwnerErrMsg };
+import elaborate::traits {
+    checkBound,
+    checkGenericConstEqs,
+    checkWhereOutlives,
+    resolveAssocOwnerWithImplied
+};
 
 fn substSelfNamed(st: St, selfTy: Int, t: Int) -> St ~ {
     r = resolve(&st, t);
@@ -400,6 +407,21 @@ fn findProjTyByKeyCore(st: &St, key: &String) -> Int ~ {
     };
     return 0 - 1;
 };
+fn splitGenericArgs(st: &St, params: &List<String>, args: &List<Int>, sizeNames: &mut List<String>, sizeVals: &mut List<Int>, typeNames: &mut List<String>, typeVals: &mut List<Int>) -> Int writes(sizeNames, sizeVals, typeNames, typeVals) ~ {
+    i = 0;
+    while i < size(params) && i < size(args) [{ affirm i >= 0; }] ~ {
+        p = get(*params, i);
+        a = get(*args, i);
+        if isSize(st, a) || isRegion(st, a) || isLifetime(st, a) {
+            sizeNames.push(clone(p)); sizeVals.push(a);
+        } else {
+            typeNames.push(clone(p)); typeVals.push(a);
+        };
+        i = i + 1;
+    };
+    return 0;
+};
+
 fn checkGenericOutlives(st: St, instName: &String, g: &Generic, args: &List<Int>) -> St ~ {
     if g.whereNode < 0 { return st; };
     hasOutlives = false;
@@ -415,60 +437,8 @@ fn checkGenericOutlives(st: St, instName: &String, g: &Generic, args: &List<Int>
     let sizeVals: List<Int> = [];
     let typeNames: List<String> = [];
     let typeVals: List<Int> = [];
-    i = 0;
-    while i < size(&g.params) && i < size(args) [{ affirm i >= 0; }] ~ {
-        p = get(&g.params, i);
-        a = get(args, i);
-        if isSize(&st, a) || isRegion(&st, a) || isLifetime(&st, a) {
-            sizeNames.push(clone(p)); sizeVals.push(a);
-        } else {
-            typeNames.push(clone(p)); typeVals.push(a);
-        };
-        i = i + 1;
-    };
-    for pid in listItems(&st.nodes, g.whereNode) {
-        pnode = nodeIn(&st.nodes, pid);
-        if pnode is AstNode::WherePred {
-            wp = (pnode as AstNode::WherePred).value;
-            if wp is AstWherePred::LifetimeOutlives {
-                lo = wp as AstWherePred::LifetimeOutlives;
-                lhsL = codecLifetimeAt(&st.nodes, lo.lhs);
-                rhsL = codecLifetimeAt(&st.nodes, lo.rhs);
-                lhsT2 = codecLifetime(&mut st, &lhsL);
-                st = substitute(st, lhsT2, &sizeNames, &sizeVals, &typeNames, &typeVals);
-                lhsI = resolve(&st, st.ty);
-                rhsT2 = codecLifetime(&mut st, &rhsL);
-                st = substitute(st, rhsT2, &sizeNames, &sizeVals, &typeNames, &typeVals);
-                rhsI = resolve(&st, st.ty);
-                if kindOf(&st, lhsI) = TyKind::LifetimeVar || kindOf(&st, rhsI) = TyKind::LifetimeVar {
-                    st.pendingLtOutlives.push(ConstEq { lhs: lhsI, rhs: rhsI });
-                } else if !lifetimeOutlives(&st, lhsI, rhsI) {
-                    return typeError(st, cat3S(instName, ": lifetime bound not satisfied: ", catStrings(catSStr(lifetimeText(&st, lhsI, true), " does not outlive "), lifetimeText(&st, rhsI, true))));
-                };
-            } else if wp is AstWherePred::TypeOutlives {
-                to = wp as AstWherePred::TypeOutlives;
-                tc = codecTypeAt(&st.nodes, to.ty);
-                tcT2 = fromCodec(&mut st, &tc);
-                st = substitute(st, tcT2, &sizeNames, &sizeVals, &typeNames, &typeVals);
-                tyI = st.ty;
-                if st.hasProjections {
-                    st = normalizeTy(st, tyI);
-                    if st.status != 0 { return st; };
-                    tyI = st.ty;
-                };
-                ltC = codecLifetimeAt(&st.nodes, to.lt);
-                ltT2 = codecLifetime(&mut st, &ltC);
-                st = substitute(st, ltT2, &sizeNames, &sizeVals, &typeNames, &typeVals);
-                ltI = resolve(&st, st.ty);
-                if tyContainsVar(&st, tyI) || kindOf(&st, ltI) = TyKind::LifetimeVar {
-                    st.pendingTyOutlives.push(TypeOutlivesBound { ty: tyI, lt: ltI });
-                } else if !typeOutlives(&st, tyI, ltI, 0) {
-                    return typeError(st, cat3S(instName, ": type outlives bound not satisfied: ", catStrings(catSStr(render(&st, tyI), " does not outlive "), lifetimeText(&st, ltI, true))));
-                };
-            };
-        };
-    };
-    return st;
+    dSp1 = splitGenericArgs(&st, &g.params, args, &mut sizeNames, &mut sizeVals, &mut typeNames, &mut typeVals);
+    return checkWhereOutlives(st, instName, g.whereNode, &sizeNames, &sizeVals, &typeNames, &typeVals);
 };
 fn genericBoundsTriviallyOk(st: &St, g: &Generic, args: &List<Int>) -> Bool ~ {
     if size(&g.projEqs) > 0 || size(&g.quantBounds) > 0 || g.whereNode >= 0 { return false; };
@@ -498,17 +468,7 @@ fn checkGenericBounds(st: St, instName: &String, g: &Generic, args: &List<Int>) 
     let sizeVals: List<Int> = [];
     let typeNames: List<String> = [];
     let typeVals: List<Int> = [];
-    i = 0;
-    while i < size(&g.params) && i < size(args) [{ affirm i >= 0; }] ~ {
-        p = get(&g.params, i);
-        a = get(args, i);
-        if isSize(&st, a) || isRegion(&st, a) || isLifetime(&st, a) {
-            sizeNames.push(clone(p)); sizeVals.push(a);
-        } else {
-            typeNames.push(clone(p)); typeVals.push(a);
-        };
-        i = i + 1;
-    };
+    dSp2 = splitGenericArgs(&st, &g.params, args, &mut sizeNames, &mut sizeVals, &mut typeNames, &mut typeVals);
     for b in &g.bounds {
         subj = 0 - 1;
         if isProjOwnerKey(&b.p) {
@@ -610,6 +570,28 @@ fn ensureInstanceAt(st: St, t: Int, sourceUse: Bool) -> St ~ {
     st.ty = savedTy;
     return st;
 };
+fn finishInstanceFields(st: St, name: &String, xName: &String, params: &List<String>, changed: &mut Bool) -> (St, List<Int>) writes(changed) ~ {
+    if !st.ok {
+        parts = [];
+        for p in params {
+            if isTypeName(p) { parts.push(catSStr(p, " is a type")); } else if isInterfaceParamName(p) { parts.push(catSStr(p, " is an interface")); } else { parts.push(catSStr(p, " is a size")); };
+        };
+        return (typeErrorSStr(st, catStrings(cat3S(name, " gives a size where ", catSStr(xName, " wants a type, or a type where it wants a size (")), joinWith(&parts, ", ")), ")"), []);
+    };
+    fields = takeTeTypes(&mut st);
+    if st.hasProjections {
+        let nf: List<Int> = [];
+        for ft in &fields {
+            st = normalizeTy(st, ft);
+            if st.status != 0 { return (st, []); };
+            if st.ty != ft { *changed = true; };
+            nf.push(st.ty);
+        };
+        fields = nf;
+    };
+    return (st, fields);
+};
+
 fn ensureEnumInstance(st: St, t: Int, x: &Ty, name: &String, g: &Generic, effArgs: &List<Int>) -> St ~ {
     instVariants = [];
     instFieldNames = [];
@@ -629,24 +611,8 @@ fn ensureEnumInstance(st: St, t: Int, x: &Ty, name: &String, g: &Generic, effArg
         vFieldTys = [];
         if vi < size(g.variantFieldTypes) { vFieldTys = clone(get(&g.variantFieldTypes, vi)); };
         st = instanceFields(st, &g.params, effArgs, &vFieldTys);
-        if !st.ok {
-            parts = [];
-            for p in &g.params {
-                if isTypeName(p) { parts.push(catSStr(p, " is a type")); } else if isInterfaceParamName(p) { parts.push(catSStr(p, " is an interface")); } else { parts.push(catSStr(p, " is a size")); };
-            };
-            return typeErrorSStr(st, catStrings(cat3S(name, " gives a size where ", catSStr(x.name, " wants a type, or a type where it wants a size (")), joinWith(&parts, ", ")), ")");
-        };
-        normVFields = takeTeTypes(&mut st);
-        if st.hasProjections {
-            let nvf: List<Int> = [];
-            for ft in &normVFields {
-                st = normalizeTy(st, ft);
-                if st.status != 0 { return st; };
-                if st.ty != ft { enumFieldsChangedByEq = true; };
-                nvf.push(st.ty);
-            };
-            normVFields = nvf;
-        };
+        (st, normVFields) = finishInstanceFields(st, name, &x.name, &g.params, &mut enumFieldsChangedByEq);
+        if st.status != 0 { return st; };
         instVariants.push(vname);
         instFieldNames.push(vFieldNames);
         instFieldTypes.push(normVFields);
@@ -708,25 +674,9 @@ fn ensureEnumInstance(st: St, t: Int, x: &Ty, name: &String, g: &Generic, effArg
 };
 fn ensureStructInstance(st: St, t: Int, x: &Ty, name: &String, g: &Generic, effArgs: &List<Int>) -> St ~ {
     st = instanceFields(st, &g.params, effArgs, &g.types);
-    if !st.ok {
-        parts = [];
-        for p in &g.params {
-            if isTypeName(p) { parts.push(catSStr(p, " is a type")); } else if isInterfaceParamName(p) { parts.push(catSStr(p, " is an interface")); } else { parts.push(catSStr(p, " is a size")); };
-        };
-        return typeErrorSStr(st, catStrings(cat3S(name, " gives a size where ", catSStr(x.name, " wants a type, or a type where it wants a size (")), joinWith(&parts, ", ")), ")");
-    };
-    fields = takeTeTypes(&mut st);
     fieldsChangedByEq = false;
-    if st.hasProjections {
-        normFields = [];
-        for ft in &fields {
-            st = normalizeTy(st, ft);
-            if st.status != 0 { return st; };
-            if st.ty != ft { fieldsChangedByEq = true; };
-            normFields.push(st.ty);
-        };
-        fields = normFields;
-    };
+    (st, fields) = finishInstanceFields(st, name, &x.name, &g.params, &mut fieldsChangedByEq);
+    if st.status != 0 { return st; };
     if st.eqScopeId > 0 && fieldsChangedByEq {
         hadTypeS = HashMap::contains(&st.types, name);
         st.scopedCtors.insert((st.eqScopeId, clone(*name)), CtorInfo { owner: clone(*name), ownerTy: t, names: clone(g.names), types: clone(fields), pubFlags: clone(g.pubFlags), imported: g.imported });
@@ -823,18 +773,20 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
     if size(effArgs) != size(g.params) {
         return typeError3S(st, catStrings(catStrings(catSStr(x.name, " has "), intText(size(g.params))), catStrS(" parameters (", genericParamsText(&g.params))), "), got ", intText(size(x.args)));
     };
+    if !cached || sourceUse {
+        i = 0;
+        while i < size(g.params) [{ affirm i >= 0; affirm size(g.params) = size(effArgs); }] ~ {
+            if i = 0 && isStorageTy(&st, t) {
+                st = checkType(st, get(effArgs, i));
+            } else {
+                st = argKnown(st, get(g.params, i), get(effArgs, i), &name);
+            };
+            if st.status != 0 { return st; };
+            i = i + 1;
+        };
+    };
     if cached {
         if sourceUse {
-            i = 0;
-            while i < size(g.params) [{ affirm i >= 0; affirm size(g.params) = size(effArgs); }] ~ {
-                if i = 0 && isStorageTy(&st, t) {
-                    st = checkType(st, get(effArgs, i));
-                } else {
-                    st = argKnown(st, get(g.params, i), get(effArgs, i), &name);
-                };
-                if st.status != 0 { return st; };
-                i = i + 1;
-            };
             if mentionsParameter(&st, t) || tyContainsVar(&st, t) || size(&g.quantBounds) > 0 {
                 if hasAnyRequirements(&g.bounds, &g.projEqs, &g.quantBounds, g.whereNode >= 0) {
                     st = checkGenericBounds(st, &name, &g, &effArgs);
@@ -848,16 +800,6 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
             st = checkGenericBounds(st, &name, &g, &effArgs);
         };
         return st;
-    };
-    i = 0;
-    while i < size(g.params) [{ affirm i >= 0; affirm size(g.params) = size(effArgs); }] ~ {
-        if i = 0 && isStorageTy(&st, t) {
-            st = checkType(st, get(effArgs, i));
-        } else {
-            st = argKnown(st, get(g.params, i), get(effArgs, i), &name);
-        };
-        if st.status != 0 { return st; };
-        i = i + 1;
     };
     st = checkGenericBounds(st, &name, &g, &effArgs);
     if st.status != 0 { return st; };
@@ -1708,6 +1650,56 @@ fn checkProjNode(st: St, t: Int, x: &Ty, alreadyNormalized: Bool) -> St ~ {
     };
     return checkProjGatArgsAndWhere(st, &nx, &trName, true);
 };
+fn checkIfaceTraitBindings(st: St, x: &Ty) -> St ~ {
+    ne = size(&(*x).types);
+    if ne = 0 { return st; };
+    xBase = if (*x).n > 0 { (*x).n } else { 0 };
+    let ifacePosArgs: List<Int> = [];
+    for ipi in 0..xBase {
+        if ipi < size(&(*x).args) { ifacePosArgs.push(get(&(*x).args, ipi)); };
+    };
+    dAtIc = addTyIn(&mut st, Ty { kind: TyKind::Param, name: String::fromStr("$iface_chk"), args: [], n: 0, flag: false, sizes: [], types: [] });
+    ifaceSynthTy = st.ty;
+    errM = String::new();
+    for j in 0..ne {
+        if st.status = 0 && size(&errM.bytes) = 0 {
+            en = get(&(*x).types, j);
+            if j > 0 && en = get(&(*x).types, j - 1) {
+                errM = cat3S(catStrS("duplicate associated type binding ", en), " in interface ", clone((*x).name));
+            } else {
+                (st, ownISt, ownPId) = resolveAssocOwnerWithImplied(st, ifaceSynthTy, &(*x).name, &ifacePosArgs, &en, false);
+                if st.status = 0 {
+                    if ownISt is AssocOwnerStatus::Ambiguous || ownISt is AssocOwnerStatus::Truncated {
+                        inIfC = catStrS("in interface ", clone((*x).name));
+                        errM = assocOwnerErrMsg(ownISt, &en, &inIfC);
+                    } else if !(ownISt is AssocOwnerStatus::Found) {
+                        errM = cat3S(catStrS("trait ", clone((*x).name)), " has no associated type ", en);
+                    } else {
+                        pxI = tyAt(&st, ownPId);
+                        useTrI = if size(&pxI.types) > 0 { clone(get(&pxI.types, 0)) } else { clone((*x).name) };
+                        taIdxI = st.traitAssocTypes.lookupIndex(&useTrI);
+                        if taIdxI >= 0 {
+                            taListI = st.traitAssocTypes.valueRefAt(taIdxI);
+                            for tai in 0..size(taListI) {
+                                taItem = &get(*taListI, tai);
+                                if (*taItem).name = en && size(&(*taItem).gatParams) > 0 {
+                                    errM = cat3S(catStrS("generic associated type ", en), " cannot be bound in interface ", clone((*x).name));
+                                };
+                            };
+                        };
+                        eIdx = xBase +| j;
+                        if size(&errM.bytes) = 0 && eIdx >= 0 && eIdx < size(&(*x).args) {
+                            st = checkType(st, get(&(*x).args, eIdx));
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if size(&errM.bytes) > 0 { return typeError(st, errM); };
+    return st;
+};
+
 fn checkType(st: St, t: Int) -> St ~ {
     if st.status != 0 { return st; };
     x = tyAt(st, t);
@@ -1784,38 +1776,7 @@ fn checkType(st: St, t: Int) -> St ~ {
                     };
                 };
             };
-            ne = size(&x.types);
-            xBase = if x.n > 0 { x.n } else { 0 };
-            for j in 0..ne {
-                en = get(&x.types, j);
-                if j > 0 && en = get(&x.types, j - 1) {
-                    return typeError3S(st, catStrS("duplicate associated type binding ", en), " in interface ", x.name);
-                };
-                if !traitDeclaresAssoc(&st, &x.name, en, 16) {
-                    return typeError3S(st, catStrS("trait ", x.name), " has no associated type ", en);
-                };
-                defTrI = findAssocTraitInSuper(&st, &x.name, en, 16);
-                if defTrI is TraitLookup::Ambiguous {
-                    return typeError3S(st, catStrS("ambiguous associated type ", en), " in interface ", x.name);
-                };
-                useTrI = if defTrI is TraitLookup::Found { (defTrI as TraitLookup::Found).name } else { clone(x.name) };
-                taIdxI = st.traitAssocTypes.lookupIndex(&useTrI);
-                if taIdxI >= 0 {
-                    taListI = st.traitAssocTypes.valueRefAt(taIdxI);
-                    for tai in 0..size(taListI) {
-                        taItem = &get(*taListI, tai);
-                        if (*taItem).name = en && size(&(*taItem).gatParams) > 0 {
-                            return typeError3S(st, catStrS("generic associated type ", en), " cannot be bound in interface ", x.name);
-                        };
-                    };
-                };
-                eIdx = xBase +| j;
-                if eIdx >= 0 && eIdx < size(&x.args) {
-                    st = checkType(st, get(&x.args, eIdx));
-                    if st.status != 0 { return st; };
-                };
-            };
-            return st;
+            return checkIfaceTraitBindings(st, &x);
         },
         TyKind::Variant => {
             if ctorInfoRef(&st, &x.name) is Option::Some { return st; };

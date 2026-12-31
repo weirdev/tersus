@@ -70,7 +70,16 @@ import elaborate::expr {
 };
 import elaborate::implchecking { realSizeCount };
 import elaborate::out { emitCall, emitNames, emitProofs, emitVal, emitValidations, emitVar };
-import elaborate::records { exprOf, listItems, nameText, namesText, nodeIn, signatureOf };
+import elaborate::records {
+    codecTypesAt,
+    exprOf,
+    fromCodecs,
+    listItems,
+    nameText,
+    namesText,
+    nodeIn,
+    signatureOf
+};
 import elaborate::state {
     keepFatalNormIn,
     StrPair,
@@ -94,9 +103,9 @@ import elaborate::state {
     addTyIn,
     beginTry,
     builtinValueAt,
+    emptyBoundsResult,
     endTry,
     expect,
-    findAssocTraitInSuper,
     firstLocalRegionName,
     firstText,
     freshLifetime,
@@ -122,6 +131,7 @@ import elaborate::state {
     nameOf,
     normalizeSize,
     normalizeTy,
+    normalizeTyIn,
     notModelled,
     nth,
     ownedParameter,
@@ -130,6 +140,7 @@ import elaborate::state {
     parseIntCount,
     projOwnerKey,
     projTy,
+    projTyIn,
     protocolName,
     protocolStr,
     protocolIs,
@@ -186,6 +197,7 @@ import elaborate::traits {
     assocKey,
     boundTraitArguments,
     boundsWithEqsOf,
+    buildTraitSubstPlan,
     checkWhereOutlives,
     collapseFnTraitWantedArg,
     collectImpliedProjEqs,
@@ -199,13 +211,17 @@ import elaborate::traits {
     isDropCheckContext,
     isDropImplFn,
     isFnTrait,
+    resolveAssocOwnerWithImplied,
+    sameTyList,
     substSelfAs,
     substTraitArgs,
+    substWithPlan,
     traitFnNamed,
     traitFnOf,
     traitSpecOf,
     whereNodeHasOutlives,
-    wherePredsOf
+    wherePredsOf,
+    whereSelfSuperBounds
 };
 import elaborate::transfer {
     TransferNeed,
@@ -226,112 +242,247 @@ fn ifaceParamReaches(active: &List<BoundInfo>, fromKey: &String, targetKey: &Str
     return false;
 };
 
-fn substTraitArgsForTrait(st: St, tname: &String, args: &List<Int>, t: Int) -> St ~ {
-    if size(args) = 0 { return withTy(st, t); };
-    tpIdx = st.traitParams.lookupIndex(tname);
-    if tpIdx < 0 { return withTy(st, t); };
-    names = [];
-    given = [];
-    ltNames = [];
-    ltVals = [];
-    {
-        params = st.traitParams.valueRefAt(tpIdx);
-        i = 0;
-        while i < size(params) && i < size(args) [{ affirm i >= 0; }] ~ {
-            a = get(args, i);
-            p = get(*params, i);
-            if isLifetime(&st, a) || isLifetimeParamName(&p) { ltNames.push(clone(p)); ltVals.push(a); }
-            else if !isSize(st, a) { names.push(clone(p)); given.push(a); };
-            i = i + 1;
-        };
+enum AssocOwnerStatus { Found, NotFound, Incomplete, Predeclared, Ambiguous, Truncated };
+
+fn restoreEqScope(st: &mut St, peLen: Int, ceLen: Int, hasProj: Bool, eqScope: Int) -> Int writes(st) ~ {
+    while size(&(*st).projEqs) > peLen && size(&(*st).projEqs) > 0 [{}] ~ { dPp = (*st).projEqs.pop(); };
+    while size(&(*st).constEqs) > ceLen && size(&(*st).constEqs) > 0 [{}] ~ { dPc = (*st).constEqs.pop(); };
+    (*st).hasProjections = hasProj;
+    (*st).eqScopeId = eqScope;
+    return 0;
+};
+
+fn assocOwnerErrMsg(stCode: AssocOwnerStatus, assoc: &String, inCtx: &String) -> String ~ {
+    pfx = if stCode is AssocOwnerStatus::Ambiguous { "ambiguous associated type " }
+        else if stCode is AssocOwnerStatus::Truncated { "supertrait hierarchy exceeds search limit for associated type " }
+        else { "could not resolve supertrait arguments for associated type " };
+    return cat3S(catStrS(pfx, clone(*assoc)), " ", clone(*inCtx));
+};
+
+fn traitDirectlyDeclaresAssoc(st: &St, trName: &String, assoc: &String) -> Bool ~ {
+    taIdx = st.traitAssocTypes.lookupIndex(trName);
+    if taIdx < 0 { return false; };
+    taRef = st.traitAssocTypes.valueRefAt(taIdx);
+    for ti in 0..size(taRef) {
+        if ti < size(taRef) && get(*taRef, ti).name = *assoc { return true; };
     };
-    return substitute(st, t, ltNames, ltVals, names, given);
+    return false;
+};
+
+fn normKeepFatalIn(st: &mut St, t: Int) -> (Int, Bool) writes(st) ~ {
+    (*st).normFatal = false;
+    outT = normalizeTyIn(st, t);
+    okN = true;
+    if (*st).status != 0 {
+        okN = false;
+        outT = t;
+        dKf = keepFatalNormIn(st);
+    };
+    return (outT, okN);
 };
 
 fn substPureSuperArgs(st: St, synthTy: Int, tname: &String, normArgs: &List<Int>, rawArgs: &List<Int>) -> (St, List<Int>) ~ {
+    tpIdxP = st.traitParams.lookupIndex(tname);
+    let tparamsP: List<String> = if tpIdxP >= 0 { clone(*st.traitParams.valueRefAt(tpIdxP)) } else { [] };
+    planP = buildTraitSubstPlan(&st, &tparamsP, normArgs);
     outArgs = [];
     for sa in rawArgs {
-        st = substTraitArgsForTrait(st, tname, normArgs, sa);
-        st = substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
-        if st.hasProjections {
-            st = normalizeTy(st, st.ty);
-            if st.status != 0 { st.status = 0; st.msg = String::new(); };
+        if st.status = 0 {
+            st = substWithPlan(st, synthTy, &planP, sa);
+            curT = st.ty;
+            if st.hasProjections || kindOf(&st, curT) = TyKind::Proj {
+                (curT, dOk) = normKeepFatalIn(&mut st, curT);
+            };
+            outArgs.push(curT);
         };
-        outArgs.push(st.ty);
     };
     return (st, outArgs);
 };
 
-fn collectPureSelfSupers(st: St, synthTy: Int, tname: &String, args: &List<Int>, out: &mut List<(String, List<Int>)>, visited: &mut HashSet<String>, depth: Int) -> St ~ {
-    if depth <= 0 || visited.size() >= 256 { return st; };
-    normArgs = [];
-    for a in args {
-        if st.hasProjections {
-            st = normalizeTy(st, a);
-            if st.status != 0 { st.status = 0; st.msg = String::new(); normArgs.push(a); } else { normArgs.push(st.ty); };
-        } else { normArgs.push(a); };
-    };
-    spec = traitSpecOf(&st, tname, &normArgs);
-    if HashSet::contains(visited, &spec) { return st; };
-    visited.insert(spec);
-    out.push((clone(*tname), clone(normArgs)));
-    supIdx0 = st.traitSupers.lookupIndex(tname);
-    nSup = if supIdx0 >= 0 { size(st.traitSupers.valueRefAt(supIdx0)) } else { 0 };
-    for si in 0..nSup {
-        supArgsNode = 0 - 1;
-        supName = String::new();
-        supHasQuant = false;
-        supFound = false;
-        supIdx = st.traitSupers.lookupIndex(tname);
-        if supIdx >= 0 {
-            supsRef = st.traitSupers.valueRefAt(supIdx);
-            if si < size(supsRef) {
-                supRef = &get(*supsRef, si);
-                supArgsNode = (*supRef).argsNode;
-                supName = clone((*supRef).name);
-                supHasQuant = size(&(*supRef).lts) > 0;
-                supFound = true;
+fn collectPureSelfSupers(st: St, synthTy: Int, tname: &String, args: &List<Int>, out: &mut List<(String, List<Int>)>, visited: &mut HashSet<String>, depth: Int, rejectQuant: Bool, truncated: &mut Bool) -> St ~ {
+    if depth <= 0 || visited.size() >= 256 {
+        *truncated = true;
+    } else {
+        normArgs = [];
+        for a in args {
+            if st.status = 0 {
+                curA = a;
+                if st.hasProjections || kindOf(&st, curA) = TyKind::Proj {
+                    (curA, dOkA) = normKeepFatalIn(&mut st, curA);
+                };
+                normArgs.push(curA);
             };
         };
-        if supHasQuant {
-            return typeErrorStrS(st, "higher-ranked lifetime supertraits are not supported in interface or supertrait implication on ", clone(*tname));
-        };
-        if supFound {
-            st = argListOf(st, supArgsNode);
-            rawSupArgs = takeTeTypes(&mut st);
-            (st, supArgs) = substPureSuperArgs(st, synthTy, tname, &normArgs, &rawSupArgs);
-            st = collectPureSelfSupers(st, synthTy, &supName, &supArgs, out, visited, depth -| 1);
-            if st.status != 0 { return st; };
-        };
-    };
-    whNode = HashMap::lookup(&st.traitWhere, tname, 0 - 1);
-    if whNode >= 0 {
-        // The trait's own `Self` bound resolves `where Self::C = N`, whose failure is no longer ignored.
-        outerWAB = clone(st.activeBounds);
-        trWAB = clone(outerWAB);
-        trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(*tname), ts: clone(normArgs), fnKind: fnTraitKindOf(&st, tname) });
-        st.activeBounds = trWAB;
-        st = wherePredsOf(st, whNode);
-        st.activeBounds = outerWAB;
-        if st.status != 0 { return st; };
-        wBounds = takeBoundsOut(&mut st);
-        for wb in &wBounds {
-            if wb.p.eqStr("Self") {
-                (st, wbArgs) = substPureSuperArgs(st, synthTy, tname, &normArgs, &wb.ts);
-                st = collectPureSelfSupers(st, synthTy, &wb.n, &wbArgs, out, visited, depth -| 1);
-                if st.status != 0 { return st; };
+        spec = if st.status = 0 { traitSpecOf(&st, tname, &normArgs) } else { String::new() };
+        if st.status = 0 && !HashSet::contains(visited, &spec) {
+            visited.insert(spec);
+            out.push((clone(*tname), clone(normArgs)));
+            supIdx0 = st.traitSupers.lookupIndex(tname);
+            nSup = if supIdx0 >= 0 { size(st.traitSupers.valueRefAt(supIdx0)) } else { 0 };
+            for si in 0..nSup {
+                if st.status = 0 {
+                    supArgsNode = 0 - 1;
+                    supName = String::new();
+                    supHasQuant = false;
+                    supFound = false;
+                    supIdx = st.traitSupers.lookupIndex(tname);
+                    if supIdx >= 0 {
+                        supsRef = st.traitSupers.valueRefAt(supIdx);
+                        if si < size(supsRef) {
+                            supRef = &get(*supsRef, si);
+                            supArgsNode = (*supRef).argsNode;
+                            supName = clone((*supRef).name);
+                            supHasQuant = size(&(*supRef).lts) > 0;
+                            supFound = true;
+                        };
+                    };
+                    if supHasQuant {
+                        if rejectQuant {
+                            st = typeErrorStrS(st, "higher-ranked lifetime supertraits are not supported in interface or supertrait implication on ", clone(*tname));
+                        };
+                        supFound = false;
+                    };
+                    if supFound {
+                        st = argListOf(st, supArgsNode);
+                        rawSupArgs = takeTeTypes(&mut st);
+                        (st, supArgs) = substPureSuperArgs(st, synthTy, tname, &normArgs, &rawSupArgs);
+                        if st.status = 0 {
+                            st = collectPureSelfSupers(st, synthTy, &supName, &supArgs, out, visited, depth -| 1, rejectQuant, truncated);
+                        };
+                    };
+                };
+            };
+            whNode = HashMap::lookup(&st.traitWhere, tname, 0 - 1);
+            if st.status = 0 && whNode >= 0 {
+                let wNext: List<(String, List<Int>)> = [];
+                if rejectQuant {
+                    outerWAB = clone(st.activeBounds);
+                    savedBR = mem::replace(&mut st.boundsRes, emptyBoundsResult());
+                    savedQB = mem::replace(&mut st.defState.quantBoundsOut, []);
+                    trWAB = clone(outerWAB);
+                    trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(*tname), ts: clone(normArgs), fnKind: fnTraitKindOf(&st, tname) });
+                    st.activeBounds = trWAB;
+                    st = wherePredsOf(st, whNode);
+                    st.activeBounds = outerWAB;
+                    wBounds = takeBoundsOut(&mut st);
+                    st.boundsRes = savedBR;
+                    st.defState.quantBoundsOut = savedQB;
+                    for wb in &wBounds {
+                        if wb.p.eqStr("Self") { wNext.push((clone(wb.n), clone(wb.ts))); };
+                    };
+                } else {
+                    wSupers = whereSelfSuperBounds(&st.nodes, whNode);
+                    for wi in 0..size(&wSupers) {
+                        wb = &get(wSupers, wi);
+                        tycsW = codecTypesAt(&st.nodes, (*wb).1);
+                        rawWArgs = fromCodecs(&mut st, &tycsW);
+                        wNext.push((clone((*wb).0), rawWArgs));
+                    };
+                };
+                for wni in 0..size(&wNext) {
+                    if st.status = 0 {
+                        wn = &get(wNext, wni);
+                        (st, wbArgs) = substPureSuperArgs(st, synthTy, tname, &normArgs, &(*wn).1);
+                        if st.status = 0 {
+                            st = collectPureSelfSupers(st, synthTy, &(*wn).0, &wbArgs, out, visited, depth -| 1, rejectQuant, truncated);
+                        };
+                    };
+                };
             };
         };
     };
     return st;
 };
 
-fn findSuperTraitArgs(supers: &List<(String, List<Int>)>, target: &String) -> (Bool, List<Int>) ~ {
-    for i in 0..size(supers) {
-        s = &get(*supers, i);
-        if (*s).0 = *target { return (true, clone((*s).1)); };
+fn resolveAssocOwnerProjTy(st: St, selfTy: Int, trName: &String, trArgs: &List<Int>, assoc: &String) -> (St, AssocOwnerStatus, Int) ~ {
+    stCode = AssocOwnerStatus::NotFound;
+    pId = 0 - 1;
+    if traitDirectlyDeclaresAssoc(&st, trName, assoc) {
+        let normA: List<Int> = [];
+        for a in trArgs {
+            if st.status = 0 {
+                curA = a;
+                if st.hasProjections || kindOf(&st, curA) = TyKind::Proj {
+                    (curA, dOkR) = normKeepFatalIn(&mut st, curA);
+                };
+                normA.push(curA);
+            };
+        };
+        if st.status = 0 {
+            pId = projTyIn(&mut st, selfTy, clone(*trName), 0 - 1, normA, clone(*assoc), []);
+            stCode = AssocOwnerStatus::Found;
+        };
+    } else {
+        let supers: List<(String, List<Int>)> = [];
+        visited = HashSet::new();
+        truncated = false;
+        st = collectPureSelfSupers(st, selfTy, trName, trArgs, &mut supers, &mut visited, 16, false, &mut truncated);
+        if st.status = 0 {
+            found = false;
+            ambig = false;
+            hasUnloaded = !HashSet::contains(&st.traits, trName);
+            hasPredecl = HashSet::contains(&st.predeclared, trName);
+            foundTr = String::new();
+            let foundArgs: List<Int> = [];
+            for si in 0..size(&supers) {
+                if !ambig {
+                    sp = &get(supers, si);
+                    if !HashSet::contains(&st.traits, &(*sp).0) { hasUnloaded = true; };
+                    if HashSet::contains(&st.predeclared, &(*sp).0) { hasPredecl = true; };
+                    if traitDirectlyDeclaresAssoc(&st, &(*sp).0, assoc) {
+                        if !found {
+                            found = true;
+                            foundTr = clone((*sp).0);
+                            foundArgs = clone((*sp).1);
+                        } else if (*sp).0 != foundTr || !sameTyList(&st, &foundArgs, &(*sp).1) {
+                            ambig = true;
+                        };
+                    };
+                };
+            };
+            if ambig { stCode = AssocOwnerStatus::Ambiguous; }
+            else if truncated { stCode = AssocOwnerStatus::Truncated; }
+            else if found {
+                pId = projTyIn(&mut st, selfTy, foundTr, 0 - 1, foundArgs, clone(*assoc), []);
+                stCode = AssocOwnerStatus::Found;
+            } else if hasPredecl {
+                stCode = AssocOwnerStatus::Predeclared;
+            } else if hasUnloaded {
+                stCode = AssocOwnerStatus::Incomplete;
+            };
+        };
     };
-    return (false, []);
+    return (st, stCode, pId);
+};
+
+// If `tx` is a zero-trait-arg shorthand projection `<selfTy as GenericTrait>::Assoc<gatArgs...>`,
+// resolve its unique instantiated declaring owner from `(trName, trArgs)` and rebuild the projection
+// preserving any GAT args `newArgs[1..]`. Returns `(st, status, newTyId, rewrote)`.
+fn canonSelfProjNode(st: St, selfTy: Int, trName: &String, trArgs: &List<Int>, tx: &Ty, newArgs: &List<Int>) -> (St, AssocOwnerStatus, Int, Bool) ~ {
+    stCode = AssocOwnerStatus::NotFound;
+    outId = 0 - 1;
+    rewrote = false;
+    if (*tx).kind = TyKind::Proj && size(newArgs) > 0 && sameTy(&st, get(*newArgs, 0), selfTy) && size(&(*tx).types) > 0 {
+        nTr = if size(&(*tx).sizes) > 0 { parseIntCount(get(&(*tx).sizes, 0)) } else { 0 };
+        lxTr = get(&(*tx).types, 0);
+        tpIdx = st.traitParams.lookupIndex(&lxTr);
+        if nTr = 0 && (size(&lxTr.bytes) = 0 || (tpIdx >= 0 && size(st.traitParams.valueRefAt(tpIdx)) > 0)) {
+            aname = clone((*tx).name);
+            (st, stCode, pId) = resolveAssocOwnerWithImplied(st, selfTy, trName, trArgs, &aname, false);
+            if st.status = 0 && stCode is AssocOwnerStatus::Found {
+                rewrote = true;
+                if size(newArgs) <= 1 {
+                    outId = pId;
+                } else {
+                    px = tyAt(&st, pId);
+                    for gi in 0..size(newArgs) { if gi > 0 { px.args.push(get(*newArgs, gi)); }; };
+                    dGp = addTyIn(&mut st, px);
+                    outId = st.ty;
+                };
+            };
+        };
+    };
+    return (st, stCode, outId, rewrote);
 };
 
 fn ifaceTraitArgs(t: &Ty) -> List<Int> ~ {
@@ -346,17 +497,130 @@ fn ifaceTraitArgs(t: &Ty) -> List<Int> ~ {
     return args;
 };
 
-fn collectChildIfacesSupers(st: St, synthTy: Int, childIfaces: &List<Int>, supers: &mut List<(String, List<Int>)>) -> St ~ {
+fn collectChildIfacesSupers(st: St, synthTy: Int, childIfaces: &List<Int>, supers: &mut List<(String, List<Int>)>) -> (St, Bool) ~ {
     visited = HashSet::new();
+    truncated = false;
     for ci in childIfaces {
         ch = tyAt(&st, resolve(&st, ci));
         if ch.kind = TyKind::IfaceTrait {
             childArgs = ifaceTraitArgs(&ch);
-            st = collectPureSelfSupers(st, synthTy, &ch.name, &childArgs, supers, &mut visited, 16);
-            if st.status != 0 { return st; };
+            st = collectPureSelfSupers(st, synthTy, &ch.name, &childArgs, supers, &mut visited, 16, true, &mut truncated);
+            if st.status != 0 { return (st, truncated); };
         };
     };
-    return st;
+    return (st, truncated);
+};
+
+fn tyHasUnresolvedAssoc(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    if r < 0 || r >= size(&(*st).tys) { return false; };
+    tx = &get((*st).tys, r);
+    if (*tx).kind = TyKind::Proj || (*tx).kind = TyKind::SizeAssoc { return true; };
+    for i in 0..size(&(*tx).args) {
+        if i < size(&(*tx).args) && tyHasUnresolvedAssoc(st, get(&(*tx).args, i)) { return true; };
+    };
+    return false;
+};
+
+fn tysCompatModuloUnresolved(st: &St, a: Int, b: Int) -> Bool ~ {
+    ra = resolve(st, a);
+    rb = resolve(st, b);
+    if ra = rb { return true; };
+    if ra < 0 || rb < 0 || ra >= size(&(*st).tys) || rb >= size(&(*st).tys) { return true; };
+    ta = &get((*st).tys, ra);
+    tb = &get((*st).tys, rb);
+    if (*ta).kind = TyKind::Proj || (*tb).kind = TyKind::Proj || (*ta).kind = TyKind::SizeAssoc || (*tb).kind = TyKind::SizeAssoc { return true; };
+    if (*ta).kind = TyKind::Var || (*tb).kind = TyKind::Var || (*ta).kind = TyKind::SizeVar || (*tb).kind = TyKind::SizeVar { return true; };
+    if (*ta).kind != (*tb).kind || (*ta).name != (*tb).name || (*ta).n != (*tb).n || size(&(*ta).args) != size(&(*tb).args) { return false; };
+    for i in 0..size(&(*ta).args) {
+        if i < size(&(*ta).args) && i < size(&(*tb).args) && !tysCompatModuloUnresolved(st, get(&(*ta).args, i), get(&(*tb).args, i)) { return false; };
+    };
+    return true;
+};
+
+fn normProjEqHeadsIn(st: &mut St, synthTy: Int, startIdx: Int) -> Bool writes(st) ~ {
+    noConflict = true;
+    let seenConcrete: HashMap<String, Int> = HashMap::new();
+    let seenAll: List<(String, Int)> = [];
+    nPeNow = size(&(*st).projEqs);
+    piH = if startIdx < 0 { 0 } else { startIdx };
+    while piH < nPeNow && (*st).status = 0 [{ affirm piH >= 0; }] ~ {
+        if piH < size(&(*st).projEqs) {
+            peH = clone(get(&(*st).projEqs, piH));
+            lxH = tyAt(st, resolve(st, peH.lhs));
+            if lxH.kind = TyKind::Proj && size(&lxH.args) > 0 && sameTy(st, get(&lxH.args, 0), synthTy) && size(&lxH.types) > 0 {
+                lxTrH = get(&lxH.types, 0);
+                lxNH = if size(&lxH.sizes) > 0 { parseIntCount(get(&lxH.sizes, 0)) } else { 0 };
+                tpH = (*st).traitParams.lookupIndex(&lxTrH);
+                isShortAlias = lxNH = 0 && (size(&lxTrH.bytes) = 0 || (tpH >= 0 && size((*st).traitParams.valueRefAt(tpH)) > 0));
+                if !isShortAlias && lxNH >= 0 && size(&lxH.args) = 1 +| lxNH {
+                    checkLhs = peH.lhs;
+                    changedH = false;
+                    if lxNH > 0 {
+                        let normHArgs: List<Int> = [];
+                        for aiH in 0..lxNH {
+                            idxH = 1 +| aiH;
+                            if (*st).status = 0 && idxH >= 0 && idxH < size(&lxH.args) {
+                                origH = get(&lxH.args, idxH);
+                                (nH, dOkH) = normKeepFatalIn(st, origH);
+                                if nH != origH { changedH = true; };
+                                normHArgs.push(nH);
+                            };
+                        };
+                        if (*st).status = 0 && changedH {
+                            checkLhs = projTyIn(st, synthTy, clone(lxTrH), 0 - 1, normHArgs, clone(lxH.name), []);
+                            (*st).projEqs.push(ProjEq { lhs: checkLhs, rhs: peH.rhs });
+                        };
+                    };
+                    if (*st).status = 0 {
+                        (rhsNH, okRhsH) = normKeepFatalIn(st, peH.rhs);
+                        if (*st).status = 0 && okRhsH {
+                            hKey = projOwnerKey(st, checkLhs);
+                            for sj in 0..size(&seenAll) {
+                                sa = &get(seenAll, sj);
+                                if (*sa).0 = hKey && !tysCompatModuloUnresolved(st, (*sa).1, rhsNH) { noConflict = false; };
+                            };
+                            seenAll.push((clone(hKey), rhsNH));
+                            if !tyHasUnresolvedAssoc(st, rhsNH) {
+                                sIdx = seenConcrete.lookupIndex(&hKey);
+                                if sIdx >= 0 {
+                                    if !sameTy(st, *seenConcrete.valueRefAt(sIdx), rhsNH) { noConflict = false; };
+                                } else {
+                                    seenConcrete.insert(hKey, rhsNH);
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        piH = piH + 1;
+    };
+    if noConflict && (*st).status = 0 && seenConcrete.size() > 0 {
+        nPeUp = size(&(*st).projEqs);
+        piU = if startIdx < 0 { 0 } else { startIdx };
+        while piU < nPeUp && (*st).status = 0 [{ affirm piU >= 0; }] ~ {
+            if piU < size(&(*st).projEqs) {
+                peU = clone(get(&(*st).projEqs, piU));
+                if tyHasUnresolvedAssoc(st, peU.rhs) {
+                    uKey = projOwnerKey(st, peU.lhs);
+                    uIdx = seenConcrete.lookupIndex(&uKey);
+                    if uIdx >= 0 {
+                        cRhs = *seenConcrete.valueRefAt(uIdx);
+                        peULhs = peU.lhs;
+                        peURhs = peU.rhs;
+                        (*st).projEqs.set(piU, ProjEq { lhs: peULhs, rhs: cRhs });
+                        (*st).projEqs.push(peU);
+                        if kindOf(st, resolve(st, peURhs)) = TyKind::Proj {
+                            (*st).projEqs.push(ProjEq { lhs: peURhs, rhs: cRhs });
+                        };
+                    };
+                };
+            };
+            piU = piU + 1;
+        };
+    };
+    return noConflict && (*st).status = 0;
 };
 
 fn checkConcreteTraitImpliesWithExtras(st: St, childIfaces: &List<Int>, extraEqs: &List<ProjEq>, parentIface: Int) -> St ~ {
@@ -365,8 +629,8 @@ fn checkConcreteTraitImpliesWithExtras(st: St, childIfaces: &List<Int>, extraEqs
     parentArgs = ifaceTraitArgs(&pa);
 
     // Pure save/restore: ONLY projEqs, constEqs, hasProjections, eqScopeId are touched (ZERO impls/defState/undo mutations!)
-    savedPE = clone(st.projEqs);
-    savedCE = cloneConstEqs(&st.constEqs);
+    savedPELen = size(&st.projEqs);
+    savedCELen = size(&st.constEqs);
     savedHasProj = st.hasProjections;
     savedEqScope = st.eqScopeId;
 
@@ -379,24 +643,27 @@ fn checkConcreteTraitImpliesWithExtras(st: St, childIfaces: &List<Int>, extraEqs
 
     // 1. Collect all supertrait & trait-where equalities FIRST (before explicit interface equalities so contradictions are caught!)
     for ci in childIfaces {
-        ch = tyAt(&st, resolve(&st, ci));
-        if ch.kind = TyKind::IfaceTrait {
-            childArgs = ifaceTraitArgs(&ch);
-            visitedEq = HashSet::new();
-            st = collectImpliedProjEqs(st, &synthName, synthTy, &ch.name, &childArgs, &mut visitedEq, 16);
-            if st.status != 0 {
-                st.projEqs = savedPE; st.constEqs = savedCE; st.hasProjections = savedHasProj; st.eqScopeId = savedEqScope;
-                return st;
+        if st.status = 0 {
+            ch = tyAt(&st, resolve(&st, ci));
+            if ch.kind = TyKind::IfaceTrait {
+                childArgs = ifaceTraitArgs(&ch);
+                visitedEq = HashSet::new();
+                st = collectImpliedProjEqs(st, &synthName, synthTy, &ch.name, &childArgs, &mut visitedEq, 16);
             };
         };
     };
 
-    // 2. Collect initial Self-subject supertraits to resolve defining supertrait args for explicit equalities
-    st = collectChildIfacesSupers(st, synthTy, childIfaces, &mut supers);
-    if st.status != 0 {
-        st.projEqs = savedPE; st.constEqs = savedCE; st.hasProjections = savedHasProj; st.eqScopeId = savedEqScope;
-        return st;
+    if st.status = 0 && size(&st.projEqs) > savedPELen {
+        st.hasProjections = true;
+        if !normProjEqHeadsIn(&mut st, synthTy, savedPELen) { okAll = false; };
     };
+
+    // 2. Collect initial Self-subject supertraits to resolve defining supertrait args for explicit equalities
+    if st.status = 0 {
+        (st, trunc1) = collectChildIfacesSupers(st, synthTy, childIfaces, &mut supers);
+        if trunc1 { okAll = false; };
+    };
+    if st.status != 0 { okAll = false; };
 
     // 3. Seed extra caller projEqs (rebased onto synthTy) and explicit equalities from childIfaces, rejecting contradictions with supertrait equalities!
     for ee in extraEqs {
@@ -415,70 +682,69 @@ fn checkConcreteTraitImpliesWithExtras(st: St, childIfaces: &List<Int>, extraEqs
                 if okAll && cIdx >= 0 && cIdx < size(&ch.args) {
                     en = clone(get(&ch.types, j));
                     et = get(&ch.args, cIdx);
-                    defTr = findAssocTraitInSuper(&st, &ch.name, &en, 16);
-                    if defTr is TraitLookup::Ambiguous { okAll = false; }
+                    (st, ownSt, pLhs) = resolveAssocOwnerProjTy(st, synthTy, &ch.name, &childArgs, &en);
+                    if st.status != 0 || !(ownSt is AssocOwnerStatus::Found) { okAll = false; }
                     else {
-                        useTr = if defTr is TraitLookup::Found { (defTr as TraitLookup::Found).name } else { clone(ch.name) };
-                        (foundSup, useArgs) = if useTr = ch.name { (true, clone(childArgs)) } else { findSuperTraitArgs(&supers, &useTr) };
-                        st = projTy(st, synthTy, clone(useTr), 0 - 1, clone(useArgs), clone(en), []);
-                        pLhs = st.ty;
                         // Check contradiction against any already-implied supertrait equality!
-                        st = normalizeTy(st, pLhs);
-                        if st.status != 0 { st.status = 0; st.msg = String::new(); }
-                        else {
-                            existing = st.ty;
-                            if kindOf(&st, existing) != TyKind::Proj {
-                                st = normalizeTy(st, et);
-                                if st.status != 0 { okAll = false; st.status = 0; st.msg = String::new(); }
-                                else if !sameTy(&st, existing, st.ty) { okAll = false; };
-                            };
+                        (existing, okEx) = normKeepFatalIn(&mut st, pLhs);
+                        if st.status != 0 { okAll = false; }
+                        else if okEx && !tyHasUnresolvedAssoc(&st, existing) {
+                            (etN, okEt) = normKeepFatalIn(&mut st, et);
+                            if st.status != 0 || (okEt && !tyHasUnresolvedAssoc(&st, etN) && !sameTy(&st, existing, etN)) { okAll = false; };
                         };
-                        st.projEqs.push(ProjEq { lhs: pLhs, rhs: et });
-                        if useTr != ch.name {
-                            st = projTy(st, synthTy, clone(ch.name), 0 - 1, clone(childArgs), clone(en), []);
-                            st.projEqs.push(ProjEq { lhs: st.ty, rhs: et });
+                        if st.status = 0 {
+                            st.projEqs.push(ProjEq { lhs: pLhs, rhs: et });
+                            chP = projTyIn(&mut st, synthTy, clone(ch.name), 0 - 1, clone(childArgs), clone(en), []);
+                            if chP != pLhs { st.projEqs.push(ProjEq { lhs: chP, rhs: et }); };
+                            st.hasProjections = true;
+                            if st.eqScopeId = 0 { st.eqScopeId = 1; };
                         };
-                        st.hasProjections = true;
-                        if st.eqScopeId = 0 { st.eqScopeId = 1; };
                     };
                 };
             };
         };
     };
 
+    // 3b. Canonicalize normalized trait-argument heads of newly collected projection equalities
+    if okAll && st.status = 0 && st.hasProjections {
+        if !normProjEqHeadsIn(&mut st, synthTy, savedPELen) { okAll = false; };
+    };
+
     // 4. Re-collect Self-subject supertraits with all equalities active (for equality propagation like `D: Pipe + Fixed` -> `Sink<Int>`)
     let supers2: List<(String, List<Int>)> = [];
-    if okAll {
-        st = collectChildIfacesSupers(st, synthTy, childIfaces, &mut supers2);
-        if st.status != 0 {
-            st.projEqs = savedPE; st.constEqs = savedCE; st.hasProjections = savedHasProj; st.eqScopeId = savedEqScope;
-            return st;
-        };
+    if okAll && st.status = 0 {
+        (st, trunc2) = collectChildIfacesSupers(st, synthTy, childIfaces, &mut supers2);
+        if trunc2 || st.status != 0 { okAll = false; };
     };
 
     // 5. Verify parent trait + normalized args appear in the pure Self-subject supertrait closure (NO blanket impls!)
     normParentArgs = [];
-    if okAll {
+    if okAll && st.status = 0 {
         for pArg in &parentArgs {
-            st = normalizeTy(st, pArg);
-            if st.status != 0 { okAll = false; st.status = 0; st.msg = String::new(); } else { normParentArgs.push(st.ty); };
-        };
-    };
-    if okAll {
-        matchedParent = false;
-        for si in 0..size(&supers2) {
-            sp = &get(supers2, si);
-            if (*sp).0 = pa.name && size(&(*sp).1) = size(&normParentArgs) {
-                argsOk = true;
-                for k in 0..size(&normParentArgs) {
-                    st = normalizeTy(st, get(&(*sp).1, k));
-                    if st.status != 0 { argsOk = false; st.status = 0; st.msg = String::new(); }
-                    else if !sameTy(&st, st.ty, get(&normParentArgs, k)) { argsOk = false; };
-                };
-                if argsOk { matchedParent = true; };
+            if st.status = 0 {
+                (pNorm, okP) = normKeepFatalIn(&mut st, pArg);
+                if !okP { okAll = false; } else { normParentArgs.push(pNorm); };
             };
         };
-        if !matchedParent { okAll = false; };
+    };
+    if okAll && st.status = 0 {
+        matchedParent = false;
+        for si in 0..size(&supers2) {
+            if st.status = 0 {
+                sp = &get(supers2, si);
+                if (*sp).0 = pa.name && size(&(*sp).1) = size(&normParentArgs) {
+                    argsOk = true;
+                    for k in 0..size(&normParentArgs) {
+                        if st.status = 0 {
+                            (spN, okSp) = normKeepFatalIn(&mut st, get(&(*sp).1, k));
+                            if !okSp || !sameTy(&st, spN, get(&normParentArgs, k)) { argsOk = false; };
+                        };
+                    };
+                    if st.status = 0 && argsOk { matchedParent = true; };
+                };
+            };
+        };
+        if !matchedParent || st.status != 0 { okAll = false; };
     };
 
     // 6. Verify every associated type equality required by parentIface
@@ -486,28 +752,23 @@ fn checkConcreteTraitImpliesWithExtras(st: St, childIfaces: &List<Int>, extraEqs
     pBase = if pa.n > 0 { pa.n } else { 0 };
     for j in 0..pne {
         pIdx = pBase +| j;
-        if okAll && pIdx >= 0 && pIdx < size(&pa.args) {
+        if okAll && st.status = 0 && pIdx >= 0 && pIdx < size(&pa.args) {
             pen = clone(get(&pa.types, j));
             pet = get(&pa.args, pIdx);
-            defTrP = findAssocTraitInSuper(&st, &pa.name, &pen, 16);
-            useTrP = if defTrP is TraitLookup::Found { (defTrP as TraitLookup::Found).name } else { clone(pa.name) };
-            (fSupP, useArgsP) = if useTrP = pa.name { (true, clone(normParentArgs)) } else { findSuperTraitArgs(&supers2, &useTrP) };
-            st = projTy(st, synthTy, useTrP, 0 - 1, useArgsP, pen, []);
-            st = normalizeTy(st, st.ty);
-            if st.status != 0 { okAll = false; st.status = 0; st.msg = String::new(); }
+            (st, ownPSt, pLhsP) = resolveAssocOwnerProjTy(st, synthTy, &pa.name, &normParentArgs, &pen);
+            if st.status != 0 || !(ownPSt is AssocOwnerStatus::Found) { okAll = false; }
             else {
-                lhsN = st.ty;
-                st = normalizeTy(st, pet);
-                if st.status != 0 { okAll = false; st.status = 0; st.msg = String::new(); }
-                else if !sameTy(&st, lhsN, st.ty) { okAll = false; };
+                (lhsN, okL) = normKeepFatalIn(&mut st, pLhsP);
+                if !okL { okAll = false; }
+                else {
+                    (rhsN, okR) = normKeepFatalIn(&mut st, pet);
+                    if !okR || !sameTy(&st, lhsN, rhsN) { okAll = false; };
+                };
             };
         };
     };
 
-    st.projEqs = savedPE;
-    st.constEqs = savedCE;
-    st.hasProjections = savedHasProj;
-    st.eqScopeId = savedEqScope;
+    dR4 = restoreEqScope(&mut st, savedPELen, savedCELen, savedHasProj, savedEqScope);
     st.ok = okAll;
     return st;
 };
@@ -577,7 +838,7 @@ fn checkInterfaceParamImpliesConcrete(st: St, paramKey: &String, parentIface: In
                 if pNt > size(&plx.args) { pNt = size(&plx.args); };
                 pTArgs = [];
                 for k in 0..pNt { if 1 + k < size(&plx.args) { pTArgs.push(get(&plx.args, 1 + k)); }; };
-                st = projTy(st, synthTy, pTr, 0 - 1, pTArgs, clone(plx.name), []);
+                dP728 = projTyIn(&mut st, synthTy, pTr, 0 - 1, pTArgs, clone(plx.name), []);
                 nLhs = st.ty;
                 st = normalizeTy(st, pe.rhs);
                 nRhs = if st.status = 0 { st.ty } else { st.status = 0; st.msg = String::new(); pe.rhs };
@@ -690,17 +951,17 @@ fn checkTypeImplementsInterface(st: St, fnName: &String, paramName: &String, con
             if eIdx >= 0 && eIdx < size(&ix.args) {
                 en = clone(get(&ix.types, j));
                 et = get(&ix.args, eIdx);
-                defTrE = findAssocTraitInSuper(&st, &ix.name, &en, 16);
-                useTrE = if defTrE is TraitLookup::Found { (defTrE as TraitLookup::Found).name } else { clone(ix.name) };
-                useArgsE = if useTrE = ix.name { clone(wanted) } else { [] };
-                if useTrE != ix.name {
-                    noW = [];
-                    st = traitArgumentsMatching(st, clone(useTrE), ct, &noW);
-                    if st.status != 0 { return st; };
-                    if st.ok { useArgsE = takeTeTypes(&mut st); };
+                (st, ownESt, pLhsE) = resolveAssocOwnerProjTy(st, ct, &ix.name, &wanted, &en);
+                if st.status != 0 { return st; };
+                if ownESt is AssocOwnerStatus::Ambiguous || ownESt is AssocOwnerStatus::Truncated {
+                    inIf = catStrS("in interface ", interfaceText(&st, ifId, true));
+                    return typeError3S(st, catStrS("call to ", fnName), ": ", assocOwnerErrMsg(ownESt, &en, &inIf));
                 };
-                st = projTy(st, ct, useTrE, 0 - 1, useArgsE, en, []);
-                st = normalizeTy(st, st.ty);
+                if !(ownESt is AssocOwnerStatus::Found) {
+                    msg = cat3S(catStrS("call to ", fnName), ": ", catStrings(catSStr(render(&st, ct), " does not satisfy associated type constraint of "), interfaceText(&st, ifId, true)));
+                    return typeError(st, msg);
+                };
+                st = normalizeTy(st, pLhsE);
                 if st.status != 0 { return st; };
                 lhsN = st.ty;
                 st = normalizeTy(st, et);

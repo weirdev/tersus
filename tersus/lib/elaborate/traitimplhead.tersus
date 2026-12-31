@@ -117,13 +117,16 @@ import elaborate::state {
     isStorageTy,
     joinWith,
     kindOf,
+    nameOf,
     namedTy,
     normalizeSize,
     normalizeTy,
     notModelled,
     nth,
+    parseIntCount,
     projOwnerKey,
     projTy,
+    projTyIn,
     protocolStr,
     protocolIs,
     rParam,
@@ -157,7 +160,15 @@ import elaborate::state {
     typeErrorCat
 };
 import elaborate::templates { findProjTyByKey, mentionsTypeOrSizeParameter };
-import elaborate::traitresolve { checkConstEqs, displayImplOwner, traitArgumentsMatching };
+import elaborate::traitresolve {
+    AssocOwnerStatus,
+    assocOwnerErrMsg,
+    canonSelfProjNode,
+    checkConstEqs,
+    displayImplOwner,
+    resolveAssocOwnerProjTy,
+    traitArgumentsMatching
+};
 import elaborate::traits {
     TraitSubstPlan,
     argListOf,
@@ -182,6 +193,7 @@ import elaborate::traits {
     substSelfAsIn,
     substWithPlan,
     traitSpecOf,
+    traitWherePredsInScope,
     whereNodeHasOutlives,
     wherePredsOf
 };
@@ -410,41 +422,36 @@ fn proofCTermSafeForWrapper(st: &St, v: Int) -> Bool ~ {
     return true;
 };
 
+fn renameProofNameNode(st: &mut St, n: Int, froms: &List<String>, tos: &List<String>, shadowed: &List<String>) -> (Int, Bool, Bool) writes(st) ~ {
+    nm = nameText(&(*st).nodes, n);
+    if nm.eqStr("Self") || nm.startsWith("Self::") { return (n, false, false); };
+    if indexIn(shadowed, &nm) < 0 && indexIn(froms, &nm) < 0 && indexIn(tos, &nm) >= 0 { return (n, false, false); };
+    rn = renameProofVar(&nm, froms, tos, shadowed);
+    if rn = nm { return (n, false, true); };
+    dNm = emitName(st, rn);
+    return ((*st).nid, true, true);
+};
+
 fn substProofParamNames(st: St, p: Int, froms: &List<String>, tos: &List<String>, shadowed: &List<String>) -> (St, Int, Bool) ~ {
     nd = nodeIn(&st.nodes, p);
     if !(nd is AstNode::Proof) { return (st, p, false); };
     pr = (nd as AstNode::Proof).value;
     match pr {
         AstProof::ATerm { n: n } => {
-            nm = nameText(&st.nodes, n);
-            if nm.eqStr("Self") || nm.startsWith("Self::") { return (st, p, false); };
-            if indexIn(shadowed, &nm) < 0 && indexIn(froms, &nm) < 0 && indexIn(tos, &nm) >= 0 { return (st, p, false); };
-            rn = renameProofVar(&nm, froms, tos, shadowed);
-            if rn = nm { return (st, p, true); };
-            dNm = emitName(&mut st, rn);
-            nId = st.nid;
+            (nId, ch, ok) = renameProofNameNode(&mut st, n, froms, tos, shadowed);
+            if !ok || !ch { return (st, p, ok); };
             dEm = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: nId } });
             return (st, dEm, true);
         },
         AstProof::BVar { n: n } => {
-            nm = nameText(&st.nodes, n);
-            if nm.eqStr("Self") || nm.startsWith("Self::") { return (st, p, false); };
-            if indexIn(shadowed, &nm) < 0 && indexIn(froms, &nm) < 0 && indexIn(tos, &nm) >= 0 { return (st, p, false); };
-            rn = renameProofVar(&nm, froms, tos, shadowed);
-            if rn = nm { return (st, p, true); };
-            dNm = emitName(&mut st, rn);
-            nId = st.nid;
+            (nId, ch, ok) = renameProofNameNode(&mut st, n, froms, tos, shadowed);
+            if !ok || !ch { return (st, p, ok); };
             dEm = emitIn(&mut st, AstNode::Proof { value: AstProof::BVar { n: nId } });
             return (st, dEm, true);
         },
         AstProof::OldTerm { n: n } => {
-            nm = nameText(&st.nodes, n);
-            if nm.eqStr("Self") || nm.startsWith("Self::") { return (st, p, false); };
-            if indexIn(shadowed, &nm) < 0 && indexIn(froms, &nm) < 0 && indexIn(tos, &nm) >= 0 { return (st, p, false); };
-            rn = renameProofVar(&nm, froms, tos, shadowed);
-            if rn = nm { return (st, p, true); };
-            dNm = emitName(&mut st, rn);
-            nId = st.nid;
+            (nId, ch, ok) = renameProofNameNode(&mut st, n, froms, tos, shadowed);
+            if !ok || !ch { return (st, p, ok); };
             dEm = emitIn(&mut st, AstNode::Proof { value: AstProof::OldTerm { n: nId } });
             return (st, dEm, true);
         },
@@ -707,7 +714,7 @@ fn normalizeHeaderTy(st: St, t: Int) -> St ~ {
                 for b in &bounds {
                     if b.p = key && size(tr.bytes) > 0 {
                         let supListH: List<List<Int>> = [];
-                        st = collectActiveBoundSuperArgs(st, &b.n, &b.ts, &tr, 16, &mut supListH);
+                        st = collectActiveBoundSuperArgs(st, &b.n, &b.ts, &tr, 0 - 1, 16, &mut supListH);
                         for shi in 0..size(&supListH) {
                             supHArgs = &get(supListH, shi);
                             normSup = [];
@@ -744,7 +751,7 @@ fn normalizeHeaderTy(st: St, t: Int) -> St ~ {
                     if ai < size(&args) { subArgs.push(get(&args, ai)); };
                 };
                 let supListH2: List<List<Int>> = [];
-                st = collectActiveBoundSuperArgs(st, &tr, &subArgs, &defTr, 16, &mut supListH2);
+                st = collectActiveBoundSuperArgs(st, &tr, &subArgs, &defTr, 0 - 1, 16, &mut supListH2);
                 foundSup2 = false;
                 let matchedSup2: List<Int> = [];
                 for sh2i in 0..size(&supListH2) {
@@ -1427,6 +1434,128 @@ fn verifyTraitMatch(st: St, trName: String, subjTy: Int, wantArgs: &List<Int>, e
     st.ok = ok;
     return st;
 };
+fn resolveSupAssocNorm(st: St, selfType: Int, supName: &String, wantArgs: &List<Int>, aname: &String, tname: &String, typeName: &String, errMsg: &mut String) -> St writes(errMsg) ~ {
+    (st, ownSt, supProj) = resolveAssocOwnerProjTy(st, selfType, supName, wantArgs, aname);
+    if !takeErrMsg(&mut st, errMsg) {
+        if ownSt is AssocOwnerStatus::Ambiguous || ownSt is AssocOwnerStatus::Truncated {
+            inS = catStrS("in supertrait ", clone(*supName));
+            *errMsg = implSuperErr(tname, typeName, assocOwnerErrMsg(ownSt, aname, &inS));
+        } else {
+            if !(ownSt is AssocOwnerStatus::Found) {
+                supProj = projTyIn(&mut st, selfType, clone(*supName), 0 - 1, clone(*wantArgs), clone(*aname), []);
+            };
+            st = normalizeTy(st, supProj);
+            dE = takeErrMsg(&mut st, errMsg);
+        };
+    };
+    return st;
+};
+
+fn canonParamProjFromBounds(st: St, arg0: Int, pName: &String, wBounds: &List<BoundInfo>, tx: &Ty, newArgs: &List<Int>) -> (St, AssocOwnerStatus, Int, Bool) ~ {
+    foundSt = AssocOwnerStatus::NotFound;
+    foundId = 0 - 1;
+    found = false;
+    ambig = false;
+    for bi in 0..size(wBounds) {
+        if st.status = 0 && !ambig {
+            wb = &get(*wBounds, bi);
+            if (*wb).p = *pName && !(*wb).n.startsWith("?") {
+                (st, bSt, bId, bRw) = canonSelfProjNode(st, arg0, &(*wb).n, &(*wb).ts, tx, newArgs);
+                if st.status = 0 {
+                    if bSt is AssocOwnerStatus::Ambiguous || bSt is AssocOwnerStatus::Truncated {
+                        foundSt = bSt;
+                        ambig = true;
+                    } else if bRw {
+                        if !found { found = true; foundSt = AssocOwnerStatus::Found; foundId = bId; }
+                        else if !sameTy(&st, foundId, bId) { foundSt = AssocOwnerStatus::Ambiguous; ambig = true; };
+                    };
+                };
+            };
+        };
+    };
+    return (st, foundSt, foundId, found && !ambig);
+};
+
+fn canonSelfShorthandInTy(st: St, selfParamTy: Int, tname: &String, tparamTys: &List<Int>, wBounds: &List<BoundInfo>, tyId: Int, typeName: &String, errMsg: &mut String, depth: Int) -> (St, Int) writes(errMsg) ~ {
+    outTy = tyId;
+    if size(&(*errMsg).bytes) = 0 {
+        if depth <= 0 {
+            *errMsg = implSuperErr(tname, typeName, String::fromStr("where predicate type nesting exceeds canonicalization limit"));
+        } else {
+            r = resolve(&st, tyId);
+            tx = tyAt(&st, r);
+            changed = false;
+            let newArgs: List<Int> = [];
+            for a in &tx.args {
+                (st, na) = canonSelfShorthandInTy(st, selfParamTy, tname, tparamTys, wBounds, a, typeName, errMsg, depth -| 1);
+                if na != a { changed = true; };
+                newArgs.push(na);
+            };
+            outTy = r;
+            if size(&(*errMsg).bytes) = 0 {
+                (st, ownSt, pId, rewrote) = canonSelfProjNode(st, selfParamTy, tname, tparamTys, &tx, &newArgs);
+                if !rewrote && ownSt is AssocOwnerStatus::NotFound && st.status = 0 && size(wBounds) > 0 && tx.kind = TyKind::Proj && size(&newArgs) > 0 {
+                    a0 = resolve(&st, get(&newArgs, 0));
+                    if kindOf(&st, a0) = TyKind::Param {
+                        pNm = nameOf(&st, a0);
+                        if !pNm.eqStr("Self") {
+                            (st, ownSt, pId, rewrote) = canonParamProjFromBounds(st, a0, &pNm, wBounds, &tx, &newArgs);
+                        };
+                    };
+                };
+                if !takeErrMsg(&mut st, errMsg) {
+                    if ownSt is AssocOwnerStatus::Ambiguous || ownSt is AssocOwnerStatus::Truncated {
+                        inW = catStrS("in where predicate on ", clone(*tname));
+                        *errMsg = implSuperErr(tname, typeName, assocOwnerErrMsg(ownSt, &tx.name, &inW));
+                    } else if rewrote {
+                        outTy = pId;
+                    } else if changed {
+                        dAc = addTyIn(&mut st, Ty { kind: tx.kind, name: tx.name, args: newArgs, n: tx.n, flag: tx.flag, sizes: tx.sizes, types: tx.types });
+                        outTy = st.ty;
+                    };
+                };
+            };
+        };
+    };
+    return (st, outTy);
+};
+
+fn normWhereEqSide(st: St, selfType: Int, selfParamTy: Int, visPlan: &TraitSubstPlan, tname: &String, tparamTys: &List<Int>, wBounds: &List<BoundInfo>, tyId: Int, typeName: &String, errMsg: &mut String) -> (St, Int) writes(errMsg) ~ {
+    (st, canonTy) = canonSelfShorthandInTy(st, selfParamTy, tname, tparamTys, wBounds, tyId, typeName, errMsg, 16);
+    outTy = canonTy;
+    if size(&(*errMsg).bytes) = 0 {
+        st = substWithPlan(st, selfType, visPlan, canonTy);
+        outTy = st.ty;
+        if st.hasProjections || kindOf(&st, outTy) = TyKind::Proj {
+            st = normalizeTy(st, outTy);
+            if !takeErrMsg(&mut st, errMsg) { outTy = st.ty; };
+        };
+    };
+    return (st, outTy);
+};
+
+fn checkZonkedEq(st: &mut St, lhsN: Int, rhsN: Int, tname: &String, typeName: &String, prefix: String, errMsg: &mut String) -> Int writes(st, errMsg) ~ {
+    dZ1 = zonk(st, lhsN);
+    lhsZ = (*st).ty;
+    dZ2 = zonk(st, rhsN);
+    rhsZ = (*st).ty;
+    if !sameTy(st, lhsZ, rhsZ) {
+        *errMsg = implSuperErr(tname, typeName, catStrings(prefix, catStrings(render(st, rhsZ), catStrS(" not satisfied (got ", catSStr(render(st, lhsZ), ")")))));
+    };
+    return 0;
+};
+
+fn normWhereTyList(st: St, selfType: Int, selfParamTy: Int, visPlan: &TraitSubstPlan, tname: &String, tparamTys: &List<Int>, wBounds: &List<BoundInfo>, ts: &List<Int>, typeName: &String, errMsg: &mut String) -> (St, List<Int>) writes(errMsg) ~ {
+    let out: List<Int> = [];
+    for a in ts {
+        if size(&(*errMsg).bytes) = 0 {
+            (st, aN) = normWhereEqSide(st, selfType, selfParamTy, visPlan, tname, tparamTys, wBounds, a, typeName, errMsg);
+            out.push(aN);
+        };
+    };
+    return (st, out);
+};
+
 fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &String, selfType: Int, bounds: &List<BoundInfo>, projEqs: &List<ProjEq>) -> St ~ {
     tsIdxV = st.traitSupers.lookupIndex(tname);
     hasSupersV = tsIdxV >= 0 && size(st.traitSupers.valueRefAt(tsIdxV)) > 0;
@@ -1437,6 +1566,19 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
     if !hasSupersV && whNode < 0 && !hasNormTParams { return st; };
     supers = if tsIdxV >= 0 { clone(*st.traitSupers.valueRefAt(tsIdxV)) } else { [] };
     visPlan = buildTraitSubstPlan(&st, &tparams, traitArgs);
+    dSpV = addTyIn(&mut st, Ty { kind: TyKind::Param, name: String::fromStr("Self"), args: [], n: 0, flag: false, sizes: [], types: [] });
+    selfParamTy = st.ty;
+    let tparamTys: List<Int> = [];
+    for tpI in 0..size(&tparams) {
+        tpV = get(&tparams, tpI);
+        tpKind = if isLifetimeParamName(&tpV) { TyKind::LifetimeParam }
+            else if isRegionParamName(&tpV) { TyKind::RegionParam }
+            else if tpI < size(traitArgs) && isSize(&st, get(*traitArgs, tpI)) { TyKind::SizeParam }
+            else { TyKind::Param };
+        dTpV = addTyIn(&mut st, Ty { kind: tpKind, name: clone(tpV), args: [], n: 0, flag: false, sizes: [], types: [] });
+        tparamTys.push(st.ty);
+    };
+    let noWBounds: List<BoundInfo> = [];
     savedImpls = clone(st.impls);
     savedImplArgs = clone(st.implArgs);
     savedImplSpecs = clone(st.implSpecs);
@@ -1470,15 +1612,7 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
         if size(&errMsg.bytes) = 0 {
             st = argListOf(st, sup.argsNode);
             rawSupArgs = takeTeTypes(&mut st);
-            wantArgs = [];
-            for sa in &rawSupArgs {
-                st = substWithPlan(st, selfType, &visPlan, sa);
-                if st.hasProjections {
-                    st = normalizeTy(st, st.ty);
-                    dE = takeErrMsg(&mut st, &mut errMsg);
-                };
-                wantArgs.push(st.ty);
-            };
+            (st, wantArgs) = normWhereTyList(st, selfType, selfParamTy, &visPlan, tname, &tparamTys, &noWBounds, &rawSupArgs, typeName, &mut errMsg);
             supSpec = traitSpecOf(&st, &sup.name, &wantArgs);
             if size(&errMsg.bytes) = 0 {
                 st = verifyTraitMatch(st, clone(sup.name), selfType, &wantArgs, &mut errMsg);
@@ -1496,29 +1630,21 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
                             match ac {
                                 AstAssocConstraint::TypeEq { n: an, ty: rhsNode } => {
                                     aname = nameText(&st.nodes, an);
-                                    st = projTy(st, selfType, clone(sup.name), 0 - 1, clone(wantArgs), clone(aname), []);
-                                    st = normalizeTy(st, st.ty);
-                                    if !takeErrMsg(&mut st, &mut errMsg) {
+                                    st = resolveSupAssocNorm(st, selfType, &sup.name, &wantArgs, &aname, tname, typeName, &mut errMsg);
+                                    if size(&errMsg.bytes) = 0 {
                                         lhsN = st.ty;
                                         rc = codecTypeAt(&st.nodes, rhsNode);
                                         rcT = fromCodec(&mut st, &rc);
-                                        st = substWithPlan(st, selfType, &visPlan, rcT);
-                                        st = normalizeTy(st, st.ty);
-                                        if !takeErrMsg(&mut st, &mut errMsg) {
-                                            rhsN = st.ty;
-                                            dP4v382 = zonk(&mut st, lhsN); lhsZ = st.ty;
-                                            dP4v383 = zonk(&mut st, rhsN); rhsZ = st.ty;
-                                            if !sameTy(&st, lhsZ, rhsZ) {
-                                                errMsg = implSuperErr(tname, typeName, catStrings(catStrS("supertrait constraint ", catStrings(sup.name, catStrS("::", catSStr(aname, " = ")))), catStrings(render(&st, rhsZ), catStrS(" not satisfied (got ", catSStr(render(&st, lhsZ), ")")))));
-                                            };
+                                        (st, rhsN) = normWhereEqSide(st, selfType, selfParamTy, &visPlan, tname, &tparamTys, &noWBounds, rcT, typeName, &mut errMsg);
+                                        if size(&errMsg.bytes) = 0 {
+                                            dZe1 = checkZonkedEq(&mut st, lhsN, rhsN, tname, typeName, catStrS("supertrait constraint ", catStrings(sup.name, catStrS("::", catSStr(aname, " = ")))), &mut errMsg);
                                         };
                                     };
                                 },
                                 AstAssocConstraint::TypeBound { n: an, bs: bsNode } => {
                                     aname = nameText(&st.nodes, an);
-                                    st = projTy(st, selfType, clone(sup.name), 0 - 1, clone(wantArgs), clone(aname), []);
-                                    st = normalizeTy(st, st.ty);
-                                    if !takeErrMsg(&mut st, &mut errMsg) {
+                                    st = resolveSupAssocNorm(st, selfType, &sup.name, &wantArgs, &aname, tname, typeName, &mut errMsg);
+                                    if size(&errMsg.bytes) = 0 {
                                         assocTy = st.ty;
                                         st = boundsWithEqsOf(st, bsNode);
                                         if !takeErrMsg(&mut st, &mut errMsg) {
@@ -1527,12 +1653,7 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
                                             subConstEqs = takeConstEqsOut(&mut st);
                                             for sb in &subBounds {
                                                 if size(&errMsg.bytes) = 0 {
-                                                    sbArgs = [];
-                                                    for sba in &sb.ts {
-                                                        st = substWithPlan(st, selfType, &visPlan, sba);
-                                                        if st.hasProjections { st = normalizeTy(st, st.ty); dE = takeErrMsg(&mut st, &mut errMsg); };
-                                                        sbArgs.push(st.ty);
-                                                    };
+                                                    (st, sbArgs) = normWhereTyList(st, selfType, selfParamTy, &visPlan, tname, &tparamTys, &noWBounds, &sb.ts, typeName, &mut errMsg);
                                                     sbSpec = traitSpecOf(&st, &sb.n, &sbArgs);
                                                     if size(&errMsg.bytes) = 0 {
                                                         st = verifyTraitMatch(st, clone(sb.n), assocTy, &sbArgs, &mut errMsg);
@@ -1545,19 +1666,11 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
                                             for se in &subEqs {
                                                 if size(&errMsg.bytes) = 0 {
                                                     st = rebaseProjOwner(st, se.lhs, &aname, assocTy);
-                                                    st = substWithPlan(st, selfType, &visPlan, st.ty);
-                                                    st = normalizeTy(st, st.ty);
-                                                    if !takeErrMsg(&mut st, &mut errMsg) {
-                                                        lhsN = st.ty;
-                                                        st = substWithPlan(st, selfType, &visPlan, se.rhs);
-                                                        st = normalizeTy(st, st.ty);
-                                                        if !takeErrMsg(&mut st, &mut errMsg) {
-                                                            rhsN = st.ty;
-                                                            dP4v386 = zonk(&mut st, lhsN); lhsZ = st.ty;
-                                                            dP4v387 = zonk(&mut st, rhsN); rhsZ = st.ty;
-                                                            if !sameTy(&st, lhsZ, rhsZ) {
-                                                                errMsg = implSuperErr(tname, typeName, catStrings(catStrS("supertrait nested constraint on ", aname), catStrS(" = ", catStrings(render(&st, rhsZ), catStrS(" not satisfied (got ", catSStr(render(&st, lhsZ), ")"))))));
-                                                            };
+                                                    (st, lhsN) = normWhereEqSide(st, selfType, selfParamTy, &visPlan, tname, &tparamTys, &noWBounds, st.ty, typeName, &mut errMsg);
+                                                    if size(&errMsg.bytes) = 0 {
+                                                        (st, rhsN) = normWhereEqSide(st, selfType, selfParamTy, &visPlan, tname, &tparamTys, &noWBounds, se.rhs, typeName, &mut errMsg);
+                                                        if size(&errMsg.bytes) = 0 {
+                                                            dZe2 = checkZonkedEq(&mut st, lhsN, rhsN, tname, typeName, catStrS("supertrait nested constraint on ", catSStr(aname, " = ")), &mut errMsg);
                                                         };
                                                     };
                                                 };
@@ -1595,21 +1708,7 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
         let wEqs: List<ProjEq> = [];
         let wConstEqs: List<ConstEq> = [];
         if whNode >= 0 {
-            outerWAB = clone(st.activeBounds);
-            trWAB = clone(outerWAB);
-            trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(tname), ts: clone(traitArgs), fnKind: fnTraitKindOf(&st, tname) });
-            for sup in &supers {
-                st = argListOf(st, sup.argsNode);
-                sAs = [];
-                for sa in takeTeTypes(&mut st) {
-                    st = substWithPlan(st, selfType, &visPlan, sa);
-                    sAs.push(st.ty);
-                };
-                trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(sup.name), ts: sAs, fnKind: fnTraitKindOf(&st, &sup.name) });
-            };
-            st.activeBounds = trWAB;
-            st = wherePredsOf(st, whNode);
-            st.activeBounds = outerWAB;
+            st = traitWherePredsInScope(st, selfType, &visPlan, tname, traitArgs, &supers, whNode);
             if !takeErrMsg(&mut st, &mut errMsg) {
                 rawWBounds = takeBoundsOut(&mut st);
                 wEqs = takeProjEqsOut(&mut st);
@@ -1627,17 +1726,9 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
             if size(&errMsg.bytes) = 0 {
                 for wb in &wBounds {
                     if size(&errMsg.bytes) = 0 && !wb.n.startsWith("?") {
-                        st = resolveWhereSubjTy(st, &wb.p, &tparams, traitArgs, selfType);
-                        subjTy = st.ty;
-                        if st.hasProjections { st = normalizeTy(st, subjTy); if !takeErrMsg(&mut st, &mut errMsg) { subjTy = st.ty; }; };
-                        wbArgs = [];
-                        for wba in &wb.ts {
-                            if size(&errMsg.bytes) = 0 {
-                                st = substWithPlan(st, selfType, &visPlan, wba);
-                                if st.hasProjections { st = normalizeTy(st, st.ty); dE = takeErrMsg(&mut st, &mut errMsg); };
-                                wbArgs.push(st.ty);
-                            };
-                        };
+                        st = resolveWhereSubjTy(st, &wb.p, &tparams, &tparamTys, selfParamTy);
+                        (st, subjTy) = normWhereEqSide(st, selfType, selfParamTy, &visPlan, tname, &tparamTys, &wBounds, st.ty, typeName, &mut errMsg);
+                        (st, wbArgs) = normWhereTyList(st, selfType, selfParamTy, &visPlan, tname, &tparamTys, &wBounds, &wb.ts, typeName, &mut errMsg);
                         wbSpec = traitSpecOf(&st, &wb.n, &wbArgs);
                         if size(&errMsg.bytes) = 0 {
                             st = verifyTraitMatch(st, clone(wb.n), subjTy, &wbArgs, &mut errMsg);
@@ -1649,14 +1740,10 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
                 };
                 for we in &wEqs {
                     if size(&errMsg.bytes) = 0 {
-                        st = substWithPlan(st, selfType, &visPlan, we.lhs);
-                        st = normalizeTy(st, st.ty);
-                        if !takeErrMsg(&mut st, &mut errMsg) {
-                            lhsN = st.ty;
-                            st = substWithPlan(st, selfType, &visPlan, we.rhs);
-                            st = normalizeTy(st, st.ty);
-                            if !takeErrMsg(&mut st, &mut errMsg) {
-                                rhsN = st.ty;
+                        (st, lhsN) = normWhereEqSide(st, selfType, selfParamTy, &visPlan, tname, &tparamTys, &wBounds, we.lhs, typeName, &mut errMsg);
+                        if size(&errMsg.bytes) = 0 {
+                            (st, rhsN) = normWhereEqSide(st, selfType, selfParamTy, &visPlan, tname, &tparamTys, &wBounds, we.rhs, typeName, &mut errMsg);
+                            if size(&errMsg.bytes) = 0 {
                                 dP4v390 = zonk(&mut st, lhsN); lhsZ = st.ty;
                                 dP4v391 = zonk(&mut st, rhsN); rhsZ = st.ty;
                                 if !sameTy(&st, lhsZ, rhsZ) {
@@ -1668,7 +1755,10 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
                 };
                 for wc in &wConstEqs {
                     if size(&errMsg.bytes) = 0 {
-                        st = verifyImplConstEq(st, selfType, &visPlan, wc.lhs, wc.rhs, tname, typeName, &mut errMsg);
+                        (st, wcLhs) = canonSelfShorthandInTy(st, selfParamTy, tname, &tparamTys, &wBounds, wc.lhs, typeName, &mut errMsg, 16);
+                        if size(&errMsg.bytes) = 0 {
+                            st = verifyImplConstEq(st, selfType, &visPlan, wcLhs, wc.rhs, tname, typeName, &mut errMsg);
+                        };
                     };
                 };
                 if size(&errMsg.bytes) = 0 && whNode >= 0 && whereNodeHasOutlives(&st.nodes, whNode) {

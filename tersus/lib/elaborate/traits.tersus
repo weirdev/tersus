@@ -159,7 +159,6 @@ import elaborate::state {
     addTyIn,
     argAt,
     dropCapabilityName,
-    findAssocTraitInSuper,
     findConstTraitInSuper,
     cloneScopedCtors,
     cloneScopedInsts,
@@ -188,6 +187,7 @@ import elaborate::state {
     patBindKey,
     projOwnerKey,
     projTy,
+    projTyIn,
     protocolName,
     protocolStr,
     protocolIs,
@@ -307,7 +307,16 @@ pub import elaborate::traitresolve {
     traitOwner,
     whereNodeHasConstEq
 };
-import elaborate::traitresolve { gives, tryBlanketTraitArguments };
+import elaborate::traitresolve {
+    AssocOwnerStatus,
+    assocOwnerErrMsg,
+    canonSelfProjNode,
+    gives,
+    normKeepFatalIn,
+    resolveAssocOwnerProjTy,
+    restoreEqScope,
+    tryBlanketTraitArguments
+};
 import elaborate::transfer { transferMarkerNeed };
 
 fn assocTyHasScopedLifetimeGo(st: &St, t: Int, seen: &List<String>, depth: Int) -> Bool ~ {
@@ -867,7 +876,8 @@ fn substSelfAndMap(
                                 st = substSelfAndMap(st, selfType, substSelf, sizeNames, sizes, names, given, qualTrait, qualArgs, aa);
                                 assocArgs.push(st.ty);
                             };
-                            return projTy(st, selfType, clone(*qualTrait), x.n, clone(*qualArgs), x.name, assocArgs);
+                            dP879 = projTyIn(&mut st, selfType, clone(*qualTrait), x.n, clone(*qualArgs), x.name, assocArgs);
+                            return st;
                         };
                     };
                 };
@@ -2067,8 +2077,8 @@ fn checkTraitSupersAndWhere(st: St, name: &String, params: &List<String>, supers
                         };
                         if size(&subConstEqsT) > 0 {
                             dSelfTb = addTyIn(&mut st, Ty { kind: TyKind::Param, name: String::fromStr("Self"), args: [], n: 0, flag: false, sizes: [], types: [] });
-                            st = projTy(st, st.ty, clone(sup.name), 0 - 1, clone(supArgs), clone(aname), []);
-                            projTb = st.ty;
+                            (st, projTb, dSupTb) = superAssocProjPair(st, st.ty, &sup.name, &supArgs, &aname);
+                            if st.status != 0 { return st; };
                             for sce in &subConstEqsT {
                                 st = rebaseConstEqOwner(st, sce.lhs, projTb);
                                 (*traitConstEqs).push(ConstEq { lhs: st.ty, rhs: sce.rhs });
@@ -2571,7 +2581,7 @@ fn traitStub(st: St, tname: &String, tparams: &List<String>, f: Int, traitConstE
     let stubFroms: List<String> = [];
     if isAsyncTf {
         aFutAssoc = asyncAssocFutureName(&fname);
-        st = projTy(st, selfTy, clone(*tname), 0 - 1, clone(targs), aFutAssoc, []);
+        dPt1 = projTyIn(&mut st, selfTy, clone(*tname), 0 - 1, clone(targs), aFutAssoc, []);
         rty = st.ty;
         let scopedRefFroms: List<String> = [];
         for pi in 0..size(&fs.params) {
@@ -2803,6 +2813,15 @@ fn splitQualifiedConst(text: &String) -> (Bool, String, String, String) ~ {
     if !v.sub(closeAt, closeAt + 3).same(">::") { return (false, String::new(), String::new(), String::new()); };
     return (true, text.slice(1, asAt), text.slice(asAt + 4, closeAt), text.slice(closeAt + 3, n));
 };
+fn mergeUniqueSuperArgs(st: &St, supList: &List<List<Int>>, found: &mut Bool, ambig: &mut Bool, out: &mut List<Int>) -> Int writes(found, ambig, out) ~ {
+    for si in 0..size(supList) {
+        sa = &get(*supList, si);
+        if !(*found) { *found = true; *out = clone(*sa); }
+        else if !sameTyList(st, out, sa) { *ambig = true; };
+    };
+    return 0;
+};
+
 fn makeAssocConstEq(st: St, ownerTy: Int, trName: &String, trArgs: &List<Int>, an: Int, eNode: Int, strict: Bool, out: &mut List<ConstEq>) -> St writes(out) ~ {
     cName = nameText(&st.nodes, an);
     defCTr = findConstTraitInSuper(&st, trName, &cName, 16);
@@ -2814,15 +2833,13 @@ fn makeAssocConstEq(st: St, ownerTy: Int, trName: &String, trArgs: &List<Int>, a
     };
     useCTr = if defCTr is TraitLookup::Found { (defCTr as TraitLookup::Found).name } else { clone(*trName) };
     let supCAll: List<List<Int>> = [];
-    st = collectActiveBoundSuperArgs(st, trName, trArgs, &useCTr, 16, &mut supCAll);
+    st = collectActiveBoundSuperArgs(st, trName, trArgs, &useCTr, ownerTy, 16, &mut supCAll);
     foundC = false;
+    ambigC = false;
     let useCArgs: List<Int> = [];
-    for sci in 0..size(&supCAll) {
-        scArgs = &get(supCAll, sci);
-        if !foundC { foundC = true; useCArgs = clone(*scArgs); }
-        else if !sameTyList(&st, &useCArgs, scArgs) {
-            return typeError3S(st, catStrS("ambiguous associated constant ", cName), " in bound on ", clone(*trName));
-        };
+    dMc = mergeUniqueSuperArgs(&st, &supCAll, &mut foundC, &mut ambigC, &mut useCArgs);
+    if ambigC {
+        return typeError3S(st, catStrS("ambiguous associated constant ", cName), " in bound on ", clone(*trName));
     };
     if !foundC && useCTr = *trName { useCArgs = clone(*trArgs); };
     cArgs = [ownerTy];
@@ -2850,6 +2867,58 @@ fn boundsWithQuantOf(st: St, id: Int) -> St ~ {
 fn boundsWithEqsFor(st: St, id: Int, overrideSubjTy: Int) -> St ~ {
     return boundsWithEqsForMode(st, id, overrideSubjTy, false);
 };
+fn resolveAssocOwnerWithImplied(st: St, pTy: Int, bTraitName: &String, bArgs: &List<Int>, assocName: &String, allowIncomplete: Bool) -> (St, AssocOwnerStatus, Int) ~ {
+    (st, ownSt, projT) = resolveAssocOwnerProjTy(st, pTy, bTraitName, bArgs, assocName);
+    if st.status = 0 && ownSt is AssocOwnerStatus::Ambiguous {
+        pKeyB = projOwnerKey(&st, pTy);
+        seedKey = cat3S(&pKeyB, "|", traitSpecOf(&st, bTraitName, bArgs));
+        inSeed = false;
+        parentInc = allowIncomplete;
+        for bi in 0..size(&st.activeBounds) {
+            abB = &get(st.activeBounds, bi);
+            if (*abB).p.eqStr("$bnd_chk_inc") { parentInc = true; };
+            if ((*abB).p.eqStr("$bnd_chk") || (*abB).p.eqStr("$bnd_chk_inc")) && (*abB).n = seedKey { inSeed = true; };
+        };
+        if !inSeed {
+            savedPELb = size(&st.projEqs);
+            savedCELb = size(&st.constEqs);
+            savedHasPb = st.hasProjections;
+            savedEqSb = st.eqScopeId;
+            savedABb = size(&st.activeBounds);
+            tagB = if parentInc { "$bnd_chk_inc" } else { "$bnd_chk" };
+            st.activeBounds.push(BoundInfo { p: String::fromStr(tagB), n: seedKey, ts: [], fnKind: Option::None });
+            visB = HashSet::new();
+            st = collectImpliedProjEqs(st, &pKeyB, pTy, bTraitName, bArgs, &mut visB, 16);
+            if st.status = 0 {
+                if size(&st.projEqs) > savedPELb || size(&st.constEqs) > savedCELb { st.hasProjections = true; };
+                (st, ownSt, projT) = resolveAssocOwnerProjTy(st, pTy, bTraitName, bArgs, assocName);
+            };
+            while size(&st.activeBounds) > savedABb && size(&st.activeBounds) > 0 [{}] ~ { dPopAb = st.activeBounds.pop(); };
+            dRb = restoreEqScope(&mut st, savedPELb, savedCELb, savedHasPb, savedEqSb);
+        };
+    };
+    return (st, ownSt, projT);
+};
+
+fn decodeBoundAssocProj(st: St, pTy: Int, bTraitName: &String, bArgs: &List<Int>, assocName: &String, allowIncomplete: Bool) -> (St, Int) ~ {
+    (st, ownSt, projT) = resolveAssocOwnerWithImplied(st, pTy, bTraitName, bArgs, assocName, allowIncomplete);
+    if st.status = 0 && !(ownSt is AssocOwnerStatus::Found) {
+        effInc = allowIncomplete;
+        if !effInc && ownSt is AssocOwnerStatus::Incomplete {
+            for bi in 0..size(&st.activeBounds) {
+                if get(&st.activeBounds, bi).p.eqStr("$bnd_chk_inc") { effInc = true; };
+            };
+        };
+        if ownSt is AssocOwnerStatus::Predeclared || (effInc && ownSt is AssocOwnerStatus::Incomplete) {
+            projT = projTyIn(&mut st, pTy, clone(*bTraitName), 0 - 1, clone(*bArgs), clone(*assocName), []);
+        } else {
+            inB = catStrS("in bound on ", clone(*bTraitName));
+            dEb = typeErrorIn(&mut st, assocOwnerErrMsg(ownSt, assocName, &inB));
+        };
+    };
+    return (st, projT);
+};
+
 fn decodeOneBound(st: St, bId: Int, overrideSubjTy: Int, outerQLts: &List<String>, allowQuant: Bool, out: &mut List<BoundInfo>, eqs: &mut List<ProjEq>, ceqs: &mut List<ConstEq>, qout: &mut List<QuantBoundInfo>) -> St writes(out, eqs, ceqs, qout) ~ {
     node = nodeIn(&st.nodes, bId);
     pNode = 0 - 1;
@@ -2899,18 +2968,8 @@ fn decodeOneBound(st: St, bId: Int, overrideSubjTy: Int, outerQLts: &List<String
             match ac {
                 AstAssocConstraint::TypeEq { n: an, ty: rhsNode } => {
                     assocName = nameText(&st.nodes, an);
-                    defTr = findAssocTraitInSuper(&st, &bTraitName, &assocName, 16);
-                    if defTr is TraitLookup::Ambiguous {
-                        return typeError3S(st, catStrS("ambiguous associated type ", assocName), " in bound on ", bTraitName);
-                    };
-                    useTr = if defTr is TraitLookup::Found { (defTr as TraitLookup::Found).name } else { clone(bTraitName) };
-                    (st, okArgs, useArgs) = assocTraitArgsForBound(st, &bTraitName, &bArgs, &useTr, 16);
+                    (st, lhsTy) = decodeBoundAssocProj(st, pTy, &bTraitName, &bArgs, &assocName, allowQuant);
                     if st.status != 0 { return st; };
-                    if !okArgs {
-                        return typeError3S(st, catStrS("could not resolve supertrait arguments for associated type ", assocName), " in bound on ", bTraitName);
-                    };
-                    st = projTy(st, pTy, useTr, 0 - 1, useArgs, assocName, []);
-                    lhsTy = st.ty;
                     rhsC = codecTypeAt(&st.nodes, rhsNode);
                     rhsTy = fromCodec(&mut st, &rhsC);
                     if isQ { myQEqs.push(ProjEq { lhs: lhsTy, rhs: rhsTy }); }
@@ -2918,18 +2977,8 @@ fn decodeOneBound(st: St, bId: Int, overrideSubjTy: Int, outerQLts: &List<String
                 },
                 AstAssocConstraint::TypeBound { n: an, bs: bsNode } => {
                     assocName = nameText(&st.nodes, an);
-                    defTr = findAssocTraitInSuper(&st, &bTraitName, &assocName, 16);
-                    if defTr is TraitLookup::Ambiguous {
-                        return typeError3S(st, catStrS("ambiguous associated type ", assocName), " in bound on ", bTraitName);
-                    };
-                    useTr = if defTr is TraitLookup::Found { (defTr as TraitLookup::Found).name } else { clone(bTraitName) };
-                    (st, okArgs, useArgs) = assocTraitArgsForBound(st, &bTraitName, &bArgs, &useTr, 16);
+                    (st, projT) = decodeBoundAssocProj(st, pTy, &bTraitName, &bArgs, &assocName, allowQuant);
                     if st.status != 0 { return st; };
-                    if !okArgs {
-                        return typeError3S(st, catStrS("could not resolve supertrait arguments for associated type ", assocName), " in bound on ", bTraitName);
-                    };
-                    st = projTy(st, pTy, useTr, 0 - 1, useArgs, clone(assocName), []);
-                    projT = st.ty;
                     for subId in listItems(&st.nodes, bsNode) {
                         st = decodeOneBound(st, subId, projT, &effLts, allowQuant, out, eqs, ceqs, qout);
                         if st.status != 0 { return st; };
@@ -2949,52 +2998,6 @@ fn decodeOneBound(st: St, bId: Int, overrideSubjTy: Int, outerQLts: &List<String
         qout.push(QuantBoundInfo { lts: effLts, p: pKey, subjTy: pTy, n: bTraitName, ts: bArgs, fnKind: fk, projEqs: myQEqs });
     };
     return st;
-};
-fn assocTraitArgsForBound(st: St, bTraitName: &String, bArgs: &List<Int>, useTr: &String, depth: Int) -> (St, Bool, List<Int>) ~ {
-    if *useTr = *bTraitName { return (st, true, clone(*bArgs)); };
-    if depth <= 0 { return (st, false, []); };
-    bpIdxB = st.traitParams.lookupIndex(bTraitName);
-    btParams = if bpIdxB >= 0 { clone(*st.traitParams.valueRefAt(bpIdxB)) } else { [] };
-    bsIdxB = st.traitSupers.lookupIndex(bTraitName);
-    if bsIdxB >= 0 {
-        btSupers = clone(*st.traitSupers.valueRefAt(bsIdxB));
-        for sup in &btSupers {
-            if size(&sup.lts) = 0 {
-                st = argListOf(st, sup.argsNode);
-                let stepArgs: List<Int> = [];
-                for sa in takeTeTypes(&mut st) {
-                    st = substTraitArgs(st, &btParams, bArgs, sa);
-                    stepArgs.push(st.ty);
-                };
-                (st, subOk, subArgs) = assocTraitArgsForBound(st, &sup.name, &stepArgs, useTr, depth -| 1);
-                if st.status != 0 { return (st, false, []); };
-                if subOk { return (st, true, subArgs); };
-            };
-        };
-    };
-    whIdxB = st.traitWhere.lookupIndex(bTraitName);
-    if whIdxB >= 0 {
-        whNodeB = *st.traitWhere.valueRefAt(whIdxB);
-        if whNodeB >= 0 {
-            wSupers = whereSelfSuperBounds(&st.nodes, whNodeB);
-            for wiB in 0..size(&wSupers) {
-                wb = &get(wSupers, wiB);
-                wbName = clone((*wb).0);
-                wbTs = (*wb).1;
-                tycsW = codecTypesAt(&st.nodes, wbTs);
-                rawWArgs = fromCodecs(&mut st, &tycsW);
-                let stepWArgs: List<Int> = [];
-                for wba in &rawWArgs {
-                    st = substTraitArgs(st, &btParams, bArgs, wba);
-                    stepWArgs.push(st.ty);
-                };
-                (st, subWOk, subWArgs) = assocTraitArgsForBound(st, &wbName, &stepWArgs, useTr, depth -| 1);
-                if st.status != 0 { return (st, false, []); };
-                if subWOk { return (st, true, subWArgs); };
-            };
-        };
-    };
-    return (st, false, []);
 };
 fn collectFreeDepsInRequirementSet(st: &mut St, rs: &RequirementSet, sizesOut: &mut List<String>, typesOut: &mut List<String>, regionsOut: &mut List<String>, lifetimesOut: &mut List<String>) -> Bool writes(st, sizesOut, typesOut, regionsOut, lifetimesOut) ~ {
     let noL: List<String> = [];
@@ -3188,26 +3191,10 @@ fn parseWhereConstOwner(st: St, ownerTxt: &String, outerAB: &List<BoundInfo>, ou
             };
             if !foundSpec { return withTy(st, 0 - 1); };
         };
-        defTr = findAssocTraitInSuper(&st, &trBase, &qAssoc, 16);
-        if defTr is TraitLookup::Ambiguous { return withTy(st, 0 - 1); };
-        useTr = if defTr is TraitLookup::Found { (defTr as TraitLookup::Found).name } else { clone(trBase) };
-        let useArgs: List<Int> = [];
-        if useTr = trBase {
-            useArgs = trArgs;
-        } else {
-            let supAAll: List<List<Int>> = [];
-            st = collectActiveBoundSuperArgs(st, &trBase, &trArgs, &useTr, 16, &mut supAAll);
-            foundA = false;
-            ambigA = false;
-            for sai in 0..size(&supAAll) {
-                saArgs = &get(supAAll, sai);
-                if !foundA { foundA = true; useArgs = clone(*saArgs); }
-                else if !sameTyList(&st, &useArgs, saArgs) { ambigA = true; };
-            };
-            if ambigA { return withTy(st, 0 - 1); };
-        };
-        st = projTy(st, innerTy, useTr, 0 - 1, useArgs, qAssoc, []);
-        return normWhereProj(st, st.ty, outerAB, out);
+        (st, ownQSt, qProjTy) = resolveAssocOwnerProjTy(st, innerTy, &trBase, &trArgs, &qAssoc);
+        if st.status != 0 { return st; };
+        if !(ownQSt is AssocOwnerStatus::Found) { return withTy(st, 0 - 1); };
+        return normWhereProj(st, qProjTy, outerAB, out);
     };
     if indexOfByteIn(ownerTxt, 58) >= 0 {
         segs = splitColonSegments(ownerTxt);
@@ -3220,7 +3207,7 @@ fn parseWhereConstOwner(st: St, ownerTxt: &String, outerAB: &List<BoundInfo>, ou
             if si < size(&segs) {
                 seg = clone(get(&segs, si));
                 if size(seg.bytes) = 0 { return withTy(st, 0 - 1); };
-                st = projTy(st, curTy, String::new(), 0 - 1, [], seg, []);
+                dPt2 = projTyIn(&mut st, curTy, String::new(), 0 - 1, [], seg, []);
                 st = normWhereProj(st, st.ty, outerAB, out);
                 if st.status != 0 { return st; };
                 curTy = st.ty;
@@ -3359,12 +3346,8 @@ fn wherePredsMode(st: St, whNode: Int, allowQuant: Bool) -> St ~ {
                                                     st = supQ.st;
                                                     if supQ.ok {
                                                         let supsQ: List<List<Int>> = [];
-                                                        st = collectActiveBoundSuperArgs(st, &trBase, &supQ.args, &useTr, 16, &mut supsQ);
-                                                        for sqi in 0..size(&supsQ) {
-                                                            supQArgs = &get(supsQ, sqi);
-                                                            if !foundMatch { foundMatch = true; matchedArgs = clone(*supQArgs); }
-                                                            else if !sameTyList(&st, &matchedArgs, supQArgs) { ambigMatch = true; };
-                                                        };
+                                                        st = collectActiveBoundSuperArgs(st, &trBase, &supQ.args, &useTr, lpTy, 16, &mut supsQ);
+                                                        dMq = mergeUniqueSuperArgs(&st, &supsQ, &mut foundMatch, &mut ambigMatch, &mut matchedArgs);
                                                     };
                                                 };
                                             };
@@ -3417,12 +3400,8 @@ fn wherePredsMode(st: St, whNode: Int, allowQuant: Bool) -> St ~ {
                                                 for b in &combAB {
                                                     if b.p = ownerKey {
                                                         let supList: List<List<Int>> = [];
-                                                        st = collectActiveBoundSuperArgs(st, &b.n, &b.ts, &resTr, 16, &mut supList);
-                                                        for si in 0..size(&supList) {
-                                                            supArgs = &get(supList, si);
-                                                            if !foundShort { foundShort = true; matchedShort = clone(*supArgs); }
-                                                            else if !sameTyList(&st, &matchedShort, supArgs) { ambigShort = true; };
-                                                        };
+                                                        st = collectActiveBoundSuperArgs(st, &b.n, &b.ts, &resTr, lpTy, 16, &mut supList);
+                                                        dMs = mergeUniqueSuperArgs(&st, &supList, &mut foundShort, &mut ambigShort, &mut matchedShort);
                                                     };
                                                 };
                                                 if !foundShort || ambigShort {
@@ -3656,24 +3635,7 @@ fn argListOfIn(st: St, nodes: &List<AstNode>, id: Int) -> St ~ {
     stu10 = TE { node: 0 - 1, types: out }; st.te = stu10;
     return st;
 };
-fn argListOf(st: St, id: Int) -> St ~ {
-    out = [];
-    for a in listItems(&st.nodes, id) {
-        node = nodeIn(&st.nodes, a);
-        if node is AstNode::Arg {
-            arg = (node as AstNode::Arg).value;
-            match arg {
-                AstArg::ArgSize { s: s } => { sz = codecSizeAt(&st.nodes, s); out.push(codecSize(&mut st, &sz)); },
-                AstArg::ArgType { t: t } => { tyc = codecTypeAt(&st.nodes, t); out.push(fromCodec(&mut st, &tyc)); },
-                AstArg::ArgRegion { r: r } => { rg = codecRegionAt(&st.nodes, r); out.push(codecRegion(&mut st, &rg)); },
-                AstArg::ArgLifetime { l: l } => { lt = codecLifetimeAt(&st.nodes, l); out.push(codecLifetime(&mut st, &lt)); },
-            };
-        };
-    };
-    stu10 = TE { node: 0 - 1, types: out }; st.te = stu10;
-    return st;
-};
-fn headerArgListOf(st: St, id: Int) -> St ~ {
+fn argListOfMode(st: St, id: Int, useHeaders: Bool) -> St ~ {
     out = [];
     for a in listItems(&st.nodes, id) {
         node = nodeIn(&st.nodes, a);
@@ -3681,11 +3643,11 @@ fn headerArgListOf(st: St, id: Int) -> St ~ {
             arg = (node as AstNode::Arg).value;
             match arg {
                 AstArg::ArgSize { s: s } => {
-                    hs = HashMap::lookup(&st.implHeaders.receivers, &s, s);
+                    hs = if useHeaders { HashMap::lookup(&st.implHeaders.receivers, &s, s) } else { s };
                     sz = codecSizeAt(&st.nodes, hs); out.push(codecSize(&mut st, &sz));
                 },
                 AstArg::ArgType { t: t } => {
-                    ht = HashMap::lookup(&st.implHeaders.receivers, &t, t);
+                    ht = if useHeaders { HashMap::lookup(&st.implHeaders.receivers, &t, t) } else { t };
                     tyc = codecTypeAt(&st.nodes, ht); out.push(fromCodec(&mut st, &tyc));
                 },
                 AstArg::ArgRegion { r: r } => { rg = codecRegionAt(&st.nodes, r); out.push(codecRegion(&mut st, &rg)); },
@@ -3696,6 +3658,8 @@ fn headerArgListOf(st: St, id: Int) -> St ~ {
     stu10 = TE { node: 0 - 1, types: out }; st.te = stu10;
     return st;
 };
+fn argListOf(st: St, id: Int) -> St ~ { return argListOfMode(st, id, false); };
+fn headerArgListOf(st: St, id: Int) -> St ~ { return argListOfMode(st, id, true); };
 fn boundsText(params: &List<String>) -> String ~ { return joinWith(params, ", "); };
 
 // A bound names a trait with as many types as it has (the bounds of a template and of an impl)
@@ -4062,6 +4026,82 @@ fn selfNamedToParam(st: St, t: Int) -> St ~ {
     x.args = newArgs; dAt9 = addTyIn(&mut st, x);
     return st;
 };
+fn superAssocProjPair(st: St, pty: Int, supName: &String, supArgs: &List<Int>, aname: &String) -> (St, Int, Int) ~ {
+    (st, ownSt, declP) = resolveAssocOwnerWithImplied(st, pty, supName, supArgs, aname, false);
+    supP = 0 - 1;
+    outP = 0 - 1;
+    if st.status = 0 {
+        if ownSt is AssocOwnerStatus::Ambiguous || ownSt is AssocOwnerStatus::Truncated {
+            inSp = catStrS("in supertrait ", clone(*supName));
+            dEs = typeErrorIn(&mut st, assocOwnerErrMsg(ownSt, aname, &inSp));
+        } else {
+            supP = projTyIn(&mut st, pty, clone(*supName), 0 - 1, clone(*supArgs), clone(*aname), []);
+            outP = if ownSt is AssocOwnerStatus::Found { declP } else { supP };
+        };
+    };
+    return (st, outP, supP);
+};
+
+fn substPlanTyList(st: St, selfTy: Int, plan: &TraitSubstPlan, ts: &List<Int>, doNorm: Bool) -> (St, List<Int>) ~ {
+    let out: List<Int> = [];
+    for t in ts {
+        if st.status = 0 {
+            st = substWithPlan(st, selfTy, plan, t);
+            cur = st.ty;
+            if doNorm && st.hasProjections {
+                (cur, dOk) = normKeepFatalIn(&mut st, cur);
+            };
+            out.push(cur);
+        };
+    };
+    return (st, out);
+};
+
+fn substArgListOf(st: St, selfTy: Int, plan: &TraitSubstPlan, argsNode: Int, doNorm: Bool) -> (St, List<Int>) ~ {
+    st = argListOf(st, argsNode);
+    raw = takeTeTypes(&mut st);
+    return substPlanTyList(st, selfTy, plan, &raw, doNorm);
+};
+
+fn traitWherePredsInScope(st: St, selfTy: Int, plan: &TraitSubstPlan, tname: &String, args: &List<Int>, supers: &List<TraitSuper>, whNode: Int) -> St ~ {
+    outerWAB = clone(st.activeBounds);
+    trWAB = clone(outerWAB);
+    trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(*tname), ts: clone(*args), fnKind: fnTraitKindOf(&st, tname) });
+    for sup in supers {
+        (st, sAs) = substArgListOf(st, selfTy, plan, sup.argsNode, false);
+        trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(sup.name), ts: sAs, fnKind: fnTraitKindOf(&st, &sup.name) });
+    };
+    st.activeBounds = trWAB;
+    st = wherePredsOf(st, whNode);
+    st.activeBounds = outerWAB;
+    return st;
+};
+
+fn pushRebasedTypeBoundEqs(st: St, pty: Int, colPlan: &TraitSubstPlan, aname: &String, projT: Int, supProjT: Int, subEqs: &List<ProjEq>, subConstEqs: &List<ConstEq>) -> St ~ {
+    let tbTargets: List<Int> = if projT != supProjT { [projT, supProjT] } else { [projT] };
+    for se in subEqs {
+        st = substWithPlan(st, pty, colPlan, se.rhs);
+        r2 = st.ty;
+        for pt in &tbTargets {
+            st = rebaseProjOwner(st, se.lhs, aname, pt);
+            st = substWithPlan(st, pty, colPlan, st.ty);
+            st.projEqs.push(ProjEq { lhs: st.ty, rhs: r2 });
+        };
+        if st.eqScopeId = 0 { st.eqScopeId = 1; };
+    };
+    for sce in subConstEqs {
+        st = substWithPlan(st, pty, colPlan, sce.rhs);
+        cr2 = st.ty;
+        for pt in &tbTargets {
+            st = rebaseConstEqOwner(st, sce.lhs, pt);
+            st = substWithPlan(st, pty, colPlan, st.ty);
+            st.constEqs.push(ConstEq { lhs: st.ty, rhs: cr2 });
+        };
+        if st.eqScopeId = 0 { st.eqScopeId = 1; };
+    };
+    return st;
+};
+
 fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>, visited: &mut HashSet<String>, depth: Int) -> St ~ {
     if depth <= 0 || visited.size() >= 256 { return st; };
     spec = traitSpecOf(&st, tname, args);
@@ -4078,14 +4118,8 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
         if size(&sup.lts) > 0 {
             return typeErrorStrS(st, "higher-ranked lifetime supertraits are not yet supported on trait ", clone(*tname));
         };
-        st = argListOf(st, sup.argsNode);
-        rawSupArgs = takeTeTypes(&mut st);
-        supArgs = [];
-        for sa in &rawSupArgs {
-            st = substWithPlan(st, pty, &colPlan, sa);
-            if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { st.status = 0; stu127 = String::new(); st.msg = stu127; }; };
-            supArgs.push(st.ty);
-        };
+        (st, supArgs) = substArgListOf(st, pty, &colPlan, sup.argsNode, true);
+        if st.status != 0 { return st; };
         for cid in listItems(&st.nodes, sup.csNode) {
             cnod = nodeIn(&st.nodes, cid);
             if cnod is AstNode::AssocConstraint {
@@ -4093,47 +4127,31 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
                 match ac {
                     AstAssocConstraint::TypeEq { n: an, ty: rhsNode } => {
                         aname = nameText(&st.nodes, an);
-                        st = projTy(st, pty, clone(sup.name), 0 - 1, clone(supArgs), aname, []);
-                        lhsTy = st.ty;
                         rc = codecTypeAt(&st.nodes, rhsNode);
                         rcT2 = fromCodec(&mut st, &rc);
                         st = substWithPlan(st, pty, &colPlan, rcT2);
                         rhsTy = st.ty;
-                        st.projEqs.push(ProjEq { lhs: lhsTy, rhs: rhsTy });
+                        (st, declProj, supProj) = superAssocProjPair(st, pty, &sup.name, &supArgs, &aname);
+                        if st.status != 0 { return st; };
+                        if declProj != supProj {
+                            st.projEqs.push(ProjEq { lhs: declProj, rhs: rhsTy });
+                        };
+                        st.projEqs.push(ProjEq { lhs: supProj, rhs: rhsTy });
                         if st.eqScopeId = 0 { st.eqScopeId = 1; };
                     },
                     AstAssocConstraint::TypeBound { n: an, bs: bsNode } => {
                         aname = nameText(&st.nodes, an);
-                        st = projTy(st, pty, clone(sup.name), 0 - 1, clone(supArgs), clone(aname), []);
-                        projT = st.ty;
+                        (st, projT, supProjT) = superAssocProjPair(st, pty, &sup.name, &supArgs, &aname);
+                        if st.status != 0 { return st; };
                         projKey = projOwnerKey(&st, projT);
                         st = boundsWithEqsOf(st, bsNode);
                         if st.status != 0 { return st; };
                         subBounds = takeBoundsOut(&mut st);
                         subEqs = takeProjEqsOut(&mut st);
                         subConstEqs = mem::replace(&mut st.boundsRes.constEqs, []);
-                        for se in &subEqs {
-                            st = rebaseProjOwner(st, se.lhs, &aname, projT);
-                            st = substWithPlan(st, pty, &colPlan, st.ty);
-                            l2 = st.ty;
-                            st = substWithPlan(st, pty, &colPlan, se.rhs);
-                            st.projEqs.push(ProjEq { lhs: l2, rhs: st.ty });
-                            if st.eqScopeId = 0 { st.eqScopeId = 1; };
-                        };
-                        for sce in &subConstEqs {
-                            st = rebaseConstEqOwner(st, sce.lhs, projT);
-                            st = substWithPlan(st, pty, &colPlan, st.ty);
-                            cl2 = st.ty;
-                            st = substWithPlan(st, pty, &colPlan, sce.rhs);
-                            st.constEqs.push(ConstEq { lhs: cl2, rhs: st.ty });
-                            if st.eqScopeId = 0 { st.eqScopeId = 1; };
-                        };
+                        st = pushRebasedTypeBoundEqs(st, pty, &colPlan, &aname, projT, supProjT, &subEqs, &subConstEqs);
                         for sb in &subBounds {
-                            sbArgs = [];
-                            for sba in &sb.ts {
-                                st = substWithPlan(st, pty, &colPlan, sba);
-                                sbArgs.push(st.ty);
-                            };
+                            (st, sbArgs) = substPlanTyList(st, pty, &colPlan, &sb.ts, false);
                             st = collectImpliedProjEqs(st, &projKey, projT, &sb.n, &sbArgs, visited, depth -| 1);
                             if st.status != 0 { return st; };
                         };
@@ -4157,30 +4175,27 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
     };
     whNode = HashMap::lookup(&st.traitWhere, tname, 0 - 1);
     if whNode >= 0 {
-        outerWAB = clone(st.activeBounds);
-        trWAB = clone(outerWAB);
-        trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(tname), ts: clone(args), fnKind: fnTraitKindOf(&st, tname) });
-        for sup in &supersIp {
-            st = argListOf(st, sup.argsNode);
-            sAs = [];
-            for sa in takeTeTypes(&mut st) {
-                st = substWithPlan(st, pty, &colPlan, sa);
-                sAs.push(st.ty);
-            };
-            trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(sup.name), ts: sAs, fnKind: fnTraitKindOf(&st, &sup.name) });
-        };
-        st.activeBounds = trWAB;
-        st = wherePredsOf(st, whNode);
-        st.activeBounds = outerWAB;
+        st = traitWherePredsInScope(st, pty, &colPlan, tname, args, &supersIp, whNode);
         if st.status != 0 { return st; };
         wBounds = takeBoundsOut(&mut st);
         wEqs = takeProjEqsOut(&mut st);
         wConstEqs = mem::replace(&mut st.boundsRes.constEqs, []);
         for we in &wEqs {
+            rawLhsW = tyAt(&st, resolve(&st, we.lhs));
+            isSelfRawW = rawLhsW.kind = TyKind::Proj && size(&rawLhsW.args) > 0 && kindOf(&st, resolve(&st, get(&rawLhsW.args, 0))) = TyKind::Param && nameOf(&st, resolve(&st, get(&rawLhsW.args, 0))).eqStr("Self");
             st = substWithPlan(st, pty, &colPlan, we.lhs);
             l2 = st.ty;
             st = substWithPlan(st, pty, &colPlan, we.rhs);
-            st.projEqs.push(ProjEq { lhs: l2, rhs: st.ty });
+            r2 = st.ty;
+            if isSelfRawW {
+                lxW = tyAt(&st, resolve(&st, l2));
+                (st, dStW, pWId, rwW) = canonSelfProjNode(st, pty, tname, args, &lxW, &lxW.args);
+                if st.status != 0 { return st; };
+                if rwW && pWId != l2 {
+                    st.projEqs.push(ProjEq { lhs: pWId, rhs: r2 });
+                };
+            };
+            st.projEqs.push(ProjEq { lhs: l2, rhs: r2 });
             if st.eqScopeId = 0 { st.eqScopeId = 1; };
         };
         for wc in &wConstEqs {
@@ -4194,11 +4209,7 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
             st = resolveWhereSubjTy(st, &wb.p, &tparams, args, pty);
             subjTy = st.ty;
             subjKey = projOwnerKey(&st, subjTy);
-            wbArgs = [];
-            for wba in &wb.ts {
-                st = substWithPlan(st, pty, &colPlan, wba);
-                wbArgs.push(st.ty);
-            };
+            (st, wbArgs) = substPlanTyList(st, pty, &colPlan, &wb.ts, false);
             st = collectImpliedProjEqs(st, &subjKey, subjTy, &wb.n, &wbArgs, visited, depth -| 1);
             if st.status != 0 { return st; };
         };
@@ -4217,7 +4228,7 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
             itemC = &get(taItemsC, tiC);
             anameC = clone((*itemC).0);
             bsNodeC = (*itemC).1;
-            st = projTy(st, pty, clone(*tname), 0 - 1, clone(*args), clone(anameC), []);
+            dPt3 = projTyIn(&mut st, pty, clone(*tname), 0 - 1, clone(*args), clone(anameC), []);
             projTC = st.ty;
             projKeyC = projOwnerKey(&st, projTC);
             st = boundsWithEqsOf(st, bsNodeC);
@@ -4280,14 +4291,8 @@ fn expandImpliedBound(st: St, p: &String, pty: Int, tname: &String, args: &List<
         if size(&sup.lts) > 0 {
             return typeErrorStrS(st, "higher-ranked lifetime supertraits are not yet supported on trait ", clone(*tname));
         };
-        st = argListOf(st, sup.argsNode);
-        rawSupArgs = takeTeTypes(&mut st);
-        supArgs = [];
-        for sa in &rawSupArgs {
-            st = substWithPlan(st, pty, &expPlan, sa);
-            if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { st.status = 0; stu130 = String::new(); st.msg = stu130; }; };
-            supArgs.push(st.ty);
-        };
+        (st, supArgs) = substArgListOf(st, pty, &expPlan, sup.argsNode, true);
+        if st.status != 0 { return st; };
         st = expandImpliedBound(st, p, pty, &sup.name, &supArgs, visited, depth -| 1);
         if st.status != 0 { return st; };
         for cid in listItems(&st.nodes, sup.csNode) {
@@ -4297,20 +4302,20 @@ fn expandImpliedBound(st: St, p: &String, pty: Int, tname: &String, args: &List<
                 match ac {
                     AstAssocConstraint::TypeBound { n: an, bs: bsNode } => {
                         aname = nameText(&st.nodes, an);
-                        st = projTy(st, pty, clone(sup.name), 0 - 1, clone(supArgs), aname, []);
-                        projT = st.ty;
+                        (st, projT, supProjE) = superAssocProjPair(st, pty, &sup.name, &supArgs, &aname);
+                        if st.status != 0 { return st; };
                         projKey = projOwnerKey(&st, projT);
+                        supProjKey = projOwnerKey(&st, supProjE);
                         st = boundsWithEqsOf(st, bsNode);
                         if st.status != 0 { return st; };
                         subBounds = takeBoundsOut(&mut st);
                         for sb in &subBounds {
-                            sbArgs = [];
-                            for sba in &sb.ts {
-                                st = substWithPlan(st, pty, &expPlan, sba);
-                                if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { st.status = 0; stu132 = String::new(); st.msg = stu132; }; };
-                                sbArgs.push(st.ty);
-                            };
+                            (st, sbArgs) = substPlanTyList(st, pty, &expPlan, &sb.ts, true);
+                            if st.status != 0 { return st; };
                             st.activeBounds.push(BoundInfo { p: clone(projKey), n: clone(sb.n), ts: clone(sbArgs), fnKind: sb.fnKind });
+                            if projT != supProjE {
+                                st.activeBounds.push(BoundInfo { p: clone(supProjKey), n: clone(sb.n), ts: clone(sbArgs), fnKind: sb.fnKind });
+                            };
                             nextDepthSupE = if depth -| 1 > 3 { 3 } else { depth -| 1 };
                             st = expandImpliedBound(st, &projKey, projT, &sb.n, &sbArgs, visited, nextDepthSupE);
                             if st.status != 0 { return st; };
@@ -4324,34 +4329,16 @@ fn expandImpliedBound(st: St, p: &String, pty: Int, tname: &String, args: &List<
     };
     whNode = HashMap::lookup(&st.traitWhere, tname, 0 - 1);
     if whNode >= 0 {
-        outerWAB = clone(st.activeBounds);
-        trWAB = clone(outerWAB);
-        trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(tname), ts: clone(args), fnKind: fnTraitKindOf(&st, tname) });
-        for sup in &supersEb {
-            st = argListOf(st, sup.argsNode);
-            sAs = [];
-            for sa in takeTeTypes(&mut st) {
-                st = substWithPlan(st, pty, &expPlan, sa);
-                sAs.push(st.ty);
-            };
-            trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(sup.name), ts: sAs, fnKind: fnTraitKindOf(&st, &sup.name) });
-        };
-        st.activeBounds = trWAB;
-        st = wherePredsOf(st, whNode);
-        st.activeBounds = outerWAB;
+        st = traitWherePredsInScope(st, pty, &expPlan, tname, args, &supersEb, whNode);
         if st.status != 0 { return st; };
         wBounds = takeBoundsOut(&mut st);
         for wb in &wBounds {
             st = resolveWhereSubjTy(st, &wb.p, &tparams, args, pty);
             subjTy = st.ty;
-            if st.hasProjections { st = normalizeTy(st, subjTy); if st.status = 0 { subjTy = st.ty; } else { st.status = 0; stu134 = String::new(); st.msg = stu134; }; };
+            if st.hasProjections { (subjTy, dOkSubj) = normKeepFatalIn(&mut st, subjTy); if st.status != 0 { return st; }; };
             subjKey = projOwnerKey(&st, subjTy);
-            wbArgs = [];
-            for wba in &wb.ts {
-                st = substWithPlan(st, pty, &expPlan, wba);
-                if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { st.status = 0; stu135 = String::new(); st.msg = stu135; }; };
-                wbArgs.push(st.ty);
-            };
+            (st, wbArgs) = substPlanTyList(st, pty, &expPlan, &wb.ts, true);
+            if st.status != 0 { return st; };
             st.activeBounds.push(BoundInfo { p: clone(subjKey), n: clone(wb.n), ts: clone(wbArgs), fnKind: wb.fnKind });
             st = expandImpliedBound(st, &subjKey, subjTy, &wb.n, &wbArgs, visited, depth -| 1);
             if st.status != 0 { return st; };
@@ -4371,7 +4358,7 @@ fn expandImpliedBound(st: St, p: &String, pty: Int, tname: &String, args: &List<
             itemE = &get(taItemsE, tiE);
             anameE = clone((*itemE).0);
             bsNodeE = (*itemE).1;
-            st = projTy(st, pty, clone(*tname), 0 - 1, clone(*args), clone(anameE), []);
+            dPt4 = projTyIn(&mut st, pty, clone(*tname), 0 - 1, clone(*args), clone(anameE), []);
             projTE = st.ty;
             projKeyE = projOwnerKey(&st, projTE);
             st = boundsWithEqsOf(st, bsNodeE);
@@ -4439,7 +4426,7 @@ fn boundAsImpl(st: St, p: &String, pty: Int, tname: &String, args: &List<Int>) -
         isAsyncB = traitMethodIsAsync(&st, tname, &fname);
         if isAsyncB {
             futAssocB = asyncAssocFutureName(&fname);
-            st = projTy(st, pty, clone(*tname), 0 - 1, clone(*args), futAssocB, []);
+            dPt5 = projTyIn(&mut st, pty, clone(*tname), 0 - 1, clone(*args), futAssocB, []);
             boundRetTy = st.ty;
             for piB in 0..size(&fs.params) {
                 if piB < size(&ptys) {
@@ -4647,64 +4634,17 @@ fn expandBoundsAndImpliedEqs(st: St, bounds: &List<BoundInfo>, clearErr: Bool) -
     return st;
 };
 fn activeBoundSuperArgsSpec(st: St, cur: &String, curArgs: &List<Int>, target: &String, wantSpec: &String, depth: Int) -> BoundSuperOut ~ {
-    if depth <= 0 || size(&cur.bytes) = 0 { return BoundSuperOut { st: st, ok: false, args: [] }; };
-    if cur = target {
-        if size(&wantSpec.bytes) = 0 || traitSpecOf(&st, cur, curArgs) = *wantSpec {
-            return BoundSuperOut { st: st, ok: true, args: clone(*curArgs) };
+    let all: List<List<Int>> = [];
+    st = collectActiveBoundSuperArgs(st, cur, curArgs, target, 0 - 1, depth, &mut all);
+    for i in 0..size(&all) {
+        a = &get(all, i);
+        if size(&wantSpec.bytes) = 0 || traitSpecOf(&st, target, a) = *wantSpec {
+            return BoundSuperOut { st: st, ok: true, args: clone(*a) };
         };
-        return BoundSuperOut { st: st, ok: false, args: [] };
-    };
-    if (size(&wantSpec.bytes) = 0 || target = wantSpec) && protocolIs(&st, "Clone", target) && protocolIs(&st, "Copy", cur) { return BoundSuperOut { st: st, ok: true, args: [] }; };
-    let cands: List<(String, Int, Bool)> = [];
-    supIdx = st.traitSupers.lookupIndex(cur);
-    if supIdx >= 0 {
-        sups = st.traitSupers.valueRefAt(supIdx);
-        for si in 0..size(sups) {
-            sup = &get(*sups, si);
-            if size(&(*sup).lts) = 0 { cands.push((clone((*sup).name), (*sup).argsNode, false)); };
-        };
-    };
-    whNode = HashMap::lookup(&st.traitWhere, cur, 0 - 1);
-    if whNode >= 0 {
-        wbsA = whereSelfSuperBounds(&st.nodes, whNode);
-        for wiA in 0..size(&wbsA) {
-            wbA = &get(wbsA, wiA);
-            cands.push((clone((*wbA).0), (*wbA).1, true));
-        };
-    };
-    if size(&cands) = 0 { return BoundSuperOut { st: st, ok: false, args: [] }; };
-    tpIdx = st.traitParams.lookupIndex(cur);
-    let tparams: List<String> = if tpIdx >= 0 { clone(*st.traitParams.valueRefAt(tpIdx)) } else { [] };
-    for ci in 0..size(&cands) {
-        c = &get(cands, ci);
-        let rawSupArgs: List<Int> = [];
-        if (*c).2 {
-            tycsW = codecTypesAt(&st.nodes, (*c).1);
-            rawSupArgs = fromCodecs(&mut st, &tycsW);
-        } else {
-            st = argListOf(st, (*c).1);
-            rawSupArgs = takeTeTypes(&mut st);
-        };
-        nextArgs = [];
-        for sa in &rawSupArgs {
-            if size(curArgs) > 0 {
-                st = substTraitArgs(st, &tparams, curArgs, sa);
-                nextArgs.push(st.ty);
-            } else {
-                nextArgs.push(sa);
-            };
-        };
-        res = activeBoundSuperArgsSpec(st, &(*c).0, &nextArgs, target, wantSpec, depth -| 1);
-        st = res.st;
-        if res.ok { return BoundSuperOut { st: st, ok: true, args: res.args }; };
     };
     return BoundSuperOut { st: st, ok: false, args: [] };
 };
-fn activeBoundSuperArgs(st: St, cur: &String, curArgs: &List<Int>, target: &String, depth: Int) -> BoundSuperOut ~ {
-    noSpec = String::new();
-    return activeBoundSuperArgsSpec(st, cur, curArgs, target, &noSpec, depth);
-};
-fn collectActiveBoundSuperArgs(st: St, cur: &String, curArgs: &List<Int>, target: &String, depth: Int, out: &mut List<List<Int>>) -> St writes(out) ~ {
+fn collectActiveBoundSuperArgs(st: St, cur: &String, curArgs: &List<Int>, target: &String, selfTy: Int, depth: Int, out: &mut List<List<Int>>) -> St writes(out) ~ {
     if depth <= 0 || size(&cur.bytes) = 0 { return st; };
     if cur = target {
         (*out).push(clone(*curArgs));
@@ -4735,6 +4675,7 @@ fn collectActiveBoundSuperArgs(st: St, cur: &String, curArgs: &List<Int>, target
     if size(&cands) = 0 { return st; };
     tpIdx = st.traitParams.lookupIndex(cur);
     let tparams: List<String> = if tpIdx >= 0 { clone(*st.traitParams.valueRefAt(tpIdx)) } else { [] };
+    planA = buildTraitSubstPlan(&st, &tparams, curArgs);
     for ci in 0..size(&cands) {
         c = &get(cands, ci);
         let rawSupArgs: List<Int> = [];
@@ -4747,14 +4688,17 @@ fn collectActiveBoundSuperArgs(st: St, cur: &String, curArgs: &List<Int>, target
         };
         nextArgs = [];
         for sa in &rawSupArgs {
-            if size(curArgs) > 0 {
+            if selfTy >= 0 {
+                st = substWithPlan(st, selfTy, &planA, sa);
+                nextArgs.push(st.ty);
+            } else if size(curArgs) > 0 {
                 st = substTraitArgs(st, &tparams, curArgs, sa);
                 nextArgs.push(st.ty);
             } else {
                 nextArgs.push(sa);
             };
         };
-        st = collectActiveBoundSuperArgs(st, &(*c).0, &nextArgs, target, depth -| 1, out);
+        st = collectActiveBoundSuperArgs(st, &(*c).0, &nextArgs, target, selfTy, depth -| 1, out);
     };
     return st;
 };
@@ -4805,55 +4749,29 @@ fn boundTraitArguments(st: St, tname: &String, boundKey: &String, owner: &String
         for abi in 0..size(&activeSnapshot) {
             ab = &get(activeSnapshot, abi);
             if (*ab).p = *boundKey {
-                if (*ab).n = *tname || size(wantedArgs) = 0 {
-                    supRes = activeBoundSuperArgs(st, &(*ab).n, &(*ab).ts, tname, 16);
-                    st = supRes.st;
-                    if supRes.ok {
-                        out = [];
-                        for g in &supRes.args {
-                            if !isSize(&st, g) { out.push(g); };
-                        };
-                        if !hasFirst { hasFirst = true; firstOut = clone(out); };
-                        if size(wantedArgs) = 0 { return gives(st, true, out); };
-                        if size(&out) = size(wantedArgs) {
-                            allMatch = true;
-                            wi = 0;
-                            while allMatch && wi < size(&out) && wi < size(wantedArgs)
-                                [{ affirm wi >= 0; }] ~ {
-                                dP4v407 = zonk(&mut st, get(&out, wi));
-                                hv = st.ty;
-                                dP4v408 = zonk(&mut st, get(wantedArgs, wi));
-                                wv = st.ty;
-                                if kindOf(&st, wv) != TyKind::Var && kindOf(&st, hv) != TyKind::Var && !sameTy(&st, hv, wv) { allMatch = false; };
-                                wi = wi + 1;
-                            };
-                            if allMatch { return gives(st, true, out); };
-                        };
+                let supListB: List<List<Int>> = [];
+                st = collectActiveBoundSuperArgs(st, &(*ab).n, &(*ab).ts, tname, 0 - 1, 16, &mut supListB);
+                for sbi in 0..size(&supListB) {
+                    supBArgs = &get(supListB, sbi);
+                    out = [];
+                    for g in supBArgs {
+                        if !isSize(&st, g) { out.push(g); };
                     };
-                } else {
-                    let supListB: List<List<Int>> = [];
-                    st = collectActiveBoundSuperArgs(st, &(*ab).n, &(*ab).ts, tname, 16, &mut supListB);
-                    for sbi in 0..size(&supListB) {
-                        supBArgs = &get(supListB, sbi);
-                        out = [];
-                        for g in supBArgs {
-                            if !isSize(&st, g) { out.push(g); };
+                    if !hasFirst { hasFirst = true; firstOut = clone(out); };
+                    if size(wantedArgs) = 0 { return gives(st, true, out); };
+                    if size(&out) = size(wantedArgs) {
+                        allMatch = true;
+                        wi = 0;
+                        while allMatch && wi < size(&out) && wi < size(wantedArgs)
+                            [{ affirm wi >= 0; }] ~ {
+                            dP4v407 = zonk(&mut st, get(&out, wi));
+                            hv = st.ty;
+                            dP4v408 = zonk(&mut st, get(wantedArgs, wi));
+                            wv = st.ty;
+                            if kindOf(&st, wv) != TyKind::Var && kindOf(&st, hv) != TyKind::Var && !sameTy(&st, hv, wv) { allMatch = false; };
+                            wi = wi + 1;
                         };
-                        if !hasFirst { hasFirst = true; firstOut = clone(out); };
-                        if size(&out) = size(wantedArgs) {
-                            allMatch = true;
-                            wi = 0;
-                            while allMatch && wi < size(&out) && wi < size(wantedArgs)
-                                [{ affirm wi >= 0; }] ~ {
-                                dP4v407 = zonk(&mut st, get(&out, wi));
-                                hv = st.ty;
-                                dP4v408 = zonk(&mut st, get(wantedArgs, wi));
-                                wv = st.ty;
-                                if kindOf(&st, wv) != TyKind::Var && kindOf(&st, hv) != TyKind::Var && !sameTy(&st, hv, wv) { allMatch = false; };
-                                wi = wi + 1;
-                            };
-                            if allMatch { return gives(st, true, out); };
-                        };
+                        if allMatch { return gives(st, true, out); };
                     };
                 };
             };

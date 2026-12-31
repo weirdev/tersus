@@ -35,7 +35,6 @@ import elaborate::state {
     allTrueFlags,
     argAt,
     cloneConstEqs,
-    findAssocTraitInSuper,
     fnContractSuffix,
     fnTyWithContractIn,
     indexIn,
@@ -43,6 +42,7 @@ import elaborate::state {
     intText,
     isStaticRefTy,
     kindOf,
+    parseIntCount,
     projTy,
     protocolIs,
     protocolName,
@@ -55,12 +55,24 @@ import elaborate::state {
     namedTyIn,
     fnTyIn,
     iTraitIn,
+    keepFatalNormIn,
     lStaticIn,
     normalizeTyIn,
     traitHasQuantSuper,
     typeErrorStr,
     cat3S,
+    typeError3S,
     typeErrorStrS
+};
+import elaborate::traitresolve {
+    AssocOwnerStatus,
+    assocOwnerErrMsg,
+    canonSelfProjNode,
+    normKeepFatalIn,
+    normProjEqHeadsIn,
+    resolveAssocOwnerProjTy,
+    restoreEqScope,
+    tyHasUnresolvedAssoc
 };
 import elaborate::traits {
     argListOf,
@@ -690,28 +702,130 @@ fn dynUnavailableSlot(mname: String, reason: String) -> DynSlot ~ {
     };
 };
 
-fn dynHarvestProjEqsForTrait(st: St, startIdx: Int, synthTy: Int, supName: &String, eqNames: &mut List<String>, eqTys: &mut List<Int>) -> St ~ {
+fn dynHarvestProjEqsForTrait(st: St, startIdx: Int, synthTy: Int, supName: &String, supArgs: &List<Int>, eqNames: &mut List<String>, eqTys: &mut List<Int>) -> St ~ {
+    if st.status = 0 && st.hasProjections {
+        if !normProjEqHeadsIn(&mut st, synthTy, startIdx) && st.status = 0 {
+            return typeErrorStr(st, "conflicting associated type equalities in interface");
+        };
+    };
     nPe = size(&st.projEqs);
     pi = if startIdx < 0 { 0 } else { startIdx };
-    while pi < nPe [{ affirm pi >= 0; }] ~ {
+    while pi < nPe && st.status = 0 [{ affirm pi >= 0; }] ~ {
         if pi < size(&st.projEqs) {
             pe = clone(get(&st.projEqs, pi));
             lx = tyAt(&st, resolve(&st, pe.lhs));
-            if lx.kind = TyKind::Proj && size(&lx.args) > 0 && sameTy(&st, get(&lx.args, 0), synthTy) {
+            if lx.kind = TyKind::Proj && size(&lx.args) > 0 && sameTy(&st, get(&lx.args, 0), synthTy) && size(&lx.types) > 0 {
                 aname = clone(lx.name);
-                if traitDeclaresAssoc(&st, supName, &aname, 16) {
-                    rhsT = pe.rhs;
-                    if st.hasProjections {
-                        dTy = normalizeTyIn(&mut st, rhsT);
-                        if st.status = 0 { rhsT = st.ty; } else { st.status = 0; st.msg = String::new(); };
+                lxN = if size(&lx.sizes) > 0 { parseIntCount(get(&lx.sizes, 0)) } else { 0 };
+                if lxN < 0 { lxN = 0; };
+                if size(&lx.args) = 1 +| lxN {
+                    (st, supSt, pSup) = resolveAssocOwnerProjTy(st, synthTy, supName, supArgs, &aname);
+                    if st.status = 0 && supSt is AssocOwnerStatus::Found && sameTy(&st, pe.lhs, pSup) {
+                        rhsT = pe.rhs;
+                        if st.hasProjections {
+                            (rhsT, dOkR) = normKeepFatalIn(&mut st, rhsT);
+                        };
+                        if st.status = 0 {
+                            exIdx = indexIn(eqNames, &aname);
+                            if exIdx >= 0 && exIdx < size(eqTys) {
+                                if tyHasUnresolvedAssoc(&st, get(*eqTys, exIdx)) && !tyHasUnresolvedAssoc(&st, rhsT) {
+                                    eqTys.set(exIdx, rhsT);
+                                };
+                            } else {
+                                dH = dynInsertSortedEq(eqNames, eqTys, aname, rhsT);
+                            };
+                        };
                     };
-                    dH = dynInsertSortedEq(eqNames, eqTys, aname, rhsT);
                 };
             };
         };
         pi = pi + 1;
     };
     return st;
+};
+
+fn dynSubstNormSelf(st: St, trParams: &List<String>, trArgTys: &List<Int>, eqNames: &List<String>, eqTys: &List<Int>, synthTy: Int, tyId: Int) -> (St, Int) ~ {
+    st = substTraitArgs(st, trParams, trArgTys, tyId);
+    st = dynSubstituteSelfAssocs(st, st.ty, eqNames, eqTys, 32);
+    st = substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
+    outT = st.ty;
+    if st.hasProjections {
+        (outT, dOkS) = normKeepFatalIn(&mut st, outT);
+    };
+    return (st, outT);
+};
+
+fn dynPushSuperIface(st: St, synthTy: Int, trName: &String, trArgTys: &List<Int>, supName: String, supArgs: List<Int>, eqNames: &List<String>, eqTys: &List<Int>, savedPELen: Int, sEqNames: List<String>, sEqTys: List<Int>, seenKeys: &mut HashSet<String>, out: &mut List<Int>) -> St ~ {
+    for ei in 0..size(eqNames) {
+        if st.status = 0 && ei < size(eqTys) {
+            en = get(*eqNames, ei);
+            (st, srcSt, pSrc) = resolveAssocOwnerProjTy(st, synthTy, trName, trArgTys, &en);
+            if st.status = 0 && srcSt is AssocOwnerStatus::Found {
+                (st, supSt, pSup) = resolveAssocOwnerProjTy(st, synthTy, &supName, &supArgs, &en);
+                if st.status = 0 && supSt is AssocOwnerStatus::Found && sameTy(&st, pSrc, pSup) {
+                    dInsP = dynInsertSortedEq(&mut sEqNames, &mut sEqTys, clone(en), get(*eqTys, ei));
+                };
+            };
+        };
+    };
+    if st.status = 0 {
+        st = dynHarvestProjEqsForTrait(st, savedPELen, synthTy, &supName, &supArgs, &mut sEqNames, &mut sEqTys);
+    };
+    if st.status = 0 {
+        dTy = iTraitIn(&mut st, supName, supArgs, sEqNames, sEqTys);
+        supIface = st.ty;
+        sk = instanceName(&st, supIface);
+        if seenKeys.insertBorrowed(&sk) {
+            out.push(supIface);
+        };
+    };
+    return st;
+};
+
+fn dynSeedWhereProjEqs(st: St, synthTy: Int, trName: &String, trParams: &List<String>, trArgTys: &List<Int>, eqNames: &List<String>, eqTys: &List<Int>, savedAB: &List<BoundInfo>) -> (St, List<BoundInfo>) ~ {
+    let whereBounds: List<BoundInfo> = [];
+    whIdx = st.traitWhere.lookupIndex(trName);
+    whNode = if whIdx >= 0 { *st.traitWhere.valueRefAt(whIdx) } else { 0 - 1 };
+    if st.status = 0 && whNode >= 0 {
+        st.activeBounds = [BoundInfo { p: String::fromStr("Self"), n: clone(*trName), ts: clone(*trArgTys), fnKind: Option::None }];
+        st = wherePredsOf(st, whNode);
+        st.activeBounds = clone(*savedAB);
+        if st.status = 0 {
+            whereBounds = clone(st.boundsRes.bounds);
+            wProjEqs = clone(st.boundsRes.projEqs);
+            for wpe in &wProjEqs {
+                st = substTraitArgs(st, trParams, trArgTys, wpe.lhs);
+                st = substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
+                wl = st.ty;
+                st = substTraitArgs(st, trParams, trArgTys, wpe.rhs);
+                st = dynSubstituteSelfAssocs(st, st.ty, eqNames, eqTys, 32);
+                st = substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
+                wr = st.ty;
+                lxD = tyAt(&st, resolve(&st, wl));
+                (st, dStD, pDId, rwD) = canonSelfProjNode(st, synthTy, trName, trArgTys, &lxD, &lxD.args);
+                if st.status = 0 && rwD && pDId != wl {
+                    st.projEqs.push(ProjEq { lhs: pDId, rhs: wr });
+                };
+                st.projEqs.push(ProjEq { lhs: wl, rhs: wr });
+                if st.eqScopeId = 0 { st.eqScopeId = 1; };
+                st.hasProjections = true;
+            };
+        };
+    };
+    return (st, whereBounds);
+};
+
+fn dynUnpackIfaceArgs(st: &St, ix: &Ty) -> (List<String>, List<Int>, List<String>, List<Int>) ~ {
+    tpIdx = (*st).traitParams.lookupIndex(&(*ix).name);
+    trParams = if tpIdx >= 0 { clone(*(*st).traitParams.valueRefAt(tpIdx)) } else { [] };
+    trArgTys = dynTakePrefix(&(*ix).args, (*ix).n);
+    nTrArgs = size(&trArgTys);
+    let eqNames: List<String> = clone((*ix).types);
+    let eqTys: List<Int> = [];
+    for ei in 0..size(&eqNames) {
+        if nTrArgs <= size(&(*ix).args) && ei < size(&(*ix).args) - nTrArgs { eqTys.push(get(&(*ix).args, nTrArgs + ei)); };
+    };
+    return (trParams, trArgTys, eqNames, eqTys);
 };
 
 // Collect direct supertrait interfaces of a concrete ITrait (from both `trait Sub: Sup` and `where Self: Sup`),
@@ -721,20 +835,11 @@ fn dynDirectSuperIfaces(st: St, ifaceTy: Int) -> (St, List<Int>) ~ {
     ix = tyAt(&st, ir);
     if ix.kind != TyKind::IfaceTrait { return (st, []); };
     trName = clone(ix.name);
-    tpIdx = st.traitParams.lookupIndex(&trName);
-    trParams = if tpIdx >= 0 { clone(*st.traitParams.valueRefAt(tpIdx)) } else { [] };
-    trArgTys = dynTakePrefix(&ix.args, ix.n);
-    nTrArgs = size(&trArgTys);
-    let eqNames: List<String> = clone(ix.types);
-    let eqTys: List<Int> = [];
-    for ei in 0..size(&eqNames) {
-        if nTrArgs <= size(&ix.args) && ei < size(&ix.args) - nTrArgs { eqTys.push(get(&ix.args, nTrArgs + ei)); };
-    };
+    (trParams, trArgTys, eqNames, eqTys) = dynUnpackIfaceArgs(&st, &ix);
 
     // Save/restore projection equality and bound context while resolving supertrait arguments & equalities
-    savedPE = clone(st.projEqs);
-    savedCE = cloneConstEqs(&st.constEqs);
-    savedPELen = size(&savedPE);
+    savedPELen = size(&st.projEqs);
+    savedCELen = size(&st.constEqs);
     savedHasProj = st.hasProjections;
     savedEqScope = st.eqScopeId;
     savedAB = clone(st.activeBounds);
@@ -745,53 +850,28 @@ fn dynDirectSuperIfaces(st: St, ifaceTy: Int) -> (St, List<Int>) ~ {
 
     let visEq: HashSet<String> = HashSet::new();
     st = collectImpliedProjEqs(st, &synthName, synthTy, &trName, &trArgTys, &mut visEq, 16);
-    if st.status != 0 {
-        st.projEqs = savedPE; st.constEqs = savedCE; st.hasProjections = savedHasProj; st.eqScopeId = savedEqScope; st.activeBounds = savedAB;
-        return (st, []);
-    };
-    if size(&st.projEqs) > savedPELen || size(&st.constEqs) > size(&savedCE) { st.hasProjections = true; };
+    if st.status = 0 && (size(&st.projEqs) > savedPELen || size(&st.constEqs) > savedCELen) { st.hasProjections = true; };
 
     for ei in 0..size(&eqNames) {
-        if ei < size(&eqTys) {
+        if st.status = 0 && ei < size(&eqTys) {
             en = get(&eqNames, ei);
             et = get(&eqTys, ei);
-            defTr = findAssocTraitInSuper(&st, &trName, &en, 16);
-            useTr = if defTr is TraitLookup::Found { (defTr as TraitLookup::Found).name } else { clone(trName) };
-            useArgs = if useTr = trName { clone(trArgTys) } else { [] };
-            st = projTy(st, synthTy, useTr, 0 - 1, useArgs, clone(en), []);
-            st.projEqs.push(ProjEq { lhs: st.ty, rhs: et });
-            if st.eqScopeId = 0 { st.eqScopeId = 1; };
-            st.hasProjections = true;
+            (st, ownDSt, ownDP) = resolveAssocOwnerProjTy(st, synthTy, &trName, &trArgTys, &en);
+            if st.status = 0 {
+                if ownDSt is AssocOwnerStatus::Ambiguous || ownDSt is AssocOwnerStatus::Truncated {
+                    inIfD = catStrS("in interface ", clone(trName));
+                    st = typeError(st, assocOwnerErrMsg(ownDSt, &en, &inIfD));
+                } else if ownDSt is AssocOwnerStatus::Found {
+                    st.projEqs.push(ProjEq { lhs: ownDP, rhs: et });
+                    if st.eqScopeId = 0 { st.eqScopeId = 1; };
+                    st.hasProjections = true;
+                };
+            };
         };
     };
 
     // Pre-collect `where` predicates & projection equalities on `trName` so both sections see `where Self::Out = Int`
-    let whereBounds: List<BoundInfo> = [];
-    whIdx = st.traitWhere.lookupIndex(&trName);
-    whNode = if whIdx >= 0 { *st.traitWhere.valueRefAt(whIdx) } else { 0 - 1 };
-    if whNode >= 0 {
-        st.activeBounds = [BoundInfo { p: String::fromStr("Self"), n: clone(trName), ts: clone(trArgTys), fnKind: Option::None }];
-        st = wherePredsOf(st, whNode);
-        st.activeBounds = clone(savedAB);
-        if st.status != 0 {
-            st.projEqs = savedPE; st.constEqs = savedCE; st.hasProjections = savedHasProj; st.eqScopeId = savedEqScope; st.activeBounds = savedAB;
-            return (st, []);
-        };
-        whereBounds = clone(st.boundsRes.bounds);
-        wProjEqs = clone(st.boundsRes.projEqs);
-        for wpe in &wProjEqs {
-            st = substTraitArgs(st, &trParams, &trArgTys, wpe.lhs);
-            st = substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
-            wl = st.ty;
-            st = substTraitArgs(st, &trParams, &trArgTys, wpe.rhs);
-            st = dynSubstituteSelfAssocs(st, st.ty, &eqNames, &eqTys, 32);
-            st = substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
-            wr = st.ty;
-            st.projEqs.push(ProjEq { lhs: wl, rhs: wr });
-            if st.eqScopeId = 0 { st.eqScopeId = 1; };
-            st.hasProjections = true;
-        };
-    };
+    (st, whereBounds) = dynSeedWhereProjEqs(st, synthTy, &trName, &trParams, &trArgTys, &eqNames, &eqTys, &savedAB);
 
     let out: List<Int> = [];
     let seenKeys: HashSet<String> = HashSet::new();
@@ -800,114 +880,83 @@ fn dynDirectSuperIfaces(st: St, ifaceTy: Int) -> (St, List<Int>) ~ {
     supIdx = st.traitSupers.lookupIndex(&trName);
     nSup = if supIdx >= 0 { size(st.traitSupers.valueRefAt(supIdx)) } else { 0 };
     for si in 0..nSup {
-        supName = String::new();
-        supArgsNode = 0 - 1;
-        supCsNode = 0 - 1;
-        supHasQuant = false;
-        supOk = false;
-        sIdx = st.traitSupers.lookupIndex(&trName);
-        if sIdx >= 0 {
-            sRef = st.traitSupers.valueRefAt(sIdx);
-            if si < size(sRef) {
-                sr = &get(*sRef, si);
-                supName = clone((*sr).name);
-                supArgsNode = (*sr).argsNode;
-                supCsNode = (*sr).csNode;
-                supHasQuant = size(&(*sr).lts) > 0;
-                supOk = true;
-            };
-        };
-        if supHasQuant {
-            st.projEqs = savedPE; st.constEqs = savedCE; st.hasProjections = savedHasProj; st.eqScopeId = savedEqScope; st.activeBounds = savedAB;
-            return (typeErrorStrS(st, "higher-ranked lifetime supertraits are not supported on dyn trait ", trName), []);
-        };
-        if supOk {
-            st = argListOf(st, supArgsNode);
-            rawSupArgs = clone(st.te.types);
-            let supArgs: List<Int> = [];
-            for sa in &rawSupArgs {
-                st = substTraitArgs(st, &trParams, &trArgTys, sa);
-                st = dynSubstituteSelfAssocs(st, st.ty, &eqNames, &eqTys, 32);
-                st = substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
-                if st.hasProjections { tTmp0 = st.ty; dTy = normalizeTyIn(&mut st, tTmp0); if st.status != 0 { st.status = 0; st.msg = String::new(); }; };
-                supArgs.push(st.ty);
-            };
-            let sEqNames: List<String> = [];
-            let sEqTys: List<Int> = [];
-            // Explicit associated-type bindings written on the supertrait ref (`trait Sub: Base<Out = Int>`)
-            for cid in listItems(&st.nodes, supCsNode) {
-                cnod = nodeIn(&st.nodes, cid);
-                if cnod is AstNode::AssocConstraint {
-                    ac = (cnod as AstNode::AssocConstraint).value;
-                    if ac is AstAssocConstraint::TypeEq {
-                        teq = ac as AstAssocConstraint::TypeEq;
-                        aname = nameText(&st.nodes, teq.n);
-                        rc = codecTypeAt(&st.nodes, teq.ty);
-                        fcTy = fromCodec(&mut st, &rc);
-                        st = substTraitArgs(st, &trParams, &trArgTys, fcTy);
-                        st = dynSubstituteSelfAssocs(st, st.ty, &eqNames, &eqTys, 32);
-                        st = substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
-                        if st.hasProjections { tTmp0 = st.ty; dTy = normalizeTyIn(&mut st, tTmp0); if st.status != 0 { st.status = 0; st.msg = String::new(); }; };
-                        dIns1 = dynInsertSortedEq(&mut sEqNames, &mut sEqTys, aname, st.ty);
-                    };
+        if st.status = 0 {
+            supName = String::new();
+            supArgsNode = 0 - 1;
+            supCsNode = 0 - 1;
+            supHasQuant = false;
+            supOk = false;
+            sIdx = st.traitSupers.lookupIndex(&trName);
+            if sIdx >= 0 {
+                sRef = st.traitSupers.valueRefAt(sIdx);
+                if si < size(sRef) {
+                    sr = &get(*sRef, si);
+                    supName = clone((*sr).name);
+                    supArgsNode = (*sr).argsNode;
+                    supCsNode = (*sr).csNode;
+                    supHasQuant = size(&(*sr).lts) > 0;
+                    supOk = true;
                 };
             };
-            // Propagate bindings from `ifaceTy` and `st.projEqs` (including `where Self::Out = Int`)
-            for ei in 0..size(&eqNames) {
-                if ei < size(&eqTys) {
-                    en = get(&eqNames, ei);
-                    if traitDeclaresAssoc(&st, &supName, &en, 16) {
-                        dIns2 = dynInsertSortedEq(&mut sEqNames, &mut sEqTys, clone(en), get(&eqTys, ei));
+            if supHasQuant {
+                st = typeErrorStrS(st, "higher-ranked lifetime supertraits are not supported on dyn trait ", clone(trName));
+            } else if supOk {
+                st = argListOf(st, supArgsNode);
+                rawSupArgs = clone(st.te.types);
+                let supArgs: List<Int> = [];
+                for sa in &rawSupArgs {
+                    if st.status = 0 {
+                        (st, saN) = dynSubstNormSelf(st, &trParams, &trArgTys, &eqNames, &eqTys, synthTy, sa);
+                        supArgs.push(saN);
                     };
                 };
-            };
-            st = dynHarvestProjEqsForTrait(st, savedPELen, synthTy, &supName, &mut sEqNames, &mut sEqTys);
-            dTy = iTraitIn(&mut st, supName, supArgs, sEqNames, sEqTys);
-            supIface = st.ty;
-            sk = instanceName(&st, supIface);
-            if seenKeys.insertBorrowed(&sk) {
-                out.push(supIface);
+                let sEqNames: List<String> = [];
+                let sEqTys: List<Int> = [];
+                // Explicit associated-type bindings written on the supertrait ref (`trait Sub: Base<Out = Int>`)
+                for cid in listItems(&st.nodes, supCsNode) {
+                    if st.status = 0 {
+                        cnod = nodeIn(&st.nodes, cid);
+                        if cnod is AstNode::AssocConstraint {
+                            ac = (cnod as AstNode::AssocConstraint).value;
+                            if ac is AstAssocConstraint::TypeEq {
+                                teq = ac as AstAssocConstraint::TypeEq;
+                                aname = nameText(&st.nodes, teq.n);
+                                rc = codecTypeAt(&st.nodes, teq.ty);
+                                fcTy = fromCodec(&mut st, &rc);
+                                (st, rhsN) = dynSubstNormSelf(st, &trParams, &trArgTys, &eqNames, &eqTys, synthTy, fcTy);
+                                if st.status = 0 {
+                                    dIns1 = dynInsertSortedEq(&mut sEqNames, &mut sEqTys, aname, rhsN);
+                                };
+                            };
+                        };
+                    };
+                };
+                if st.status = 0 {
+                    st = dynPushSuperIface(st, synthTy, &trName, &trArgTys, supName, supArgs, &eqNames, &eqTys, savedPELen, sEqNames, sEqTys, &mut seenKeys, &mut out);
+                };
             };
         };
     };
 
     // 2. Direct `where Self: Sup` supertrait bounds on the trait declaration
     for wb in &whereBounds {
-        if wb.p.eqStr("Self") {
+        if st.status = 0 && wb.p.eqStr("Self") {
             let wbArgs: List<Int> = [];
             for wba in &wb.ts {
-                st = substTraitArgs(st, &trParams, &trArgTys, wba);
-                st = dynSubstituteSelfAssocs(st, st.ty, &eqNames, &eqTys, 32);
-                st = substSelfAs(st, String::fromStr("Self"), synthTy, st.ty);
-                if st.hasProjections { tTmp0 = st.ty; dTy = normalizeTyIn(&mut st, tTmp0); if st.status != 0 { st.status = 0; st.msg = String::new(); }; };
-                wbArgs.push(st.ty);
-            };
-            let wEqNames: List<String> = [];
-            let wEqTys: List<Int> = [];
-            for ei in 0..size(&eqNames) {
-                if ei < size(&eqTys) {
-                    en = get(&eqNames, ei);
-                    if traitDeclaresAssoc(&st, &wb.n, &en, 16) {
-                        dInsW = dynInsertSortedEq(&mut wEqNames, &mut wEqTys, clone(en), get(&eqTys, ei));
-                    };
+                if st.status = 0 {
+                    (st, wbN) = dynSubstNormSelf(st, &trParams, &trArgTys, &eqNames, &eqTys, synthTy, wba);
+                    wbArgs.push(wbN);
                 };
             };
-            st = dynHarvestProjEqsForTrait(st, savedPELen, synthTy, &wb.n, &mut wEqNames, &mut wEqTys);
-            dTy = iTraitIn(&mut st, clone(wb.n), wbArgs, wEqNames, wEqTys);
-            wIface = st.ty;
-            wk = instanceName(&st, wIface);
-            if seenKeys.insertBorrowed(&wk) {
-                out.push(wIface);
+            if st.status = 0 {
+                st = dynPushSuperIface(st, synthTy, &trName, &trArgTys, clone(wb.n), wbArgs, &eqNames, &eqTys, savedPELen, [], [], &mut seenKeys, &mut out);
             };
         };
     };
 
-    st.projEqs = savedPE;
-    st.constEqs = savedCE;
-    st.hasProjections = savedHasProj;
-    st.eqScopeId = savedEqScope;
+    dRd = restoreEqScope(&mut st, savedPELen, savedCELen, savedHasProj, savedEqScope);
     st.activeBounds = savedAB;
-    return (st, out);
+    return (st, if st.status = 0 { out } else { [] });
 };
 
 // Collect all direct methods declared on a concrete ITrait and classify each for shared DynRef dispatch.
@@ -919,20 +968,11 @@ fn dynCollectSlots(st: St, ifaceTy: Int) -> DynSlotsRes ~ {
     tfIdx = st.traitFns.lookupIndex(&trName);
     if tfIdx < 0 { return DynSlotsRes { st: st, slots: [] }; };
     tfIds = clone(*st.traitFns.valueRefAt(tfIdx));
-    tpIdx = st.traitParams.lookupIndex(&trName);
-    trParams = if tpIdx >= 0 { clone(*st.traitParams.valueRefAt(tpIdx)) } else { [] };
-    trArgTys = dynTakePrefix(&ix.args, ix.n);
-    nTrArgs = size(&trArgTys);
-    let eqNames: List<String> = clone(ix.types);
-    let eqTys: List<Int> = [];
-    for ei in 0..size(&eqNames) {
-        if nTrArgs <= size(&ix.args) && ei < size(&ix.args) - nTrArgs { eqTys.push(get(&ix.args, nTrArgs + ei)); };
-    };
+    (trParams, trArgTys, eqNames, eqTys) = dynUnpackIfaceArgs(&st, &ix);
 
     // Fold supertrait- and where-implied associated-type equalities (e.g. `trait Sub: Base<Out = Int>`) into eqNames/eqTys
-    savedPEc = clone(st.projEqs);
-    savedCEc = cloneConstEqs(&st.constEqs);
-    savedPELenC = size(&savedPEc);
+    savedPELenC = size(&st.projEqs);
+    savedCELenC = size(&st.constEqs);
     savedHasProjC = st.hasProjections;
     savedEqScopeC = st.eqScopeId;
     savedABC = clone(st.activeBounds);
@@ -944,41 +984,14 @@ fn dynCollectSlots(st: St, ifaceTy: Int) -> DynSlotsRes ~ {
     };
     let visEqC: HashSet<String> = HashSet::new();
     st = collectImpliedProjEqs(st, &synthNameC, synthTyC, &trName, &trArgTys, &mut visEqC, 16);
-    if st.status != 0 {
-        st.projEqs = savedPEc; st.constEqs = savedCEc; st.hasProjections = savedHasProjC; st.eqScopeId = savedEqScopeC; st.activeBounds = savedABC;
-        return DynSlotsRes { st: st, slots: [] };
+    if st.status = 0 && (size(&st.projEqs) > savedPELenC || size(&st.constEqs) > savedCELenC) { st.hasProjections = true; };
+    (st, dWbC) = dynSeedWhereProjEqs(st, synthTyC, &trName, &trParams, &trArgTys, &eqNames, &eqTys, &savedABC);
+    if st.status = 0 {
+        st = dynHarvestProjEqsForTrait(st, savedPELenC, synthTyC, &trName, &trArgTys, &mut eqNames, &mut eqTys);
     };
-    if size(&st.projEqs) > savedPELenC || size(&st.constEqs) > size(&savedCEc) { st.hasProjections = true; };
-    whIdxC = st.traitWhere.lookupIndex(&trName);
-    whNodeC = if whIdxC >= 0 { *st.traitWhere.valueRefAt(whIdxC) } else { 0 - 1 };
-    if whNodeC >= 0 {
-        st.activeBounds = [BoundInfo { p: String::fromStr("Self"), n: clone(trName), ts: clone(trArgTys), fnKind: Option::None }];
-        st = wherePredsOf(st, whNodeC);
-        st.activeBounds = clone(savedABC);
-        if st.status != 0 {
-            st.projEqs = savedPEc; st.constEqs = savedCEc; st.hasProjections = savedHasProjC; st.eqScopeId = savedEqScopeC; st.activeBounds = savedABC;
-            return DynSlotsRes { st: st, slots: [] };
-        };
-        wpeC = clone(st.boundsRes.projEqs);
-        for wpe in &wpeC {
-            st = substTraitArgs(st, &trParams, &trArgTys, wpe.lhs);
-            st = substSelfAs(st, String::fromStr("Self"), synthTyC, st.ty);
-            wl = st.ty;
-            st = substTraitArgs(st, &trParams, &trArgTys, wpe.rhs);
-            st = dynSubstituteSelfAssocs(st, st.ty, &eqNames, &eqTys, 32);
-            st = substSelfAs(st, String::fromStr("Self"), synthTyC, st.ty);
-            wr = st.ty;
-            st.projEqs.push(ProjEq { lhs: wl, rhs: wr });
-            if st.eqScopeId = 0 { st.eqScopeId = 1; };
-            st.hasProjections = true;
-        };
-    };
-    st = dynHarvestProjEqsForTrait(st, savedPELenC, synthTyC, &trName, &mut eqNames, &mut eqTys);
-    st.projEqs = savedPEc;
-    st.constEqs = savedCEc;
-    st.hasProjections = savedHasProjC;
-    st.eqScopeId = savedEqScopeC;
+    dRs3 = restoreEqScope(&mut st, savedPELenC, savedCELenC, savedHasProjC, savedEqScopeC);
     st.activeBounds = savedABC;
+    if st.status != 0 { return DynSlotsRes { st: st, slots: [] }; };
 
     outerTypeScope = clone(st.typeScope);
     outerSizeScope = clone(st.sizeScope);
