@@ -1,11 +1,15 @@
+import std::core::storage { listPopValue };
 import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 
 import data::ast::ast {
     AstBuiltin,
+    AstExpression,
     AstNode,
+    AstProof,
     AstRel,
+    AstRule,
     AstStatement,
     AstStatements,
     AstTermination,
@@ -27,6 +31,7 @@ import data::codec::codec {
 import data::defs::defs { parseRegionAllocCall };
 import data::intrinsics::intrinsics { AstPrim, astPrimProofName };
 import data::meta::meta { LocalKind, FnKind, defaultFnMeta, mirModelAttr };
+import data::reader::reader { nameValue, nodeRefs };
 import data::validator::validator {
     ExecutionStep,
     ValidatorBuiltin,
@@ -58,7 +63,8 @@ import mir::analysis::fninfo {
     ownSeenBefore,
     ownSplitEnv,
     parseFnInfo,
-    sourceSuffix
+    sourceSuffix,
+    splitEnvOf
 };
 import mir::analysis::rows { operandLocalAt, rvalueOperands,  operandLocalTok };
 import mir::analysis::types {
@@ -94,11 +100,10 @@ import mir::encode::analysis {
 };
 import mir::encode::checks {
     FnConversion,
-    callNamesOf,
+    canReachCombined,
     dynProgramCheckInit,
     fnConversions,
-    localTypeOf,
-    reachesNameGraph
+    localTypeOf
 };
 import mir::encode::composites {
     TypedSteps,
@@ -131,7 +136,7 @@ import mir::encode::proofbuilders {
     mkPrimOp,
     mkRel
 };
-import mir::encode::proofs { ProofResult, proofOperand, proofValue, refOperandTokens };
+import mir::encode::proofs { ProofResult, enumOwnerOf, proofOperand, proofValue, refOperandTokens };
 import mir::encode::recipes { instantiateRecipe };
 import mir::encode::references {
     CallProofResult, HeldLocalEntry, HeldOutput, PostLocalEntry, PostOutput, RefContext,
@@ -154,8 +159,10 @@ import mir::encode::types {
     ProgramEnv,
     SharedEnvData,
     SuffixFnEntry,
+    invariantSplitEnv,
     isGhostLocalOrFn,
-    splitEnvLookup
+    splitEnvLookup,
+    stripMonoSuffixEnc
 };
 import mir::encode::variants {
     argumentVariantRequirement,
@@ -166,6 +173,7 @@ import mir::encode::variants {
 import mir::encode::wire {
     ArenaStepsResult,
     BuildState,
+    CallerTermCtx,
     CtorFieldId,
     EncStep,
     LambdaInfo,
@@ -197,7 +205,7 @@ import mir::encode::wire {
     validatorSymbol
 };
 import mir::full::full { FullBlock, FullFunction, FullProgram };
-import mir::full::records { splitNodeRef, EnvEntry, beforeText, entryAt };
+import mir::full::records { splitNodeRef, EnvEntry, beforeText, entryAt, payloadSlots };
 import mir::full::tokens {
     appendTokens, argEnd, integerAt, intToken, isRefAt, isSharedRefAt, isUnaryTypeTag, name, normalizeType, numberAt, operandEnd,
     paramEnd, quotedAt, refInnerAt, refPrefixLen, sliceTokens, textAt, textStrAt, typeEnd, unwrapRefTokens, word, wordIs
@@ -421,6 +429,644 @@ fn uniqueSuffixFn(penv: &ProgramEnv, env: &SplitEnv, name: &String) -> Option<St
     };
     if acc.matches = 1 { return Option::Some { value: acc.target }; };
     return Option::None;
+};
+fn recordProofHeadCallee(
+    penv: &ProgramEnv,
+    fnEnv: &SplitEnv,
+    head: &String,
+    seenNames: &mut HashSet<String>,
+    out: &mut List<String>
+) -> Int writes(seenNames, out) ~ {
+    if size(&(*head).bytes) = 0 { return 0; };
+    tgt = String::new();
+    lu = splitEnvLookup(&penv.sharedData, fnEnv, head);
+    if lu.found && isFnConstTokens(&lu.value) && size(&lu.value) > 2 {
+        tgt = textAt(&lu.value, 2);
+    } else {
+        itIdx = penv.instanceTargets.lookupIndex(head);
+        if itIdx >= 0 {
+            tRef = penv.instanceTargets.valueRefAt(itIdx);
+            ilu = splitEnvLookup(&penv.sharedData, fnEnv, tRef);
+            if ilu.found && isFnConstTokens(&ilu.value) && size(&ilu.value) > 2 {
+                tgt = textAt(&ilu.value, 2);
+            } else {
+                tgt = clone(*tRef);
+            };
+        } else if fnTableContains(&penv.functions, head) {
+            tgt = clone(*head);
+        } else {
+            uf = uniqueSuffixFn(penv, fnEnv, head);
+            if uf is Option::Some {
+                tgt = (uf as Option::Some).value;
+            };
+        };
+    };
+    if size(&tgt.bytes) > 0 && seenNames.insertBorrowed(&tgt) {
+        out.push(tgt);
+    };
+    return 0;
+};
+fn recordProofHeadCalleeAllShared(
+    penv: &ProgramEnv,
+    head: &String,
+    seenNames: &mut HashSet<String>,
+    out: &mut List<String>
+) -> Int writes(seenNames, out) ~ {
+    if size(&(*head).bytes) = 0 { return 0; };
+    globalExact = false;
+    if fnTableContains(&penv.functions, head) {
+        globalExact = true;
+        if seenNames.insertBorrowed(head) { out.push(clone(*head)); };
+    };
+    itIdx = penv.instanceTargets.lookupIndex(head);
+    if itIdx >= 0 {
+        globalExact = true;
+        tRef = penv.instanceTargets.valueRefAt(itIdx);
+        if size(&(*tRef).bytes) > 0 && seenNames.insertBorrowed(tRef) {
+            out.push(clone(*tRef));
+        };
+        for si in 0..size(&penv.sharedData) {
+            if si < size(&penv.sharedData) {
+                sd = &get(penv.sharedData, si);
+                fi = (*sd).fnMap.lookupIndex(tRef);
+                if fi >= 0 {
+                    val = (*sd).fnMap.valueRefAt(fi);
+                    if isFnConstTokens(val) && size(val) > 2 {
+                        itgt = textAt(val, 2);
+                        if size(&itgt.bytes) > 0 && seenNames.insertBorrowed(&itgt) { out.push(itgt); };
+                    };
+                };
+            };
+        };
+    };
+    for si in 0..size(&penv.sharedData) {
+        if si < size(&penv.sharedData) {
+            sd = &get(penv.sharedData, si);
+            sdExact = false;
+            fi = (*sd).fnMap.lookupIndex(head);
+            if fi >= 0 {
+                val = (*sd).fnMap.valueRefAt(fi);
+                if isFnConstTokens(val) && size(val) > 2 {
+                    sdExact = true;
+                    tgt = textAt(val, 2);
+                    if size(&tgt.bytes) > 0 && seenNames.insertBorrowed(&tgt) { out.push(tgt); };
+                };
+            };
+            if !globalExact && !sdExact {
+                sfIdx = (*sd).suffixFns.lookupIndex(head);
+                if sfIdx >= 0 {
+                    bucket = (*sd).suffixFns.valueRefAt(sfIdx);
+                    for bi in 0..size(bucket) {
+                        if bi < size(bucket) {
+                            item = &get(*bucket, bi);
+                            if !isStubInTable(&penv.functions, &(*item).target) && size(&(*item).target.bytes) > 0 && seenNames.insertBorrowed(&(*item).target) {
+                                out.push(clone((*item).target));
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn walkProofRootsForCallees(
+    penv: &ProgramEnv,
+    fnEnv: &SplitEnv,
+    allShared: Bool,
+    rootsIn: List<Int>,
+    seenNames: &mut HashSet<String>,
+    callees: &mut List<String>
+) -> Int writes(seenNames, callees) ~ {
+    baseArena = &penv.baseArena;
+    let roots = rootsIn;
+    let seenIds: HashSet<Int> = HashSet::new();
+    while size(&roots) > 0 ~ {
+        (roots, nid) = listPopValue(roots);
+        if nid >= 0 && nid < size(baseArena) && seenIds.insert(nid) {
+            nd = &get(*baseArena, nid);
+            if (*nd) is AstNode::Proof {
+                pv = &((*nd) as AstNode::Proof).value;
+                if (*pv) is AstProof::FApp {
+                    fId = ((*pv) as AstProof::FApp).f;
+                    if fId >= 0 && fId < size(baseArena) {
+                        fnd = &get(*baseArena, fId);
+                        if (*fnd) is AstNode::Proof {
+                            fpv = &((*fnd) as AstNode::Proof).value;
+                            if (*fpv) is AstProof::ATerm {
+                                hd = nameValue(baseArena, ((*fpv) as AstProof::ATerm).n);
+                                if allShared {
+                                    dR = recordProofHeadCalleeAllShared(penv, &hd, seenNames, callees);
+                                } else {
+                                    dR = recordProofHeadCallee(penv, fnEnv, &hd, seenNames, callees);
+                                };
+                            };
+                        };
+                    };
+                };
+            } else if (*nd) is AstNode::Expression {
+                ev = &((*nd) as AstNode::Expression).value;
+                if (*ev) is AstExpression::F {
+                    fId = ((*ev) as AstExpression::F).f;
+                    if fId >= 0 && fId < size(baseArena) {
+                        fnd = &get(*baseArena, fId);
+                        if (*fnd) is AstNode::Expression {
+                            fev = &((*fnd) as AstNode::Expression).value;
+                            if (*fev) is AstExpression::Var {
+                                hd = nameValue(baseArena, ((*fev) as AstExpression::Var).n);
+                                if allShared {
+                                    dR = recordProofHeadCalleeAllShared(penv, &hd, seenNames, callees);
+                                } else {
+                                    dR = recordProofHeadCallee(penv, fnEnv, &hd, seenNames, callees);
+                                };
+                            };
+                        };
+                    };
+                };
+            } else if (*nd) is AstNode::Rule {
+                rv = &((*nd) as AstNode::Rule).value;
+                if (*rv) is AstRule::UserRewrite {
+                    rName = nameValue(baseArena, ((*rv) as AstRule::UserRewrite).n);
+                    rIdx = penv.rules.lookupIndex(&rName);
+                    if rIdx >= 0 {
+                        rKey = "rule:".concatString(&rName);
+                        if seenNames.insertBorrowed(&rKey) { callees.push(rKey); };
+                        if !allShared {
+                            pr = penv.rules.valueRefAt(rIdx);
+                            for ii in 0..size(&(*pr).ins) {
+                                if ii < size(&(*pr).ins) {
+                                    rid = get(&(*pr).ins, ii);
+                                    if !seenIds.contains(&rid) { roots.push(rid); };
+                                };
+                            };
+                            for oi in 0..size(&(*pr).outs) {
+                                if oi < size(&(*pr).outs) {
+                                    rid = get(&(*pr).outs, oi);
+                                    if !seenIds.contains(&rid) { roots.push(rid); };
+                                };
+                            };
+                            for bi in 0..size(&(*pr).body) {
+                                if bi < size(&(*pr).body) {
+                                    rid = get(&(*pr).body, bi);
+                                    if !seenIds.contains(&rid) { roots.push(rid); };
+                                };
+                            };
+                        };
+                    };
+                };
+            } else if (*nd) is AstNode::Builtin {
+                bv = &((*nd) as AstNode::Builtin).value;
+                if (*bv) is AstBuiltin::Ctor {
+                    cname = nameValue(baseArena, ((*bv) as AstBuiltin::Ctor).n);
+                    owner = enumOwnerOf(&cname);
+                    invMatch = matchingInvariantKey(penv, &owner);
+                    if size(&invMatch.bytes) > 0 {
+                        ik = "inv:".concatString(&invMatch);
+                        if seenNames.insertBorrowed(&ik) { callees.push(ik); };
+                    };
+                };
+            };
+            children = nodeRefs(nd);
+            for ci in 0..size(&children) {
+                if ci < size(&children) {
+                    child = get(&children, ci);
+                    if !seenIds.contains(&child) { roots.push(child); };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn collectNamedTypesInTokens(ts: &List<Token>, out: &mut List<String>, seen: &mut HashSet<String>) -> Int writes(out, seen) ~ {
+    n = size(ts);
+    for ti in 0..n {
+        if ti < size(ts) && wordIs(ts, ti, "named") && ti +| 1 < size(ts) {
+            nm = instanceNameAt(ts, ti);
+            if size(&nm.bytes) > 0 && seen.insertBorrowed(&nm) { out.push(nm); };
+        };
+    };
+    return 0;
+};
+fn matchingInvariantKey(penv: &ProgramEnv, tn: &String) -> String ~ {
+    if penv.invariants.contains(tn) { return clone(*tn); };
+    ilen = size(&(*tn).bytes);
+    if penv.invariants.size() > 0 && ilen > 1 && toInt(get(&(*tn).bytes, ilen - 1)) = 62 {
+        instHead = (*tn).sub(0, ilen - 1);
+        for ki in 0..penv.invariants.size() {
+            if ki < penv.invariants.size() {
+                ent = penv.invariants.entryRef(ki);
+                k = &(*ent).key;
+                klen = size(&(*k).bytes);
+                if klen - 1 > ilen && toInt(get(&(*k).bytes, klen - 1)) = 62
+                    && toInt(get(&(*k).bytes, ilen - 1)) = 44
+                    && toInt(get(&(*k).bytes, ilen)) = 32
+                    && (*k).startsWith(instHead)
+                {
+                    tail = (*k).sub(ilen + 1, klen - 1);
+                    if !tail.contains(",") && !tail.contains("<") {
+                        return clone(*k);
+                    };
+                };
+            };
+        };
+    };
+    st = stripMonoSuffixEnc(tn);
+    if penv.invariants.contains(&st) { return st; };
+    bn = baseNameOf(tn);
+    if penv.invariants.contains(&bn) { return bn; };
+    return String::new();
+};
+fn collectReachableInvEdges(
+    penv: &ProgramEnv,
+    info: &FnInfo,
+    seenNames: &mut HashSet<String>,
+    callees: &mut List<String>
+) -> Int writes(seenNames, callees) ~ {
+    if penv.invariants.size() = 0 { return 0; };
+    let tSeen: HashSet<String> = HashSet::new();
+    let tWork: List<String> = [];
+    for li0 in 0..size(&(*info).localIds) {
+        if li0 < size(&(*info).localIds) {
+            lid = get(&(*info).localIds, li0);
+            lIdx = (*info).locals.lookupIndex(&lid);
+            if lIdx >= 0 {
+                locRef = (*info).locals.valueRefAt(lIdx);
+                d0 = collectNamedTypesInTokens(&(*locRef).ty, &mut tWork, &mut tSeen);
+            };
+        };
+    };
+    d1 = collectNamedTypesInTokens(&(*info).retType, &mut tWork, &mut tSeen);
+    for bi in 0..size(&(*info).blocks) {
+        if bi < size(&(*info).blocks) {
+            blk = &get((*info).blocks, bi);
+            for ri in 0..size(&(*blk).lines) {
+                if ri < size(&(*blk).lines) {
+                    row = &get((*blk).lines, ri);
+                    if wordIs(row, 0, "assign") && wordIs(row, 2, "makedata") && size(row) > 3 {
+                        mkNm = textAt(row, 3);
+                        if size(&mkNm.bytes) > 0 && tSeen.insertBorrowed(&mkNm) { tWork.push(mkNm); };
+                    };
+                };
+            };
+        };
+    };
+    while size(&tWork) > 0 ~ {
+        (tWork, tn) = listPopValue(tWork);
+        invMatch = matchingInvariantKey(penv, &tn);
+        if size(&invMatch.bytes) > 0 {
+            ik = "inv:".concatString(&invMatch);
+            if seenNames.insertBorrowed(&ik) { callees.push(ik); };
+        };
+        tdIdx = penv.table.decls.lookupIndex(&tn);
+        if tdIdx < 0 {
+            stD = stripMonoSuffixEnc(&tn);
+            tdIdx = penv.table.decls.lookupIndex(&stD);
+            if tdIdx < 0 {
+                bnD = baseNameOf(&tn);
+                tdIdx = penv.table.decls.lookupIndex(&bnD);
+            };
+        };
+        if tdIdx >= 0 {
+            td = penv.table.decls.valueRefAt(tdIdx);
+            for sfi in 0..size(&(*td).structFields) {
+                if sfi < size(&(*td).structFields) {
+                    sf = &get((*td).structFields, sfi);
+                    dF = collectNamedTypesInTokens(&(*sf).ty, &mut tWork, &mut tSeen);
+                };
+            };
+            for evi in 0..size(&(*td).enumVariants) {
+                if evi < size(&(*td).enumVariants) {
+                    ev = &get((*td).enumVariants, evi);
+                    for vfi in 0..size(&(*ev).fields) {
+                        if vfi < size(&(*ev).fields) {
+                            vf = &get((*ev).fields, vfi);
+                            dV = collectNamedTypesInTokens(&(*vf).ty, &mut tWork, &mut tSeen);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn mergeGraphEdges(
+    graph: &mut HashMap<String, List<String>>,
+    graphSets: &mut HashMap<String, HashSet<String>>,
+    src: &String,
+    adds: &List<String>
+) -> Int writes(graph, graphSets) ~ {
+    if size(adds) = 0 { return 0; };
+    gIdx = (*graph).lookupIndex(src);
+    sIdx = (*graphSets).lookupIndex(src);
+    if gIdx >= 0 && sIdx >= 0 {
+        cur = (*graph).valueMutAt(gIdx);
+        curSet = (*graphSets).valueMutAt(sIdx);
+        for ai in 0..size(adds) {
+            if ai < size(adds) {
+                a = &get(*adds, ai);
+                if (*curSet).insertBorrowed(a) { (*cur).push(clone(*a)); };
+            };
+        };
+        return 0;
+    };
+    let freshList: List<String> = [];
+    let freshSet: HashSet<String> = HashSet::new();
+    for ai in 0..size(adds) {
+        if ai < size(adds) {
+            a = &get(*adds, ai);
+            if freshSet.insertBorrowed(a) { freshList.push(clone(*a)); };
+        };
+    };
+    (*graph).insert(clone(*src), freshList);
+    (*graphSets).insert(clone(*src), freshSet);
+    return 0;
+};
+fn buildProofCallGraph(prog: &FullProgram, penv: &ProgramEnv) -> HashMap<String, List<String>> ~ {
+    let graph: HashMap<String, List<String>> = HashMap::new();
+    let graphSets: HashMap<String, HashSet<String>> = HashMap::new();
+    sharedInvEnv = invariantSplitEnv(penv, []);
+    for ri in 0..penv.rules.size() {
+        if ri < penv.rules.size() {
+            ent = penv.rules.entryRef(ri);
+            rName = &(*ent).key;
+            pr = &(*ent).value;
+            let rRoots: List<Int> = [];
+            for ii in 0..size(&(*pr).ins) { if ii < size(&(*pr).ins) { rRoots.push(get(&(*pr).ins, ii)); }; };
+            for oi in 0..size(&(*pr).outs) { if oi < size(&(*pr).outs) { rRoots.push(get(&(*pr).outs, oi)); }; };
+            for bi in 0..size(&(*pr).body) { if bi < size(&(*pr).body) { rRoots.push(get(&(*pr).body, bi)); }; };
+            let rSeen: HashSet<String> = HashSet::new();
+            let rCallees: List<String> = [];
+            dWr = walkProofRootsForCallees(penv, &sharedInvEnv, true, rRoots, &mut rSeen, &mut rCallees);
+            rKey = "rule:".concatString(rName);
+            dMr = mergeGraphEdges(&mut graph, &mut graphSets, &rKey, &rCallees);
+        };
+    };
+    for ii in 0..penv.invariants.size() {
+        if ii < penv.invariants.size() {
+            ent = penv.invariants.entryRef(ii);
+            sName = &(*ent).key;
+            cls = &(*ent).value;
+            let iSeen: HashSet<String> = HashSet::new();
+            let iCallees: List<String> = [];
+            dWi = walkProofRootsForCallees(penv, &sharedInvEnv, true, clone(*cls), &mut iSeen, &mut iCallees);
+            iKey = "inv:".concatString(sName);
+            dMi = mergeGraphEdges(&mut graph, &mut graphSets, &iKey, &iCallees);
+        };
+    };
+    nDefs = size(&(*prog).defs);
+    for di in 0..nDefs {
+        if di < size(&(*prog).defs) {
+            d = &get((*prog).defs, di);
+            if (*d).originDef >= 0 && (*d).originDef < size(&(*prog).defs) {
+                origNm = &get((*prog).defs, (*d).originDef).canonicalName;
+                if *origNm != (*d).canonicalName && size(&(*origNm).bytes) > 0 {
+                    oneSpec = [clone((*d).canonicalName)];
+                    dOd = mergeGraphEdges(&mut graph, &mut graphSets, origNm, &oneSpec);
+                };
+            };
+        };
+    };
+    for fni in 0..size(&penv.functionNames) {
+        if fni < size(&penv.functionNames) {
+            fnName = &get(penv.functionNames, fni);
+            fi = fnTableIndex(&penv.functions, fnName);
+            if fi >= 0 && fi < size(&penv.functions.items) {
+                info = &get(penv.functions.items, fi);
+                let roots: List<Int> = [];
+                if (*info).requiresNode >= 0 { roots.push((*info).requiresNode); };
+                if (*info).ensuresNode >= 0 { roots.push((*info).ensuresNode); };
+                if (*info).hasTerm && (*info).termNode >= 0 { roots.push((*info).termNode); };
+                let seenNames: HashSet<String> = HashSet::new();
+                let callees: List<String> = [];
+                dW0 = walkProofRootsForCallees(penv, &(*info).env, false, roots, &mut seenNames, &mut callees);
+                for bi in 0..size(&(*info).blocks) {
+                    if bi < size(&(*info).blocks) {
+                        blk = &get((*info).blocks, bi);
+                        for ri in 0..size(&(*blk).lines) {
+                            if ri < size(&(*blk).lines) {
+                                row = &get((*blk).lines, ri);
+                                if wordIs(row, 0, "ghost") {
+                                    slots = payloadSlots(row);
+                                    let gRoots: List<Int> = [];
+                                    for si in 0..size(&slots) {
+                                        if si < size(&slots) {
+                                            idOpt = integerAt(row, get(&slots, si));
+                                            if idOpt is Option::Some { gRoots.push((idOpt as Option::Some).value); };
+                                        };
+                                    };
+                                    if size(&gRoots) > 0 {
+                                        gEnv = splitEnvOf(row);
+                                        if gEnv.sharedIdx < 0 && (*info).env.sharedIdx >= 0 {
+                                            gEnv.sharedIdx = (*info).env.sharedIdx;
+                                        };
+                                        dWg = walkProofRootsForCallees(penv, &gEnv, false, gRoots, &mut seenNames, &mut callees);
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+                for lpi in 0..size(&(*info).loops) {
+                    if lpi < size(&(*info).loops) {
+                        lp = &get((*info).loops, lpi);
+                        let lpRoots: List<Int> = [];
+                        if (*lp).invariantNode >= 0 { lpRoots.push((*lp).invariantNode); };
+                        if (*lp).hasTerm && (*lp).termNode >= 0 { lpRoots.push((*lp).termNode); };
+                        if size(&lpRoots) > 0 {
+                            dWl = walkProofRootsForCallees(penv, &(*lp).env, false, lpRoots, &mut seenNames, &mut callees);
+                        };
+                    };
+                };
+                dInv = collectReachableInvEdges(penv, info, &mut seenNames, &mut callees);
+                dM1 = mergeGraphEdges(&mut graph, &mut graphSets, fnName, &callees);
+                st = stripMonoSuffixEnc(fnName);
+                if size(&st.bytes) > 0 && st != *fnName {
+                    oneFn = [clone(*fnName)];
+                    dM2 = mergeGraphEdges(&mut graph, &mut graphSets, &st, &oneFn);
+                };
+            };
+        };
+    };
+    return graph;
+};
+fn isProofCallCyclic(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, currentFn: &String) -> Bool ~ {
+    if size(&(*currentFn).bytes) = 0 { return false; };
+    if *callee = *currentFn || fnInfo.name = *currentFn { return true; };
+    stC = stripMonoSuffixEnc(&fnInfo.name);
+    stCur = stripMonoSuffixEnc(currentFn);
+    if size(&stC.bytes) > 0 && stC = stCur { return true; };
+    // Treat TraitCheck <-> TraitImpl as cyclic except for a TraitCheck trampoline calling its own impl.
+    if validatorSymbol(&penv.checkToImpl, &fnInfo.name) = validatorSymbol(&penv.checkToImpl, currentFn) {
+        cIdx = penv.checkToImpl.lookupIndex(currentFn);
+        isOwnCheckToImpl = cIdx >= 0 && *penv.checkToImpl.valueRefAt(cIdx) = fnInfo.name;
+        if !isOwnCheckToImpl { return true; };
+    };
+    return canReachCombined(&penv.callGraph, &penv.proofCallGraph, &fnInfo.name, currentFn);
+};
+fn canReachCombinedStep(
+    directMap: &HashMap<String, List<String>>,
+    indirectMap: &HashMap<String, List<String>>,
+    start: &String,
+    goal: &String
+) -> Bool ~ {
+    dIdx = directMap.lookupIndex(start);
+    if dIdx >= 0 {
+        ns = directMap.valueRefAt(dIdx);
+        for i in 0..size(ns) {
+            if i < size(ns) && canReachCombined(directMap, indirectMap, &get(*ns, i), goal) { return true; };
+        };
+    };
+    iIdx = indirectMap.lookupIndex(start);
+    if iIdx >= 0 {
+        ps = indirectMap.valueRefAt(iIdx);
+        for i in 0..size(ps) {
+            if i < size(ps) && canReachCombined(directMap, indirectMap, &get(*ps, i), goal) { return true; };
+        };
+    };
+    return false;
+};
+fn isNonCyclicTraitCheckImpl(
+    penv: &ProgramEnv,
+    implName: &String,
+    implInfo: &FnInfo,
+    callerCtx: &CallerTermCtx
+) -> Bool ~ {
+    if (*callerCtx).hasTerm || (*implInfo).hasTerm { return false; };
+    if canReachCombined(&penv.callGraph, &penv.proofCallGraph, implName, &(*callerCtx).fnName) { return false; };
+    return !canReachCombinedStep(&penv.callGraph, &penv.proofCallGraph, implName, implName);
+};
+fn proofCallVariantSteps(
+    penv: &ProgramEnv,
+    callee: &FnInfo,
+    env: &SplitEnv,
+    extra: List<AstNode>,
+    state: BuildState
+) -> ArenaStepsResult ~ {
+    if !state.callerCtx.hasTerm {
+        zero = literalInt(0, state);
+        if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: zero.state }; };
+        st0 = zero.state;
+        st0.cyclicCheckCount = st0.cyclicCheckCount +| 1;
+        note = "circular proof call to ".concatString(&callee.name).concatStr(" requires a decreasing termination measure");
+        return ArenaStepsResult {
+            ok: true,
+            extra: extra,
+            steps: [maybeWithNote(st0.keepNotes, note, checkStep(2, termRef(zero.id), termRef(zero.id)))],
+            state: st0
+        };
+    };
+    calleeTerm = if callee.hasTerm { terminationAt(&penv.baseArena, &extra, callee.termNode) } else { Option::None };
+    expr = 0 - 1;
+    calleeIsParts = false;
+    if calleeTerm is Option::Some {
+        ctVal = (calleeTerm as Option::Some).value;
+        if ctVal is AstTermination::Counting {
+            expr = (ctVal as AstTermination::Counting).e;
+        } else if ctVal is AstTermination::Shrinks {
+            expr = (ctVal as AstTermination::Shrinks).e;
+        } else if ctVal is AstTermination::Parts {
+            expr = (ctVal as AstTermination::Parts).e;
+            calleeIsParts = true;
+        };
+    };
+    if expr < 0 || calleeIsParts != state.callerCtx.isParts {
+        zero = literalInt(0, state);
+        if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: zero.state }; };
+        st1 = zero.state;
+        st1.cyclicCheckCount = st1.cyclicCheckCount +| 1;
+        note = "circular proof call to ".concatString(&callee.name).concatStr(" requires a compatible termination measure");
+        return ArenaStepsResult {
+            ok: true,
+            extra: extra,
+            steps: [maybeWithNote(st1.keepNotes, note, checkStep(2, termRef(zero.id), termRef(zero.id)))],
+            state: st1
+        };
+    };
+    ev = exprOperand(penv, env, expr, extra, state);
+    if !ev.ok { return ArenaStepsResult { ok: false, extra: ev.extra, steps: [], state: ev.state }; };
+    measureNote = "the measure of ".concatString(&callee.name).concatStr(" (its shrinks) is smaller at this proof call");
+    chk = if ev.state.callerCtx.isParts {
+        maybeWithNote(ev.state.keepNotes, measureNote, encStep(ExecutionStep::CheckWithin { inner: ev.value, outer: clone(ev.state.callerCtx.callerRef) }))
+    } else {
+        maybeWithNote(ev.state.keepNotes, measureNote, checkStep(2, ev.value, clone(ev.state.callerCtx.callerRef)))
+    };
+    ev.steps.push(chk);
+    st2 = ev.state;
+    st2.cyclicCheckCount = st2.cyclicCheckCount +| 1;
+    stepsOut = mem::replace(&mut ev.steps, []);
+    return ArenaStepsResult { ok: true, extra: ev.extra, steps: stepsOut, state: st2 };
+};
+fn proofCallVariantStepsForArgs(
+    penv: &ProgramEnv,
+    target: &FnInfo,
+    argOps: &List<List<Token>>,
+    resultLocal: Int,
+    extra: List<AstNode>,
+    state: BuildState
+) -> ArenaStepsResult ~ {
+    paramCount = size(&(*target).params) -| realSizeParamCount(&(*target).sizeParams);
+    bindCount = if size(argOps) = size(&(*target).params) { size(&(*target).params) } else { paramCount };
+    if (paramCount != size(argOps) && size(&(*target).params) != size(argOps)) || paramCount < 0 || bindCount < 0 {
+        zero = literalInt(0, state);
+        if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: zero.state }; };
+        st0 = zero.state;
+        st0.cyclicCheckCount = st0.cyclicCheckCount +| 1;
+        note = "circular proof call to ".concatString(&(*target).name).concatStr(" requires a compatible termination measure");
+        return ArenaStepsResult {
+            ok: true,
+            extra: extra,
+            steps: [maybeWithNote(st0.keepNotes, note, checkStep(2, termRef(zero.id), termRef(zero.id)))],
+            state: st0
+        };
+    };
+    let bindings: HashMap<Int, List<Token>> = HashMap::new();
+    for i in 0..bindCount {
+        if i < size(argOps) && i < size(&(*target).params) {
+            bindings.insert(get(&(*target).params, i), clone(get(argOps, i)));
+        };
+    };
+    tEnv = remapProofCallEnv(penv, &(*target).env, &bindings, resultLocal);
+    return proofCallVariantSteps(penv, target, &tEnv, extra, state);
+};
+struct CyclicGateResult {
+    pub ok: Bool,
+    pub skipToImpl: Bool,
+    pub implName: String,
+    pub extra: List<AstNode>,
+    pub steps: List<EncStep>,
+    pub state: BuildState
+};
+fn cyclicProofCallGate(
+    penv: &ProgramEnv,
+    callee: &String,
+    fnInfo: &FnInfo,
+    env: &SplitEnv,
+    argOps: &List<List<Token>>,
+    resultLocal: Int,
+    extra: List<AstNode>,
+    steps: List<EncStep>,
+    state: BuildState
+) -> CyclicGateResult ~ {
+    implNameTc = validatorSymbol(&penv.checkToImpl, callee);
+    if !fnInfo.hasTerm && implNameTc != callee {
+        implFiTc = fnTableIndex(&penv.functions, &implNameTc);
+        if implFiTc >= 0 && implFiTc < size(&penv.functions.items) {
+            implInfoTc = &get(penv.functions.items, implFiTc);
+            if isNonCyclicTraitCheckImpl(penv, &implNameTc, implInfoTc, &state.callerCtx) {
+                return CyclicGateResult { ok: true, skipToImpl: true, implName: implNameTc, extra: extra, steps: steps, state: state };
+            };
+            vRes = proofCallVariantStepsForArgs(penv, implInfoTc, argOps, resultLocal, extra, state);
+            if !vRes.ok {
+                return CyclicGateResult { ok: false, skipToImpl: false, implName: String::new(), extra: vRes.extra, steps: steps, state: vRes.state };
+            };
+            return CyclicGateResult { ok: true, skipToImpl: false, implName: String::new(), extra: vRes.extra, steps: appendSteps(steps, &vRes.steps), state: vRes.state };
+        };
+    };
+    vRes = proofCallVariantSteps(penv, fnInfo, env, extra, state);
+    if !vRes.ok {
+        return CyclicGateResult { ok: false, skipToImpl: false, implName: String::new(), extra: vRes.extra, steps: steps, state: vRes.state };
+    };
+    return CyclicGateResult { ok: true, skipToImpl: false, implName: String::new(), extra: vRes.extra, steps: appendSteps(steps, &vRes.steps), state: vRes.state };
 };
 fn withInlineDepthState(state: BuildState, depth: Int) -> BuildState ~ {
     dId = mem::replace(&mut state.inlineDepth, depth);
@@ -1157,16 +1803,38 @@ fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &S
     if omitPost {
         return ArenaStepsResult { ok: true, extra: reqRs.extra, steps: reqRs.steps, state: withInlineDepthState(reqRs.state, savedDepth) };
     };
-    withRet = if reqRs.state.symbols.skipIntRangeChecks {
-        StepsResult { ok: true, steps: reqRs.steps, state: reqRs.state }
+    ensExtraIn = reqRs.extra;
+    ensStepsIn = reqRs.steps;
+    ensStateIn = reqRs.state;
+    if isProofCallCyclic(penv, callee, fnInfo, &ensStateIn.callerCtx.fnName) {
+        gate = cyclicProofCallGate(penv, callee, fnInfo, &env, &argOps, resultLocal, ensExtraIn, ensStepsIn, ensStateIn);
+        if !gate.ok {
+            return failHardProofCall(gate.extra, withInlineDepthState(gate.state, savedDepth));
+        };
+        if gate.skipToImpl {
+            if !gate.state.isCopy {
+                implFacts0 = proofCallFacts(penv, gate.extra, &gate.implName, refs, resultLocal, withInlineDepthState(gate.state, 0));
+                if !implFacts0.ok {
+                    return ArenaStepsResult { ok: false, extra: implFacts0.extra, steps: [], state: withInlineDepthState(implFacts0.state, savedDepth) };
+                };
+                return ArenaStepsResult { ok: true, extra: implFacts0.extra, steps: appendSteps(gate.steps, &implFacts0.steps), state: withInlineDepthState(implFacts0.state, savedDepth) };
+            };
+            return ArenaStepsResult { ok: true, extra: gate.extra, steps: gate.steps, state: withInlineDepthState(gate.state, savedDepth) };
+        };
+        ensExtraIn = gate.extra;
+        ensStepsIn = gate.steps;
+        ensStateIn = gate.state;
+    };
+    withRet = if ensStateIn.symbols.skipIntRangeChecks {
+        StepsResult { ok: true, steps: ensStepsIn, state: ensStateIn }
     } else {
-        assumeReturnIntBounds(penv, fnInfo, resultLocal, reqRs.steps, markProofCallReturn(fnInfo, refs, resultLocal, reqRs.state))
+        assumeReturnIntBounds(penv, fnInfo, resultLocal, ensStepsIn, markProofCallReturn(fnInfo, refs, resultLocal, ensStateIn))
     };
     if !withRet.ok {
-        return ArenaStepsResult { ok: false, extra: reqRs.extra, steps: [], state: withInlineDepthState(withRet.state, savedDepth) };
+        return ArenaStepsResult { ok: false, extra: ensExtraIn, steps: [], state: withInlineDepthState(withRet.state, savedDepth) };
     };
     savedEns = mem::replace(&mut withRet.state.inCalleeEnsures, true);
-    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: reqRs.extra, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
+    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: ensExtraIn, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
     promRs = promised.ruleState;
     dEns = mem::replace(&mut promRs.state.inCalleeEnsures, savedEns);
     if !promRs.ok {
@@ -2642,36 +3310,37 @@ fn entryVariantSteps(
         return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), state: state };
     };
     termVal = (term as Option::Some).value;
-    recursive = false;
-    cgIdx = penv.callGraph.lookupIndex(&fnInfo.name);
-    if cgIdx >= 0 {
-        cgRef = penv.callGraph.valueRefAt(cgIdx);
-        for ci in 0..size(cgRef) {
-            if ci < size(cgRef) && !recursive && reachesNameGraph(&penv.callGraph, fnInfo, &get(*cgRef, ci), &fnInfo.name) { recursive = true; };
-        };
-    } else {
-        cnames = callNamesOf(fnInfo);
-        for c in &cnames {
-            if !recursive && reachesNameGraph(&penv.callGraph, fnInfo, c, &fnInfo.name) { recursive = true; };
-        };
-    };
+    hasCount = false;
+    countExpr = 0 - 1;
     if termVal is AstTermination::Counting {
-        expr = (termVal as AstTermination::Counting).e;
-        ev = exprOperand(penv, specEnv, expr, extra, state);
+        hasCount = true;
+        countExpr = (termVal as AstTermination::Counting).e;
+    } else if termVal is AstTermination::Shrinks {
+        hasCount = true;
+        countExpr = (termVal as AstTermination::Shrinks).e;
+    };
+    if hasCount {
+        ev = exprOperand(penv, specEnv, countExpr, extra, state);
         if !ev.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), state: ev.state }; };
         zero = literalInt(0, ev.state);
         if !zero.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), state: zero.state }; };
-        ev.steps.push(checkStep(3, termRef(zero.id), clone(ev.value))); p4t6 = mem::replace(&mut ev.steps, []); steps = p4t6;
-        ti = noTermInfo();
-        if recursive { ti = TermInfo { hasTerm: true, isParts: false, callerRef: ev.value }; };
-        return EntryVariantResult { ok: true, extra: ev.extra, steps: steps, termInfo: ti, state: zero.state };
+        snap = freshLocal(zero.state);
+        ev.steps.push(checkStep(3, termRef(zero.id), clone(ev.value)));
+        ev.steps.push(assignStep(snap.id, ev.value));
+        p4t6 = mem::replace(&mut ev.steps, []);
+        steps = p4t6;
+        ti = TermInfo { hasTerm: true, isParts: false, callerRef: localRef(snap.id) };
+        return EntryVariantResult { ok: true, extra: ev.extra, steps: steps, termInfo: ti, state: snap.state };
     };
-    if termVal is AstTermination::Parts && recursive {
+    if termVal is AstTermination::Parts {
         expr = (termVal as AstTermination::Parts).e;
         ev = exprOperand(penv, specEnv, expr, extra, state);
         if !ev.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), state: ev.state }; };
-        ti = TermInfo { hasTerm: true, isParts: true, callerRef: ev.value };
-        return EntryVariantResult { ok: true, extra: ev.extra, steps: ev.steps, termInfo: ti, state: ev.state };
+        snap = freshLocal(ev.state);
+        ev.steps.push(assignStep(snap.id, ev.value));
+        p4t7 = mem::replace(&mut ev.steps, []);
+        ti = TermInfo { hasTerm: true, isParts: true, callerRef: localRef(snap.id) };
+        return EntryVariantResult { ok: true, extra: ev.extra, steps: p4t7, termInfo: ti, state: snap.state };
     };
     return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), state: state };
 };
@@ -3307,11 +3976,31 @@ fn directCallVariantSteps(
     caller: &FnInfo,
     callee: &FnInfo,
     env: &SplitEnv,
+    snapLocals: &List<Int>,
     termInfo: &TermInfo,
     recursiveCall: Bool,
     extra: List<AstNode>,
     state: BuildState
 ) -> ArenaStepsResult ~ {
+    if recursiveCall && !callee.hasTerm {
+        implNameTc = validatorSymbol(&penv.checkToImpl, &callee.name);
+        if implNameTc != callee.name {
+            implFiTc = fnTableIndex(&penv.functions, &implNameTc);
+            if implFiTc >= 0 && implFiTc < size(&penv.functions.items) {
+                implInfoTc = &get(penv.functions.items, implFiTc);
+                if (*implInfoTc).hasTerm && size(snapLocals) = size(&(*implInfoTc).params) {
+                    let tcBinds: HashMap<Int, List<Token>> = HashMap::new();
+                    for pi in 0..size(snapLocals) {
+                        if pi < size(snapLocals) && pi < size(&(*implInfoTc).params) {
+                            tcBinds.insert(get(&(*implInfoTc).params, pi), [word(String::fromStr("copy")), intToken(get(snapLocals, pi))]);
+                        };
+                    };
+                    tcEnv = remapProofCallEnv(penv, &(*implInfoTc).env, &tcBinds, 0 - 1);
+                    return directCallVariantSteps(penv, caller, implInfoTc, &tcEnv, snapLocals, termInfo, recursiveCall, extra, state);
+                };
+            };
+        };
+    };
     calleeHasTerm = callee.hasTerm;
     calleeTerm = terminationAt(&penv.baseArena, &extra, callee.termNode);
     if termInfo.hasTerm && recursiveCall && calleeHasTerm && calleeTerm is Option::Some {
@@ -3319,6 +4008,8 @@ fn directCallVariantSteps(
         expr = 0 - 1;
         if ctVal is AstTermination::Counting {
             expr = (ctVal as AstTermination::Counting).e;
+        } else if ctVal is AstTermination::Shrinks {
+            expr = (ctVal as AstTermination::Shrinks).e;
         } else if ctVal is AstTermination::Parts {
             expr = (ctVal as AstTermination::Parts).e;
         } else {
@@ -3495,7 +4186,7 @@ fn directCall(
     reqState = reqRs.state;
 
     // 5. Termination variant checks (SelfHostedMir.hs:1936-1947).
-    varStep = directCallVariantSteps(penv, caller, callee, &env, termInfo, recursiveCall, reqExtra, reqState);
+    varStep = directCallVariantSteps(penv, caller, callee, &env, &snapLocals, termInfo, recursiveCall, reqExtra, reqState);
     if !varStep.ok { return badCallProof(varStep.extra, varStep.state); };
     variantSteps = varStep.steps;
     vExtra2 = varStep.extra;
@@ -4040,7 +4731,9 @@ fn callProof(
                     return modelCallProof(penv, erasedLocals, caller, calleeFn, &mtag, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
                 };
             };
-            rec = reachesNameGraph(&penv.callGraph, caller, &cname, &caller.name);
+            cIdxTc = penv.checkToImpl.lookupIndex(&caller.name);
+            isOwnCheckToImpl = cIdxTc >= 0 && *penv.checkToImpl.valueRefAt(cIdxTc) = cname;
+            rec = !isOwnCheckToImpl && canReachCombined(&penv.callGraph, &penv.proofCallGraph, &cname, &caller.name);
             return directCall(penv, erasedLocals, caller, calleeFn, &args, (dest as Option::Some).value, (target as Option::Some).value, termInfo, rec, extra, state);
         };
         // Generic region allocator call `<@r as <allocTrait>>::alloc|resize|free`: encode with Allocator's trait contract via System's impl

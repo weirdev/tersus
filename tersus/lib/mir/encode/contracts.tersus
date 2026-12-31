@@ -23,6 +23,7 @@ import mir::analysis::fninfo {
     SplitEnv,
     bindSplitEnv,
     bindSplitLocal,
+    fnTableContains,
     isFnConstTokens,
     ownSeenBefore,
     sourceSuffix
@@ -1059,6 +1060,9 @@ fn isCallName(penv: &ProgramEnv, env: &SplitEnv, name: &String) -> Bool ~ {
     if lu.found {
         return isFnConstTokens(&lu.value);
     };
+    if penv.instanceTargets.contains(name) || fnTableContains(&penv.functions, name) {
+        return true;
+    };
     matches = 0;
     nOwn = size(&env.own);
     for i in 0..nOwn {
@@ -1091,7 +1095,11 @@ fn callsFunction(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: I
         return false;
     };
     if t is PackTerm::Quantifier {
-        return callsFunction(penv, extra, env, (t as PackTerm::Quantifier).b);
+        q = t as PackTerm::Quantifier;
+        for g in splitTermItems(&penv.baseArena, extra, q.gs) {
+            if callsFunction(penv, extra, env, g) { return true; };
+        };
+        return callsFunction(penv, extra, env, q.b);
     };
     if t is PackTerm::Implies {
         imp = t as PackTerm::Implies;
@@ -1194,6 +1202,7 @@ fn ruleAssertionAssumeScalar(penv: &ProgramEnv, proofId: Int, relG: GhostRel, in
     inEnv = input.env;
     inNextLocal = input.nextLocal;
     savedAssume = inState.symbols.inAssume;
+    savedCyc = inState.cyclicCheckCount;
     inState.symbols.inAssume = true;
     result = proofCheck(penv, inExtra, &inEnv, proofId, inState);
     if !result.ok {
@@ -1207,6 +1216,9 @@ fn ruleAssertionAssumeScalar(penv: &ProgramEnv, proofId: Int, relG: GhostRel, in
     resState = result.state;
     resState.symbols.inAssume = savedAssume;
     keepAll = callsFunction(penv, &resExtra, &inEnv, proofId);
+    if !keepAll && resState.cyclicCheckCount > savedCyc {
+        return RuleState { ok: false, extra: resExtra, steps: inSteps, state: resState, env: inEnv, nextLocal: inNextLocal };
+    };
     assumed = assumedSteps(inSteps, &resSteps, &resVal, true, keepAll);
     return RuleState { ok: assumed.ok, extra: resExtra, steps: assumed.steps, state: resState, env: inEnv, nextLocal: inNextLocal };
 };
@@ -1244,6 +1256,7 @@ fn ruleAssertionAssumeGeneral(penv: &ProgramEnv, proofId: Int, input: RuleState)
             outState.symbols.inAssume = savedAssume;
         },
         _ => {
+            savedCyc = outState.cyclicCheckCount;
             result = proofCheck(penv, outExtra, &inEnv, proofId, outState);
             outExtra = result.extra;
             outState = result.state;
@@ -1252,17 +1265,21 @@ fn ruleAssertionAssumeGeneral(penv: &ProgramEnv, proofId: Int, input: RuleState)
                 resSteps = result.steps;
                 resVal = result.value;
                 keepAll = callsFunction(penv, &outExtra, &inEnv, proofId);
-                assumed = assumedSteps(outSteps, &resSteps, &resVal, true, keepAll);
-                outOk = assumed.ok;
-                outSteps = assumed.steps;
-                if outOk && resVal.step is ExecutionStep::RequireVariant {
-                    vname = isVariantProofName(&penv.baseArena, &outExtra, proofId);
-                    if size(&vname.bytes) > 0 {
-                        rv = resVal.step as ExecutionStep::RequireVariant;
-                        vpred = assumeVariantPredSteps(&vname, rv.object, true, outState);
-                        outState = vpred.state;
-                        outOk = vpred.ok;
-                        if outOk { outSteps = appendSteps(outSteps, &vpred.steps); };
+                if !keepAll && outState.cyclicCheckCount > savedCyc {
+                    outOk = false;
+                } else {
+                    assumed = assumedSteps(outSteps, &resSteps, &resVal, true, keepAll);
+                    outOk = assumed.ok;
+                    outSteps = assumed.steps;
+                    if outOk && resVal.step is ExecutionStep::RequireVariant {
+                        vname = isVariantProofName(&penv.baseArena, &outExtra, proofId);
+                        if size(&vname.bytes) > 0 {
+                            rv = resVal.step as ExecutionStep::RequireVariant;
+                            vpred = assumeVariantPredSteps(&vname, rv.object, true, outState);
+                            outState = vpred.state;
+                            outOk = vpred.ok;
+                            if outOk { outSteps = appendSteps(outSteps, &vpred.steps); };
+                        };
                     };
                 };
             };
@@ -1689,10 +1706,11 @@ fn applyRuleSectionDefWithNotes(
     converted = exprToProof(&penv.baseArena, outExtra, defE);
     outExtra = converted.extra;
     if converted.ok && ruleProofClosedTop(penv, &outEnv, forAxiom, &outExtra, &boundNames, converted.id) {
+        savedCyc = outState.cyclicCheckCount;
         res = proofOperand(penv, outExtra, &outEnv, converted.id, outState);
         outExtra = res.extra;
         outState = res.state;
-        if res.ok {
+        if res.ok && (!assumeMode || outState.cyclicCheckCount = savedCyc) {
             saved = freshLocal(outState);
             defLocal = saved.id;
             outState = saved.state;
@@ -1992,10 +2010,11 @@ fn bindRuleCallArgs(
             ok = false;
         } else {
             argId = get(args, i);
+            savedCyc = curState.cyclicCheckCount;
             evalArg = proofOperand(penv, curExtra, inEnv, argId, curState);
             curExtra = evalArg.extra;
             curState = evalArg.state;
-            if !evalArg.ok {
+            if !evalArg.ok || (assumeInputs && curState.cyclicCheckCount > savedCyc) {
                 ok = false;
             } else {
                 alloc = freshLocal(curState);
@@ -2530,8 +2549,9 @@ fn assumeProof(penv: &ProgramEnv, proofId: Int, input: RuleState) -> RuleState
     inState = input.state;
     inEnv = input.env;
     inNextLocal = input.nextLocal;
+    savedCyc = inState.cyclicCheckCount;
     result = proofCheck(penv, inExtra, &inEnv, proofId, inState);
-    if !result.ok { return RuleState { ok: false, extra: result.extra, steps: inSteps, state: result.state, env: inEnv, nextLocal: inNextLocal }; };
+    if !result.ok || result.state.cyclicCheckCount > savedCyc { return RuleState { ok: false, extra: result.extra, steps: inSteps, state: result.state, env: inEnv, nextLocal: inNextLocal }; };
     assumed = assumedSteps(inSteps, &result.steps, &result.value, false, false);
     return RuleState { ok: assumed.ok, extra: result.extra, steps: assumed.steps, state: result.state, env: inEnv, nextLocal: inNextLocal };
 };
@@ -2804,6 +2824,22 @@ fn maybeNoteSubstProof(penv: &ProgramEnv, env: &SplitEnv, extra: List<AstNode>, 
     return SubstNode { ok: true, extra: noteSub.extra, id: origProofId };
 };
 
+fn contractStepDirectCheckWithDefs(penv: &ProgramEnv, origProofId: Int, noteId: Int, rs0: RuleState, accDefs: List<EnvEntry>, accNoteSubst: HashMap<String, Int>) -> ContractSectionAcc
+    [{ affirm rs0.ok === true; }]
+    [{
+        affirm size(return.ruleState.steps) >= size(rs0.steps);
+        affirm forall i in 0..size(rs0.steps): get(return.ruleState.steps, i) === get(rs0.steps, i);
+        affirm return.ruleState.ok === true
+            => scalarRelOfProof(penv.baseArena, rs0.extra, origProofId).found === true
+            => size(return.ruleState.steps) > size(rs0.steps);
+        affirm return.ruleState.ok === true
+            => scalarRelOfProof(penv.baseArena, rs0.extra, origProofId).found === true
+            => isCheckEncStep(get(return.ruleState.steps, size(return.ruleState.steps) - 1)) === true;
+    }] ~ {
+    rs = ruleAssertionCheck(penv, origProofId, noteId, rs0);
+    return ContractSectionAcc { ruleState: rs, defs: accDefs, noteSubst: accNoteSubst };
+};
+
 fn contractStepProofAssertCheckWithDefs(penv: &ProgramEnv, noteRewriteSubst: &HashMap<String, Int>, origProofId: Int, rsOk: Bool, rsExtra: List<AstNode>, rsSteps: List<EncStep>, rsState: BuildState, rsEnv: SplitEnv, rsNextLocal: Int, accDefs: List<EnvEntry>, accNoteSubst: HashMap<String, Int>) -> ContractSectionAcc
     [{ affirm rsOk === true; }]
     [{
@@ -2830,8 +2866,7 @@ fn contractStepProofAssertCheckWithDefs(penv: &ProgramEnv, noteRewriteSubst: &Ha
     ghost extra0 = ghostSnapExtra(&rsExtra);
     noteSub = maybeNoteSubstProof(penv, &rsEnv, rsExtra, noteRewriteSubst, origProofId, rsState.keepNotes);
     ghost dPre = lemmaScalarRelPrefixIf(&penv.baseArena, &extra0, &noteSub.extra, origProofId);
-    rs = ruleAssertionCheck(penv, origProofId, noteSub.id, RuleState { ok: rsOk, extra: noteSub.extra, steps: rsSteps, state: rsState, env: rsEnv, nextLocal: rsNextLocal });
-    return ContractSectionAcc { ruleState: rs, defs: accDefs, noteSubst: accNoteSubst };
+    return contractStepDirectCheckWithDefs(penv, origProofId, noteSub.id, RuleState { ok: rsOk, extra: noteSub.extra, steps: rsSteps, state: rsState, env: rsEnv, nextLocal: rsNextLocal }, accDefs, accNoteSubst);
 };
 
 fn contractStepDirectAssumeWithDefs(penv: &ProgramEnv, origProofId: Int, rs0: RuleState, accDefs: List<EnvEntry>, accNoteSubst: HashMap<String, Int>) -> ContractSectionAcc
@@ -2911,10 +2946,11 @@ fn contractStepAssignProofVarWithDefs(penv: &ProgramEnv, assumeMode: Bool, nameI
         converted = exprToProof(&penv.baseArena, outExtra, exprId);
         outExtra = converted.extra;
         if converted.ok {
+            savedCyc = outState.cyclicCheckCount;
             res = proofOperand(penv, outExtra, &outEnv, converted.id, outState);
             outExtra = res.extra;
             outState = res.state;
-            if res.ok {
+            if res.ok && (!assumeMode || outState.cyclicCheckCount = savedCyc) {
                 resSteps = res.steps;
                 resVal = res.value;
                 saved = freshLocal(outState);

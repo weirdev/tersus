@@ -73,6 +73,7 @@ import mir::encode::analysis {
 };
 import mir::encode::calls {
     boxedLoanRef,
+    buildProofCallGraph,
     uniqueSuffixFn,
     conversionBefore,
     conversionWitness,
@@ -472,10 +473,97 @@ fn narrowedCopyBoundary(penv: &ProgramEnv, narrowed: &NarrowedCallees, fnInfo: &
     };
     return false;
 };
-fn isValidatedFunction(penv: &ProgramEnv, narrowed: &NarrowedCallees, modelClosure: &HashSet<String>, physical: Bool, fnInfo: &FnInfo) -> Bool ~ {
+fn isElidedGhostStub(penv: &ProgramEnv, fnInfo: &FnInfo) -> Bool ~ {
+    if !HashSet::contains(&penv.ghostFns, &fnInfo.name) { return false; };
+    nb = size(&fnInfo.blocks);
+    if nb = 0 { return false; };
+    lastBlk = &get(fnInfo.blocks, nb - 1);
+    return size(&(*lastBlk).lines) = 1 && wordIs(&get((*lastBlk).lines, 0), 0, "unreachable");
+};
+fn coveredRuntimeSelfAlreadyProved(prog: &FullProgram, penv: &ProgramEnv, fnInfo: &FnInfo) -> Bool ~ {
+    defId = fnInfo.meta.defId;
+    if defId < 0 || defId >= size(&(*prog).defs) { return false; };
+    origDef = get((*prog).defs, defId).originDef;
+    if origDef < 0 || origDef >= size(&(*prog).defs) { return false; };
+    orig = &get((*prog).defs, origDef).canonicalName;
+    if size(&(*orig).bytes) = 0 || *orig = fnInfo.name { return false; };
+    cIdx = penv.callGraph.lookupIndex(orig);
+    if cIdx < 0 { return false; };
+    cs = penv.callGraph.valueRefAt(cIdx);
+    origCallsSelf = false;
+    for i in 0..size(cs) {
+        if i < size(cs) {
+            c = &get(*cs, i);
+            if *c = fnInfo.name { return false; };
+            if *c = *orig { origCallsSelf = true; };
+        };
+    };
+    return origCallsSelf;
+};
+fn coveredOnCycle(prog: &FullProgram, penv: &ProgramEnv, fnInfo: &FnInfo) -> Bool ~ {
+    elided = isElidedGhostStub(penv, fnInfo);
+    if !fnInfo.hasTerm && elided { return false; };
+    fnName = &fnInfo.name;
+    let seen: HashSet<String> = HashSet::new();
+    let work: List<String> = [];
+    if !elided {
+        pg0 = penv.proofCallGraph.lookupIndex(fnName);
+        if pg0 >= 0 {
+            ps0 = penv.proofCallGraph.valueRefAt(pg0);
+            for i in 0..size(ps0) {
+                if i < size(ps0) {
+                    nxt = &get(*ps0, i);
+                    if *nxt = *fnName { return true; };
+                    if seen.insertBorrowed(nxt) { work.push(clone(*nxt)); };
+                };
+            };
+        };
+    };
+    cg0 = penv.callGraph.lookupIndex(fnName);
+    if cg0 >= 0 {
+        ns0 = penv.callGraph.valueRefAt(cg0);
+        for i in 0..size(ns0) {
+            if i < size(ns0) {
+                nxt = &get(*ns0, i);
+                if *nxt = *fnName {
+                    if !elided && !coveredRuntimeSelfAlreadyProved(prog, penv, fnInfo) { return true; };
+                } else if seen.insertBorrowed(nxt) {
+                    work.push(clone(*nxt));
+                };
+            };
+        };
+    };
+    while size(&work) > 0 ~ {
+        (work, cur) = listPopValue(work);
+        cIdx = penv.callGraph.lookupIndex(&cur);
+        if cIdx >= 0 {
+            ns = penv.callGraph.valueRefAt(cIdx);
+            for i in 0..size(ns) {
+                if i < size(ns) {
+                    nxt = &get(*ns, i);
+                    if *nxt = *fnName { return true; };
+                    if seen.insertBorrowed(nxt) { work.push(clone(*nxt)); };
+                };
+            };
+        };
+        pIdx = penv.proofCallGraph.lookupIndex(&cur);
+        if pIdx >= 0 {
+            ps = penv.proofCallGraph.valueRefAt(pIdx);
+            for i in 0..size(ps) {
+                if i < size(ps) {
+                    nxt = &get(*ps, i);
+                    if *nxt = *fnName { return true; };
+                    if seen.insertBorrowed(nxt) { work.push(clone(*nxt)); };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn isValidatedFunction(prog: &FullProgram, penv: &ProgramEnv, narrowed: &NarrowedCallees, modelClosure: &HashSet<String>, physical: Bool, fnInfo: &FnInfo) -> Bool ~ {
     if fnInfo.meta.kind = FnKind::TraitStub { return false; };
-    // The generic proof may not see a tag precondition exposed at a concrete call.
-    if fnInfo.meta.isCovered { return narrowedCopyBoundary(penv, narrowed, fnInfo); };
+    // The generic proof may not see a tag precondition or call/proof-graph cycle exposed at a concrete call.
+    if fnInfo.meta.isCovered { return narrowedCopyBoundary(penv, narrowed, fnInfo) || coveredOnCycle(prog, penv, fnInfo); };
     if modelClosure.contains(&fnInfo.name) || hasMirModelAttr(&fnInfo.meta.attrs) { return true; };
     return physical || size(&fnInfo.typeParams) = 0 || fnInfo.meta.kind = FnKind::TraitCheck || fnInfo.meta.isGeneric;
 };
@@ -2457,6 +2545,7 @@ fn workPartitionPushPhys(wp: WorkPartition, fi: Int) -> WorkPartition
 };
 
 fn buildWorkPartition(
+    prog: &FullProgram,
     penv: &ProgramEnv,
     narrowed: &NarrowedCallees,
     modelClosure: &HashSet<String>,
@@ -2484,7 +2573,7 @@ fn buildWorkPartition(
         fi = fnTableIndex(&penv.functions, name);
         if fi >= 0 && fi < fnCount {
             fnInfo = &get(penv.functions.items, fi);
-            if (*fnInfo).meta.kind != FnKind::ExternFn && (*fnInfo).meta.kind != FnKind::BuiltinWrapper && isValidatedFunction(penv, narrowed, modelClosure, physical, fnInfo) {
+            if (*fnInfo).meta.kind != FnKind::ExternFn && (*fnInfo).meta.kind != FnKind::BuiltinWrapper && isValidatedFunction(prog, penv, narrowed, modelClosure, physical, fnInfo) {
                 if !physical && fnIsPhysical(&penv.storage, modelClosure, false, fnInfo) {
                     wp = workPartitionPushPhys(wp, fi);
                 } else {
@@ -2566,6 +2655,7 @@ fn applyPhysicalOverlay(prog: &FullProgram, penv: &mut ProgramEnv) -> Bool
     physTable = buildTypeTableFiltered(prog, &(*penv).storage, true);
     (*penv).table = physTable;
     (*penv).invariants = canonInvs.invariants;
+    (*penv).proofCallGraph = buildProofCallGraph(prog, penv);
     return true;
 };
 
@@ -2612,7 +2702,7 @@ fn encodeProgramEntries(
     // Partition workIdxs & witnesses into normal vs physical-override so we encode all
     // normal functions first and then swap only (baseArena, table, invariants) in-place on penv
     // — eliminating the second buildFnTable, second buildSharedEnvData, and 10 full-map clones!
-    wp = buildWorkPartition(&penv, &narrowed, modelClosure, physical);
+    wp = buildWorkPartition(prog, &penv, &narrowed, modelClosure, physical);
     workPart = wp.part;
     normWork = wp.normWork;
     physWork = wp.physWork;
@@ -2914,6 +3004,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         functions: allFns,
         functionNames: sortedFnNames,
         callGraph: callGraph,
+        proofCallGraph: HashMap::new(),
         rules: registry.rules,
         sharedData: sharedData,
         readers: worldReaders,
@@ -2928,6 +3019,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         instanceTargets: instTargets,
         ghostFns: ghostFnSet
     };
+    penv.proofCallGraph = buildProofCallGraph(prog, &penv);
 
     return encodeProgramEntries(prog, penv, &modelClosure, physical, keepNotes, &mainInfo, &witnesses, &ruleDeps.names);
 };
