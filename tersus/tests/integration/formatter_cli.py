@@ -65,13 +65,63 @@ def test_formatter_cli(tersus, directory):
     fmt('-', '--package', 'team', stdin=imports, stdout=grouped)
     fmt('-', stdin=imports, stdout=imports)
 
-    for skipped in (b'return 1;// editable\n`unsupported;\n', b'return 1; // \xff\n'):
+    for skipped in (b'return 1;// editable\n`unsupported;\n', b'return 1; // \xff\n',
+                    b'fn f() -> Int { reject test "nested" { ( } expect parse "err"; };\n',
+                    b'reject test "bad stage" { ( } expect runtime "err";\n'):
         source.write_bytes(skipped)
         fmt(source, code=1, stdout=skipped, diagnostic=b'skipped unsupported source')
         fmt('-', stdin=skipped, code=1, stdout=skipped, diagnostic=b'skipped unsupported source')
         fmt('--check', source, code=1, diagnostic=b'skipped unsupported source')
         fmt('--write', source, code=1, diagnostic=b'skipped unsupported source')
         assert source.read_bytes() == skipped
+
+    test_decls_raw = (
+        b'fn f() -> Int { return 0; }; test "one" { return f(); }; '
+        b'proof test "two" (n: Int) { affirm n = n; }; '
+        b'reject test "paren" { fn bad(x: Int { return x; }; } expect parse "expected )";\n'
+        b'test "body" {\n'
+        b'    x = 1;// fmt\n'
+        b'    y = if true {\n        1\n    } else { 2 };\n'
+        b'    a = 1; return a;\n'
+        b'};\n'
+        b'proof test "proof body" (n: Int) {\n'
+        b'    y = if n > 0 {\n        n\n    } else { 0 };// proof\n'
+        b'    affirm y >= 0;\n'
+        b'};\n'
+        b'reject test "lex" {\n    z = `bad;//keep\n    w = [1, 2;\n} expect parse "err";// after\n'
+        b'x = 1; test(x);\nx = 1; reject = 2;\n'
+    )
+    test_decls_canonical = (
+        b'fn f() -> Int { return 0; };\n'
+        b'test "one" { return f(); };\n'
+        b'proof test "two" (n: Int) { affirm n = n; };\n'
+        b'reject test "paren" { fn bad(x: Int { return x; }; } expect parse "expected )";\n'
+        b'test "body" {\n'
+        b'    x = 1;  // fmt\n'
+        b'    y = if true { 1 } else { 2 };\n'
+        b'    a = 1;\n'
+        b'    return a;\n'
+        b'};\n'
+        b'proof test "proof body" (n: Int) {\n'
+        b'    y = if n > 0 { n } else { 0 };  // proof\n'
+        b'    affirm y >= 0;\n'
+        b'};\n'
+        b'reject test "lex" {\n    z = `bad;//keep\n    w = [1, 2;\n} expect parse "err";  // after\n'
+        b'x = 1; test(x);\nx = 1; reject = 2;\n'
+    )
+    source.write_bytes(test_decls_raw)
+    fmt(source, stdout=test_decls_canonical)
+    fmt('--check', source, code=1, diagnostic=b'needs formatting')
+    assert source.read_bytes() == test_decls_raw
+    fmt('--write', source)
+    assert source.read_bytes() == test_decls_canonical
+    fmt('--check', source)
+    before = source.stat()
+    fmt('--write', source)
+    after = source.stat()
+    assert (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns)
+    fmt('-', stdin=test_decls_raw, stdout=test_decls_canonical)
+    fmt('--check', '-', stdin=test_decls_canonical)
     marker_raw = 'noPrelude = true;// 青  \r\ncore = root::nested, core;\t// EOF  '.encode()
     marker_canonical = 'noPrelude = true;  // 青  \r\ncore = root::nested, core;  // EOF  '.encode()
     marker.write_bytes(marker_raw)

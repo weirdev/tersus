@@ -1,3 +1,5 @@
+import data::codec::codec { pushIntDigits };
+
 import parser::format::conditionals { formatConditionals };
 import parser::format::contracts { formatContracts };
 import parser::format::headers { formatHeaders };
@@ -5,16 +7,212 @@ import parser::format::imports { sortImports };
 import parser::format::lists { formatLists };
 import parser::format::source {
     TriviaResult,
+    FormatOutput,
     formatByteLimit,
     formatIndentLimit,
     formatLineAt,
     normalizeLexedComments
 };
 import parser::format::statements { splitStatementLines };
-import parser::lexer::lexer { LexedSource, TokenKind, lexSource, tokAt };
+import parser::lexer::lexer {
+    LexedSource,
+    TokenKind,
+    lexSource,
+    tokAt,
+    tokEndAt,
+    tokIsText,
+    tokKindAt,
+    tokStartAt
+};
+
+struct RejectSpan { pub start: Int, pub end: Int, pub eol: Int, pub next: Int };
 
 fn skipped(text: String) -> TriviaResult ~ {
     return TriviaResult { text: text, supported: false, changed: false };
+};
+
+fn noRejectSpan() -> RejectSpan ~ {
+    return RejectSpan { start: -1, end: -1, eol: 0, next: -1 };
+};
+
+fn rejectBodyEol(text: &String, start: Int, end: Int) -> Int ~ {
+    if start < 0 || end < start || end > size(text.bytes) { return 0; };
+    for i in start..end {
+        if get(&text.bytes, i) = toByte(10) {
+            if i > start && get(&text.bytes, i - 1) = toByte(13) { return 2; };
+            return 1;
+        };
+    };
+    return 0;
+};
+
+fn matchRejectTest(src: &LexedSource, start: Int) -> RejectSpan ~ {
+    n = size(src.tokens);
+    if !tokIsText(src, start +| 1, "test")
+        || !(tokKindAt(src, start +| 2) is TokenKind::StringLit)
+        || !(tokKindAt(src, start +| 3) is TokenKind::LBrace) {
+        return noRejectSpan();
+    };
+    p = start +| 4;
+    depth = 1;
+    while p < n && depth > 0 ~ {
+        k = tokKindAt(src, p);
+        if k is TokenKind::Eof || k is TokenKind::UnterminatedString { return noRejectSpan(); };
+        if k is TokenKind::LBrace { depth = depth +| 1; }
+        else if k is TokenKind::RBrace { depth = depth -| 1; };
+        p = p +| 1;
+    };
+    if depth != 0 || p <= start +| 4 { return noRejectSpan(); };
+    close = p -| 1;
+    if !tokIsText(src, p, "expect")
+        || !(tokIsText(src, p +| 1, "parse") || tokIsText(src, p +| 1, "check") || tokIsText(src, p +| 1, "proof"))
+        || !(tokKindAt(src, p +| 2) is TokenKind::StringLit)
+        || !(tokKindAt(src, p +| 3) is TokenKind::Semi) {
+        return noRejectSpan();
+    };
+    openEnd = tokEndAt(src, start +| 3);
+    closeStart = tokStartAt(src, close);
+    if openEnd < 0 || closeStart < openEnd || closeStart > size(&src.text.bytes) { return noRejectSpan(); };
+    return RejectSpan {
+        start: openEnd,
+        end: closeStart,
+        eol: rejectBodyEol(&src.text, openEnd, closeStart),
+        next: p +| 4
+    };
+};
+
+fn scanRejectSpans(src: &LexedSource) -> List<RejectSpan> ~ {
+    spans = [];
+    n = size(src.tokens);
+    braceDepth = 0;
+    groupDepth = 0;
+    atStmtStart = true;
+    i = 0;
+    while i < n ~ {
+        kind = tokKindAt(src, i);
+        if braceDepth = 0 && groupDepth = 0 && atStmtStart && tokIsText(src, i, "reject") {
+            matched = matchRejectTest(src, i);
+            if matched.start >= 0 && matched.next > i {
+                i = matched.next;
+                spans.push(matched);
+                continue;
+            };
+        };
+        if kind is TokenKind::LBrace {
+            braceDepth = braceDepth +| 1;
+            atStmtStart = false;
+        } else if kind is TokenKind::RBrace {
+            if braceDepth = 0 { return []; };
+            braceDepth = braceDepth -| 1;
+            atStmtStart = false;
+        } else if kind is TokenKind::LParen || kind is TokenKind::LBracket {
+            groupDepth = groupDepth +| 1;
+            atStmtStart = false;
+        } else if kind is TokenKind::RParen || kind is TokenKind::RBracket {
+            if groupDepth = 0 { return []; };
+            groupDepth = groupDepth -| 1;
+            atStmtStart = false;
+        } else if kind is TokenKind::Semi && braceDepth = 0 && groupDepth = 0 {
+            atStmtStart = true;
+        } else {
+            atStmtStart = false;
+        };
+        i = i +| 1;
+    };
+    return spans;
+};
+
+fn chooseRejectPrefix(text: &String) -> String ~ {
+    base = "tersusRejectBody";
+    if !text.contains(base) { return String::fromStr(base); };
+    // Collect decimal tags already present after `tersusRejectBody` in one pass
+    // so the chosen prefix stays <= 24 bytes even on adversarial inputs.
+    let used: HashSet<Int> = HashSet::new();
+    n = size(&text.bytes);
+    pos = 0;
+    while pos >= 0 && pos < n ~ {
+        found = text.findStr(base, pos);
+        if found < 0 || found >= n { break; };
+        at = found +| base.bytes.len;
+        tag = 0;
+        digits = 0;
+        while at >= 0 && at < n && digits < 9 ~ {
+            b = toInt(get(&text.bytes, at));
+            if b < 48 || b > 57 { break; };
+            tag = tag *| 10 +| (b -| 48);
+            digits = digits +| 1;
+            at = at +| 1;
+        };
+        if digits > 0 { used.insert(tag); };
+        pos = found +| 1;
+    };
+    k = 0;
+    while used.contains(&k) ~ { k = k +| 1; };
+    prefix = String::fromStr(base);
+    pushIntDigits(&mut prefix, k);
+    prefix.pushByte(toByte(88));
+    return prefix;
+};
+
+fn rejectEolText(eol: Int) -> Str<'static> ~ {
+    if eol = 2 { return "\r\n"; };
+    if eol = 1 { return "\n"; };
+    return "";
+};
+
+fn writeRejectMarker(out: &mut String, prefix: &String, index: Int, eol: Int) -> Int writes(out) ~ {
+    out.clear();
+    sep = rejectEolText(eol);
+    if sep.bytes.len > 0 { out.pushStrView(sep); };
+    out.pushStr(prefix);
+    out.pushStrView("I");
+    pushIntDigits(out, index);
+    out.pushStrView("Z");
+    if sep.bytes.len > 0 { out.pushStrView(sep); };
+    return size(&out.bytes);
+};
+
+fn maskRejectBodies(original: &String, spans: &List<RejectSpan>, prefix: &String) -> TriviaResult ~ {
+    out = FormatOutput::new();
+    marker = String::new();
+    copied = 0;
+    index = 0;
+    for span in spans {
+        if out.overflow || span.start < copied || span.end < span.start || span.end > size(original.bytes) {
+            return skipped(String::new());
+        };
+        out.range(original, copied, span.start);
+        writeRejectMarker(&mut marker, prefix, index, span.eol);
+        out.append(marker.asStr());
+        copied = span.end;
+        index = index +| 1;
+    };
+    out.range(original, copied, size(original.bytes));
+    if out.overflow { return skipped(String::new()); };
+    return TriviaResult { text: out.text, supported: true, changed: true };
+};
+
+fn restoreRejectBodies(original: String, formatted: &String, spans: &List<RejectSpan>, prefix: &String) -> TriviaResult ~ {
+    out = FormatOutput::new();
+    marker = String::new();
+    cursor = 0;
+    n = size(formatted.bytes);
+    index = 0;
+    for span in spans {
+        if out.overflow || cursor < 0 || cursor > n { return skipped(original); };
+        writeRejectMarker(&mut marker, prefix, index, span.eol);
+        at = formatted.findStr(marker.asStr(), cursor);
+        if at < cursor || at > n { return skipped(original); };
+        if formatted.sub(cursor, at).contains(prefix.asStr()) { return skipped(original); };
+        out.range(formatted, cursor, at);
+        out.range(&original, span.start, span.end);
+        cursor = at +| size(&marker.bytes);
+        index = index +| 1;
+    };
+    if out.overflow || cursor < 0 || cursor > n { return skipped(original); };
+    if formatted.sub(cursor, n).contains(prefix.asStr()) { return skipped(original); };
+    out.range(formatted, cursor, n);
+    return out.finish(original);
 };
 
 fn importLayoutGrowth(src: &LexedSource) -> Int ~ {
@@ -71,8 +269,7 @@ fn formatOnce(text: String, packageName: &String) -> TriviaResult ~ {
     return formatConditionals(lists.text);
 };
 
-fn formatSource(text: String, packageName: &String) -> TriviaResult ~ {
-    if size(&text.bytes) > formatByteLimit() { return skipped(text); };
+fn formatUnmasked(text: String, packageName: &String) -> TriviaResult ~ {
     first = formatOnce(text.clone(), packageName);
     if !first.supported { return skipped(text); };
     if first.text = text { return TriviaResult { text: text, supported: true, changed: false }; };
@@ -85,4 +282,20 @@ fn formatSource(text: String, packageName: &String) -> TriviaResult ~ {
         current = next.text;
     };
     return skipped(text);
+};
+
+fn formatSource(text: String, packageName: &String) -> TriviaResult ~ {
+    if size(&text.bytes) > formatByteLimit() { return skipped(text); };
+    if !text.contains("reject") { return formatUnmasked(text, packageName); };
+    src = lexSource(text);
+    spans = scanRejectSpans(&src);
+    original = src.text;
+    if size(&spans) = 0 { return formatUnmasked(original, packageName); };
+    prefix = chooseRejectPrefix(&original);
+    masked = maskRejectBodies(&original, &spans, &prefix);
+    if !masked.supported { return skipped(original); };
+    formatted = formatUnmasked(masked.text, packageName);
+    if !formatted.supported { return skipped(original); };
+    if !formatted.changed { return TriviaResult { text: original, supported: true, changed: false }; };
+    return restoreRejectBodies(original, &formatted.text, &spans, &prefix);
 };
