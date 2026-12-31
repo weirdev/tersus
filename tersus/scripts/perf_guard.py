@@ -561,6 +561,49 @@ TEST_HARNESS_DIRS = ("tersus/compiler/fixtures/", "tersus/compiler/testrunner/",
 DIAGNOSTIC_SNIFF_RE = re.compile(
     r'\.\s*(?:startsWith|endsWith|contains)\s*\(\s*"(?:Type error:|Parse error|Lowering failed:|Move error:|internal:)'
 )
+CANONICAL_MODEL_TABLE_FILES = frozenset({"tersus/lib/data/defs/defs.tersus"})
+MODEL_KIND_TAGS = frozenset({
+    "sequence", "box", "slice",
+    "seqNew", "seqWithCapacity", "seqLen",
+    "seqGetRef", "seqFirstRef", "seqLastRef",
+    "seqGet", "seqFirst", "seqLast",
+    "seqPush", "seqPop", "seqSet", "seqReplace",
+    "seqPushMut", "seqSetMut", "seqPopMut",
+    "seqExtend", "seqSliceCopy", "seqSwapRemove",
+    "boxNew", "boxUnbox", "boxDeref",
+    "sliceFromSeq", "sliceClone", "sliceSub", "sliceGet", "sliceGetRef", "sliceWrite",
+    "physicalBridge",
+})
+MODEL_TAG_PAT = "|".join(sorted(MODEL_KIND_TAGS))
+MODEL_TAG_QUOTED_RE = re.compile(rf'"({MODEL_TAG_PAT})"')
+MODEL_TAG_CMP_RE = re.compile(
+    rf'(?:\.\s*(?:eqStr|same|sameString|startsWith|endsWith|contains)\s*\(\s*"({MODEL_TAG_PAT})"'
+    rf'|\b(?:Str::same|eqStr|sameString)\s*\([^()]*,\s*"({MODEL_TAG_PAT})"'
+    rf'|(?:==|!=|(?<![=!<>])=(?![=>]))\s*"({MODEL_TAG_PAT})"'
+    rf'|"({MODEL_TAG_PAT})"\s*(?:\.\s*(?:eqStr|same|sameString|startsWith|endsWith|contains)\s*\(|==|!=|=(?![=>])|\||=>))'
+)
+BRACKET_GROUP_RE = re.compile(r'\[([^\[\]]*)\]')
+DEPTH_FUEL_GUARD_RE = re.compile(
+    r'\b(?:[A-Za-z_]\w*\.)?(?:'
+    r'(?:fuel|rem_?depth)\s*(?:<=|<|==|=(?!=))\s*0\b'
+    r'|(?:depth|nest_?depth|max_?depth)\s*(?:(?:<=|<)\s*0\b|>=\s*(?:[2-9]|[1-9]\d+)\b|>\s*[1-9]\d*\b)'
+    r')',
+    re.IGNORECASE,
+)
+FAIL_CLOSED_RETURN_RE = re.compile(
+    r'(?:\bResult::Err\b|\bstatusErr\b|\bok\s*:\s*false\b'
+    r'|\b(?:err|error|fail|bad|refuse|invalid)[A-Za-z0-9_]*\b)',
+    re.IGNORECASE,
+)
+SILENT_FALLBACK_RETURN_RE = re.compile(
+    r'^(?:'
+    r'false|true|0|1|-1|0\s*-\s*1|\[\s*\]|""'
+    r'|String::new\(\)|Option::None|List::new\(\)|HashMap::new\(\)|HashSet::new\(\)'
+    r'|clone\s*\([^)]*\)|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.clone\(\)'
+    r'|\*?[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?'
+    r'|[A-Z][A-Za-z0-9_]*\s*\{[^}]*\bok\s*:\s*true\b[^}]*\}'
+    r')$'
+)
 
 
 def strip_strings_and_comments(line: str, keep_strings: bool = False) -> str:
@@ -679,6 +722,57 @@ def has_std_path_comparison(code: str) -> bool:
     return False
 
 
+def has_model_tag_dispatch_list(rel_path: str, literal_code: str) -> bool:
+    """Return True if a single line dispatches on >= 2 canonical ModelKind tag strings outside defs.tersus."""
+    if rel_path in CANONICAL_MODEL_TABLE_FILES:
+        return False
+    cmp_tags: set[str] = set()
+    for m in MODEL_TAG_CMP_RE.finditer(literal_code):
+        matched = m.group(0)
+        if matched.startswith("=") and not matched.startswith("=="):
+            statement = re.split(r"[;{}]", literal_code[: m.start()])[-1]
+            if ASSIGNMENT_TARGET_RE.match(statement):
+                continue
+        cmp_tags.add(next(g for g in m.groups() if g is not None))
+    if len(cmp_tags) >= 2:
+        return True
+    for m in BRACKET_GROUP_RE.finditer(literal_code):
+        if len(set(MODEL_TAG_QUOTED_RE.findall(m.group(1)))) >= 2:
+            return True
+    return False
+
+
+def has_silent_depth_fuel_cutoff(literal_code: str) -> bool:
+    """Return True if a single-line depth/fuel guard silently returns a degraded fallback instead of failing closed."""
+    pos = 0
+    n = len(literal_code)
+    while pos < n:
+        m = re.search(r'\bif\b', literal_code[pos:])
+        if not m:
+            break
+        if_end = pos + m.end()
+        brace = literal_code.find("{", if_end)
+        if brace < 0:
+            break
+        semi = literal_code.find(";", if_end, brace)
+        if semi >= 0:
+            pos = semi + 1
+            continue
+        cond = literal_code[if_end:brace]
+        pos = brace + 1
+        if not DEPTH_FUEL_GUARD_RE.search(cond):
+            continue
+        ret_m = re.match(r'\s*return\s+(.+?)\s*;', literal_code[brace + 1:])
+        if not ret_m:
+            continue
+        ret_expr = ret_m.group(1).strip()
+        if FAIL_CLOSED_RETURN_RE.search(ret_expr):
+            continue
+        if SILENT_FALLBACK_RETURN_RE.match(ret_expr):
+            return True
+    return False
+
+
 def check_line_antipatterns(rel_path: str, lineno: int, line: str) -> list[str]:
     comment_at = find_line_comment(line)
     if ALLOW_MARKER_RE.search(line[comment_at:]):
@@ -699,6 +793,16 @@ def check_line_antipatterns(rel_path: str, lineno: int, line: str) -> list[str]:
             issues.append(
                 f"{rel_path}:{lineno}: English diagnostic text matched by prefix/substring — branch on a structured status "
                 f"or annotate with `// perf-lint: allow`"
+            )
+        if has_model_tag_dispatch_list(rel_path, literal_code):
+            issues.append(
+                f"{rel_path}:{lineno}: duplicate `ModelKind` string dispatch list — dispatch on typed `ModelKind` from "
+                f"`lib/data/defs/defs.tersus` (`modelKindFromWord`) or annotate with `// perf-lint: allow`"
+            )
+        if has_silent_depth_fuel_cutoff(literal_code):
+            issues.append(
+                f"{rel_path}:{lineno}: silent `depth`/`fuel` cutoff returning a degraded fallback — guard cycles with an "
+                f"active `seen` set or fail closed with an explicit error (or annotate with `// perf-lint: allow`)"
             )
     if (
         rel_path.startswith("tersus/lib/elaborate/")

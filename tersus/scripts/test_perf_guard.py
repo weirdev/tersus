@@ -158,5 +158,111 @@ class DiffScopedLintTest(unittest.TestCase):
             self.assertIn("tersus/lib/mir/encode.tersus:3: English diagnostic", err.getvalue())
 
 
+class ModelTagDispatchListTest(unittest.TestCase):
+    def test_tags_stay_in_sync_with_canonical_defs_table(self):
+        import re as _re
+        defs = (Path(__file__).resolve().parents[1] / "lib/data/defs/defs.tersus").read_text(encoding="utf-8")
+        body = defs[defs.index("fn modelKindFromWord"):]
+        body = body[:body.index("\n};")]
+        canonical = set(_re.findall(r'eqStr\("(\w+)"\)', body))
+        self.assertEqual(guard.MODEL_KIND_TAGS, canonical)
+
+    def test_flags_duplicate_model_tag_lists(self):
+        for line in [
+            '    if tag.eqStr("seqPush") || tag.eqStr("seqPop") {',
+            '    return w.same("boxNew") || w.same("boxUnbox") || w.same("boxDeref");',
+            '    return w.sameString("seqGet") || w.sameString("seqFirst");',
+            '    if Str::same(tag, "seqPush") || Str::same(tag, "seqPop") { return 1; };',
+            '    if "seqPush".eqStr(w) || "seqPop".eqStr(w) { return 1; };',
+            '    if "sequence" = tag || "slice" = tag { return 1; };',
+            '    if tag != "seqPush" && tag != "seqPop" { return 1; };',
+            '    match tag { "sliceGet" | "sliceGetRef" => true, _ => false };',
+            '    match tag { "seqPush" => 1, "seqPop" => 2, _ => 0 };',
+            '    tags = ["seqLen", "seqGet", "seqFirst"];',
+            '    if name = "sequence" || name = "slice" { return 1; };',
+        ]:
+            for path in (LIB, COMPILER):
+                with self.subTest(line=line, path=path):
+                    issues = lint(path, line)
+                    self.assertEqual(len(issues), 1)
+                    self.assertIn("duplicate `ModelKind` string dispatch list", issues[0])
+
+    def test_allows_canonical_table_assignments_single_tag_and_exemptions(self):
+        self.assertEqual(
+            lint("tersus/lib/data/defs/defs.tersus", '    if w.eqStr("seqPush") || w.eqStr("seqPop") { return 1; };'),
+            [],
+        )
+        self.assertEqual(
+            lint("tersus/compiler/testbatch.tersus", '    if w.eqStr("seqPush") || w.eqStr("seqPop") { return 1; };'),
+            [],
+        )
+        for line in [
+            '    if mtag.eqStr("seqExtend") { return 1; };',
+            '    a = "sequence"; b = "slice";',
+            '    st.x = "seqGet"; st.y = "seqGetRef";',
+            '    if m { n = "seqGetRef"; } else { n = "seqGet"; };',
+            '    if n = "seqPush" { op = "seqPushMut"; };',
+            '    AstPrim::Get => { if n = 2 && isList0 { return callRefAndDeref(ls, "seqGetRef", "seqGet", ops, result); }; },',
+            '    if tag.eqStr("seqPush") || tag.eqStr("seqPop") { // perf-lint: allow',
+        ]:
+            with self.subTest(line=line):
+                self.assertEqual(lint(LIB, line), [])
+
+    def test_no_backtracking_on_unclosed_bracket_list(self):
+        import time
+        adversarial = '    k = [' + '"seqPush",' * 400
+        t0 = time.monotonic()
+        self.assertEqual(lint(LIB, adversarial), [])
+        self.assertLess(time.monotonic() - t0, 0.25)
+
+
+class SilentDepthFuelCutoffTest(unittest.TestCase):
+    def test_flags_silent_cutoffs(self):
+        for line in [
+            '    if depth <= 0 { return false; };',
+            '    if fuel = 0 { return clone(ty); };',
+            '    if fuel = 0 { return ty.clone(); };',
+            '    if rem_depth < 0 { return []; };',
+            '    if depth >= 32 { return Option::None; };',
+            '    if maxDepth > 64 { return String::new(); };',
+            '    if fuel <= 0 { return x; };',
+            '    if st.depth > 16 { return true; };',
+            '    if ty < 0 || depth > 16 { return true; };',
+            '    if (depth <= 0) { return false; };',
+            '    if (*st).depth >= 32 { return Option::None; };',
+            '    if depth > 64 || id < 0 { return 0 - 1; };',
+            '    if depth <= 0 { return Res { ok: true, val: [] }; };',
+        ]:
+            for path in (LIB, COMPILER):
+                with self.subTest(line=line, path=path):
+                    issues = lint(path, line)
+                    self.assertEqual(len(issues), 1)
+                    self.assertIn("silent `depth`/`fuel` cutoff", issues[0])
+
+    def test_allows_fail_closed_non_cutoff_and_exemptions(self):
+        self.assertEqual(
+            lint("tersus/compiler/testbatch.tersus", '    if depth <= 0 { return false; };'),
+            [],
+        )
+        for line in [
+            '    if depth <= 0 { return Result::Err { error: String::fromStr("depth limit") }; };',
+            '    if fuel <= 0 { return statusErr(String::fromStr("fuel exhausted")); };',
+            '    if depth > 64 { return badTypeResult("too deep"); };',
+            '    if depth >= 32 { return Res { ok: false, val: [] }; };',
+            '    if depth <= 0 { return "too deep"; };',
+            '    if depth <= 0 { return err; };',
+            '    if depth <= 0 { return st.err; };',
+            '    if depth = 0 { return i; };',
+            '    if depth >= 1 { return true; };',
+            '    if fuel > 1 { return x; };',
+            '    if fuel >= 1 { return true; };',
+            '    if depth > 0 { depth = depth - 1; };',
+            '    if depth <= 0 { break; };',
+            '    if depth <= 0 { return false; }; // perf-lint: allow',
+        ]:
+            with self.subTest(line=line):
+                self.assertEqual(lint(LIB, line), [])
+
+
 if __name__ == "__main__":
     unittest.main()
