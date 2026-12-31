@@ -5,12 +5,14 @@
 
 import std::core::types { Option, Result };
 import std::string { String };
-import std::time { Duration, Instant, sleep, sleepUntil };
+import std::time { ClockError, Duration, Instant, sleep, sleepUntil };
 import std::async::timer as timer;
 import std::async::combinators { join2 };
-import std::future::future { Future, Pending, blockOn, ready, pending };
-import std::task::task { Poll, RawWakerVTable, RawWaker, Waker, Context };
-import std::atomic::atomic { Ordering, load32Ord, store32Ord };
+import std::async::locks { AsyncMutex };
+import std::future::future { Future, LinearFuture, Pending, Recoverable, blockOn, ready, pending };
+import std::task::task { Poll, LinearPoll, RawWakerVTable, RawWaker, Waker, Context };
+import std::atomic::atomic { AtomicU32, Ordering, load32Ord, store32Ord };
+import std::thread { Thread };
 import std::sys::linux { pageAlloc, pageFree, sysFutexWait, sysFutexWakeAll };
 import std::sys::mem { rtLoadWord, slotTimerDriverState };
 
@@ -206,6 +208,324 @@ fn testReentrantWakerEnqueue() -> Int ~ {
 
 rc3 = testReentrantWakerEnqueue();
 if rc3 != 0 { return rc3; };
+
+// ---- Phase 5B: Fallible Timers, Scoped TimerDriver, Post-Registration Failures & Shutdown ----
+
+fn testTryNowAndTimerErrorFormat() -> Int ~ {
+    r1 = Instant::tryNow();
+    if r1 is Result::Err { return failStr("Instant::tryNow failed"); };
+    t1 = (r1 as Result::Ok).value;
+    r2 = Instant::tryNow();
+    if r2 is Result::Err { return failStr("second Instant::tryNow failed"); };
+    t2 = (r2 as Result::Ok).value;
+    if t2.isBefore(&t1) { return failStr("Instant::tryNow went backwards"); };
+
+    cErr = ClockError::ReadFailed;
+    if cErr != ClockError::ReadFailed || cErr = ClockError::InvalidReading {
+        return failStr("ClockError Eq mismatch");
+    };
+    cFmt = String::new();
+    dC = cErr.writeTo(&mut cFmt);
+    if !cFmt.eqStr("monotonic clock read failed") { return failStr("ClockError Format mismatch"); };
+
+    e1 = timer::TimerError::Unavailable;
+    e2 = timer::TimerError::ClockFailed;
+    e3 = timer::TimerError::Shutdown;
+    e4 = timer::TimerError::RegistrationFailed;
+    if e1 = e2 || e2 = e3 || e3 = e4 || e1 != timer::TimerError::Unavailable {
+        return failStr("TimerError Eq mismatch");
+    };
+    s1 = String::new(); d1 = e1.writeTo(&mut s1);
+    s2 = String::new(); d2 = e2.writeTo(&mut s2);
+    s3 = String::new(); d3 = e3.writeTo(&mut s3);
+    s4 = String::new(); d4 = e4.writeTo(&mut s4);
+    if !s1.eqStr("timer driver unavailable") || !s2.eqStr("monotonic clock failed") || !s3.eqStr("timer driver shut down") || !s4.eqStr("timer registration failed") {
+        return failStr("TimerError Format mismatch");
+    };
+    return 0;
+};
+
+fn testTimerRegCellRacesAndObsoleteGen() -> Int ~ {
+    flagPage = pageAlloc(4096);
+    if flagPage = 0 { return failStr("pageAlloc failed in reg race test"); };
+    dInit = store32Ord(flagPage, 0, Ordering::Release);
+    vt = RawWakerVTable {
+        tag: 991235,
+        cloneFn: reentrantNoop,
+        wakeFn: reentrantWake,
+        wakeByRefFn: reentrantWake,
+        dropFn: reentrantNoop,
+    };
+    w = Waker::fromRaw(RawWaker { data: Addr::fromInt(flagPage), vtable: vt });
+
+    // 1. Obsolete generation is ignored; expiry wins once; cancel & failure lose.
+    reg1 = timer::newTimerReg(1, 7, w.clone());
+    if timer::regTryResolve(&reg1, 6, 1) {
+        df = pageFree(flagPage, 4096);
+        return failStr("obsolete generation resolved reg1");
+    };
+    if timer::regLoadStatus(&reg1) != 0 {
+        df = pageFree(flagPage, 4096);
+        return failStr("obsolete gen mutated status");
+    };
+    if !timer::regTryResolve(&reg1, 7, 1) {
+        df = pageFree(flagPage, 4096);
+        return failStr("valid expiry did not win reg1");
+    };
+    if load32Ord(flagPage, Ordering::Acquire) != 1 {
+        df = pageFree(flagPage, 4096);
+        return failStr("expiry did not wake owner");
+    };
+    if timer::regTryResolve(&reg1, 7, 2) || timer::regTryResolve(&reg1, 7, 12) {
+        df = pageFree(flagPage, 4096);
+        return failStr("second terminal outcome won reg1");
+    };
+    if timer::regLoadStatus(&reg1) != 1 {
+        df = pageFree(flagPage, 4096);
+        return failStr("reg1 status overwritten after expiry");
+    };
+
+    // 2. Cancellation wins once without waking; subsequent expiry/failure lose.
+    dReset = store32Ord(flagPage, 0, Ordering::Release);
+    reg2 = timer::newTimerReg(2, 9, w);
+    if !timer::regTryResolve(&reg2, 9, 2) {
+        df = pageFree(flagPage, 4096);
+        return failStr("cancel did not win reg2");
+    };
+    if load32Ord(flagPage, Ordering::Acquire) != 0 {
+        df = pageFree(flagPage, 4096);
+        return failStr("cancel unexpectedly woke waker");
+    };
+    if timer::regTryResolve(&reg2, 9, 1) || timer::regTryResolve(&reg2, 9, 11) {
+        df = pageFree(flagPage, 4096);
+        return failStr("expiry/failure won after cancel");
+    };
+    if timer::regLoadStatus(&reg2) != 2 {
+        df = pageFree(flagPage, 4096);
+        return failStr("reg2 status not Cancelled");
+    };
+    df2 = pageFree(flagPage, 4096);
+    return 0;
+};
+
+fn testScopedDriverFailuresAndShutdown() -> Int ~ {
+    // 1. Pre-admission failure (Unavailable, ClockFailed, RegistrationFailed) + ready wins at Duration::zero()
+    drvRes = timer::TimerDriver::start();
+    if drvRes is Result::Err { return failStr("TimerDriver::start failed"); };
+    drv = (drvRes as Result::Ok).value;
+
+    // Ready work wins even at Duration::zero() and even if pre-admission error is injected!
+    dPre0 = drv.setPreAdmissionError(Option::Some { value: timer::TimerError::Unavailable });
+    rWin = blockOn(timer::timeoutRecoverOn(&drv, Duration::zero(), ready(42)));
+    winOk = match rWin {
+        timer::TimeoutRecoverResult::Completed { value: v } => v = 42,
+        timer::TimeoutRecoverResult::Expired { remaining: rem } => { d = blockOn(rem); false },
+        timer::TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: e } => { d = blockOn(rem); false },
+    };
+    if !winOk { return failStr("ready work did not win at zero duration under pre-admission error"); };
+
+    // Parked work sees pre-admission Unavailable cleanly and returns suspended remaining work!
+    m1 = AsyncMutex::new(10);
+    g1 = m1.tryLock();
+    if g1 is Option::None { return failStr("m1 tryLock failed"); };
+    rPre = blockOn(timer::timeoutRecoverOn(&drv, Duration::fromSecs(30), m1.lock()));
+    match rPre {
+        timer::TimeoutRecoverResult::TimerUnavailable { remaining: rem1, err: e } => {
+            if e != timer::TimerError::Unavailable { return failStr("expected pre-admission Unavailable"); };
+            dU1 = (g1 as Option::Some).value.unlock();
+            gd1 = blockOn(rem1);
+            if gd1.get() != 10 { return failStr("resumed mutex fut read wrong value"); };
+            dU1b = gd1.unlock();
+        },
+        timer::TimeoutRecoverResult::Completed { value: gd } => {
+            d = gd.unlock();
+            dU1 = (g1 as Option::Some).value.unlock();
+            return failStr("unexpected Completed on locked mutex");
+        },
+        timer::TimeoutRecoverResult::Expired { remaining: rem } => {
+            dU1 = (g1 as Option::Some).value.unlock();
+            return failStr("unexpected Expired on pre-admission error");
+        },
+    };
+    dClr1 = drv.setPreAdmissionError(Option::None);
+
+    // 2. Post-admission, pre-install failure (admitted -> Pending -> daemon fails before install -> wakes boundedly!)
+    dPreInst = drv.setPreInstallError(Option::Some { value: timer::TimerError::RegistrationFailed });
+    let pPre: Pending<Int> = pending();
+    rPI = blockOn(timer::timeoutRecoverOn(&drv, Duration::fromSecs(30), pPre));
+    piOk = match rPI {
+        timer::TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: e } => e = timer::TimerError::RegistrationFailed,
+        timer::TimeoutRecoverResult::Completed { value: v } => false,
+        timer::TimeoutRecoverResult::Expired { remaining: rem } => false,
+    };
+    if !piOk { return failStr("post-admission pre-install failure did not yield TimerUnavailable(RegistrationFailed)"); };
+    if drv.installedCount() != 0 { return failStr("pre-install failure should not have installed entry"); };
+    dClr2 = drv.setPreInstallError(Option::None);
+
+    // 3. Post-install failure with NO independent work wake (daemon installs entry, then fails active entries & wakes!)
+    dPostInst = drv.setPostInstallError(Option::Some { value: timer::TimerError::Unavailable });
+    let pPost: Pending<Int> = pending();
+    rPost = blockOn(timer::timeoutRecoverOn(&drv, Duration::fromSecs(30), pPost));
+    postOk = match rPost {
+        timer::TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: e } => e = timer::TimerError::Unavailable,
+        timer::TimeoutRecoverResult::Completed { value: v } => false,
+        timer::TimeoutRecoverResult::Expired { remaining: rem } => false,
+    };
+    if !postOk { return failStr("post-install failure did not wake with TimerUnavailable"); };
+    if drv.installedCount() < 1 { return failStr("post-install failure should have installed entry first"); };
+    dClr3 = drv.setPostInstallError(Option::None);
+
+    // 4. Cross-thread post-install daemon CLOCK FAILURE (never falls back to epoch zero / never returns Expired!)
+    baseInst = drv.installedCount();
+    drvClkH = drv.clone();
+    tClk = Thread::spawn(move fn(self) -> Int ~ {
+        okW = drvClkH.waitInstalled(baseInst + 1);
+        if !okW { return 1; };
+        dCF = drvClkH.setClockFailed(true);
+        return 0;
+    });
+    let pClk: Pending<Int> = pending();
+    rClk = blockOn(timer::timeoutRecoverOn(&drv, Duration::fromSecs(60), pClk));
+    rcClkTh = tClk.join();
+    if rcClkTh != 0 { return failStr("clock failure helper thread failed"); };
+    clkOk = match rClk {
+        timer::TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: e } => e = timer::TimerError::ClockFailed,
+        timer::TimeoutRecoverResult::Completed { value: v } => false,
+        timer::TimeoutRecoverResult::Expired { remaining: rem } => false,
+    };
+    if !clkOk { return failStr("daemon clock failure did not yield TimerUnavailable(ClockFailed) (possible epoch-zero bug!)"); };
+    dClr4 = drv.setClockFailed(false);
+
+    // 5. Real observed deadline on scoped driver -> Expired { remaining } + resume exact successor!
+    m2 = AsyncMutex::new(55);
+    g2 = m2.tryLock();
+    if g2 is Option::None { return failStr("m2 tryLock failed"); };
+    tExp0 = Instant::now();
+    rExp = blockOn(timer::timeoutRecoverOn(&drv, Duration::fromMillis(20), m2.lock()));
+    if tExp0.elapsed().asMillis() < 12 { return failStr("scoped timeoutRecoverOn expired too early"); };
+    match rExp {
+        timer::TimeoutRecoverResult::Expired { remaining: rem2 } => {
+            dU2 = (g2 as Option::Some).value.unlock();
+            gd2 = blockOn(rem2);
+            if gd2.get() != 55 { return failStr("m2 resumed value mismatch"); };
+            dU2b = gd2.unlock();
+        },
+        timer::TimeoutRecoverResult::Completed { value: gd } => {
+            d = gd.unlock();
+            dU2 = (g2 as Option::Some).value.unlock();
+            return failStr("m2 unexpectedly Completed");
+        },
+        timer::TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: e } => {
+            dU2 = (g2 as Option::Some).value.unlock();
+            return failStr("m2 unexpectedly TimerUnavailable");
+        },
+    };
+
+    // 6. Recoverable shutdown() draining ACTIVE installed entries (no independent work wake!)
+    baseInst2 = drv.installedCount();
+    drvShutH = drv.clone();
+    tShut = Thread::spawn(move fn(self) -> Int ~ {
+        okW2 = drvShutH.waitInstalled(baseInst2 + 1);
+        if !okW2 { return 1; };
+        dSh = drvShutH.shutdown();
+        return 0;
+    });
+    let pShut: Pending<Int> = pending();
+    rShut = blockOn(timer::timeoutRecoverOn(&drv, Duration::fromSecs(60), pShut));
+    rcShutTh = tShut.join();
+    if rcShutTh != 0 { return failStr("shutdown helper thread failed"); };
+    shutOk = match rShut {
+        timer::TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: e } => e = timer::TimerError::Shutdown,
+        timer::TimeoutRecoverResult::Completed { value: v } => false,
+        timer::TimeoutRecoverResult::Expired { remaining: rem } => false,
+    };
+    if !shutOk { return failStr("shutdown did not wake active waiter with TimerError::Shutdown"); };
+    if !drv.isClosed() { return failStr("driver not marked closed after shutdown"); };
+
+    // Post-shutdown admission immediately returns Shutdown without hanging!
+    let pAfter: Pending<Int> = pending();
+    rAfter = blockOn(timer::timeoutRecoverOn(&drv, Duration::fromSecs(60), pAfter));
+    afterOk = match rAfter {
+        timer::TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: e } => e = timer::TimerError::Shutdown,
+        timer::TimeoutRecoverResult::Completed { value: v } => false,
+        timer::TimeoutRecoverResult::Expired { remaining: rem } => false,
+    };
+    if !afterOk { return failStr("post-shutdown admission did not fail with Shutdown"); };
+
+    // 7. Recoverable shutdown() draining UN-INSTALLED QUEUED Register commands!
+    drv2Res = timer::TimerDriver::start();
+    if drv2Res is Result::Err { return failStr("second TimerDriver::start failed"); };
+    drv2 = (drv2Res as Result::Ok).value;
+    dHold = drv2.setHoldQueue(true);
+    flagPage = pageAlloc(4096);
+    if flagPage = 0 { return failStr("pageAlloc failed in queued shutdown test"); };
+    dInitF = store32Ord(flagPage, 0, Ordering::Release);
+    vt = RawWakerVTable {
+        tag: 991236,
+        cloneFn: reentrantNoop,
+        wakeFn: reentrantWake,
+        wakeByRefFn: reentrantWake,
+        dropFn: reentrantNoop,
+    };
+    wq = Waker::fromRaw(RawWaker { data: Addr::fromInt(flagPage), vtable: vt });
+    cxq = Context::fromWaker(wq);
+    fsq = timer::sleepOn(&drv2, Duration::fromSecs(60));
+    pq = fsq.pollLinear(&cxq);
+    match pq {
+        LinearPoll::Ready { value: rv } => {
+            df0 = pageFree(flagPage, 4096);
+            return failStr("queued FallibleSleep resolved before shutdown");
+        },
+        LinearPoll::Pending { next: fsq2 } => {
+            if drv2.installedCount() != 0 {
+                df1 = pageFree(flagPage, 4096);
+                return failStr("held Register should not be installed yet");
+            };
+            // Shutdown drains the un-installed queued Register, publishes Failed(Shutdown), wakes wq, and joins!
+            dSh2 = drv2.shutdown();
+            if load32Ord(flagPage, Ordering::Acquire) != 1 {
+                df2 = pageFree(flagPage, 4096);
+                return failStr("shutdown did not wake un-installed queued Register");
+            };
+            df3 = pageFree(flagPage, 4096);
+            pq2 = fsq2.pollLinear(&cxq);
+            qShutOk = match pq2 {
+                LinearPoll::Ready { value: rv } => match rv {
+                    Result::Err { error: e } => e = timer::TimerError::Shutdown,
+                    Result::Ok { value: ig } => false,
+                },
+                LinearPoll::Pending { next: nf } => false,
+            };
+            if !qShutOk { return failStr("queued Register did not observe TimerError::Shutdown after shutdown"); };
+        },
+    };
+
+    // 8. Global timeoutRecover real deadline + Sleep::suspend disarming cleanly
+    slRec = timer::sleep(Duration::fromMillis(30));
+    slRec2 = Recoverable::suspend(slRec);
+    dSl = blockOn(slRec2);
+    tGl0 = Instant::now();
+    let pGl: Pending<Int> = pending();
+    rGl = blockOn(timer::timeoutRecover(Duration::fromMillis(20), pGl));
+    if tGl0.elapsed().asMillis() < 12 { return failStr("global timeoutRecover expired too early"); };
+    glOk = match rGl {
+        timer::TimeoutRecoverResult::Expired { remaining: rem } => true,
+        timer::TimeoutRecoverResult::Completed { value: v } => false,
+        timer::TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: e } => false,
+    };
+    if !glOk { return failStr("global timeoutRecover did not return Expired"); };
+
+    return 0;
+};
+
+rc4 = testTryNowAndTimerErrorFormat();
+if rc4 != 0 { return rc4; };
+
+rc5 = testTimerRegCellRacesAndObsoleteGen();
+if rc5 != 0 { return rc5; };
+
+rc6 = testScopedDriverFailuresAndShutdown();
+if rc6 != 0 { return rc6; };
 
 dOk = "TIMERS_FREESTANDING_OK\n".print();
 return 0;

@@ -1,13 +1,17 @@
-// Non-blocking async timers (Sleep, Timeout<F>, Elapsed) backed by a shared lazily-started
-// futex timer daemon thread (torn down cleanly on process exit in std::sys::exit).
+// Non-blocking async timers (`Sleep`, `Timeout<F>`, `Elapsed`, `FallibleSleep`, `TimeoutRecover<F>`,
+// `TimerDriver`, `TimerError`) backed by generation-stamped shared per-registration atomic state
+// and futex timer daemon threads (global default driver torn down cleanly on process exit in
+// `std::sys::exit`; scoped `TimerDriver` shut down and joined deterministically on `shutdown()` / `Drop`).
 
 import std::core::types { List, Option, Result };
 import std::core::storage { listPopValue };
 import std::core::ownership { Clone, Copy, Drop };
 import std::eq { Eq };
 import std::string { String, Format };
-import std::time { Duration, Instant };
-import std::atomic::atomic { Ordering, load32Ord, load64Ord, store64Ord, rmw32Add, rmw64Add, cmpxchg64Raw };
+import std::time { ClockError, Duration, Instant };
+import std::arc { Arc };
+import std::sync::locks { Mutex };
+import std::atomic::atomic { AtomicU32, Ordering, load32Ord, load64Ord, store64Ord, rmw32Add, rmw64Add, cmpxchg64Raw };
 import std::sys::mem { rtWordAddr, slotTimerDriverState, rtThreadBackend };
 import std::sys::alloc { rtFreePtr };
 import std::sys::linux { pageAlloc, pageFree, sysFutexWait, sysFutexWaitTimeout, sysFutexWakeAll };
@@ -15,8 +19,8 @@ import std::sync::channel { MpmcChannel, MpmcRing, RecvResult, SendResult };
 import std::sync::park { defaultBackend };
 import std::thread { JoinHandle };
 import std::task::task { Poll, LinearPoll, Waker, Context };
-import std::future::future { Future, LinearFuture };
-import std::async::waiter { wakeAllWakers };
+import std::future::future { Future, LinearFuture, Recoverable, SpecPred };
+import std::async::waiter { wakeOption, wakeAllWakers };
 
 // Error returned by Timeout<F> when the deadline elapses before the inner future resolves.
 struct Elapsed { };
@@ -30,7 +34,136 @@ impl Format for Elapsed {
     };
 };
 
-// ---------------- Shared Futex Timer Driver ----------------
+// Error returned by fallible timer futures when a real deadline cannot be observed.
+enum TimerError {
+    Unavailable,
+    ClockFailed,
+    Shutdown,
+    RegistrationFailed,
+};
+
+impl Clone for TimerError { };
+impl Copy for TimerError { };
+impl Eq for TimerError { };
+
+impl Format for TimerError {
+    fn writeTo(self: &Self, out: &mut String) -> Int writes(out) [{ }] [{ }] {
+        return match *self {
+            TimerError::Unavailable => out.pushStrView("timer driver unavailable"),
+            TimerError::ClockFailed => out.pushStrView("monotonic clock failed"),
+            TimerError::Shutdown => out.pushStrView("timer driver shut down"),
+            TimerError::RegistrationFailed => out.pushStrView("timer registration failed"),
+        };
+    };
+};
+
+// Registration terminal status codes:
+//   0  = Pending
+//   1  = Fired
+//   2  = Cancelled
+//   10 = Failed(TimerError::Unavailable)
+//   11 = Failed(TimerError::ClockFailed)
+//   12 = Failed(TimerError::Shutdown)
+//   13 = Failed(TimerError::RegistrationFailed)
+
+fn timerErrToStatus(err: TimerError) -> Int [{ }] [{ affirm return >= 10; affirm return <= 13; }] {
+    return match err {
+        TimerError::Unavailable => 10,
+        TimerError::ClockFailed => 11,
+        TimerError::Shutdown => 12,
+        TimerError::RegistrationFailed => 13,
+    };
+};
+
+fn statusToTimerErr(code: Int) -> TimerError [{ }] [{ }] {
+    if code = 11 { return TimerError::ClockFailed; };
+    if code = 12 { return TimerError::Shutdown; };
+    if code = 13 { return TimerError::RegistrationFailed; };
+    return TimerError::Unavailable;
+};
+
+// ---------------- Shared Per-Registration Atomic State ----------------
+//
+// Shared via `Arc<TimerRegCell>` between the timer future (observer) and the timer driver.
+// Serializes expiry (`1`), failure (`10..13`), and cancellation (`2`) under `mu` so strictly
+// ONE terminal outcome wins, publishes `status` (Release) BEFORE releasing `mu` and waking
+// outside all locks, retains state until all observers drop their `Arc`, and ignores any
+// attempt carrying an obsolete generation.
+
+struct TimerRegMutable {
+    status: Int,
+    waker: Option<Waker>,
+};
+
+struct TimerRegCell {
+    pub id: Int,
+    pub gen: Int,
+    status: AtomicU32,
+    mu: Mutex<TimerRegMutable>,
+};
+
+fn newTimerReg(id: Int, gen: Int, waker: Waker) -> Arc<TimerRegCell> [{ }] [{ }] {
+    return Arc::new(TimerRegCell {
+        id: id,
+        gen: gen,
+        status: AtomicU32::new(0),
+        mu: Mutex::new(TimerRegMutable {
+            status: 0,
+            waker: Option::Some { value: waker },
+        }),
+    });
+};
+
+fn regLoadStatus(reg: &Arc<TimerRegCell>) -> Int [{ }] [{ }] {
+    return (*(*reg)).status.load(Ordering::Acquire);
+};
+
+// Attempt to transition a Pending registration of generation `expectedGen` to terminal `newStatus`.
+// Returns true iff this call won the transition. Publishes status BEFORE waking outside locks.
+// Cancelling (`newStatus == 2`) drops the stored waker outside the lock without waking it.
+fn regTryResolve(reg: &Arc<TimerRegCell>, expectedGen: Int, newStatus: Int) -> Bool [{ }] [{ }] ~ {
+    if (*(*reg)).gen != expectedGen { return false; };
+    g = (*(*reg)).mu.lockVal();
+    if g.value.status != 0 {
+        dU0 = g.unlock();
+        return false;
+    };
+    g.value.status = newStatus;
+    dPub = (*(*reg)).status.store(newStatus, Ordering::Release);
+    w = mem::replace(&mut g.value.waker, Option::None);
+    dU1 = g.unlock();
+    if newStatus != 2 {
+        dWk = wakeOption(w);
+    };
+    return true;
+};
+
+// Refresh the stored waker on re-poll while Pending; returns 0 if updated, or the winning
+// terminal status code if the registration already resolved. Drops any replaced waker outside locks.
+fn regRefreshWaker(reg: &Arc<TimerRegCell>, expectedGen: Int, newWaker: Waker) -> Int [{ }] [{ }] ~ {
+    if (*(*reg)).gen != expectedGen { return 2; };
+    g = (*(*reg)).mu.lockVal();
+    if g.value.status != 0 {
+        st = g.value.status;
+        dU0 = g.unlock();
+        return st;
+    };
+    oldW = mem::replace(&mut g.value.waker, Option::Some { value: newWaker });
+    dU1 = g.unlock();
+    return 0;
+};
+
+impl TimerRegCell {
+    fn create(id: Int, gen: Int, waker: Waker) -> Arc<Self> [{ }] [{ }] {
+        return newTimerReg(id, gen, waker);
+    };
+
+    fn loadStatus(self: &Self) -> Int [{ }] [{ }] {
+        return self.status.load(Ordering::Acquire);
+    };
+};
+
+// ---------------- Shared Global Futex Timer Driver ----------------
 //
 // 4-state slot in @tersus_rt_state[slotTimerDriverState()]:
 //   0    = uninitialized
@@ -43,54 +176,61 @@ impl Format for Elapsed {
 //     +40   : backendMode (i64: 0 = LinuxClone, 1 = PosixPthread, 2 = InlineSequential)
 //     +48   : daemon spawnTask slot ptr (i64, freed at exit teardown)
 //     +56   : nextTimerId (i64 atomic monotonic counter, ids start at 1)
+//     +64   : nextTimerGen (i64 atomic monotonic counter, gens start at 1)
 //     +88   : queueCtrlAddr (i64, cap-1 MpmcChannel<List<TimerCmd>> unbounded batch mailbox)
 //     +96   : queueCap (i64 = 1)
 //     +104  : ringWord (i64)
 //     +112  : ringPtr (i64)
 
 enum TimerCmd {
-    Register { id: Int, deadline: Instant, waker: Waker },
-    Cancel { id: Int },
+    Register { id: Int, gen: Int, deadline: Instant, reg: Arc<TimerRegCell> },
+    Cancel { id: Int, gen: Int },
 };
 
 struct TimerEntry {
     pub id: Int,
+    pub gen: Int,
     pub deadline: Instant,
-    pub waker: Waker,
+    pub reg: Arc<TimerRegCell>,
 };
 
-fn upsertTimerEntry(entries: &mut List<TimerEntry>, id: Int, deadline: Instant, waker: Waker) -> Int [{ }] [{ }] ~ {
+fn upsertTimerEntry(entries: &mut List<TimerEntry>, id: Int, gen: Int, deadline: Instant, reg: Arc<TimerRegCell>) -> Int [{ }] [{ }] ~ {
+    if regLoadStatus(&reg) != 0 { return 0; };
     old = mem::replace(entries, []);
     n = size(&old);
     let kept: List<TimerEntry> = List::withCapacity(n + 1);
     replaced = false;
     i = 0;
     while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        cur = get(&old, i);
-        if cur.id = id {
-            kept.push(TimerEntry { id: id, deadline: deadline, waker: waker.clone() });
+        cur = &get(old, i);
+        if (*cur).id = id {
+            if (*cur).gen <= gen {
+                kept.push(TimerEntry { id: id, gen: gen, deadline: deadline, reg: reg.clone() });
+            } else {
+                kept.push(TimerEntry { id: (*cur).id, gen: (*cur).gen, deadline: (*cur).deadline, reg: (*cur).reg.clone() });
+            };
             replaced = true;
         } else {
-            kept.push(TimerEntry { id: cur.id, deadline: cur.deadline, waker: cur.waker.clone() });
+            kept.push(TimerEntry { id: (*cur).id, gen: (*cur).gen, deadline: (*cur).deadline, reg: (*cur).reg.clone() });
         };
         i = i + 1;
     };
     if !replaced {
-        kept.push(TimerEntry { id: id, deadline: deadline, waker: waker });
+        kept.push(TimerEntry { id: id, gen: gen, deadline: deadline, reg: reg });
     };
     dOld = mem::replace(entries, kept);
     return 0;
 };
 
-fn cancelTimerEntry(entries: &mut List<TimerEntry>, id: Int) -> Int [{ }] [{ }] ~ {
+fn cancelTimerEntry(entries: &mut List<TimerEntry>, id: Int, gen: Int) -> Int [{ }] [{ }] ~ {
     old = mem::replace(entries, []);
     n = size(&old);
     let kept: List<TimerEntry> = List::withCapacity(n);
     i = 0;
     while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        cur = get(&old, i);
-        if cur.id != id {
-            kept.push(TimerEntry { id: cur.id, deadline: cur.deadline, waker: cur.waker.clone() });
+        cur = &get(old, i);
+        if (*cur).id != id || (gen > 0 && (*cur).gen != gen) {
+            kept.push(TimerEntry { id: (*cur).id, gen: (*cur).gen, deadline: (*cur).deadline, reg: (*cur).reg.clone() });
         };
         i = i + 1;
     };
@@ -101,36 +241,65 @@ fn cancelTimerEntry(entries: &mut List<TimerEntry>, id: Int) -> Int [{ }] [{ }] 
 struct FirePassOut {
     pub hasNext: Bool,
     pub nextDeadline: Instant,
-    pub toWake: List<Waker>,
+    pub expired: List<TimerEntry>,
 };
 
 fn partitionExpiredTimers(entries: &mut List<TimerEntry>, now: &Instant) -> FirePassOut [{ }] [{ }] ~ {
     old = mem::replace(entries, []);
     n = size(&old);
     let kept: List<TimerEntry> = List::withCapacity(n);
-    let toWake: List<Waker> = [];
+    let expired: List<TimerEntry> = [];
     hasNext = false;
     nextD = Instant { secs: 0, nanos: 0 };
     i = 0;
     while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        cur = get(&old, i);
-        if now.isAtOrAfter(&cur.deadline) {
-            toWake.push(cur.waker.clone());
-        } else {
-            if !hasNext || cur.deadline.isBefore(&nextD) {
-                hasNext = true;
-                nextD = cur.deadline;
+        cur = &get(old, i);
+        st = regLoadStatus(&(*cur).reg);
+        if st = 0 {
+            if now.isAtOrAfter(&(*cur).deadline) {
+                expired.push(TimerEntry { id: (*cur).id, gen: (*cur).gen, deadline: (*cur).deadline, reg: (*cur).reg.clone() });
+            } else {
+                if !hasNext || (*cur).deadline.isBefore(&nextD) {
+                    hasNext = true;
+                    nextD = (*cur).deadline;
+                };
+                kept.push(TimerEntry { id: (*cur).id, gen: (*cur).gen, deadline: (*cur).deadline, reg: (*cur).reg.clone() });
             };
-            kept.push(TimerEntry { id: cur.id, deadline: cur.deadline, waker: cur.waker.clone() });
         };
         i = i + 1;
     };
     dOld = mem::replace(entries, kept);
-    return FirePassOut { hasNext: hasNext, nextDeadline: nextD, toWake: toWake };
+    return FirePassOut { hasNext: hasNext, nextDeadline: nextD, expired: expired };
+};
+
+fn resolveTimerEntries(entries: List<TimerEntry>, statusCode: Int) -> Int [{ }] [{ }] ~ {
+    n = size(&entries);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+        e = &get(entries, i);
+        dR = regTryResolve(&(*e).reg, (*e).gen, statusCode);
+        i = i + 1;
+    };
+    return n;
+};
+
+fn failTimerBatch(batch: List<TimerCmd>, statusCode: Int) -> Int [{ }] [{ }] ~ {
+    cur = batch;
+    while size(&cur) > 0 [{ }] shrinks size(cur) {
+        (cur2, cmd) = listPopValue(cur);
+        cur = cur2;
+        match cmd {
+            TimerCmd::Register { id: igId, gen: gen, deadline: igDl, reg: reg } => {
+                dR = regTryResolve(&reg, gen, statusCode);
+            },
+            TimerCmd::Cancel { id: igId2, gen: igG2 } => { },
+        };
+    };
+    return 0;
 };
 
 fn applyTimerBatch(entries: &mut List<TimerEntry>, batch: List<TimerCmd>) -> Int [{ }] [{ }] ~ {
-    // Reverse so listPopValue drains in original FIFO enqueue order without cloning Wakers.
+    // Reverse so listPopValue drains in original FIFO enqueue order without cloning.
     let rev: List<TimerCmd> = List::withCapacity(size(&batch));
     cur = batch;
     while size(&cur) > 0 [{ }] shrinks size(cur) {
@@ -142,11 +311,11 @@ fn applyTimerBatch(entries: &mut List<TimerEntry>, batch: List<TimerCmd>) -> Int
         (rev2, cmd) = listPopValue(rev);
         rev = rev2;
         match cmd {
-            TimerCmd::Register { id: id, deadline: dl, waker: w } => {
-                dU = upsertTimerEntry(entries, id, dl, w);
+            TimerCmd::Register { id: id, gen: gen, deadline: dl, reg: reg } => {
+                dU = upsertTimerEntry(entries, id, gen, dl, reg);
             },
-            TimerCmd::Cancel { id: id } => {
-                dC = cancelTimerEntry(entries, id);
+            TimerCmd::Cancel { id: id, gen: gen } => {
+                dC = cancelTimerEntry(entries, id, gen);
             },
         };
     };
@@ -166,7 +335,8 @@ fn runTimerDaemon(cmdCh: MpmcChannel<List<TimerCmd>>, meta: Int) -> Int [{ }] [{
             RecvResult::Value { value: batch } => {
                 let fresh: List<TimerCmd> = [];
                 sr = cmdCh.send(fresh);
-                if sr is SendResult::Closed {
+                if sr is SendResult::Closed || load64Ord(meta + 16, Ordering::Acquire) != 0 {
+                    dFB = failTimerBatch(batch, 12);
                     running = false;
                 } else {
                     dA = applyTimerBatch(&mut entries, batch);
@@ -180,25 +350,55 @@ fn runTimerDaemon(cmdCh: MpmcChannel<List<TimerCmd>>, meta: Int) -> Int [{ }] [{
             running = false;
         };
         if running {
-            now = Instant::now();
-            fp = partitionExpiredTimers(&mut entries, &now);
-            dW = wakeAllWakers(fp.toWake);
-            // Re-check closed & wakeSeq before parking on futex.
+            hasNext = false;
+            nextD = Instant { secs: 0, nanos: 0 };
+            if size(&entries) > 0 {
+                nowRes = Instant::tryNow();
+                match nowRes {
+                    Result::Err { error: ignored } => {
+                        // Never fall back to epoch zero: fail all active registrations with ClockFailed.
+                        failedClk = mem::replace(&mut entries, []);
+                        dClk = resolveTimerEntries(failedClk, 11);
+                    },
+                    Result::Ok { value: now } => {
+                        fp = partitionExpiredTimers(&mut entries, &now);
+                        hasNext = fp.hasNext;
+                        nextD = fp.nextDeadline;
+                        dW = resolveTimerEntries(fp.expired, 1);
+                    },
+                };
+            };
+            // Re-check closed & wakeSeq before parking on futex (including after clock failure).
             if load64Ord(meta + 16, Ordering::Acquire) != 0 {
                 running = false;
             } else if load32Ord(meta + 24, Ordering::Acquire) = seq {
-                if !fp.hasNext {
+                if !hasNext {
                     dw0 = sysFutexWait(meta + 24, seq);
                 } else {
-                    now2 = Instant::now();
-                    waitNs = fp.nextDeadline.durationSince(&now2).asNanos();
-                    if waitNs > 0 {
-                        dw1 = sysFutexWaitTimeout(meta + 24, seq, waitNs);
+                    now2Res = Instant::tryNow();
+                    match now2Res {
+                        Result::Err { error: ignored2 } => {
+                            failedClk2 = mem::replace(&mut entries, []);
+                            dClk2 = resolveTimerEntries(failedClk2, 11);
+                            if load64Ord(meta + 16, Ordering::Acquire) != 0 {
+                                running = false;
+                            } else if load32Ord(meta + 24, Ordering::Acquire) = seq {
+                                dwErr = sysFutexWait(meta + 24, seq);
+                            };
+                        },
+                        Result::Ok { value: now2 } => {
+                            waitNs = nextD.durationSince(&now2).asNanos();
+                            if waitNs > 0 {
+                                dw1 = sysFutexWaitTimeout(meta + 24, seq, waitNs);
+                            };
+                        },
                     };
                 };
             };
         };
     };
+    // Shutdown: drain all active entries, publishing Failed(Shutdown) and waking outside locks.
+    dDrain = resolveTimerEntries(entries, 12);
     return 0;
 };
 
@@ -256,6 +456,7 @@ fn ensureTimerDriver() -> Int [{ }] [{ }] ~ {
                 d3 = store64Ord(meta + 40, bkMode, Ordering::Release);
                 d4 = store64Ord(meta + 48, 0, Ordering::Release);
                 d5 = store64Ord(meta + 56, 0, Ordering::Release);
+                d5g = store64Ord(meta + 64, 0, Ordering::Release);
                 (ringWord, ringPtr) = q.ringRawParts();
                 d6 = store64Ord(meta + 88, qCtrl, Ordering::Release);
                 d7 = store64Ord(meta + 96, qCap, Ordering::Release);
@@ -289,7 +490,7 @@ fn sendTimerCmd(meta: Int, cmdIn: TimerCmd) -> Bool [{ }] [{ }] ~ {
     if meta <= 2 || load64Ord(meta + 16, Ordering::Acquire) != 0 { return false; };
     q = attachTimerQueue(meta);
     // Take the sole unbounded batch token, append cmdIn, and immediately return it.
-    // The daemon never holds this token across wakeAllWakers or futex waits, so even
+    // The daemon never holds this token across wakes or futex waits, so even
     // reentrant Waker callbacks on the daemon thread enqueue unbounded commands without deadlock.
     rr = q.recv();
     return match rr {
@@ -303,35 +504,553 @@ fn sendTimerCmd(meta: Int, cmdIn: TimerCmd) -> Bool [{ }] [{ }] ~ {
                     dWk = sysFutexWakeAll(meta + 24);
                     true
                 },
-                SendResult::Closed { value: dropped } => false,
+                SendResult::Closed { value: dropped } => {
+                    dFail = failTimerBatch(dropped, 12);
+                    false
+                },
             }
         },
         RecvResult::Closed => false,
     };
 };
 
-fn cancelTimerIfActive(regId: Int) -> Int [{ }] [{ }] ~ {
-    if regId <= 0 { return 0; };
+fn cancelGlobalTimerIfActive(id: Int, gen: Int) -> Int [{ }] [{ }] ~ {
+    if id <= 0 { return 0; };
     meta = load64Ord(rtWordAddr(slotTimerDriverState()), Ordering::Acquire);
     if meta <= 2 { return 0; };
-    d = sendTimerCmd(meta, TimerCmd::Cancel { id: regId });
+    d = sendTimerCmd(meta, TimerCmd::Cancel { id: id, gen: gen });
     return 0;
 };
 
-// ---------------- Sleep Future ----------------
+fn admitGlobalRegister(deadline: Instant, waker: Waker) -> Result<Arc<TimerRegCell>, TimerError> [{ }] [{ }] ~ {
+    slotCur = load64Ord(rtWordAddr(slotTimerDriverState()), Ordering::Acquire);
+    if slotCur = 2 {
+        return Result::Err { error: TimerError::Shutdown };
+    };
+    meta = ensureTimerDriver();
+    if meta <= 2 {
+        slotAfter = load64Ord(rtWordAddr(slotTimerDriverState()), Ordering::Acquire);
+        if slotAfter = 2 {
+            return Result::Err { error: TimerError::Shutdown };
+        };
+        return Result::Err { error: TimerError::Unavailable };
+    };
+    id = rmw64Add(meta + 56, 1, Ordering::Relaxed) + 1;
+    gen = rmw64Add(meta + 64, 1, Ordering::Relaxed) + 1;
+    reg = newTimerReg(id, gen, waker);
+    ok = sendTimerCmd(meta, TimerCmd::Register { id: id, gen: gen, deadline: deadline, reg: reg.clone() });
+    if !ok {
+        dCan = regTryResolve(&reg, gen, 2);
+        if load64Ord(rtWordAddr(slotTimerDriverState()), Ordering::Acquire) = 2 {
+            return Result::Err { error: TimerError::Shutdown };
+        };
+        return Result::Err { error: TimerError::RegistrationFailed };
+    };
+    return Result::Ok { value: reg };
+};
+
+// ---------------- Scoped / Injectable TimerDriver ----------------
+//
+// Owns a dedicated daemon OS thread with deterministic clock and failure injection hooks for
+// testing pre-admission failure, post-admission pre-install failure, post-install failure,
+// daemon clock failure (never falling back to epoch zero), and recoverable `shutdown()` that
+// closes admission, drains both un-installed queued `Register` commands AND active entries,
+// publishes `Failed(Shutdown)` + wakes every owner outside locks, and joins cleanly.
+
+struct DriverMailbox {
+    closed: Bool,
+    holdQueue: Bool,
+    cmds: List<TimerCmd>,
+    nextId: Int,
+    nextGen: Int,
+    preAdmissionErr: Int,
+    preInstallErr: Int,
+    postInstallErr: Int,
+    failActiveOnceErr: Int,
+    clockFail: Bool,
+    useFakeClock: Bool,
+    fakeNow: Instant,
+    installedCount: Int,
+    activeCount: Int,
+};
+
+struct TimerDriverCore {
+    mailbox: Mutex<DriverMailbox>,
+    wakeSeq: AtomicU32,
+    installedSeq: AtomicU32,
+    joinMu: Mutex<Option<JoinHandle>>,
+};
+
+fn readScopedClockFromFlags(clockFail: Bool, useFakeClock: Bool, fakeNow: Instant) -> Result<Instant, ClockError> [{ }] [{ }] {
+    if clockFail {
+        return Result::Err { error: ClockError::ReadFailed };
+    };
+    if useFakeClock {
+        return Result::Ok { value: fakeNow };
+    };
+    return Instant::tryNow();
+};
+
+struct ScopedBatchOut {
+    pub installedDelta: Int,
+    pub preFailed: List<TimerEntry>,
+};
+
+fn applyScopedBatch(entries: &mut List<TimerEntry>, batch: List<TimerCmd>, preInstErr: Int) -> ScopedBatchOut [{ }] [{ }] ~ {
+    let rev: List<TimerCmd> = List::withCapacity(size(&batch));
+    cur = batch;
+    while size(&cur) > 0 [{ }] shrinks size(cur) {
+        (cur2, cmd) = listPopValue(cur);
+        cur = cur2;
+        rev.push(cmd);
+    };
+    installedDelta = 0;
+    let preFailed: List<TimerEntry> = [];
+    while size(&rev) > 0 [{ }] shrinks size(rev) {
+        (rev2, cmd) = listPopValue(rev);
+        rev = rev2;
+        match cmd {
+            TimerCmd::Register { id: id, gen: gen, deadline: dl, reg: reg } => {
+                if regLoadStatus(&reg) = 0 {
+                    if preInstErr != 0 {
+                        preFailed.push(TimerEntry { id: id, gen: gen, deadline: dl, reg: reg });
+                    } else {
+                        dU = upsertTimerEntry(entries, id, gen, dl, reg);
+                        installedDelta = installedDelta + 1;
+                    };
+                };
+            },
+            TimerCmd::Cancel { id: id, gen: gen } => {
+                dC = cancelTimerEntry(entries, id, gen);
+            },
+        };
+    };
+    return ScopedBatchOut { installedDelta: installedDelta, preFailed: preFailed };
+};
+
+fn runScopedTimerDaemon(core: Arc<TimerDriverCore>) -> Int [{ }] [{ }] ~ {
+    let entries: List<TimerEntry> = [];
+    running = true;
+    while running [{ }] ~ {
+        seq = (*core).wakeSeq.load(Ordering::Acquire);
+        g = (*core).mailbox.lockVal();
+        isClosed = g.value.closed;
+        holdQ = g.value.holdQueue;
+        let batch: List<TimerCmd> = [];
+        if isClosed || !holdQ {
+            batch = mem::replace(&mut g.value.cmds, []);
+        };
+        preInstErr = g.value.preInstallErr;
+        postInstErr = g.value.postInstallErr;
+        failOnceErr = g.value.failActiveOnceErr;
+        if failOnceErr != 0 {
+            g.value.failActiveOnceErr = 0;
+        };
+        clockFail = g.value.clockFail;
+        useFakeClock = g.value.useFakeClock;
+        fakeNow = g.value.fakeNow;
+        dU = g.unlock();
+
+        if isClosed {
+            dFB = failTimerBatch(batch, 12);
+            dFE = resolveTimerEntries(entries, 12);
+            let emptyEnd: List<TimerEntry> = [];
+            entries = emptyEnd;
+            running = false;
+        } else {
+            bOut = applyScopedBatch(&mut entries, batch, preInstErr);
+            if bOut.installedDelta > 0 {
+                gI = (*core).mailbox.lockVal();
+                gI.value.installedCount = gI.value.installedCount + bOut.installedDelta;
+                gI.value.activeCount = size(&entries);
+                dUI = gI.unlock();
+                dIS = (*core).installedSeq.fetchAdd(1, Ordering::Release);
+                dIW = sysFutexWakeAll((*core).installedSeq.rawAddr());
+            };
+            if size(&bOut.preFailed) > 0 {
+                dPF = resolveTimerEntries(bOut.preFailed, preInstErr);
+            };
+
+            effPostErr = if failOnceErr != 0 { failOnceErr } else { postInstErr };
+            if effPostErr != 0 && size(&entries) > 0 {
+                failedEntries = mem::replace(&mut entries, []);
+                dPost = resolveTimerEntries(failedEntries, effPostErr);
+            };
+
+            hasNext = false;
+            nextD = Instant { secs: 0, nanos: 0 };
+            if size(&entries) > 0 {
+                nowRes = readScopedClockFromFlags(clockFail, useFakeClock, fakeNow);
+                match nowRes {
+                    Result::Err { error: ignored } => {
+                        // Never fall back to epoch zero: fail all active entries with ClockFailed.
+                        failedClk = mem::replace(&mut entries, []);
+                        dClk = resolveTimerEntries(failedClk, 11);
+                    },
+                    Result::Ok { value: now } => {
+                        fp = partitionExpiredTimers(&mut entries, &now);
+                        hasNext = fp.hasNext;
+                        nextD = fp.nextDeadline;
+                        if size(&fp.expired) > 0 {
+                            dFire = resolveTimerEntries(fp.expired, 1);
+                        };
+                    },
+                };
+            };
+
+            g2 = (*core).mailbox.lockVal();
+            g2.value.activeCount = size(&entries);
+            closed2 = g2.value.closed;
+            hold2 = g2.value.holdQueue;
+            hasPending = !hold2 && size(&g2.value.cmds) > 0;
+            dU2 = g2.unlock();
+
+            if closed2 {
+                dShut = resolveTimerEntries(entries, 12);
+                let emptyEnd2: List<TimerEntry> = [];
+                entries = emptyEnd2;
+                running = false;
+            } else if !hasPending && (*core).wakeSeq.load(Ordering::Acquire) = seq {
+                if !hasNext || useFakeClock {
+                    dw0 = sysFutexWait((*core).wakeSeq.rawAddr(), seq);
+                } else {
+                    now2Res = Instant::tryNow();
+                    match now2Res {
+                        Result::Err { error: ignored2 } => {
+                            failedClk2 = mem::replace(&mut entries, []);
+                            dClk2 = resolveTimerEntries(failedClk2, 11);
+                        },
+                        Result::Ok { value: now2 } => {
+                            waitNs = nextD.durationSince(&now2).asNanos();
+                            if waitNs > 0 {
+                                dw1 = sysFutexWaitTimeout((*core).wakeSeq.rawAddr(), seq, waitNs);
+                            };
+                        },
+                    };
+                };
+            };
+        };
+    };
+    // Final drain of any un-installed Register commands that raced with shutdown.
+    gFinal = (*core).mailbox.lockVal();
+    gFinal.value.activeCount = 0;
+    remBatch = mem::replace(&mut gFinal.value.cmds, []);
+    dUFinal = gFinal.unlock();
+    dFBFinal = failTimerBatch(remBatch, 12);
+    dISFinal = (*core).installedSeq.fetchAdd(1, Ordering::Release);
+    dIWFinal = sysFutexWakeAll((*core).installedSeq.rawAddr());
+    return 0;
+};
+
+fn scopedDriverShutdown(core: &Arc<TimerDriverCore>) -> Int [{ }] [{ }] ~ {
+    g = (*(*core)).mailbox.lockVal();
+    g.value.closed = true;
+    g.value.holdQueue = false;
+    dSeq = (*(*core)).wakeSeq.fetchAdd(1, Ordering::Release);
+    dISeq = (*(*core)).installedSeq.fetchAdd(1, Ordering::Release);
+    dU = g.unlock();
+    dWk = sysFutexWakeAll((*(*core)).wakeSeq.rawAddr());
+    dIWk = sysFutexWakeAll((*(*core)).installedSeq.rawAddr());
+
+    jg = (*(*core)).joinMu.lockVal();
+    jhOpt = mem::replace(&mut jg.value, Option::None);
+    dJU = jg.unlock();
+    match jhOpt {
+        Option::Some { value: jh } => { dJ = jh.join(); },
+        Option::None => { },
+    };
+    return 0;
+};
+
+fn scopedDriverTryNow(core: &Arc<TimerDriverCore>) -> Result<Instant, ClockError> [{ }] [{ }] ~ {
+    g = (*(*core)).mailbox.lockVal();
+    cf = g.value.clockFail;
+    uf = g.value.useFakeClock;
+    fnw = g.value.fakeNow;
+    dU = g.unlock();
+    return readScopedClockFromFlags(cf, uf, fnw);
+};
+
+fn scopedDriverCheckAdmission(core: &Arc<TimerDriverCore>) -> Option<TimerError> [{ }] [{ }] ~ {
+    g = (*(*core)).mailbox.lockVal();
+    isClosed = g.value.closed;
+    preErr = g.value.preAdmissionErr;
+    cf = g.value.clockFail;
+    dU = g.unlock();
+    if isClosed { return Option::Some { value: TimerError::Shutdown }; };
+    if preErr != 0 { return Option::Some { value: statusToTimerErr(preErr) }; };
+    if cf { return Option::Some { value: TimerError::ClockFailed }; };
+    return Option::None;
+};
+
+fn scopedDriverAdmitRegister(core: &Arc<TimerDriverCore>, deadline: Instant, waker: Waker) -> Result<Arc<TimerRegCell>, TimerError> [{ }] [{ }] ~ {
+    g = (*(*core)).mailbox.lockVal();
+    if g.value.closed {
+        dU0 = g.unlock();
+        return Result::Err { error: TimerError::Shutdown };
+    };
+    if g.value.preAdmissionErr != 0 {
+        err = statusToTimerErr(g.value.preAdmissionErr);
+        dU1 = g.unlock();
+        return Result::Err { error: err };
+    };
+    id = g.value.nextId;
+    gen = g.value.nextGen;
+    g.value.nextId = id + 1;
+    g.value.nextGen = gen + 1;
+    reg = newTimerReg(id, gen, waker);
+    g.value.cmds.push(TimerCmd::Register { id: id, gen: gen, deadline: deadline, reg: reg.clone() });
+    dSeq = (*(*core)).wakeSeq.fetchAdd(1, Ordering::Release);
+    dU2 = g.unlock();
+    dWk = sysFutexWakeAll((*(*core)).wakeSeq.rawAddr());
+    return Result::Ok { value: reg };
+};
+
+fn scopedDriverCancel(core: &Arc<TimerDriverCore>, id: Int, gen: Int) -> Int [{ }] [{ }] ~ {
+    if id <= 0 { return 0; };
+    g = (*(*core)).mailbox.lockVal();
+    if !g.value.closed {
+        g.value.cmds.push(TimerCmd::Cancel { id: id, gen: gen });
+        dSeq = (*(*core)).wakeSeq.fetchAdd(1, Ordering::Release);
+        dU = g.unlock();
+        dWk = sysFutexWakeAll((*(*core)).wakeSeq.rawAddr());
+    } else {
+        dU2 = g.unlock();
+    };
+    return 0;
+};
+
+// Scoped timer driver handle. Dropping the owner handle returned by `TimerDriver::start()`
+// shuts down and joins the daemon cleanly; cloned handles share the same driver without
+// shutting it down on drop.
+struct TimerDriver {
+    inner: Arc<TimerDriverCore>,
+    isOwner: Bool,
+};
+
+impl Drop for TimerDriver {
+    fn drop(self: Self) -> Int ~ {
+        if self.isOwner {
+            d = scopedDriverShutdown(&self.inner);
+        };
+        return 0;
+    };
+};
+
+impl TimerDriver {
+    fn start() -> Result<Self, TimerError> [{ }] [{ }] ~ {
+        if rtThreadBackend() = 2 {
+            return Result::Err { error: TimerError::Unavailable };
+        };
+        core = Arc::new(TimerDriverCore {
+            mailbox: Mutex::new(DriverMailbox {
+                closed: false,
+                holdQueue: false,
+                cmds: [],
+                nextId: 1,
+                nextGen: 1,
+                preAdmissionErr: 0,
+                preInstallErr: 0,
+                postInstallErr: 0,
+                failActiveOnceErr: 0,
+                clockFail: false,
+                useFakeClock: false,
+                fakeNow: Instant { secs: 0, nanos: 0 },
+                installedCount: 0,
+                activeCount: 0,
+            }),
+            wakeSeq: AtomicU32::new(0),
+            installedSeq: AtomicU32::new(0),
+            joinMu: Mutex::new(Option::None),
+        });
+        daemonCore = core.clone();
+        jh = JoinHandle::spawn(move fn(self) -> Int ~ => runScopedTimerDaemon(daemonCore));
+        if !jh.isValid() {
+            dDrop = jh.join();
+            return Result::Err { error: TimerError::Unavailable };
+        };
+        jg = (*core).joinMu.lockVal();
+        jg.value = Option::Some { value: jh };
+        dJU = jg.unlock();
+        return Result::Ok { value: Self { inner: core, isOwner: true } };
+    };
+
+    fn clone(self: &Self) -> Self [{ }] [{ }] {
+        return Self { inner: self.inner.clone(), isOwner: false };
+    };
+
+    fn shutdown(self: &Self) -> Int [{ }] [{ }] ~ {
+        return scopedDriverShutdown(&self.inner);
+    };
+
+    fn isClosed(self: &Self) -> Bool [{ }] [{ }] ~ {
+        g = (*self.inner).mailbox.lockVal();
+        c = g.value.closed;
+        dU = g.unlock();
+        return c;
+    };
+
+    fn installedCount(self: &Self) -> Int [{ }] [{ }] ~ {
+        g = (*self.inner).mailbox.lockVal();
+        n = g.value.installedCount;
+        dU = g.unlock();
+        return n;
+    };
+
+    fn activeCount(self: &Self) -> Int [{ }] [{ }] ~ {
+        g = (*self.inner).mailbox.lockVal();
+        n = g.value.activeCount;
+        dU = g.unlock();
+        return n;
+    };
+
+    // Wait until at least `target` registrations have been installed by the daemon, or shutdown.
+    fn waitInstalled(self: &Self, target: Int) -> Bool [{ }] [{ }] ~ {
+        while true [{ }] ~ {
+            seq = (*self.inner).installedSeq.load(Ordering::Acquire);
+            g = (*self.inner).mailbox.lockVal();
+            n = g.value.installedCount;
+            c = g.value.closed;
+            dU = g.unlock();
+            if n >= target { return true; };
+            if c { return false; };
+            dw = sysFutexWait((*self.inner).installedSeq.rawAddr(), seq);
+        };
+        return false;
+    };
+
+    fn tryNow(self: &Self) -> Result<Instant, ClockError> [{ }] [{ }] ~ {
+        return scopedDriverTryNow(&self.inner);
+    };
+
+    // ---- Deterministic Clock & Failure Injection Hooks ----
+
+    fn setPreAdmissionError(self: &Self, err: Option<TimerError>) -> Int [{ }] [{ }] ~ {
+        code = match err {
+            Option::Some { value: e } => timerErrToStatus(e),
+            Option::None => 0,
+        };
+        g = (*self.inner).mailbox.lockVal();
+        g.value.preAdmissionErr = code;
+        dU = g.unlock();
+        return 0;
+    };
+
+    fn setPreInstallError(self: &Self, err: Option<TimerError>) -> Int [{ }] [{ }] ~ {
+        code = match err {
+            Option::Some { value: e } => timerErrToStatus(e),
+            Option::None => 0,
+        };
+        g = (*self.inner).mailbox.lockVal();
+        g.value.preInstallErr = code;
+        dSeq = (*self.inner).wakeSeq.fetchAdd(1, Ordering::Release);
+        dU = g.unlock();
+        dWk = sysFutexWakeAll((*self.inner).wakeSeq.rawAddr());
+        return 0;
+    };
+
+    fn setPostInstallError(self: &Self, err: Option<TimerError>) -> Int [{ }] [{ }] ~ {
+        code = match err {
+            Option::Some { value: e } => timerErrToStatus(e),
+            Option::None => 0,
+        };
+        g = (*self.inner).mailbox.lockVal();
+        g.value.postInstallErr = code;
+        dSeq = (*self.inner).wakeSeq.fetchAdd(1, Ordering::Release);
+        dU = g.unlock();
+        dWk = sysFutexWakeAll((*self.inner).wakeSeq.rawAddr());
+        return 0;
+    };
+
+    // Fail all currently installed active entries once with `err` and wake every owner outside locks.
+    fn failActive(self: &Self, err: TimerError) -> Int [{ }] [{ }] ~ {
+        code = timerErrToStatus(err);
+        g = (*self.inner).mailbox.lockVal();
+        g.value.failActiveOnceErr = code;
+        dSeq = (*self.inner).wakeSeq.fetchAdd(1, Ordering::Release);
+        dU = g.unlock();
+        dWk = sysFutexWakeAll((*self.inner).wakeSeq.rawAddr());
+        return 0;
+    };
+
+    fn setClockFailed(self: &Self, failed: Bool) -> Int [{ }] [{ }] ~ {
+        g = (*self.inner).mailbox.lockVal();
+        g.value.clockFail = failed;
+        dSeq = (*self.inner).wakeSeq.fetchAdd(1, Ordering::Release);
+        dU = g.unlock();
+        dWk = sysFutexWakeAll((*self.inner).wakeSeq.rawAddr());
+        return 0;
+    };
+
+    fn setFakeClock(self: &Self, now: Instant) -> Int [{ }] [{ }] ~ {
+        g = (*self.inner).mailbox.lockVal();
+        g.value.useFakeClock = true;
+        g.value.fakeNow = now;
+        dSeq = (*self.inner).wakeSeq.fetchAdd(1, Ordering::Release);
+        dU = g.unlock();
+        dWk = sysFutexWakeAll((*self.inner).wakeSeq.rawAddr());
+        return 0;
+    };
+
+    fn advanceFakeClock(self: &Self, dur: Duration) -> Int [{ }] [{ }] ~ {
+        g = (*self.inner).mailbox.lockVal();
+        g.value.useFakeClock = true;
+        g.value.fakeNow = g.value.fakeNow.saturatingAdd(dur);
+        dSeq = (*self.inner).wakeSeq.fetchAdd(1, Ordering::Release);
+        dU = g.unlock();
+        dWk = sysFutexWakeAll((*self.inner).wakeSeq.rawAddr());
+        return 0;
+    };
+
+    fn useSystemClock(self: &Self) -> Int [{ }] [{ }] ~ {
+        g = (*self.inner).mailbox.lockVal();
+        g.value.useFakeClock = false;
+        dSeq = (*self.inner).wakeSeq.fetchAdd(1, Ordering::Release);
+        dU = g.unlock();
+        dWk = sysFutexWakeAll((*self.inner).wakeSeq.rawAddr());
+        return 0;
+    };
+
+    // Hold incoming Register commands queued in the mailbox without installing until released or shut down.
+    fn setHoldQueue(self: &Self, hold: Bool) -> Int [{ }] [{ }] ~ {
+        g = (*self.inner).mailbox.lockVal();
+        g.value.holdQueue = hold;
+        dSeq = (*self.inner).wakeSeq.fetchAdd(1, Ordering::Release);
+        dU = g.unlock();
+        dWk = sysFutexWakeAll((*self.inner).wakeSeq.rawAddr());
+        return 0;
+    };
+};
+
+// ---------------- Sleep Future (existing affine API + Recoverable) ----------------
 
 // Affine async timer future that resolves when CLOCK_MONOTONIC reaches `deadline`.
-// Dropping before completion cancels its registration in the background timer daemon.
+// Dropping or suspending before completion disarms its registration cleanly.
 struct Sleep {
     deadline: Instant,
-    regId: Int,
+    active: Option<Arc<TimerRegCell>>,
     fired: Bool,
+};
+
+fn disarmGlobalRegRef(regOpt: &Option<Arc<TimerRegCell>>) -> Int [{ }] [{ }] ~ {
+    match *regOpt {
+        Option::Some { value: reg } => {
+            dRes = regTryResolve(&reg, (*reg).gen, 2);
+            dCan = cancelGlobalTimerIfActive((*reg).id, (*reg).gen);
+        },
+        Option::None => { },
+    };
+    return 0;
+};
+
+fn disarmGlobalReg(regOpt: Option<Arc<TimerRegCell>>) -> Int [{ }] [{ }] ~ {
+    return disarmGlobalRegRef(&regOpt);
 };
 
 impl Drop for Sleep {
     fn drop(self: Self) -> Int ~ {
-        if !self.fired && self.regId > 0 {
-            d = cancelTimerIfActive(self.regId);
+        if !self.fired {
+            d = disarmGlobalRegRef(&self.active);
         };
         return 0;
     };
@@ -347,19 +1066,15 @@ impl Sleep {
     };
 
     fn cancelNow(self: &mut Self) -> Int writes(self) [{ }] [{ }] ~ {
-        if (*self).regId > 0 {
-            d = cancelTimerIfActive((*self).regId);
-            (*self).regId = 0;
-        };
+        old = mem::replace(&mut (*self).active, Option::None);
+        d = disarmGlobalReg(old);
         (*self).fired = true;
         return 0;
     };
 
     fn reset(self: &mut Self, newDeadline: Instant) -> Int writes(self) [{ }] [{ }] ~ {
-        if (*self).regId > 0 {
-            d = cancelTimerIfActive((*self).regId);
-            (*self).regId = 0;
-        };
+        old = mem::replace(&mut (*self).active, Option::None);
+        d = disarmGlobalReg(old);
         (*self).deadline = newDeadline;
         (*self).fired = false;
         return 0;
@@ -370,42 +1085,79 @@ impl Future for Sleep {
     type Output = Int;
     fn poll(self: &mut Self, cx: &Context) -> Poll<Int> writes(self) [{ }] [{ }] ~ {
         if (*self).fired || Instant::now().isAtOrAfter(&(*self).deadline) {
-            (*self).regId = 0;
+            old = mem::replace(&mut (*self).active, Option::None);
+            d = disarmGlobalReg(old);
             (*self).fired = true;
             return Poll::Ready { value: 0 };
         };
-        meta = ensureTimerDriver();
-        if meta <= 2 {
-            // Driver unavailable (inline backend or process shutting down): resolve immediately.
-            (*self).fired = true;
-            return Poll::Ready { value: 0 };
+        curAct = mem::replace(&mut (*self).active, Option::None);
+        match curAct {
+            Option::Some { value: reg } => {
+                st = regLoadStatus(&reg);
+                if st = 1 || st >= 10 {
+                    (*self).fired = true;
+                    return Poll::Ready { value: 0 };
+                };
+                if st = 0 {
+                    st2 = regRefreshWaker(&reg, (*reg).gen, cx.cloneWaker());
+                    if st2 = 1 || st2 >= 10 {
+                        (*self).fired = true;
+                        return Poll::Ready { value: 0 };
+                    };
+                    if st2 = 0 {
+                        (*self).active = Option::Some { value: reg };
+                        return Poll::Pending;
+                    };
+                };
+            },
+            Option::None => { },
         };
-        if (*self).regId <= 0 {
-            (*self).regId = rmw64Add(meta + 56, 1, Ordering::Relaxed) + 1;
+        adm = admitGlobalRegister((*self).deadline, cx.cloneWaker());
+        match adm {
+            Result::Err { error: ignored } => {
+                // Legacy Sleep resolves immediately when the global driver is unavailable or shutting down.
+                (*self).fired = true;
+                return Poll::Ready { value: 0 };
+            },
+            Result::Ok { value: reg } => {
+                st = regLoadStatus(&reg);
+                if st = 1 || st >= 10 || Instant::now().isAtOrAfter(&(*self).deadline) {
+                    dC = disarmGlobalReg(Option::Some { value: reg });
+                    (*self).fired = true;
+                    return Poll::Ready { value: 0 };
+                };
+                (*self).active = Option::Some { value: reg };
+                return Poll::Pending;
+            },
         };
-        ok = sendTimerCmd(meta, TimerCmd::Register { id: (*self).regId, deadline: (*self).deadline, waker: cx.cloneWaker() });
-        if !ok || Instant::now().isAtOrAfter(&(*self).deadline) {
-            dC2 = cancelTimerIfActive((*self).regId);
-            (*self).regId = 0;
-            (*self).fired = true;
-            return Poll::Ready { value: 0 };
+    };
+};
+
+impl Recoverable for Sleep {
+    fn suspend(self: Self) -> Self [{ }] [{
+        affirm LinearFuture::spec(return) === LinearFuture::spec(self);
+    }] ~ {
+        s = self;
+        old = mem::replace(&mut s.active, Option::None);
+        if !s.fired {
+            d = disarmGlobalReg(old);
         };
-        return Poll::Pending;
+        return s;
     };
 };
 
 fn sleepUntil(deadline: Instant) -> Sleep [{ }] [{ }] {
-    return Sleep { deadline: deadline, regId: 0, fired: false };
+    return Sleep { deadline: deadline, active: Option::None, fired: false };
 };
 
 fn sleep(dur: Duration) -> Sleep [{ }] [{ }] {
     if dur.isZero() {
-        return Sleep { deadline: Instant::now(), regId: 0, fired: true };
+        return Sleep { deadline: Instant::now(), active: Option::None, fired: true };
     };
     return sleepUntil(Instant::now().saturatingAdd(dur));
 };
 
-// ---------------- Timeout<F> Combinator ----------------
+// ---------------- Timeout<F> Combinator (existing prompt-drop API) ----------------
 
 // Races inner droppable future `F` against `Sleep`, polling `F` first so an already-ready future
 // succeeds even with Duration::zero(). Drops `F` cleanly on expiry and cancels `Sleep` on Ok.
@@ -455,4 +1207,500 @@ fn timeoutAt<F: LinearFuture>(deadline: Instant, fut: F) -> Timeout<F> [{ }] [{ 
 
 fn timeout<F: LinearFuture>(dur: Duration, fut: F) -> Timeout<F> [{ }] [{ }] {
     return Timeout<F> { inner: Option::Some { value: fut }, timer: sleep(dur) };
+};
+
+// ---------------- FallibleSleep (LinearFuture + Recoverable) ----------------
+
+enum TimerBackend {
+    Global,
+    Scoped { driver: Arc<TimerDriverCore> },
+};
+
+fn backendTryNow(bk: &TimerBackend) -> Result<Instant, ClockError> [{ }] [{ }] ~ {
+    return match *bk {
+        TimerBackend::Global => Instant::tryNow(),
+        TimerBackend::Scoped { driver: drv } => scopedDriverTryNow(&drv),
+    };
+};
+
+fn backendCheckAdmission(bk: &TimerBackend) -> Option<TimerError> [{ }] [{ }] ~ {
+    return match *bk {
+        TimerBackend::Global => {
+            if load64Ord(rtWordAddr(slotTimerDriverState()), Ordering::Acquire) = 2 {
+                Option::Some { value: TimerError::Shutdown }
+            } else {
+                Option::None
+            }
+        },
+        TimerBackend::Scoped { driver: drv } => scopedDriverCheckAdmission(&drv),
+    };
+};
+
+fn backendAdmitRegister(bk: &TimerBackend, deadline: Instant, waker: Waker) -> Result<Arc<TimerRegCell>, TimerError> [{ }] [{ }] ~ {
+    return match *bk {
+        TimerBackend::Global => admitGlobalRegister(deadline, waker),
+        TimerBackend::Scoped { driver: drv } => scopedDriverAdmitRegister(&drv, deadline, waker),
+    };
+};
+
+fn backendDisarmRegRef(bk: &TimerBackend, regOpt: &Option<Arc<TimerRegCell>>) -> Int [{ }] [{ }] ~ {
+    match *regOpt {
+        Option::Some { value: reg } => {
+            dRes = regTryResolve(&reg, (*reg).gen, 2);
+            match *bk {
+                TimerBackend::Global => { dC = cancelGlobalTimerIfActive((*reg).id, (*reg).gen); },
+                TimerBackend::Scoped { driver: drv } => { dC2 = scopedDriverCancel(&drv, (*reg).id, (*reg).gen); },
+            };
+        },
+        Option::None => { },
+    };
+    return 0;
+};
+
+fn backendDisarmReg(bk: &TimerBackend, regOpt: Option<Arc<TimerRegCell>>) -> Int [{ }] [{ }] ~ {
+    return backendDisarmRegRef(bk, &regOpt);
+};
+
+// Fallible async timer future that only returns `Result::Ok(0)` when an actual deadline is
+// observed, and reports `Result::Err(TimerError)` on clock, admission, registration, post-install,
+// or shutdown failures. Disarms cleanly on both `Drop` and `Recoverable::suspend`.
+struct FallibleSleep {
+    backend: TimerBackend,
+    deadline: Instant,
+    zeroObserved: Bool,
+    initErr: Option<TimerError>,
+    active: Option<Arc<TimerRegCell>>,
+    done: Bool,
+};
+
+impl Drop for FallibleSleep {
+    fn drop(self: Self) -> Int ~ {
+        if !self.done {
+            d = backendDisarmRegRef(&self.backend, &self.active);
+        };
+        return 0;
+    };
+};
+
+impl FallibleSleep {
+    fn deadline(self: &Self) -> Instant [{ }] [{ }] {
+        return self.deadline;
+    };
+
+    fn cancelNow(self: &mut Self) -> Int writes(self) [{ }] [{ }] ~ {
+        old = mem::replace(&mut (*self).active, Option::None);
+        d = backendDisarmReg(&(*self).backend, old);
+        (*self).done = true;
+        return 0;
+    };
+};
+
+impl LinearFuture for FallibleSleep {
+    type Output = Result<Int, TimerError>;
+    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<Result<Int, TimerError>, Self> [{ }] [{ }] ~ {
+        s = self;
+        if s.done {
+            return LinearPoll::Pending { next: s };
+        };
+        if s.initErr is Option::Some {
+            err = (s.initErr as Option::Some).value;
+            old0 = mem::replace(&mut s.active, Option::None);
+            d0 = backendDisarmReg(&s.backend, old0);
+            s.done = true;
+            return LinearPoll::Ready { value: Result::Err { error: err } };
+        };
+        if s.zeroObserved {
+            admErr0 = backendCheckAdmission(&s.backend);
+            if admErr0 is Option::Some {
+                s.done = true;
+                return LinearPoll::Ready { value: Result::Err { error: (admErr0 as Option::Some).value } };
+            };
+            s.done = true;
+            return LinearPoll::Ready { value: Result::Ok { value: 0 } };
+        };
+
+        // Check existing registration first so terminal driver outcomes (Fired / Failed) are never missed.
+        curAct = mem::replace(&mut s.active, Option::None);
+        match curAct {
+            Option::Some { value: reg } => {
+                st = regLoadStatus(&reg);
+                if st = 1 {
+                    s.done = true;
+                    return LinearPoll::Ready { value: Result::Ok { value: 0 } };
+                };
+                if st >= 10 {
+                    s.done = true;
+                    return LinearPoll::Ready { value: Result::Err { error: statusToTimerErr(st) } };
+                };
+                if st = 0 {
+                    nowRes = backendTryNow(&s.backend);
+                    match nowRes {
+                        Result::Err { error: ignored } => {
+                            dDis = backendDisarmReg(&s.backend, Option::Some { value: reg });
+                            s.done = true;
+                            return LinearPoll::Ready { value: Result::Err { error: TimerError::ClockFailed } };
+                        },
+                        Result::Ok { value: now } => {
+                            if now.isAtOrAfter(&s.deadline) {
+                                dDis2 = backendDisarmReg(&s.backend, Option::Some { value: reg });
+                                s.done = true;
+                                return LinearPoll::Ready { value: Result::Ok { value: 0 } };
+                            };
+                        },
+                    };
+                    st2 = regRefreshWaker(&reg, (*reg).gen, cx.cloneWaker());
+                    if st2 = 1 {
+                        s.done = true;
+                        return LinearPoll::Ready { value: Result::Ok { value: 0 } };
+                    };
+                    if st2 >= 10 {
+                        s.done = true;
+                        return LinearPoll::Ready { value: Result::Err { error: statusToTimerErr(st2) } };
+                    };
+                    if st2 = 0 {
+                        s.active = Option::Some { value: reg };
+                        return LinearPoll::Pending { next: s };
+                    };
+                };
+            },
+            Option::None => { },
+        };
+
+        // Fresh registration: check admission and clock before admitting.
+        admErr = backendCheckAdmission(&s.backend);
+        if admErr is Option::Some {
+            s.done = true;
+            return LinearPoll::Ready { value: Result::Err { error: (admErr as Option::Some).value } };
+        };
+        nowRes1 = backendTryNow(&s.backend);
+        match nowRes1 {
+            Result::Err { error: ignored } => {
+                s.done = true;
+                return LinearPoll::Ready { value: Result::Err { error: TimerError::ClockFailed } };
+            },
+            Result::Ok { value: now } => {
+                if now.isAtOrAfter(&s.deadline) {
+                    s.done = true;
+                    return LinearPoll::Ready { value: Result::Ok { value: 0 } };
+                };
+            },
+        };
+        adm = backendAdmitRegister(&s.backend, s.deadline, cx.cloneWaker());
+        match adm {
+            Result::Err { error: err } => {
+                s.done = true;
+                return LinearPoll::Ready { value: Result::Err { error: err } };
+            },
+            Result::Ok { value: reg } => {
+                st = regLoadStatus(&reg);
+                if st = 1 {
+                    s.done = true;
+                    return LinearPoll::Ready { value: Result::Ok { value: 0 } };
+                };
+                if st >= 10 {
+                    s.done = true;
+                    return LinearPoll::Ready { value: Result::Err { error: statusToTimerErr(st) } };
+                };
+                s.active = Option::Some { value: reg };
+                return LinearPoll::Pending { next: s };
+            },
+        };
+    };
+};
+
+impl Recoverable for FallibleSleep {
+    fn suspend(self: Self) -> Self [{ }] [{
+        affirm LinearFuture::spec(return) === LinearFuture::spec(self);
+    }] ~ {
+        s = self;
+        old = mem::replace(&mut s.active, Option::None);
+        if !s.done {
+            d = backendDisarmReg(&s.backend, old);
+        };
+        return s;
+    };
+};
+
+fn sleepUntilFallible(deadline: Instant) -> FallibleSleep [{ }] [{ }] {
+    return FallibleSleep {
+        backend: TimerBackend::Global,
+        deadline: deadline,
+        zeroObserved: false,
+        initErr: Option::None,
+        active: Option::None,
+        done: false,
+    };
+};
+
+fn sleepFallible(dur: Duration) -> FallibleSleep [{ }] [{ }] {
+    nowRes = Instant::tryNow();
+    return match nowRes {
+        Result::Err { error: ignored } => FallibleSleep {
+            backend: TimerBackend::Global,
+            deadline: Instant { secs: 0, nanos: 0 },
+            zeroObserved: false,
+            initErr: Option::Some { value: TimerError::ClockFailed },
+            active: Option::None,
+            done: false,
+        },
+        Result::Ok { value: now } => {
+            if dur.isZero() {
+                FallibleSleep {
+                    backend: TimerBackend::Global,
+                    deadline: now,
+                    zeroObserved: true,
+                    initErr: Option::None,
+                    active: Option::None,
+                    done: false,
+                }
+            } else {
+                sleepUntilFallible(now.saturatingAdd(dur))
+            }
+        },
+    };
+};
+
+fn sleepUntilOn(driver: &TimerDriver, deadline: Instant) -> FallibleSleep [{ }] [{ }] {
+    return FallibleSleep {
+        backend: TimerBackend::Scoped { driver: driver.inner.clone() },
+        deadline: deadline,
+        zeroObserved: false,
+        initErr: Option::None,
+        active: Option::None,
+        done: false,
+    };
+};
+
+fn sleepOn(driver: &TimerDriver, dur: Duration) -> FallibleSleep [{ }] [{ }] ~ {
+    admErr = scopedDriverCheckAdmission(&driver.inner);
+    if admErr is Option::Some {
+        return FallibleSleep {
+            backend: TimerBackend::Scoped { driver: driver.inner.clone() },
+            deadline: Instant { secs: 0, nanos: 0 },
+            zeroObserved: false,
+            initErr: admErr,
+            active: Option::None,
+            done: false,
+        };
+    };
+    nowRes = scopedDriverTryNow(&driver.inner);
+    return match nowRes {
+        Result::Err { error: ignored } => FallibleSleep {
+            backend: TimerBackend::Scoped { driver: driver.inner.clone() },
+            deadline: Instant { secs: 0, nanos: 0 },
+            zeroObserved: false,
+            initErr: Option::Some { value: TimerError::ClockFailed },
+            active: Option::None,
+            done: false,
+        },
+        Result::Ok { value: now } => {
+            if dur.isZero() {
+                FallibleSleep {
+                    backend: TimerBackend::Scoped { driver: driver.inner.clone() },
+                    deadline: now,
+                    zeroObserved: true,
+                    initErr: Option::None,
+                    active: Option::None,
+                    done: false,
+                }
+            } else {
+                sleepUntilOn(driver, now.saturatingAdd(dur))
+            }
+        },
+    };
+};
+
+// ---------------- TimeoutRecover<F> (Recoverable non-dropping timeout) ----------------
+
+// Outcome of `TimeoutRecover<F>`:
+//   - `Completed { value }`: inner work resolved (timer disarmed).
+//   - `Expired { remaining }`: real deadline observed; work suspended and returned cleanly.
+//   - `TimerUnavailable { remaining, err }`: clock/driver/registration/shutdown failed;
+//     partial registration disarmed and work suspended and returned cleanly.
+enum TimeoutRecoverResult<T: ?Drop, F: ?Drop> {
+    Completed { value: T },
+    Expired { remaining: F },
+    TimerUnavailable { remaining: F, err: TimerError },
+};
+
+// Non-owning witness preserving `F::Spec` across all three `TimeoutRecoverResult` variants.
+ghost struct TimeoutRecoverSpec<F: LinearFuture + ?Drop> {
+    pub inner: Option<F::Spec>,
+};
+
+impl<F: LinearFuture + ?Drop> SpecPred<TimeoutRecoverResult<F::Output, F>> for TimeoutRecoverSpec<F> {
+    ghost fn holds(self: &Self, out: &TimeoutRecoverResult<F::Output, F>) -> Bool [{ }] [{
+        affirm return = true => (*out) is TimeoutRecoverResult::Completed => self.inner is Option::Some => SpecPred::holds((self.inner as Option::Some).value, ((*out) as TimeoutRecoverResult::Completed).value) = true;
+        affirm return = true => (*out) is TimeoutRecoverResult::Expired => LinearFuture::spec(((*out) as TimeoutRecoverResult::Expired).remaining) === self.inner;
+        affirm return = true => (*out) is TimeoutRecoverResult::TimerUnavailable => LinearFuture::spec(((*out) as TimeoutRecoverResult::TimerUnavailable).remaining) === self.inner;
+        affirm (*out) is TimeoutRecoverResult::Completed => self.inner is Option::None => return = true;
+        affirm (*out) is TimeoutRecoverResult::Completed => self.inner is Option::Some => SpecPred::holds((self.inner as Option::Some).value, ((*out) as TimeoutRecoverResult::Completed).value) = true => return = true;
+        affirm (*out) is TimeoutRecoverResult::Expired => LinearFuture::spec(((*out) as TimeoutRecoverResult::Expired).remaining) === self.inner => return = true;
+        affirm (*out) is TimeoutRecoverResult::TimerUnavailable => LinearFuture::spec(((*out) as TimeoutRecoverResult::TimerUnavailable).remaining) === self.inner => return = true;
+    }] {
+        if (*out) is TimeoutRecoverResult::Completed {
+            if self.inner is Option::Some {
+                ok = SpecPred::holds(&(self.inner as Option::Some).value, &((*out) as TimeoutRecoverResult::Completed).value);
+                if ok != true { return false; };
+                return true;
+            };
+            return true;
+        };
+        if (*out) is TimeoutRecoverResult::Expired {
+            return LinearFuture::spec(&((*out) as TimeoutRecoverResult::Expired).remaining) === self.inner;
+        };
+        if (*out) is TimeoutRecoverResult::TimerUnavailable {
+            return LinearFuture::spec(&((*out) as TimeoutRecoverResult::TimerUnavailable).remaining) === self.inner;
+        };
+        return false;
+    };
+};
+
+ghost fn proveTimeoutRecoverCompleted<F: LinearFuture + ?Drop>(sp: &TimeoutRecoverSpec<F>, out: &TimeoutRecoverResult<F::Output, F>) -> Int
+    [{
+        affirm (*out) is TimeoutRecoverResult::Completed;
+        affirm sp.inner is Option::Some => SpecPred::holds((sp.inner as Option::Some).value, ((*out) as TimeoutRecoverResult::Completed).value) = true;
+    }]
+    [{
+        affirm SpecPred::holds(*sp, *out) = true;
+    }]
+{
+    if sp.inner is Option::Some {
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn proveTimeoutRecoverExpired<F: LinearFuture + ?Drop>(sp: &TimeoutRecoverSpec<F>, out: &TimeoutRecoverResult<F::Output, F>) -> Int
+    [{
+        affirm (*out) is TimeoutRecoverResult::Expired;
+        affirm LinearFuture::spec(((*out) as TimeoutRecoverResult::Expired).remaining) === sp.inner;
+    }]
+    [{
+        affirm SpecPred::holds(*sp, *out) = true;
+    }]
+{
+    return 0;
+};
+
+ghost fn proveTimeoutRecoverUnavailable<F: LinearFuture + ?Drop>(sp: &TimeoutRecoverSpec<F>, out: &TimeoutRecoverResult<F::Output, F>) -> Int
+    [{
+        affirm (*out) is TimeoutRecoverResult::TimerUnavailable;
+        affirm LinearFuture::spec(((*out) as TimeoutRecoverResult::TimerUnavailable).remaining) === sp.inner;
+    }]
+    [{
+        affirm SpecPred::holds(*sp, *out) = true;
+    }]
+{
+    return 0;
+};
+
+ghost fn captureTimeoutRecoverSpec<F: LinearFuture + ?Drop>(f: &F) -> TimeoutRecoverSpec<F> [{ }] [{
+    affirm return.inner === LinearFuture::spec(*f);
+}] {
+    return TimeoutRecoverSpec<F> { inner: LinearFuture::spec(f) };
+};
+
+// Non-dropping recoverable timeout combinator over any `LinearFuture + Recoverable + ?Drop`.
+// Polls `work` first so ready work wins even at `Duration::zero()`, disarms the timer on
+// completion, requires an observed deadline for `Expired`, and surfaces driver/clock/shutdown
+// errors as `TimerUnavailable { remaining, err }` with `work` cleanly suspended.
+struct TimeoutRecover<F: LinearFuture + Recoverable + ?Drop> {
+    work: F,
+    timer: FallibleSleep,
+    ghost sp: TimeoutRecoverSpec<F>,
+} invariant [{
+    affirm LinearFuture::spec(work) === sp.inner;
+}];
+
+impl<F: LinearFuture + Recoverable + ?Drop> LinearFuture for TimeoutRecover<F> {
+    type Output = TimeoutRecoverResult<F::Output, F>;
+    type Spec = TimeoutRecoverSpec<F>;
+    ghost fn spec(self: &Self) -> Option<TimeoutRecoverSpec<F>> [{ }] [{
+        affirm return === Option::Some { value: self.sp };
+    }] {
+        return Option::Some { value: self.sp };
+    };
+    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<TimeoutRecoverResult<F::Output, F>, Self> [{ }] [{
+        affirm return is LinearPoll::Pending => LinearFuture::spec((return as LinearPoll::Pending).next) === LinearFuture::spec(self);
+        affirm return is LinearPoll::Ready => LinearFuture::spec(self) is Option::Some => SpecPred::holds((LinearFuture::spec(self) as Option::Some).value, (return as LinearPoll::Ready).value) = true;
+    }] ~ {
+        ghost sp = self.sp;
+        work = self.work;
+        timer = self.timer;
+        match work.pollLinear(cx) {
+            LinearPoll::Ready { value: v } => {
+                dCancel = timer.cancelNow();
+                out = TimeoutRecoverResult::Completed { value: v };
+                ghost dH = proveTimeoutRecoverCompleted(&sp, &out);
+                return LinearPoll::Ready { value: out };
+            },
+            LinearPoll::Pending { next: nf } => {
+                match timer.pollLinear(cx) {
+                    LinearPoll::Ready { value: tres } => {
+                        match tres {
+                            Result::Ok { value: ignored } => {
+                                rem = nf.suspend();
+                                out = TimeoutRecoverResult::Expired { remaining: rem };
+                                ghost dH = proveTimeoutRecoverExpired(&sp, &out);
+                                return LinearPoll::Ready { value: out };
+                            },
+                            Result::Err { error: err } => {
+                                rem = nf.suspend();
+                                out = TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: err };
+                                ghost dH = proveTimeoutRecoverUnavailable(&sp, &out);
+                                return LinearPoll::Ready { value: out };
+                            },
+                        };
+                    },
+                    LinearPoll::Pending { next: nt } => {
+                        nxt = TimeoutRecover<F> { work: nf, timer: nt, sp: sp };
+                        affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+                        return LinearPoll::Pending { next: nxt };
+                    },
+                };
+            },
+        };
+    };
+};
+
+impl<F: LinearFuture + Recoverable + ?Drop> Recoverable for TimeoutRecover<F> {
+    fn suspend(self: Self) -> Self [{ }] [{
+        affirm LinearFuture::spec(return) === LinearFuture::spec(self);
+    }] ~ {
+        ghost sp = self.sp;
+        w = self.work.suspend();
+        t = self.timer.suspend();
+        nxt = TimeoutRecover<F> { work: w, timer: t, sp: sp };
+        affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+        return nxt;
+    };
+};
+
+fn timeoutRecoverAt<F: LinearFuture + Recoverable + ?Drop>(deadline: Instant, fut: F) -> TimeoutRecover<F> [{ }] [{
+    affirm LinearFuture::spec(return) === Option::Some { value: TimeoutRecoverSpec<F> { inner: LinearFuture::spec(fut) } };
+}] {
+    ghost sp = captureTimeoutRecoverSpec(&fut);
+    return TimeoutRecover<F> { work: fut, timer: sleepUntilFallible(deadline), sp: sp };
+};
+
+fn timeoutRecover<F: LinearFuture + Recoverable + ?Drop>(dur: Duration, fut: F) -> TimeoutRecover<F> [{ }] [{
+    affirm LinearFuture::spec(return) === Option::Some { value: TimeoutRecoverSpec<F> { inner: LinearFuture::spec(fut) } };
+}] {
+    ghost sp = captureTimeoutRecoverSpec(&fut);
+    return TimeoutRecover<F> { work: fut, timer: sleepFallible(dur), sp: sp };
+};
+
+fn timeoutRecoverAtOn<F: LinearFuture + Recoverable + ?Drop>(driver: &TimerDriver, deadline: Instant, fut: F) -> TimeoutRecover<F> [{ }] [{
+    affirm LinearFuture::spec(return) === Option::Some { value: TimeoutRecoverSpec<F> { inner: LinearFuture::spec(fut) } };
+}] {
+    ghost sp = captureTimeoutRecoverSpec(&fut);
+    return TimeoutRecover<F> { work: fut, timer: sleepUntilOn(driver, deadline), sp: sp };
+};
+
+fn timeoutRecoverOn<F: LinearFuture + Recoverable + ?Drop>(driver: &TimerDriver, dur: Duration, fut: F) -> TimeoutRecover<F> [{ }] [{
+    affirm LinearFuture::spec(return) === Option::Some { value: TimeoutRecoverSpec<F> { inner: LinearFuture::spec(fut) } };
+}] ~ {
+    ghost sp = captureTimeoutRecoverSpec(&fut);
+    return TimeoutRecover<F> { work: fut, timer: sleepOn(driver, dur), sp: sp };
 };

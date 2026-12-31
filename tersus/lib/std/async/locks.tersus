@@ -15,10 +15,12 @@ import std::core::ownership { Clone, Drop };
 import std::arc { Arc };
 import std::sync::locks { Mutex, RwCore, OnceCell, OnceValue };
 import std::task::task { Poll, Waker, Context };
-import std::future::future { Future };
+import std::future::future { Future, LinearFuture, Recoverable };
 import std::async::waiter {
-    WaiterEntry, WaitQueue, WaitList,
-    wqNew, wqContains, wqFrontKind, wqRegister, wqRegisterKind, wqCancel, wqPopOne, wqPopLeadingKind, wqDrainAll,
+    WaiterToken, CancelStatus, WaiterEntry, WaitQueue, WaitList,
+    wtNone, wtIsRegistered,
+    wqNew, wqContains, wqContainsToken, wqFrontKind, wqRegister, wqRegisterKind, wqRegisterToken, wqRegisterTokenKind,
+    wqCancel, wqCancelToken, wqCancelAndHandoffOne, wqPopOneEntry, wqPopOne, wqPopLeadingKind, wqPopRwEligible, wqCancelAndPopRwEligible, wqDrainAll,
     wlNew, wlRegister, wlCancel, wlWakeAll,
     wakeOption, wakeAllEntries, wakeAllWakers
 };
@@ -80,25 +82,23 @@ impl<T: Clone> AsyncMutexGuard<T> {
 
 struct AsyncMutexLockFut<T> {
     inner: Arc<AsyncMutexInner<T>>,
-    waiterId: Int,
+    waiter: WaiterToken,
     done: Bool,
+};
+
+fn asyncMutexCancelWaiter<T>(inner: &Arc<AsyncMutexInner<T>>, tok: WaiterToken, done: Bool) -> Int [{ }] [{ }] ~ {
+    if !done && wtIsRegistered(tok) {
+        g = (*(*inner)).state.lockVal();
+        baton = wqCancelAndHandoffOne(&mut g.value.wq, tok, !g.value.locked);
+        dU = g.unlock();
+        dW = wakeOption(baton);
+    };
+    return 0;
 };
 
 impl<T> Drop for AsyncMutexLockFut<T> {
     fn drop(self: Self) -> Int ~ {
-        if !self.done && self.waiterId > 0 {
-            g = (*self.inner).state.lockVal();
-            removed = wqCancel(&mut g.value.wq, self.waiterId);
-            // If we were already popped by an unlocker (removed == false) and the lock is free,
-            // pass the baton to the next queued waiter so cancellation never stalls the queue.
-            let baton: Option<Waker> = Option::None;
-            if !removed && !g.value.locked {
-                baton = wqPopOne(&mut g.value.wq);
-            };
-            dU = g.unlock();
-            dW = wakeOption(baton);
-        };
-        return 0;
+        return asyncMutexCancelWaiter(&self.inner, self.waiter, self.done);
     };
 };
 
@@ -108,22 +108,31 @@ impl<V> Future for AsyncMutexLockFut<V> {
         if (*self).done {
             return Poll::Pending;
         };
-        curWid = (*self).waiterId;
+        curTok = (*self).waiter;
         g = (*(*self).inner).state.lockVal();
         if !g.value.locked {
             g.value.locked = true;
-            if curWid > 0 {
-                dRem = wqCancel(&mut g.value.wq, curWid);
+            if wtIsRegistered(curTok) {
+                dRem = wqCancelToken(&mut g.value.wq, curTok);
             };
             dU = g.unlock();
-            (*self).waiterId = 0;
+            (*self).waiter = wtNone();
             (*self).done = true;
             return Poll::Ready { value: AsyncMutexGuard<V> { inner: (*self).inner.clone() } };
         };
-        wid = wqRegister(&mut g.value.wq, curWid, cx.cloneWaker());
+        tok = wqRegisterToken(&mut g.value.wq, curTok, cx.cloneWaker());
         dU = g.unlock();
-        (*self).waiterId = wid;
+        (*self).waiter = tok;
         return Poll::Pending;
+    };
+};
+
+impl<V: Dormant> Recoverable for AsyncMutexLockFut<V> {
+    fn suspend(self: Self) -> Self [{ }] [{ }] ~ {
+        s = self;
+        dC = asyncMutexCancelWaiter(&s.inner, s.waiter, s.done);
+        s.waiter = wtNone();
+        return s;
     };
 };
 
@@ -158,7 +167,7 @@ impl<T> AsyncMutex<T> {
     fn lock(self: &Self) -> AsyncMutexLockFut<T> [{ }] [{ }] {
         return AsyncMutexLockFut<T> {
             inner: self.inner.clone(),
-            waiterId: 0,
+            waiter: wtNone(),
             done: false,
         };
     };
@@ -177,21 +186,15 @@ struct AsyncRwInner<T> {
     core: RwCore<T>,
 };
 
-// Pop the next eligible waiters under the state mutex, then wake them outside the lock.
-fn asyncRwWakeEligible(state: &Mutex<AsyncRwState>) -> Int [{ }] [{ }] ~ {
-    g = state.lockVal();
-    front = wqFrontKind(&g.value.wq);
-    if !g.value.writer && g.value.readers = 0 && front = 2 {
-        w = wqPopOne(&mut g.value.wq);
+// Cancel a registered RwLock waiter AND pop eligible waiters (next writer or full leading reader
+// cohort when removing an unselected head writer) under ONE lock acquisition, then wake outside.
+fn asyncRwCancelWaiter<T>(inner: &Arc<AsyncRwInner<T>>, tok: WaiterToken, done: Bool) -> Int [{ }] [{ }] ~ {
+    if !done && wtIsRegistered(tok) {
+        g = (*(*inner)).state.lockVal();
+        toWake = wqCancelAndPopRwEligible(&mut g.value.wq, tok, g.value.readers, g.value.writer);
         dU = g.unlock();
-        return wakeOption(w);
+        dW = wakeAllWakers(toWake);
     };
-    if !g.value.writer && front = 1 {
-        ws = wqPopLeadingKind(&mut g.value.wq, 1);
-        dU = g.unlock();
-        return wakeAllWakers(ws);
-    };
-    dU = g.unlock();
     return 0;
 };
 
@@ -292,21 +295,13 @@ impl<T: Clone> AsyncRwWriteGuard<T> {
 @sharesInner
 struct AsyncRwReadFut<T> {
     inner: Arc<AsyncRwInner<T>>,
-    waiterId: Int,
+    waiter: WaiterToken,
     done: Bool,
 };
 
 impl<T> Drop for AsyncRwReadFut<T> {
     fn drop(self: Self) -> Int ~ {
-        if !self.done && self.waiterId > 0 {
-            g = (*self.inner).state.lockVal();
-            removed = wqCancel(&mut g.value.wq, self.waiterId);
-            dU = g.unlock();
-            if !removed {
-                d = asyncRwWakeEligible(&(*self.inner).state);
-            };
-        };
-        return 0;
+        return asyncRwCancelWaiter(&self.inner, self.waiter, self.done);
     };
 };
 
@@ -314,43 +309,45 @@ impl<V> Future for AsyncRwReadFut<V> {
     type Output = AsyncRwReadGuard<V>;
     fn poll(self: &mut Self, cx: &Context) -> Poll<AsyncRwReadGuard<V>> [{ }] [{ }] ~ {
         if (*self).done { return Poll::Pending; };
-        curWid = (*self).waiterId;
+        curTok = (*self).waiter;
         g = (*(*self).inner).state.lockVal();
         // Writer-fair: acquire if no active writer and either no writer is queued at the head
         // or this reader was already popped/woken by a previous unlocker.
-        if !g.value.writer && (wqFrontKind(&g.value.wq) != 2 || (curWid > 0 && !wqContains(&g.value.wq, curWid))) {
+        if !g.value.writer && (wqFrontKind(&g.value.wq) != 2 || (wtIsRegistered(curTok) && !wqContainsToken(&g.value.wq, curTok))) {
             g.value.readers = g.value.readers + 1;
-            if curWid > 0 {
-                dRem = wqCancel(&mut g.value.wq, curWid);
+            if wtIsRegistered(curTok) {
+                dRem = wqCancelToken(&mut g.value.wq, curTok);
             };
             dU = g.unlock();
-            (*self).waiterId = 0;
+            (*self).waiter = wtNone();
             (*self).done = true;
             return Poll::Ready { value: AsyncRwReadGuard<V> { inner: (*self).inner.clone() } };
         };
-        wid = wqRegisterKind(&mut g.value.wq, curWid, 1, cx.cloneWaker());
+        tok = wqRegisterTokenKind(&mut g.value.wq, curTok, 1, cx.cloneWaker());
         dU = g.unlock();
-        (*self).waiterId = wid;
+        (*self).waiter = tok;
         return Poll::Pending;
+    };
+};
+
+impl<V: Dormant> Recoverable for AsyncRwReadFut<V> {
+    fn suspend(self: Self) -> Self [{ }] [{ }] ~ {
+        s = self;
+        dC = asyncRwCancelWaiter(&s.inner, s.waiter, s.done);
+        s.waiter = wtNone();
+        return s;
     };
 };
 
 struct AsyncRwWriteFut<T> {
     inner: Arc<AsyncRwInner<T>>,
-    waiterId: Int,
+    waiter: WaiterToken,
     done: Bool,
 };
 
 impl<T> Drop for AsyncRwWriteFut<T> {
     fn drop(self: Self) -> Int ~ {
-        if !self.done && self.waiterId > 0 {
-            g = (*self.inner).state.lockVal();
-            dRem = wqCancel(&mut g.value.wq, self.waiterId);
-            dU = g.unlock();
-            // Cancelling a head writer may unblock queued readers behind it.
-            d = asyncRwWakeEligible(&(*self.inner).state);
-        };
-        return 0;
+        return asyncRwCancelWaiter(&self.inner, self.waiter, self.done);
     };
 };
 
@@ -358,22 +355,31 @@ impl<V> Future for AsyncRwWriteFut<V> {
     type Output = AsyncRwWriteGuard<V>;
     fn poll(self: &mut Self, cx: &Context) -> Poll<AsyncRwWriteGuard<V>> [{ }] [{ }] ~ {
         if (*self).done { return Poll::Pending; };
-        curWid = (*self).waiterId;
+        curTok = (*self).waiter;
         g = (*(*self).inner).state.lockVal();
         if !g.value.writer && g.value.readers = 0 {
             g.value.writer = true;
-            if curWid > 0 {
-                dRem = wqCancel(&mut g.value.wq, curWid);
+            if wtIsRegistered(curTok) {
+                dRem = wqCancelToken(&mut g.value.wq, curTok);
             };
             dU = g.unlock();
-            (*self).waiterId = 0;
+            (*self).waiter = wtNone();
             (*self).done = true;
             return Poll::Ready { value: AsyncRwWriteGuard<V> { inner: (*self).inner.clone() } };
         };
-        wid = wqRegisterKind(&mut g.value.wq, curWid, 2, cx.cloneWaker());
+        tok = wqRegisterTokenKind(&mut g.value.wq, curTok, 2, cx.cloneWaker());
         dU = g.unlock();
-        (*self).waiterId = wid;
+        (*self).waiter = tok;
         return Poll::Pending;
+    };
+};
+
+impl<V: Dormant> Recoverable for AsyncRwWriteFut<V> {
+    fn suspend(self: Self) -> Self [{ }] [{ }] ~ {
+        s = self;
+        dC = asyncRwCancelWaiter(&s.inner, s.waiter, s.done);
+        s.waiter = wtNone();
+        return s;
     };
 };
 
@@ -418,19 +424,65 @@ impl<T> AsyncRwLock<T> {
     };
 
     fn read(self: &Self) -> AsyncRwReadFut<T> [{ }] [{ }] {
-        return AsyncRwReadFut<T> { inner: self.inner.clone(), waiterId: 0, done: false };
+        return AsyncRwReadFut<T> { inner: self.inner.clone(), waiter: wtNone(), done: false };
     };
 
     fn write(self: &Self) -> AsyncRwWriteFut<T> [{ }] [{ }] {
-        return AsyncRwWriteFut<T> { inner: self.inner.clone(), waiterId: 0, done: false };
+        return AsyncRwWriteFut<T> { inner: self.inner.clone(), waiter: wtNone(), done: false };
     };
 };
 
 // ---- AsyncNotify (stored-permit notifyOne + broadcast notifyAll) ----
 
+fn notifyHasId(ids: &List<Int>, id: Int) -> Bool [{ }] [{ }] {
+    if id <= 0 { return false; };
+    n = size(ids);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm size(*ids) = n; }] shrinks n - i {
+        if get(*ids, i) = id { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+fn notifyRemoveId(ids: &mut List<Int>, id: Int) -> Bool [{ }] [{ }] {
+    if id <= 0 { return false; };
+    n = size(ids);
+    found = 0 - 1;
+    i = 0;
+    while i < n && found < 0 [{ affirm i >= 0; affirm i <= n; affirm found < n; affirm size(*ids) = n; }] shrinks n - i {
+        if get(*ids, i) = id {
+            found = i;
+        };
+        i = i + 1;
+    };
+    if found < 0 { return false; };
+    j = found;
+    while j + 1 < n [{ affirm j >= 0; affirm j < n; affirm size(*ids) = n; }] shrinks n - j {
+        nxt = get(*ids, j + 1);
+        (*ids).set(j, nxt);
+        j = j + 1;
+    };
+    (*ids).pop();
+    return true;
+};
+
+fn notifyPopOldestId(ids: &mut List<Int>) -> Bool [{ }] [{ }] {
+    n = size(ids);
+    if n = 0 { return false; };
+    j = 0;
+    while j + 1 < n [{ affirm j >= 0; affirm j < n; affirm size(*ids) = n; }] shrinks n - j {
+        nxt = get(*ids, j + 1);
+        (*ids).set(j, nxt);
+        j = j + 1;
+    };
+    (*ids).pop();
+    return true;
+};
+
 struct AsyncNotifyState {
     stored: Int,
-    popped: Int,
+    poppedIds: List<Int>,
     gen: Int,
     wq: WaitQueue,
 };
@@ -438,33 +490,62 @@ struct AsyncNotifyState {
 struct AsyncNotifiedFut {
     inner: Arc<Mutex<AsyncNotifyState>>,
     startGen: Int,
-    waiterId: Int,
+    waiter: WaiterToken,
     done: Bool,
+    owesPermitId: Int,
+};
+
+fn asyncNotifyCancelWaiter(
+    inner: &Arc<Mutex<AsyncNotifyState>>,
+    sGen: Int,
+    tok: WaiterToken,
+    done: Bool,
+    owesPermitId: Int,
+    isDrop: Bool
+) -> Int [{ }] [{ }] ~ {
+    if !done && (wtIsRegistered(tok) || owesPermitId > 0) {
+        res = (*(*inner)).withLock(move fn(self, st: &mut AsyncNotifyState) -> (Option<Waker>, Int) {
+            pid = if wtIsRegistered(tok) {
+                if wqCancelToken(&mut (*st).wq, tok) = CancelStatus::AlreadyPopped { tok.id } else { 0 }
+            } else {
+                owesPermitId
+            };
+            // Reconcile only this waiter's exact permit ID so dropping or suspending a stale waiter
+            // whose permit was already consumed by another poller can never destroy another waiter's permit.
+            if pid > 0 && (*st).gen = sGen && notifyHasId(&(*st).poppedIds, pid) {
+                next = wqPopOneEntry(&mut (*st).wq);
+                return match next {
+                    Option::Some { value: e } => {
+                        dRem = notifyRemoveId(&mut (*st).poppedIds, pid);
+                        WaiterEntry { id: nid, gen: igG, kind: igK, waker: nw } = e;
+                        (*st).poppedIds.push(nid);
+                        (Option::Some { value: nw }, 0)
+                    },
+                    Option::None => {
+                        if isDrop {
+                            dRem = notifyRemoveId(&mut (*st).poppedIds, pid);
+                            if size(&(*st).poppedIds) = 0 {
+                                (*st).stored = 1;
+                            };
+                            (Option::None, 0)
+                        } else {
+                            (Option::None, pid)
+                        }
+                    },
+                };
+            };
+            return (Option::None, 0);
+        });
+        (baton, retainedId) = res;
+        d = wakeOption(baton);
+        return retainedId;
+    };
+    return 0;
 };
 
 impl Drop for AsyncNotifiedFut {
     fn drop(self: Self) -> Int ~ {
-        if !self.done && self.waiterId > 0 {
-            wid = self.waiterId;
-            sGen = self.startGen;
-            baton = (*self.inner).withLock(move fn(self, st: &mut AsyncNotifyState) -> Option<Waker> {
-                removed = wqCancel(&mut (*st).wq, wid);
-                // Pass the permit on only if we were popped (!removed), no broadcast superseded us,
-                // and an unconsumed popped permit is still live (prevents phantom permits if another task consumed it).
-                if !removed && (*st).gen = sGen && (*st).popped > 0 {
-                    next = wqPopOne(&mut (*st).wq);
-                    if next is Option::None {
-                        (*st).popped = (*st).popped - 1;
-                        if (*st).popped = 0 {
-                            (*st).stored = 1;
-                        };
-                    };
-                    return next;
-                };
-                return Option::None;
-            });
-            d = wakeOption(baton);
-        };
+        dC = asyncNotifyCancelWaiter(&self.inner, self.startGen, self.waiter, self.done, self.owesPermitId, true);
         return 0;
     };
 };
@@ -473,39 +554,59 @@ impl Future for AsyncNotifiedFut {
     type Output = Int;
     fn poll(self: &mut Self, cx: &Context) -> Poll<Int> [{ }] [{ }] ~ {
         if (*self).done { return Poll::Pending; };
-        curWid = (*self).waiterId;
+        curTok = (*self).waiter;
         sGen = (*self).startGen;
+        owedId = (*self).owesPermitId;
         waker = cx.cloneWaker();
-        res = (*(*self).inner).withLock(move fn(self, st: &mut AsyncNotifyState) -> Int {
+        res = (*(*self).inner).withLock(move fn(self, st: &mut AsyncNotifyState) -> WaiterToken {
             if (*st).gen != sGen {
-                if curWid > 0 {
-                    dRem = wqCancel(&mut (*st).wq, curWid);
+                if wtIsRegistered(curTok) {
+                    dRem = wqCancelToken(&mut (*st).wq, curTok);
                 };
-                return 0 - 1;
+                return wtNone();
             };
-            if (*st).popped > 0 {
-                (*st).popped = (*st).popped - 1;
-                if curWid > 0 {
-                    dRem = wqCancel(&mut (*st).wq, curWid);
+            if wtIsRegistered(curTok) {
+                if wqContainsToken(&(*st).wq, curTok) {
+                    return wqRegisterToken(&mut (*st).wq, curTok, waker);
                 };
-                return 0 - 1;
+                if notifyRemoveId(&mut (*st).poppedIds, curTok.id) {
+                    return wtNone();
+                };
+            } else {
+                if owedId > 0 && notifyRemoveId(&mut (*st).poppedIds, owedId) {
+                    return wtNone();
+                };
             };
             if (*st).stored > 0 {
                 (*st).stored = 0;
-                if curWid > 0 {
-                    dRem = wqCancel(&mut (*st).wq, curWid);
-                };
-                return 0 - 1;
+                return wtNone();
             };
-            return wqRegister(&mut (*st).wq, curWid, waker);
+            if notifyPopOldestId(&mut (*st).poppedIds) {
+                return wtNone();
+            };
+            return wqRegisterToken(&mut (*st).wq, curTok, waker);
         });
-        if res < 0 {
-            (*self).waiterId = 0;
+        if !wtIsRegistered(res) {
+            (*self).waiter = wtNone();
+            (*self).owesPermitId = 0;
             (*self).done = true;
             return Poll::Ready { value: 0 };
         };
-        (*self).waiterId = res;
+        (*self).waiter = res;
+        (*self).owesPermitId = 0;
         return Poll::Pending;
+    };
+};
+
+impl Recoverable for AsyncNotifiedFut {
+    fn suspend(self: Self) -> Self [{ }] [{
+        affirm LinearFuture::spec(return) === LinearFuture::spec(self);
+    }] ~ {
+        s = self;
+        retainedId = asyncNotifyCancelWaiter(&s.inner, s.startGen, s.waiter, s.done, s.owesPermitId, false);
+        s.owesPermitId = retainedId;
+        s.waiter = wtNone();
+        return s;
     };
 };
 
@@ -515,7 +616,7 @@ struct AsyncNotify {
 
 impl AsyncNotify {
     fn new() -> Self [{ }] [{ }] {
-        inner = Arc::new(Mutex::new(AsyncNotifyState { stored: 0, popped: 0, gen: 0, wq: wqNew() }));
+        inner = Arc::new(Mutex::new(AsyncNotifyState { stored: 0, poppedIds: [], gen: 0, wq: wqNew() }));
         return Self { inner: inner };
     };
 
@@ -527,26 +628,33 @@ impl AsyncNotify {
         return self.inner.rawAddr();
     };
 
-    // Wakes the oldest queued waiter (granting it a popped permit), or stores up to 1 permit if none queued.
+    // Wakes the oldest queued waiter (recording its exact popped permit ID), or stores up to 1 permit if none queued.
     fn notifyOne(self: &Self) -> Int [{ }] [{ }] ~ {
         w = (*self.inner).withLock(fn(st: &mut AsyncNotifyState) -> Option<Waker> {
-            popped = wqPopOne(&mut (*st).wq);
-            if popped is Option::Some {
-                (*st).popped = (*st).popped + 1;
-            } else {
-                (*st).stored = 1;
+            popped = wqPopOneEntry(&mut (*st).wq);
+            return match popped {
+                Option::Some { value: e } => {
+                    WaiterEntry { id: eid, gen: igG, kind: igK, waker: waker } = e;
+                    (*st).poppedIds.push(eid);
+                    Option::Some { value: waker }
+                },
+                Option::None => {
+                    (*st).stored = 1;
+                    Option::None
+                },
             };
-            return popped;
         });
         return wakeOption(w);
     };
 
     // Broadcasts to all currently-registered waiters by advancing the generation and draining.
-    // Clears popped permits because every previously-popped waiter now completes via `gen != sGen`.
+    // Clears popped permit IDs because every previously-popped waiter now completes via `gen != sGen`,
+    // while leaving any unqueued stored permit intact.
     fn notifyAll(self: &Self) -> Int [{ }] [{ }] ~ {
         ws = (*self.inner).withLock(fn(st: &mut AsyncNotifyState) -> List<WaiterEntry> {
             (*st).gen = (*st).gen + 1;
-            (*st).popped = 0;
+            let emptyIds: List<Int> = [];
+            (*st).poppedIds = emptyIds;
             return wqDrainAll(&mut (*st).wq);
         });
         return wakeAllEntries(ws);
@@ -554,7 +662,7 @@ impl AsyncNotify {
 
     fn notified(self: &Self) -> AsyncNotifiedFut [{ }] [{ }] ~ {
         g = (*self.inner).withLock(fn(st: &mut AsyncNotifyState) -> Int => (*st).gen);
-        return AsyncNotifiedFut { inner: self.inner.clone(), startGen: g, waiterId: 0, done: false };
+        return AsyncNotifiedFut { inner: self.inner.clone(), startGen: g, waiter: wtNone(), done: false, owesPermitId: 0 };
     };
 };
 

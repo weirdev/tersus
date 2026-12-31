@@ -14,9 +14,9 @@ import std::core::storage { listReplace };
 import std::arc { Arc };
 import std::sync::locks { Mutex };
 import std::task::task { Poll, Waker, Context };
-import std::future::future { Future };
+import std::future::future { Future, LinearFuture, Recoverable };
 import std::sync::channel { RecvResult, TryRecvResult, SendResult, TrySendResult };
-import std::async::waiter { WaiterEntry, WaitQueue, wqNew, wqRegister, wqCancel, wqPopOne, wqDrainAll, wakeOption, wakeAllEntries };
+import std::async::waiter { WaiterToken, WaiterEntry, WaitQueue, wtNone, wtIsRegistered, wqNew, wqRegisterToken, wqCancelToken, wqCancelAndHandoffOne, wqPopOne, wqDrainAll, wakeOption, wakeAllEntries };
 
 // ---- AsyncOneshot<T> ----
 //
@@ -157,6 +157,21 @@ impl<V> Future for AsyncOneshotRx<V> {
     };
 };
 
+// `V: Dormant` ensures a ready `AsyncOneshotRx` cannot smuggle a registered waiter inside its
+// buffered `value: Option<V>` across suspension.
+impl<V: Dormant> Recoverable for AsyncOneshotRx<V> {
+    fn suspend(self: Self) -> Self [{ }] [{ }] ~ {
+        s = self;
+        if !s.done {
+            g = (*s.inner).lockVal();
+            // Clear only the registered waker; leave READY values and state intact for re-poll.
+            oldW = mem::replace(&mut g.value.waker, Option::None);
+            dU = g.unlock();
+        };
+        return s;
+    };
+};
+
 // ---- AsyncChannel<T> (bounded MPMC) ----
 
 fn makeEmptyOptSlots<T>(cap: Int) -> List<Option<T>, System>
@@ -186,23 +201,23 @@ struct AsyncChannelState<T> {
 struct AsyncSendFut<T> {
     inner: Arc<Mutex<AsyncChannelState<T>>>,
     value: Option<T>,
-    waiterId: Int,
+    waiter: WaiterToken,
     done: Bool,
+};
+
+fn asyncSendCancelWaiter<T>(inner: &Arc<Mutex<AsyncChannelState<T>>>, tok: WaiterToken, done: Bool) -> Int [{ }] [{ }] ~ {
+    if !done && wtIsRegistered(tok) {
+        g = (*(*inner)).lockVal();
+        baton = wqCancelAndHandoffOne(&mut g.value.sendWq, tok, g.value.len < g.value.cap || g.value.closed);
+        dU = g.unlock();
+        dW = wakeOption(baton);
+    };
+    return 0;
 };
 
 impl<T> Drop for AsyncSendFut<T> {
     fn drop(self: Self) -> Int ~ {
-        if !self.done && self.waiterId > 0 {
-            g = (*self.inner).lockVal();
-            removed = wqCancel(&mut g.value.sendWq, self.waiterId);
-            let baton: Option<Waker> = Option::None;
-            if !removed && (g.value.len < g.value.cap || g.value.closed) {
-                baton = wqPopOne(&mut g.value.sendWq);
-            };
-            dU = g.unlock();
-            dW = wakeOption(baton);
-        };
-        return 0;
+        return asyncSendCancelWaiter(&self.inner, self.waiter, self.done);
     };
 };
 
@@ -210,15 +225,15 @@ impl<V> Future for AsyncSendFut<V> {
     type Output = SendResult<V>;
     fn poll(self: &mut Self, cx: &Context) -> Poll<SendResult<V>> [{ }] [{ }] ~ {
         if (*self).done { return Poll::Pending; };
-        curWid = (*self).waiterId;
+        curTok = (*self).waiter;
         vOpt = mem::replace(&mut (*self).value, Option::None);
         g = (*(*self).inner).lockVal();
         if g.value.closed {
-            if curWid > 0 {
-                dRem = wqCancel(&mut g.value.sendWq, curWid);
+            if wtIsRegistered(curTok) {
+                dRem = wqCancelToken(&mut g.value.sendWq, curTok);
             };
             dU = g.unlock();
-            (*self).waiterId = 0;
+            (*self).waiter = wtNone();
             (*self).done = true;
             return match vOpt {
                 Option::Some { value: v } => Poll::Ready { value: SendResult::Closed { value: v } },
@@ -234,13 +249,13 @@ impl<V> Future for AsyncSendFut<V> {
                     nextTail = if g.value.tail >= 0 && g.value.tail < g.value.cap - 1 { g.value.tail + 1 } else { 0 };
                     g.value.tail = nextTail;
                     g.value.len = g.value.len + 1;
-                    if curWid > 0 {
-                        dRem = wqCancel(&mut g.value.sendWq, curWid);
+                    if wtIsRegistered(curTok) {
+                        dRem = wqCancelToken(&mut g.value.sendWq, curTok);
                     };
                     rw = wqPopOne(&mut g.value.recvWq);
                     dU = g.unlock();
                     dW = wakeOption(rw);
-                    (*self).waiterId = 0;
+                    (*self).waiter = wtNone();
                     (*self).done = true;
                     return Poll::Ready { value: SendResult::Sent };
                 },
@@ -251,33 +266,46 @@ impl<V> Future for AsyncSendFut<V> {
                 },
             };
         };
-        wid = wqRegister(&mut g.value.sendWq, curWid, cx.cloneWaker());
+        tok = wqRegisterToken(&mut g.value.sendWq, curTok, cx.cloneWaker());
         dU = g.unlock();
         (*self).value = vOpt;
-        (*self).waiterId = wid;
+        (*self).waiter = tok;
         return Poll::Pending;
+    };
+};
+
+// `V: Dormant` ensures an unpolled or parked `AsyncSendFut` cannot smuggle a registered waiter
+// inside its buffered `value: Option<V>` across suspension.
+impl<V: Dormant> Recoverable for AsyncSendFut<V> {
+    fn suspend(self: Self) -> Self [{ }] [{
+        affirm LinearFuture::spec(return) === LinearFuture::spec(self);
+    }] ~ {
+        s = self;
+        dC = asyncSendCancelWaiter(&s.inner, s.waiter, s.done);
+        s.waiter = wtNone();
+        return s;
     };
 };
 
 struct AsyncRecvFut<T> {
     inner: Arc<Mutex<AsyncChannelState<T>>>,
-    waiterId: Int,
+    waiter: WaiterToken,
     done: Bool,
+};
+
+fn asyncRecvCancelWaiter<T>(inner: &Arc<Mutex<AsyncChannelState<T>>>, tok: WaiterToken, done: Bool) -> Int [{ }] [{ }] ~ {
+    if !done && wtIsRegistered(tok) {
+        g = (*(*inner)).lockVal();
+        baton = wqCancelAndHandoffOne(&mut g.value.recvWq, tok, g.value.len > 0 || g.value.closed);
+        dU = g.unlock();
+        dW = wakeOption(baton);
+    };
+    return 0;
 };
 
 impl<T> Drop for AsyncRecvFut<T> {
     fn drop(self: Self) -> Int ~ {
-        if !self.done && self.waiterId > 0 {
-            g = (*self.inner).lockVal();
-            removed = wqCancel(&mut g.value.recvWq, self.waiterId);
-            let baton: Option<Waker> = Option::None;
-            if !removed && (g.value.len > 0 || g.value.closed) {
-                baton = wqPopOne(&mut g.value.recvWq);
-            };
-            dU = g.unlock();
-            dW = wakeOption(baton);
-        };
-        return 0;
+        return asyncRecvCancelWaiter(&self.inner, self.waiter, self.done);
     };
 };
 
@@ -285,7 +313,7 @@ impl<V> Future for AsyncRecvFut<V> {
     type Output = RecvResult<V>;
     fn poll(self: &mut Self, cx: &Context) -> Poll<RecvResult<V>> [{ }] [{ }] ~ {
         if (*self).done { return Poll::Pending; };
-        curWid = (*self).waiterId;
+        curTok = (*self).waiter;
         g = (*(*self).inner).lockVal();
         if g.value.len > 0 && g.value.cap > 0 {
             slots = mem::replace(&mut g.value.slots, []);
@@ -297,13 +325,13 @@ impl<V> Future for AsyncRecvFut<V> {
             nextHead = if g.value.head >= 0 && g.value.head < g.value.cap - 1 { g.value.head + 1 } else { 0 };
             g.value.head = nextHead;
             g.value.len = g.value.len - 1;
-            if curWid > 0 {
-                dRem = wqCancel(&mut g.value.recvWq, curWid);
+            if wtIsRegistered(curTok) {
+                dRem = wqCancelToken(&mut g.value.recvWq, curTok);
             };
             sw = wqPopOne(&mut g.value.sendWq);
             dU = g.unlock();
             dW = wakeOption(sw);
-            (*self).waiterId = 0;
+            (*self).waiter = wtNone();
             (*self).done = true;
             return match got {
                 Option::Some { value: v } => Poll::Ready { value: RecvResult::Value { value: v } },
@@ -311,18 +339,27 @@ impl<V> Future for AsyncRecvFut<V> {
             };
         };
         if g.value.closed {
-            if curWid > 0 {
-                dRem = wqCancel(&mut g.value.recvWq, curWid);
+            if wtIsRegistered(curTok) {
+                dRem = wqCancelToken(&mut g.value.recvWq, curTok);
             };
             dU = g.unlock();
-            (*self).waiterId = 0;
+            (*self).waiter = wtNone();
             (*self).done = true;
             return Poll::Ready { value: RecvResult::Closed };
         };
-        wid = wqRegister(&mut g.value.recvWq, curWid, cx.cloneWaker());
+        tok = wqRegisterToken(&mut g.value.recvWq, curTok, cx.cloneWaker());
         dU = g.unlock();
-        (*self).waiterId = wid;
+        (*self).waiter = tok;
         return Poll::Pending;
+    };
+};
+
+impl<V: Dormant> Recoverable for AsyncRecvFut<V> {
+    fn suspend(self: Self) -> Self [{ }] [{ }] ~ {
+        s = self;
+        dC = asyncRecvCancelWaiter(&s.inner, s.waiter, s.done);
+        s.waiter = wtNone();
+        return s;
     };
 };
 
@@ -401,7 +438,7 @@ impl<T> AsyncChannel<T> {
         return AsyncSendFut<T> {
             inner: self.inner.clone(),
             value: Option::Some { value: value },
-            waiterId: 0,
+            waiter: wtNone(),
             done: false,
         };
     };
@@ -409,7 +446,7 @@ impl<T> AsyncChannel<T> {
     fn recv(self: &Self) -> AsyncRecvFut<T> [{ }] [{ }] {
         return AsyncRecvFut<T> {
             inner: self.inner.clone(),
-            waiterId: 0,
+            waiter: wtNone(),
             done: false,
         };
     };

@@ -4,7 +4,7 @@ import std::core::types { Option };
 import std::core::ownership { Clone, Copy, Drop };
 import std::eq::eq { Eq };
 import std::task::task { Poll, LinearPoll, Context };
-import std::future::future { Future, LinearFuture, SpecPred };
+import std::future::future { Future, LinearFuture, Recoverable, SpecPred };
 
 // ---- YieldNow ----
 
@@ -52,6 +52,16 @@ impl<F: LinearFuture + ?Drop, G: Fn(self, F::Output) -> Out + ?Drop, Out: ?Drop>
             LinearPoll::Ready { value: v } => LinearPoll::Ready { value: cb(v) },
             LinearPoll::Pending { next: nf } => LinearPoll::Pending { next: Map<F, G, Out> { fut: nf, cb: cb } },
         };
+    };
+};
+
+impl<F: LinearFuture + Recoverable + ?Drop, G: Fn(self, F::Output) -> Out + Dormant + ?Drop, Out: ?Drop> Recoverable for Map<F, G, Out> {
+    fn suspend(self: Self) -> Self [{ }] [{
+        affirm LinearFuture::spec(return) === LinearFuture::spec(self);
+    }] ~ {
+        fut = self.fut.suspend();
+        cb = self.cb;
+        return Map<F, G, Out> { fut: fut, cb: cb };
     };
 };
 
@@ -264,6 +274,224 @@ impl<FA: LinearFuture + ?Drop, FB: LinearFuture + ?Drop> LinearFuture for Join2<
                 };
             },
         };
+    };
+};
+
+// `FA::Output: Dormant` and `FB::Output: Dormant` ensure a completed arm's cached output
+// cannot smuggle a registered waiter inside `LeftDone` / `RightDone` across suspension.
+impl<FA: LinearFuture + Recoverable + ?Drop, FB: LinearFuture + Recoverable + ?Drop> Recoverable for Join2<FA, FB> where FA::Output: Dormant, FB::Output: Dormant {
+    fn suspend(self: Self) -> Self [{ }] [{
+        affirm LinearFuture::spec(return) === LinearFuture::spec(self);
+    }] ~ {
+        turn = self.turn;
+        ghost sp = self.sp;
+        match self.state {
+            Join2State::Both { a: fa, b: fb } => {
+                na = fa.suspend();
+                nb = fb.suspend();
+                nxt = Join2<FA, FB> { state: Join2State::Both { a: na, b: nb }, turn: turn, sp: sp };
+                affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+                return nxt;
+            },
+            Join2State::LeftDone { outA: va, b: fb } => {
+                nb = fb.suspend();
+                nxt = Join2<FA, FB> { state: Join2State::LeftDone { outA: va, b: nb }, turn: turn, sp: sp };
+                affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+                return nxt;
+            },
+            Join2State::RightDone { a: fa, outB: vb } => {
+                na = fa.suspend();
+                nxt = Join2<FA, FB> { state: Join2State::RightDone { a: na, outB: vb }, turn: turn, sp: sp };
+                affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+                return nxt;
+            },
+        };
+    };
+};
+
+// ---- Race (Recoverable non-dropping two-way race) ----
+
+// Outcome of `Race<FA, FB>`: carries the winning arm's output together with the suspended
+// remaining arm so linear or recoverable losers are never silently dropped.
+enum RaceResult<A: ?Drop, B: ?Drop, FA: ?Drop, FB: ?Drop> {
+    Left { value: A, remaining: FB },
+    Right { value: B, remaining: FA },
+};
+
+// Composed non-owning witness for `Race<FA, FB>` preserving both the winning output's spec
+// and the remaining suspended future's exact `LinearFuture::spec`.
+ghost struct RaceSpec<FA: LinearFuture + ?Drop, FB: LinearFuture + ?Drop> {
+    pub a: Option<FA::Spec>,
+    pub b: Option<FB::Spec>,
+};
+
+impl<FA: LinearFuture + ?Drop, FB: LinearFuture + ?Drop> SpecPred<RaceResult<FA::Output, FB::Output, FA, FB>> for RaceSpec<FA, FB> {
+    ghost fn holds(self: &Self, out: &RaceResult<FA::Output, FB::Output, FA, FB>) -> Bool [{ }] [{
+        affirm return = true => (*out) is RaceResult::Left => self.a is Option::Some => SpecPred::holds((self.a as Option::Some).value, ((*out) as RaceResult::Left).value) = true;
+        affirm return = true => (*out) is RaceResult::Left => LinearFuture::spec(((*out) as RaceResult::Left).remaining) === self.b;
+        affirm return = true => (*out) is RaceResult::Right => self.b is Option::Some => SpecPred::holds((self.b as Option::Some).value, ((*out) as RaceResult::Right).value) = true;
+        affirm return = true => (*out) is RaceResult::Right => LinearFuture::spec(((*out) as RaceResult::Right).remaining) === self.a;
+        affirm (*out) is RaceResult::Left => self.a is Option::None => LinearFuture::spec(((*out) as RaceResult::Left).remaining) === self.b => return = true;
+        affirm (*out) is RaceResult::Left => self.a is Option::Some => SpecPred::holds((self.a as Option::Some).value, ((*out) as RaceResult::Left).value) = true => LinearFuture::spec(((*out) as RaceResult::Left).remaining) === self.b => return = true;
+        affirm (*out) is RaceResult::Right => self.b is Option::None => LinearFuture::spec(((*out) as RaceResult::Right).remaining) === self.a => return = true;
+        affirm (*out) is RaceResult::Right => self.b is Option::Some => SpecPred::holds((self.b as Option::Some).value, ((*out) as RaceResult::Right).value) = true => LinearFuture::spec(((*out) as RaceResult::Right).remaining) === self.a => return = true;
+    }] {
+        if (*out) is RaceResult::Left {
+            if self.a is Option::Some {
+                okA = SpecPred::holds(&(self.a as Option::Some).value, &((*out) as RaceResult::Left).value);
+                if okA != true { return false; };
+                return LinearFuture::spec(&((*out) as RaceResult::Left).remaining) === self.b;
+            };
+            return LinearFuture::spec(&((*out) as RaceResult::Left).remaining) === self.b;
+        };
+        if self.b is Option::Some {
+            okB = SpecPred::holds(&(self.b as Option::Some).value, &((*out) as RaceResult::Right).value);
+            if okB != true { return false; };
+            return LinearFuture::spec(&((*out) as RaceResult::Right).remaining) === self.a;
+        };
+        return LinearFuture::spec(&((*out) as RaceResult::Right).remaining) === self.a;
+    };
+};
+
+ghost fn proveRaceLeftHolds<FA: LinearFuture + ?Drop, FB: LinearFuture + ?Drop>(sp: &RaceSpec<FA, FB>, out: &RaceResult<FA::Output, FB::Output, FA, FB>) -> Int
+    [{
+        affirm (*out) is RaceResult::Left;
+        affirm sp.a is Option::Some => SpecPred::holds((sp.a as Option::Some).value, ((*out) as RaceResult::Left).value) = true;
+        affirm LinearFuture::spec(((*out) as RaceResult::Left).remaining) === sp.b;
+    }]
+    [{
+        affirm SpecPred::holds(*sp, *out) = true;
+    }]
+{
+    if sp.a is Option::Some {
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn proveRaceRightHolds<FA: LinearFuture + ?Drop, FB: LinearFuture + ?Drop>(sp: &RaceSpec<FA, FB>, out: &RaceResult<FA::Output, FB::Output, FA, FB>) -> Int
+    [{
+        affirm (*out) is RaceResult::Right;
+        affirm sp.b is Option::Some => SpecPred::holds((sp.b as Option::Some).value, ((*out) as RaceResult::Right).value) = true;
+        affirm LinearFuture::spec(((*out) as RaceResult::Right).remaining) === sp.a;
+    }]
+    [{
+        affirm SpecPred::holds(*sp, *out) = true;
+    }]
+{
+    if sp.b is Option::Some {
+        return 0;
+    };
+    return 0;
+};
+
+ghost fn captureRaceSpec<FA: LinearFuture + ?Drop, FB: LinearFuture + ?Drop>(a: &FA, b: &FB) -> RaceSpec<FA, FB> [{ }] [{
+    affirm return.a === LinearFuture::spec(*a);
+    affirm return.b === LinearFuture::spec(*b);
+}] {
+    return RaceSpec<FA, FB> { a: LinearFuture::spec(a), b: LinearFuture::spec(b) };
+};
+
+// Fair non-dropping race of two `Recoverable` futures: alternates poll priority across `Pending`
+// turns, stops on the first ready arm (never polling both to completion), and suspends the
+// remaining arm before returning it.
+struct Race<FA: LinearFuture + Recoverable + ?Drop, FB: LinearFuture + Recoverable + ?Drop> {
+    a: FA,
+    b: FB,
+    turn: Int,
+    ghost sp: RaceSpec<FA, FB>,
+} invariant [{
+    affirm LinearFuture::spec(a) === sp.a;
+    affirm LinearFuture::spec(b) === sp.b;
+}];
+
+fn race<FA: LinearFuture + Recoverable + ?Drop, FB: LinearFuture + Recoverable + ?Drop>(a: FA, b: FB) -> Race<FA, FB> [{ }] [{
+    affirm LinearFuture::spec(return) === Option::Some { value: RaceSpec<FA, FB> { a: LinearFuture::spec(a), b: LinearFuture::spec(b) } };
+}] {
+    ghost sp = captureRaceSpec(&a, &b);
+    return Race<FA, FB> { a: a, b: b, turn: 0, sp: sp };
+};
+
+impl<FA: LinearFuture + Recoverable + ?Drop, FB: LinearFuture + Recoverable + ?Drop> LinearFuture for Race<FA, FB> {
+    type Output = RaceResult<FA::Output, FB::Output, FA, FB>;
+    type Spec = RaceSpec<FA, FB>;
+    ghost fn spec(self: &Self) -> Option<RaceSpec<FA, FB>> [{ }] [{
+        affirm return === Option::Some { value: self.sp };
+    }] {
+        return Option::Some { value: self.sp };
+    };
+    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<RaceResult<FA::Output, FB::Output, FA, FB>, Self> [{ }] [{
+        affirm return is LinearPoll::Pending => LinearFuture::spec((return as LinearPoll::Pending).next) === LinearFuture::spec(self);
+        affirm return is LinearPoll::Ready => LinearFuture::spec(self) is Option::Some => SpecPred::holds((LinearFuture::spec(self) as Option::Some).value, (return as LinearPoll::Ready).value) = true;
+    }] ~ {
+        firstA = self.turn % 2 = 0;
+        nextTurn = self.turn + 1;
+        ghost sp = self.sp;
+        fa = self.a;
+        fb = self.b;
+        if firstA {
+            match fa.pollLinear(cx) {
+                LinearPoll::Ready { value: va } => {
+                    remB = fb.suspend();
+                    out = RaceResult::Left { value: va, remaining: remB };
+                    ghost dH = proveRaceLeftHolds(&sp, &out);
+                    return LinearPoll::Ready { value: out };
+                },
+                LinearPoll::Pending { next: na } => {
+                    match fb.pollLinear(cx) {
+                        LinearPoll::Ready { value: vb } => {
+                            remA = na.suspend();
+                            out = RaceResult::Right { value: vb, remaining: remA };
+                            ghost dH = proveRaceRightHolds(&sp, &out);
+                            return LinearPoll::Ready { value: out };
+                        },
+                        LinearPoll::Pending { next: nb } => {
+                            nxt = Race<FA, FB> { a: na, b: nb, turn: nextTurn, sp: sp };
+                            affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+                            return LinearPoll::Pending { next: nxt };
+                        },
+                    };
+                },
+            };
+        } else {
+            match fb.pollLinear(cx) {
+                LinearPoll::Ready { value: vb } => {
+                    remA = fa.suspend();
+                    out = RaceResult::Right { value: vb, remaining: remA };
+                    ghost dH = proveRaceRightHolds(&sp, &out);
+                    return LinearPoll::Ready { value: out };
+                },
+                LinearPoll::Pending { next: nb } => {
+                    match fa.pollLinear(cx) {
+                        LinearPoll::Ready { value: va } => {
+                            remB = nb.suspend();
+                            out = RaceResult::Left { value: va, remaining: remB };
+                            ghost dH = proveRaceLeftHolds(&sp, &out);
+                            return LinearPoll::Ready { value: out };
+                        },
+                        LinearPoll::Pending { next: na } => {
+                            nxt = Race<FA, FB> { a: na, b: nb, turn: nextTurn, sp: sp };
+                            affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+                            return LinearPoll::Pending { next: nxt };
+                        },
+                    };
+                },
+            };
+        };
+    };
+};
+
+impl<FA: LinearFuture + Recoverable + ?Drop, FB: LinearFuture + Recoverable + ?Drop> Recoverable for Race<FA, FB> {
+    fn suspend(self: Self) -> Self [{ }] [{
+        affirm LinearFuture::spec(return) === LinearFuture::spec(self);
+    }] ~ {
+        turn = self.turn;
+        ghost sp = self.sp;
+        na = self.a.suspend();
+        nb = self.b.suspend();
+        nxt = Race<FA, FB> { a: na, b: nb, turn: turn, sp: sp };
+        affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+        return nxt;
     };
 };
 
