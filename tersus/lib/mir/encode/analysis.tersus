@@ -7,7 +7,19 @@ import std::set::set { HashSet };
 
 import data::ast::ast { AstNode, AstStatement, AstValidation };
 import data::codec::codec { Token };
-import data::defs::defs { DefEntry, defIsFnTrait, defIsGhost, defTrait };
+import data::defs::defs {
+    DefEntry,
+    DefKind,
+    LangItem,
+    defBaseDef,
+    defByLangItem,
+    defImplNameForCheckNameMap,
+    defIsFnTrait,
+    defIsGhost,
+    defNameByLangItem,
+    defTrait,
+    parseRegionAllocCall
+};
 import data::intrinsics::intrinsics { MirIntrinsic, mirIntrinsicFromWord, isWorldReaderIntrinsic };
 import data::meta::meta { LocalKind, FnKind, mirModelAttr };
 
@@ -47,6 +59,7 @@ import mir::analysis::rows {
 import mir::analysis::types {
     TypeTable,
     baseNameOf,
+    buildTypeTable,
     TypeDeclInfo,
     referenceType,
     isMutRef,
@@ -65,7 +78,8 @@ import mir::analysis::types {
     tupleElemTypes,
     typeContainsReferences,
     typeMayMutate,
-    listHasString
+    listHasString,
+    variantFamily
 };
 import mir::copies::keys { sameTokens, copyFind };
 import mir::encode::candidates { candidateBlockOrder };
@@ -76,7 +90,13 @@ pub import mir::encode::candidates {
     candidateModelled,
     candidatePlaces
 };
-import mir::encode::types { SharedEnvData, buildSharedEnvData, splitEnvLookup };
+import mir::encode::types {
+    AllocMethodImpls,
+    SharedEnvData,
+    buildSharedEnvData,
+    emptyAllocMethodImpls,
+    splitEnvLookup
+};
 import mir::encode::wire {
     mayDivergeInBase,
     splitListItems,
@@ -87,15 +107,18 @@ import mir::encode::wire {
     splitValidationAt,
     splitWithoutAscription
 };
-import mir::full::full { FullProgram };
+import mir::full::full { FullProgram, FullRecord };
 import mir::full::records { splitNodeRef, EnvEntry, entryAt };
 import mir::full::tokens {
+    isClosureTypeTag,
     textAt,
     textStrAt,
     wordIs,
     numberAt,
     integerAt,
     sliceTokens,
+    typeEnd,
+    argEnd,
     operandEnd,
     stepsEnd,
     word,
@@ -1929,10 +1952,724 @@ fn isTrapStmt(line: &List<Token>) -> Bool ~ {
     if rvPos < 0 || !wordIs(line, rvPos, "listop") || rvPos >= size(line) - 1 { return false; };
     return wordIs(line, rvPos + 1, "trap");
 };
+fn isDynDropOwnedStmt(line: &List<Token>) -> Bool ~ {
+    rvPos = statementRvaluePos(line);
+    if rvPos < 0 || !wordIs(line, rvPos, "listop") || rvPos >= size(line) - 1 { return false; };
+    return wordIs(line, rvPos + 1, "dynDropOwned");
+};
 fn isUncheckedSeqGrowStmt(line: &List<Token>) -> Bool ~ {
     rvPos = statementRvaluePos(line);
     if rvPos < 0 || !wordIs(line, rvPos, "listop") || rvPos >= size(line) - 1 { return false; };
     return wordIs(line, rvPos + 1, "newArray") || wordIs(line, rvPos + 1, "ListPush") || wordIs(line, rvPos + 1, "trap");
+};
+fn pushDropOwnerFn(dropByOwner: &HashMap<String, String>, key: &String, seenFns: &mut HashSet<String>, out: &mut List<String>) -> Bool ~ {
+    di = dropByOwner.lookupIndex(key);
+    if di >= 0 {
+        dfRef = dropByOwner.valueRefAt(di);
+        if size(&(*dfRef).bytes) > 0 {
+            if seenFns.insertBorrowed(dfRef) {
+                out.push(clone(*dfRef));
+            };
+            return true;
+        };
+    };
+    return false;
+};
+fn collectDeclDropDeps(
+    decls: &HashMap<String, TypeDeclInfo>,
+    variantOwners: &HashMap<String, String>,
+    dropByOwner: &HashMap<String, String>,
+    closureDropDeps: &List<String>,
+    closureFailClosed: Bool,
+    ownerKey: &String,
+    seenTys: &mut HashSet<String>,
+    seenFns: &mut HashSet<String>,
+    out: &mut List<String>,
+    hasOpaqueDrop: &mut Bool
+) -> Int ~ {
+    di = decls.lookupIndex(ownerKey);
+    if di < 0 || di >= decls.size() {
+        bn = baseNameOf(ownerKey);
+        if bn != ownerKey {
+            di = decls.lookupIndex(&bn);
+        };
+    };
+    if di < 0 || di >= decls.size() { return 0; };
+    decl = decls.valueRefAt(di);
+    if (*decl).isStruct {
+        for fi in 0..size(&(*decl).structFields) {
+            if fi < size(&(*decl).structFields) {
+                sf = &get((*decl).structFields, fi);
+                d2 = collectDropDepsInType(decls, variantOwners, dropByOwner, closureDropDeps, closureFailClosed, &(*sf).ty, seenTys, seenFns, out, hasOpaqueDrop);
+            };
+        };
+    } else {
+        for vi in 0..size(&(*decl).enumVariants) {
+            if vi < size(&(*decl).enumVariants) {
+                ev = &get((*decl).enumVariants, vi);
+                for fi in 0..size(&(*ev).fields) {
+                    if fi < size(&(*ev).fields) {
+                        sf = &get((*ev).fields, fi);
+                        d3 = collectDropDepsInType(decls, variantOwners, dropByOwner, closureDropDeps, closureFailClosed, &(*sf).ty, seenTys, seenFns, out, hasOpaqueDrop);
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn collectDropDepsInType(
+    decls: &HashMap<String, TypeDeclInfo>,
+    variantOwners: &HashMap<String, String>,
+    dropByOwner: &HashMap<String, String>,
+    closureDropDeps: &List<String>,
+    closureFailClosed: Bool,
+    ty: &List<Token>,
+    seenTys: &mut HashSet<String>,
+    seenFns: &mut HashSet<String>,
+    out: &mut List<String>,
+    hasOpaqueDrop: &mut Bool
+) -> Int ~ {
+    if size(ty) = 0 { return 0; };
+    if wordIs(ty, 0, "ref") || wordIs(ty, 0, "mutref") || wordIs(ty, 0, "sref") || wordIs(ty, 0, "lref") || wordIs(ty, 0, "lmutref") || wordIs(ty, 0, "addr") || wordIs(ty, 0, "block") || wordIs(ty, 0, "blockr") || wordIs(ty, 0, "fn") || wordIs(ty, 0, "fnc") {
+        return 0;
+    };
+    if isClosureTypeTag(textStrAt(ty, 0)) {
+        if closureFailClosed {
+            *hasOpaqueDrop = true;
+            return 0;
+        };
+        for cd in closureDropDeps {
+            if seenFns.insertBorrowed(cd) {
+                out.push(clone(cd));
+            };
+        };
+        return 0;
+    };
+    if wordIs(ty, 0, "tuple") {
+        n = numberAt(ty, 1);
+        at = 2;
+        if n > 0 {
+            for i in 0..n {
+                end = typeEnd(ty, at);
+                if end > at {
+                    et = sliceTokens(ty, at, end);
+                    d0 = collectDropDepsInType(decls, variantOwners, dropByOwner, closureDropDeps, closureFailClosed, &et, seenTys, seenFns, out, hasOpaqueDrop);
+                    at = end;
+                };
+            };
+        };
+        return 0;
+    };
+    if wordIs(ty, 0, "array") || wordIs(ty, 0, "uninit") {
+        end = typeEnd(ty, 1);
+        if end > 1 {
+            et = sliceTokens(ty, 1, end);
+            d0 = collectDropDepsInType(decls, variantOwners, dropByOwner, closureDropDeps, closureFailClosed, &et, seenTys, seenFns, out, hasOpaqueDrop);
+        };
+        return 0;
+    };
+    if wordIs(ty, 0, "variant") && size(ty) >= 2 {
+        vname = textAt(ty, 1);
+        vKey = "variant:".concatString(&vname);
+        if !seenTys.insertBorrowed(&vKey) { return 0; };
+        voIdx = variantOwners.lookupIndex(&vname);
+        ownerKey = if voIdx >= 0 { clone(*variantOwners.valueRefAt(voIdx)) } else { variantFamily(&vname) };
+        if size(&ownerKey.bytes) = 0 { return 0; };
+        d0 = pushDropOwnerFn(dropByOwner, &ownerKey, seenFns, out);
+        bn = baseNameOf(&ownerKey);
+        if bn != ownerKey {
+            dB = pushDropOwnerFn(dropByOwner, &bn, seenFns, out);
+        };
+        di = decls.lookupIndex(&ownerKey);
+        if di < 0 || di >= decls.size() {
+            if bn != ownerKey { di = decls.lookupIndex(&bn); };
+        };
+        if di >= 0 && di < decls.size() {
+            decl = decls.valueRefAt(di);
+            if !(*decl).isStruct {
+                matched = false;
+                for vi in 0..size(&(*decl).enumVariants) {
+                    if vi < size(&(*decl).enumVariants) {
+                        ev = &get((*decl).enumVariants, vi);
+                        if (*ev).name = vname {
+                            matched = true;
+                            for fi in 0..size(&(*ev).fields) {
+                                if fi < size(&(*ev).fields) {
+                                    sf = &get((*ev).fields, fi);
+                                    dF = collectDropDepsInType(decls, variantOwners, dropByOwner, closureDropDeps, closureFailClosed, &(*sf).ty, seenTys, seenFns, out, hasOpaqueDrop);
+                                };
+                            };
+                        };
+                    };
+                };
+                if matched { return 0; };
+            };
+        };
+        return collectDeclDropDeps(decls, variantOwners, dropByOwner, closureDropDeps, closureFailClosed, &ownerKey, seenTys, seenFns, out, hasOpaqueDrop);
+    };
+    if wordIs(ty, 0, "named") {
+        ownerKey = instanceNameAt(ty, 0);
+        if !seenTys.insertBorrowed(&ownerKey) { return 0; };
+        hasDrop = pushDropOwnerFn(dropByOwner, &ownerKey, seenFns, out);
+        bn = baseNameOf(&ownerKey);
+        if bn != ownerKey {
+            if pushDropOwnerFn(dropByOwner, &bn, seenFns, out) { hasDrop = true; };
+        };
+        hasInstDecl = decls.lookupIndex(&ownerKey) >= 0;
+        if hasDrop || !hasInstDecl {
+            n = numberAt(ty, 2);
+            at = 3;
+            if n > 0 {
+                for i in 0..n {
+                    if wordIs(ty, at, "type") {
+                        end = typeEnd(ty, at +| 1);
+                        if end > at +| 1 {
+                            et = sliceTokens(ty, at +| 1, end);
+                            d1 = collectDropDepsInType(decls, variantOwners, dropByOwner, closureDropDeps, closureFailClosed, &et, seenTys, seenFns, out, hasOpaqueDrop);
+                        };
+                    };
+                    at = argEnd(ty, at);
+                };
+            };
+        };
+        return collectDeclDropDeps(decls, variantOwners, dropByOwner, closureDropDeps, closureFailClosed, &ownerKey, seenTys, seenFns, out, hasOpaqueDrop);
+    };
+    return 0;
+};
+fn isSharedRefLocal(info: &FnInfo, lid: Int) -> Bool ~ {
+    li = info.locals.lookupIndex(&lid);
+    if li < 0 { return false; };
+    ty = &(*info.locals.valueRefAt(li)).ty;
+    return wordIs(ty, 0, "ref") || wordIs(ty, 0, "lref") || wordIs(ty, 0, "sref");
+};
+fn borrowedViewLocals(info: &FnInfo) -> HashSet<Int> ~ {
+    let views: HashSet<Int> = HashSet::new();
+    let nonView: HashSet<Int> = HashSet::new();
+    nonView.insert(0);
+    for p in &info.params {
+        if intListHas(&info.borrowed, p) && !intListHas(&info.mutBorrowed, p) {
+            views.insert(p);
+        } else {
+            nonView.insert(p);
+        };
+    };
+    let assigned: HashSet<Int> = HashSet::new();
+    for blk in &info.blocks {
+        n = size(&blk.lines);
+        if n > 0 {
+            term = get(&blk.lines, n - 1);
+            if wordIs(term, 0, "call") {
+                c = parseCallTerm(term);
+                if c.isCall { nonView.insert(c.dest); };
+            };
+            for si in 0..n - 1 {
+                line = get(&blk.lines, si);
+                if wordIs(line, 0, "assignref") {
+                    rO = integerAt(line, 1);
+                    if rO is Option::Some { nonView.insert((rO as Option::Some).value); };
+                } else if wordIs(line, 0, "assign") {
+                    dO = integerAt(line, 1);
+                    if dO is Option::Some {
+                        d = (dO as Option::Some).value;
+                        assigned.insert(d);
+                        if wordIs(line, 2, "borrowmut") {
+                            rO = integerAt(line, 3);
+                            if rO is Option::Some { nonView.insert((rO as Option::Some).value); };
+                            nonView.insert(d);
+                        } else if wordIs(line, 2, "listop") && wordIs(line, 3, "swapRef") {
+                            rO = operandLocalAt(line, 5);
+                            if rO is Option::Some { nonView.insert((rO as Option::Some).value); };
+                            nonView.insert(d);
+                        } else if !(wordIs(line, 2, "readfield") || wordIs(line, 2, "tupleindex") || wordIs(line, 2, "asvariant") || wordIs(line, 2, "deref") || wordIs(line, 2, "use")) {
+                            nonView.insert(d);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    changed = true;
+    while changed ~ {
+        changed = false;
+        for lid in &info.localIds {
+            if !views.contains(&lid) && !nonView.contains(&lid) && assigned.contains(&lid) {
+                allView = true;
+                for blk in &info.blocks {
+                    n = size(&blk.lines);
+                    if n > 1 && allView {
+                        for si in 0..n - 1 {
+                            line = get(&blk.lines, si);
+                            if allView && wordIs(line, 0, "assign") && integerAt(line, 1).unwrapOr(0 - 1) = lid {
+                                if !wordIs(line, 3, "copy") {
+                                    allView = false;
+                                } else {
+                                    srcO = operandLocalAt(line, 3);
+                                    if srcO is Option::None {
+                                        allView = false;
+                                    } else {
+                                        src = (srcO as Option::Some).value;
+                                        if !views.contains(&src) && !isSharedRefLocal(info, src) {
+                                            allView = false;
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+                if allView {
+                    views.insert(lid);
+                    changed = true;
+                };
+            };
+        };
+    };
+    return views;
+};
+fn lineUsesLocal(line: &List<Token>, lid: Int) -> Bool ~ {
+    if wordIs(line, 0, "ghost") { return false; };
+    n = size(line);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(*line); }] shrinks n - i {
+        if (wordIs(line, i, "copy") || wordIs(line, i, "move")) && i + 1 < n {
+            vO = integerAt(line, i + 1);
+            if vO is Option::Some && (vO as Option::Some).value = lid { return true; };
+        };
+        if (wordIs(line, i, "borrow") || wordIs(line, i, "borrowmut")) && i + 1 < n {
+            vO = integerAt(line, i + 1);
+            if vO is Option::Some && (vO as Option::Some).value = lid { return true; };
+        };
+        i = i + 1;
+    };
+    return false;
+};
+fn blockIndexById(info: &FnInfo, bid: Int) -> Int ~ {
+    for bi in 0..size(&info.blocks) {
+        if get(&info.blocks, bi).id = bid { return bi; };
+    };
+    return 0 - 1;
+};
+fn unconditionallyConsumedLocals(info: &FnInfo) -> HashSet<Int> ~ {
+    let consumed: HashSet<Int> = HashSet::new();
+    let ineligible: HashSet<Int> = HashSet::new();
+    ineligible.insert(0);
+    for p in &info.params { ineligible.insert(p); };
+    let defCount: HashMap<Int, Int> = HashMap::new();
+    let defBlk: HashMap<Int, Int> = HashMap::new();
+    let defStartSi: HashMap<Int, Int> = HashMap::new();
+    for bi in 0..size(&info.blocks) {
+        blk = get(&info.blocks, bi);
+        n = size(&blk.lines);
+        if n > 0 {
+            for si in 0..n - 1 {
+                line = get(&blk.lines, si);
+                if wordIs(line, 0, "assignref") {
+                    rO = integerAt(line, 1);
+                    if rO is Option::Some { ineligible.insert((rO as Option::Some).value); };
+                } else if wordIs(line, 0, "assign") {
+                    dO = integerAt(line, 1);
+                    if dO is Option::Some {
+                        d = (dO as Option::Some).value;
+                        prev = 0;
+                        di = defCount.lookupIndex(&d);
+                        if di >= 0 { prev = *defCount.valueRefAt(di); };
+                        defCount.insert(d, prev +| 1);
+                        defBlk.insert(d, bi);
+                        defStartSi.insert(d, si +| 1);
+                        if wordIs(line, 2, "borrowmut") {
+                            rO = integerAt(line, 3);
+                            if rO is Option::Some { ineligible.insert((rO as Option::Some).value); };
+                            ineligible.insert(d);
+                        } else if wordIs(line, 2, "listop") && wordIs(line, 3, "swapRef") {
+                            rO = operandLocalAt(line, 5);
+                            if rO is Option::Some { ineligible.insert((rO as Option::Some).value); };
+                            ineligible.insert(d);
+                        };
+                    };
+                };
+            };
+            term = get(&blk.lines, n - 1);
+            if wordIs(term, 0, "call") {
+                c = parseCallTerm(term);
+                if c.isCall {
+                    d = c.dest;
+                    prev = 0;
+                    di = defCount.lookupIndex(&d);
+                    if di >= 0 { prev = *defCount.valueRefAt(di); };
+                    defCount.insert(d, prev +| 1);
+                    nbi = blockIndexById(info, c.nextBlock);
+                    if nbi >= 0 {
+                        defBlk.insert(d, nbi);
+                        defStartSi.insert(d, 0);
+                    } else {
+                        ineligible.insert(d);
+                    };
+                };
+            };
+        };
+    };
+    for lid in &info.localIds {
+        if !ineligible.contains(&lid) {
+            di = defCount.lookupIndex(&lid);
+            if di >= 0 && *defCount.valueRefAt(di) = 1 {
+                biPos = defBlk.lookupIndex(&lid);
+                siPos = defStartSi.lookupIndex(&lid);
+                if biPos >= 0 && siPos >= 0 {
+                    bi = *defBlk.valueRefAt(biPos);
+                    startSi = *defStartSi.valueRefAt(siPos);
+                    if bi >= 0 && bi < size(&info.blocks) {
+                        blk = get(&info.blocks, bi);
+                        n = size(&blk.lines);
+                        if n > 0 && startSi >= 0 && startSi < n {
+                            term = get(&blk.lines, n - 1);
+                            isRetBlk = wordIs(term, 0, "return");
+                            found = false;
+                            consumeSi = 0 - 1;
+                            for si in startSi..n - 1 {
+                                if !found && si >= 0 && si < size(&blk.lines) {
+                                    line = get(&blk.lines, si);
+                                    if wordIs(line, 0, "ghost") && wordIs(line, 1, "dissolve") && size(line) >= 5 {
+                                        vO = integerAt(line, size(line) - 1);
+                                        if vO is Option::Some && (vO as Option::Some).value = lid {
+                                            found = true;
+                                            consumeSi = si;
+                                        };
+                                    } else if wordIs(line, 0, "assign") && wordIs(line, 2, "use") && wordIs(line, 3, "copy") {
+                                        dstO = integerAt(line, 1);
+                                        srcO = integerAt(line, 4);
+                                        if dstO is Option::Some && srcO is Option::Some && (srcO as Option::Some).value = lid {
+                                            dst = (dstO as Option::Some).value;
+                                            if dst = 0 && isRetBlk {
+                                                found = true;
+                                                consumeSi = si;
+                                            } else if dst != 0 && dst != lid {
+                                                found = true;
+                                                consumeSi = si;
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                            if found && consumeSi >= 0 && consumeSi < n {
+                                usedLater = false;
+                                for si0 in 0..startSi {
+                                    if !usedLater && si0 >= 0 && si0 < size(&blk.lines) {
+                                        if lineUsesLocal(get(&blk.lines, si0), lid) { usedLater = true; };
+                                    };
+                                };
+                                for si2 in consumeSi + 1..n {
+                                    if !usedLater && si2 >= 0 && si2 < size(&blk.lines) {
+                                        if lineUsesLocal(get(&blk.lines, si2), lid) { usedLater = true; };
+                                    };
+                                };
+                                for obi in 0..size(&info.blocks) {
+                                    if obi != bi && !usedLater {
+                                        oblk = get(&info.blocks, obi);
+                                        for osi in 0..size(&oblk.lines) {
+                                            if !usedLater && lineUsesLocal(get(&oblk.lines, osi), lid) { usedLater = true; };
+                                        };
+                                    };
+                                };
+                                if !usedLater { consumed.insert(lid); };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return consumed;
+};
+fn dropDepsOfFnInfo(
+    decls: &HashMap<String, TypeDeclInfo>,
+    variantOwners: &HashMap<String, String>,
+    dropByOwner: &HashMap<String, String>,
+    closureDropDeps: &List<String>,
+    closureFailClosed: Bool,
+    info: &FnInfo,
+    includeLocalDrops: Bool,
+    hasOpaqueDrop: &mut Bool
+) -> List<String> ~ {
+    let out: List<String> = [];
+    if dropByOwner.size() = 0 && !closureFailClosed { return out; };
+    let seenTys: HashSet<String> = HashSet::new();
+    let seenFns: HashSet<String> = HashSet::new();
+    if includeLocalDrops {
+        views = borrowedViewLocals(info);
+        consumed = unconditionallyConsumedLocals(info);
+        for lid in &info.localIds {
+            if lid != 0 && !views.contains(&lid) && !consumed.contains(&lid) {
+                li = info.locals.lookupIndex(&lid);
+                if li >= 0 {
+                    dL = collectDropDepsInType(decls, variantOwners, dropByOwner, closureDropDeps, closureFailClosed, &(*info.locals.valueRefAt(li)).ty, &mut seenTys, &mut seenFns, &mut out, hasOpaqueDrop);
+                };
+            };
+        };
+    };
+    for blk in &info.blocks {
+        n = size(&blk.lines);
+        if n > 1 {
+            for si in 0..n - 1 {
+                sline = get(&blk.lines, si);
+                rvPos = statementRvaluePos(sline);
+                if rvPos >= 0 && wordIs(sline, rvPos, "listop") && (wordIs(sline, rvPos +| 1, "addrDropValue") || wordIs(sline, rvPos +| 1, "addrDropRange")) {
+                    a0LocO = operandLocalAt(sline, rvPos +| 3);
+                    if a0LocO is Option::Some {
+                        a0Li = info.locals.lookupIndex(&(a0LocO as Option::Some).value);
+                        if a0Li >= 0 {
+                            a0Ty = &(*info.locals.valueRefAt(a0Li)).ty;
+                            if wordIs(a0Ty, 0, "addr") && size(a0Ty) > 1 {
+                                elemTy = sliceTokens(a0Ty, 1, size(a0Ty));
+                                dAd = collectDropDepsInType(decls, variantOwners, dropByOwner, closureDropDeps, closureFailClosed, &elemTy, &mut seenTys, &mut seenFns, &mut out, hasOpaqueDrop);
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
+fn collectFnClosureCaptureDropDeps(
+    decls: &HashMap<String, TypeDeclInfo>,
+    variantOwners: &HashMap<String, String>,
+    dropByOwner: &HashMap<String, String>,
+    info: &FnInfo,
+    seenTys: &mut HashSet<String>,
+    seenFns: &mut HashSet<String>,
+    out: &mut List<String>
+) -> Int ~ {
+    let emptyClos: List<String> = [];
+    let dummyOpaque = false;
+    for blk in &info.blocks {
+        n = size(&blk.lines);
+        if n > 1 {
+            for si in 0..n - 1 {
+                sline = get(&blk.lines, si);
+                rvPos = statementRvaluePos(sline);
+                if rvPos >= 0 && wordIs(sline, rvPos, "packclosure") && wordIs(sline, rvPos +| 1, "move") {
+                    capLocO = integerAt(sline, rvPos +| 2);
+                    if capLocO is Option::Some {
+                        cli = info.locals.lookupIndex(&(capLocO as Option::Some).value);
+                        if cli >= 0 {
+                            dC = collectDropDepsInType(decls, variantOwners, dropByOwner, &emptyClos, false, &(*info.locals.valueRefAt(cli)).ty, seenTys, seenFns, out, &mut dummyOpaque);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn collectProgramClosureDropDeps(
+    decls: &HashMap<String, TypeDeclInfo>,
+    variantOwners: &HashMap<String, String>,
+    dropByOwner: &HashMap<String, String>,
+    infos: &List<FnInfo>,
+    mainInfo: &FnInfo
+) -> List<String> ~ {
+    let out: List<String> = [];
+    if dropByOwner.size() = 0 { return out; };
+    let seenTys: HashSet<String> = HashSet::new();
+    let seenFns: HashSet<String> = HashSet::new();
+    dM = collectFnClosureCaptureDropDeps(decls, variantOwners, dropByOwner, mainInfo, &mut seenTys, &mut seenFns, &mut out);
+    for info in infos {
+        dF = collectFnClosureCaptureDropDeps(decls, variantOwners, dropByOwner, info, &mut seenTys, &mut seenFns, &mut out);
+    };
+    return out;
+};
+fn addAllocMethodImplFromDef(defs: &List<DefEntry>, allocTraitId: Int, sysAllocId: Int, fnDefId: Int, fnName: &String, seenAlloc: &mut HashSet<String>, seenResize: &mut HashSet<String>, seenFree: &mut HashSet<String>, out: &mut AllocMethodImpls) -> Int ~ {
+    if allocTraitId < 0 || fnDefId < 0 || fnDefId >= size(defs) { return 0; };
+    baseDef = defBaseDef(defs, fnDefId);
+    if baseDef < 0 || baseDef >= size(defs) { return 0; };
+    bd = &get(*defs, baseDef);
+    if (*bd).kind != DefKind::TraitImpl || (*bd).traitDef != allocTraitId { return 0; };
+    isSys = sysAllocId >= 0 && ((*bd).owner = sysAllocId || defBaseDef(defs, (*bd).owner) = sysAllocId);
+    if isSys { return 0; };
+    tgt = (*bd).targetDef;
+    if tgt < 0 || tgt >= size(defs) { return 0; };
+    mname = &get(*defs, tgt).displayName;
+    if mname.eqStr("alloc") {
+        if seenAlloc.insertBorrowed(fnName) { (*out).alloc.push(clone(*fnName)); };
+    } else if mname.eqStr("resize") {
+        if seenResize.insertBorrowed(fnName) { (*out).resize.push(clone(*fnName)); };
+    } else if mname.eqStr("free") {
+        if seenFree.insertBorrowed(fnName) { (*out).free.push(clone(*fnName)); };
+    };
+    return 0;
+};
+fn isAllocExternalEffectIntrinsic(op: MirIntrinsic) -> Bool [{}] [{}] {
+    if op is MirIntrinsic::RawLoadInt || op is MirIntrinsic::RawStoreInt || op is MirIntrinsic::RawLoadByte || op is MirIntrinsic::RawStoreByte || op is MirIntrinsic::RefAddr {
+        return false;
+    };
+    if isWorldReaderIntrinsic(op, false) { return true; };
+    return op is MirIntrinsic::WriteByte
+        || op is MirIntrinsic::WriteError
+        || op is MirIntrinsic::WriteBytes
+        || op is MirIntrinsic::WriteErrorBytes;
+};
+fn stmtHasAllocExternalEffect(line: &List<Token>) -> Bool ~ {
+    rvPos = statementRvaluePos(line);
+    if rvPos < 0 || !wordIs(line, rvPos, "listop") || rvPos >= size(line) - 1 { return false; };
+    op = mirIntrinsicFromWord(&get(line, rvPos + 1).text);
+    if op is Option::Some {
+        return isAllocExternalEffectIntrinsic((op as Option::Some).value);
+    };
+    return false;
+};
+fn allocImplReachesExternalEffect(
+    defs: &List<DefEntry>,
+    decls: &HashMap<String, TypeDeclInfo>,
+    variantOwners: &HashMap<String, String>,
+    dropByOwner: &HashMap<String, String>,
+    closureDropDeps: &List<String>,
+    checkToImpl: &HashMap<String, String>,
+    infos: &List<FnInfo>,
+    nameToIdx: &HashMap<String, Int>,
+    startName: &String
+) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    seen.insertBorrowed(startName);
+    let queue: List<String> = [clone(*startName)];
+    head = 0;
+    limit = size(infos) + 4;
+    while head < size(&queue) && head < limit [{ affirm head >= 0; affirm head <= limit; }] ~ {
+        nm = clone(get(&queue, head));
+        head = head + 1;
+        idxPos = nameToIdx.lookupIndex(&nm);
+        if idxPos < 0 { return true; };
+        fi = *nameToIdx.valueRefAt(idxPos);
+        if fi < 0 || fi >= size(infos) { return true; };
+        info = &get(*infos, fi);
+        if (*info).meta.kind = FnKind::ExternFn || (*info).meta.hasExtern { return true; };
+        if (*info).meta.kind = FnKind::TraitStub && (defIsFnTrait(defs, defTrait(defs, (*info).meta.defId)) || !(*info).meta.hasDispatch) { return true; };
+        for blk in &(*info).blocks {
+            n = size(&blk.lines);
+            if n > 0 {
+                term = get(&blk.lines, n - 1);
+                if wordIs(term, 0, "call") && !(wordIs(term, 1, "const") && wordIs(term, 2, "fn")) {
+                    return true;
+                };
+                for si in 0..n - 1 {
+                    if stmtHasAllocExternalEffect(get(&blk.lines, si)) { return true; };
+                };
+            };
+        };
+        deps = functionsNamed(info);
+        for dep in &deps {
+            if seen.insertBorrowed(dep) { queue.push(clone(dep)); };
+        };
+        let hasOpaqueDrop = false;
+        dropDeps = dropDepsOfFnInfo(decls, variantOwners, dropByOwner, closureDropDeps, false, info, true, &mut hasOpaqueDrop);
+        if hasOpaqueDrop { return true; };
+        for dd in &dropDeps {
+            if seen.insertBorrowed(dd) { queue.push(clone(dd)); };
+        };
+        ci = checkToImpl.lookupIndex(&(*info).name);
+        if ci >= 0 {
+            imp = checkToImpl.valueRefAt(ci);
+            if seen.insertBorrowed(imp) { queue.push(clone(*imp)); };
+        };
+        for target in &(*info).meta.dispatchTargets {
+            if seen.insertBorrowed(target) { queue.push(clone(target)); };
+        };
+    };
+    if head < size(&queue) { return true; };
+    return false;
+};
+fn collectAllocMethodImpls(
+    defs: &List<DefEntry>,
+    decls: &HashMap<String, TypeDeclInfo>,
+    variantOwners: &HashMap<String, String>,
+    dropByOwner: &HashMap<String, String>,
+    closureDropDeps: &List<String>,
+    checkToImpl: &HashMap<String, String>,
+    infos: &List<FnInfo>
+) -> AllocMethodImpls ~ {
+    raw = emptyAllocMethodImpls();
+    allocTraitId = defByLangItem(defs, LangItem::Allocator);
+    if allocTraitId < 0 { return raw; };
+    sysAllocId = defByLangItem(defs, LangItem::SystemAllocator);
+    let fnNames: HashSet<String> = HashSet::new();
+    let nameToIdx: HashMap<String, Int> = HashMap::new();
+    for ii in 0..size(infos) {
+        nm = &get(*infos, ii).name;
+        fnNames.insertBorrowed(nm);
+        nameToIdx.insert(clone(*nm), ii);
+    };
+    let seenAlloc: HashSet<String> = HashSet::new();
+    let seenResize: HashSet<String> = HashSet::new();
+    let seenFree: HashSet<String> = HashSet::new();
+    for di in 0..size(defs) {
+        if di < size(defs) {
+            d = &get(*defs, di);
+            if fnNames.contains(&(*d).canonicalName) {
+                dA = addAllocMethodImplFromDef(defs, allocTraitId, sysAllocId, di, &(*d).canonicalName, &mut seenAlloc, &mut seenResize, &mut seenFree, &mut raw);
+            };
+        };
+    };
+    for info in infos {
+        if info.meta.defId >= 0 {
+            dA2 = addAllocMethodImplFromDef(defs, allocTraitId, sysAllocId, info.meta.defId, &info.name, &mut seenAlloc, &mut seenResize, &mut seenFree, &mut raw);
+        };
+    };
+    // Only propagate custom Allocator impls that reach an external effect or abort
+    // (extern fn, world-reader/writer I/O, atomics, RefAddr, syscall, trap, indirect call,
+    // DynDropOwned, or impure drops), keeping internal free-list bookkeeping such as
+    // Arena::free's bump-pointer Cell and raw header updates pure.
+    out = emptyAllocMethodImpls();
+    for fImp in &raw.free {
+        if allocImplReachesExternalEffect(defs, decls, variantOwners, dropByOwner, closureDropDeps, checkToImpl, infos, &nameToIdx, fImp) {
+            out.free.push(clone(fImp));
+        };
+    };
+    for aImp in &raw.alloc {
+        if allocImplReachesExternalEffect(defs, decls, variantOwners, dropByOwner, closureDropDeps, checkToImpl, infos, &nameToIdx, aImp) {
+            out.alloc.push(clone(aImp));
+        };
+    };
+    for rImp in &raw.resize {
+        if allocImplReachesExternalEffect(defs, decls, variantOwners, dropByOwner, closureDropDeps, checkToImpl, infos, &nameToIdx, rImp) {
+            out.resize.push(clone(rImp));
+        };
+    };
+    return out;
+};
+fn allocMethodImplsFor<'a>(impls: &'a AllocMethodImpls, method: &String) -> &'a List<String> from impls ~ {
+    if method.eqStr("alloc") { return &(*impls).alloc; };
+    if method.eqStr("resize") { return &(*impls).resize; };
+    return &(*impls).free;
+};
+fn addAllocIntrinsicDeps(allocImpls: &AllocMethodImpls, info: &FnInfo, out: &mut List<String>) -> Int ~ {
+    if size(&allocImpls.free) = 0 { return 0; };
+    hasFree = false;
+    for blk in &info.blocks {
+        n = size(&blk.lines);
+        if n > 1 && !hasFree {
+            for si in 0..n - 1 {
+                line = get(&blk.lines, si);
+                rvPos = statementRvaluePos(line);
+                if rvPos >= 0 && wordIs(line, rvPos, "listop") && rvPos +| 1 < size(line) && wordIs(line, rvPos +| 1, "addrFree") {
+                    hasFree = true;
+                };
+            };
+        };
+    };
+    if hasFree {
+        for imp in &allocImpls.free { (*out).push(clone(imp)); };
+    };
+    return 0;
+};
+fn buildDropByOwnerFromRecords(ownership: &List<FullRecord>) -> HashMap<String, String> ~ {
+    let out: HashMap<String, String> = HashMap::new();
+    for rec in ownership {
+        if size(&rec.tokens) >= 5 {
+            df = textAt(&rec.tokens, 4);
+            if size(&df.bytes) > 0 { out.insert(clone(rec.name), df); };
+        };
+    };
+    return out;
 };
 fn isSeqPushModelTag(mtag: &String) -> Bool ~ {
     return mtag.eqStr("seqPush") || mtag.eqStr("seqPushMut");
@@ -1955,6 +2692,13 @@ fn buildSeqGrowSetsFromInfos(infos: &List<FnInfo>) -> SeqGrowSets ~ {
 fn addWorldReaderInfo(
     defs: &List<DefEntry>,
     sharedData: &List<SharedEnvData>,
+    decls: &HashMap<String, TypeDeclInfo>,
+    variantOwners: &HashMap<String, String>,
+    dropByOwner: &HashMap<String, String>,
+    closureDropDeps: &List<String>,
+    allocTraitName: &String,
+    allocImpls: &AllocMethodImpls,
+    checkToImpl: &HashMap<String, String>,
     fnNames: &HashSet<String>,
     ghostFns: &HashSet<String>,
     seqGrow: &SeqGrowSets,
@@ -1965,7 +2709,9 @@ fn addWorldReaderInfo(
     dispatch = dispatchEnvOf(info);
     isGhost = defIsGhost(defs, info.meta.defId) || HashSet::contains(ghostFns, &info.name);
     direct = unknownDispatch(defs, info, &dispatch, fnNames)
-        || (!includeAlloc && (info.meta.kind = FnKind::ExternFn || HashSet::contains(&seqGrow.all, &info.name)));
+        || info.meta.kind = FnKind::ExternFn
+        || info.meta.hasExtern
+        || (!includeAlloc && HashSet::contains(&seqGrow.all, &info.name));
     if !direct {
         for blk in &info.blocks {
             n = size(&blk.lines);
@@ -1989,9 +2735,24 @@ fn addWorldReaderInfo(
     };
     rawDeps = functionsNamed(info);
     for target in &dispatch.targets { rawDeps.push(clone(target)); };
+    let hasOpaqueDrop = false;
+    dropDeps = dropDepsOfFnInfo(decls, variantOwners, dropByOwner, closureDropDeps, false, info, !isGhost, &mut hasOpaqueDrop);
+    if hasOpaqueDrop {
+        acc.known.insertBorrowed(&info.name);
+        return acc;
+    };
+    for dd in &dropDeps { rawDeps.push(clone(dd)); };
+    dAi = addAllocIntrinsicDeps(allocImpls, info, &mut rawDeps);
+    ci = checkToImpl.lookupIndex(&info.name);
+    if ci >= 0 { rawDeps.push(clone(*checkToImpl.valueRefAt(ci))); };
     deps = [];
     for dep in &rawDeps {
-        if !includeAlloc && isGhost && HashSet::contains(&seqGrow.modelPush, dep) {
+        rac = parseRegionAllocCall(allocTraitName, dep);
+        if rac.ok {
+            for imp in allocMethodImplsFor(allocImpls, &rac.method) {
+                deps.push(clone(imp));
+            };
+        } else if !includeAlloc && isGhost && HashSet::contains(&seqGrow.modelPush, dep) {
             // Ghost fns encode direct seqPush/seqPushMut via proofPushSteps (checked < 2^48).
         } else {
             if !includeAlloc && !isGhost && HashSet::contains(&seqGrow.all, dep) {
@@ -2024,24 +2785,65 @@ fn closeWorldReaders(initKnown: HashSet<String>, nodes: &List<WorldReaderNode>) 
     };
     return known;
 };
-fn worldReadersByInfos(defs: &List<DefEntry>, sharedData: &List<SharedEnvData>, infos: &List<FnInfo>, includeAlloc: Bool) -> HashSet<String> ~ {
+fn addPrunedCheckToImplNodes(fnNames: &HashSet<String>, checkToImpl: &HashMap<String, String>, acc: WorldReadersAcc) -> WorldReadersAcc ~ {
+    let nodes = acc.nodes;
+    for ci in 0..checkToImpl.size() {
+        if ci < checkToImpl.size() {
+            ent = checkToImpl.entryRef(ci);
+            chkName = &(*ent).key;
+            if !HashSet::contains(fnNames, chkName) {
+                nodes.push(WorldReaderNode { name: clone(*chkName), deps: [clone((*ent).value)] });
+            };
+        };
+    };
+    return WorldReadersAcc { known: acc.known, nodes: nodes };
+};
+fn worldReadersByInfos(
+    defs: &List<DefEntry>,
+    sharedData: &List<SharedEnvData>,
+    decls: &HashMap<String, TypeDeclInfo>,
+    variantOwners: &HashMap<String, String>,
+    dropByOwner: &HashMap<String, String>,
+    closureDropDeps: &List<String>,
+    allocImpls: &AllocMethodImpls,
+    checkToImpl: &HashMap<String, String>,
+    infos: &List<FnInfo>,
+    includeAlloc: Bool
+) -> HashSet<String> ~ {
     let fnNames: HashSet<String> = HashSet::new();
     for info in infos {
         fnNames.insertBorrowed(&info.name);
     };
+    allocTraitName = defNameByLangItem(defs, LangItem::Allocator);
     let emptyGhost: HashSet<String> = HashSet::new();
     seqGrow = if includeAlloc { SeqGrowSets { all: HashSet::new(), modelPush: HashSet::new() } } else { buildSeqGrowSetsFromInfos(infos) };
     acc = WorldReadersAcc { known: HashSet::new(), nodes: [] };
     for info in infos {
-        acc = addWorldReaderInfo(defs, sharedData, &fnNames, &emptyGhost, &seqGrow, includeAlloc, info, acc);
+        acc = addWorldReaderInfo(defs, sharedData, decls, variantOwners, dropByOwner, closureDropDeps, &allocTraitName, allocImpls, checkToImpl, &fnNames, &emptyGhost, &seqGrow, includeAlloc, info, acc);
     };
+    acc = addPrunedCheckToImplNodes(&fnNames, checkToImpl, acc);
     return closeWorldReaders(acc.known, &acc.nodes);
 };
-fn worldReadersByMapWithSelected(defs: &List<DefEntry>, sharedData: &List<SharedEnvData>, fns: &FnTable, names: &List<String>, selected: &List<SelectedBinding>, ghostFns: &HashSet<String>, includeAlloc: Bool) -> HashSet<String> ~ {
+fn worldReadersByMapWithSelected(
+    defs: &List<DefEntry>,
+    sharedData: &List<SharedEnvData>,
+    decls: &HashMap<String, TypeDeclInfo>,
+    variantOwners: &HashMap<String, String>,
+    dropByOwner: &HashMap<String, String>,
+    closureDropDeps: &List<String>,
+    allocImpls: &AllocMethodImpls,
+    checkToImpl: &HashMap<String, String>,
+    fns: &FnTable,
+    names: &List<String>,
+    selected: &List<SelectedBinding>,
+    ghostFns: &HashSet<String>,
+    includeAlloc: Bool
+) -> HashSet<String> ~ {
     let fnNames: HashSet<String> = HashSet::new();
     for name in names {
         if fnTableContains(fns, name) { fnNames.insertBorrowed(name); };
     };
+    allocTraitName = defNameByLangItem(defs, LangItem::Allocator);
     seqGrow = if includeAlloc { SeqGrowSets { all: HashSet::new(), modelPush: HashSet::new() } } else { buildSeqGrowSetsFromInfos(&fns.items) };
     acc = WorldReadersAcc { known: HashSet::new(), nodes: [] };
     for s in selected {
@@ -2053,24 +2855,43 @@ fn worldReadersByMapWithSelected(defs: &List<DefEntry>, sharedData: &List<Shared
     for name in names {
         fi = fnTableIndex(fns, name);
         if fi >= 0 && fi < size(&fns.items) {
-            acc = addWorldReaderInfo(defs, sharedData, &fnNames, ghostFns, &seqGrow, includeAlloc, &get(fns.items, fi), acc);
+            acc = addWorldReaderInfo(defs, sharedData, decls, variantOwners, dropByOwner, closureDropDeps, &allocTraitName, allocImpls, checkToImpl, &fnNames, ghostFns, &seqGrow, includeAlloc, &get(fns.items, fi), acc);
         };
     };
+    acc = addPrunedCheckToImplNodes(&fnNames, checkToImpl, acc);
     return closeWorldReaders(acc.known, &acc.nodes);
 };
 
-fn worldReadersByMap(defs: &List<DefEntry>, sharedData: &List<SharedEnvData>, fns: &FnTable, names: &List<String>, includeAlloc: Bool) -> HashSet<String> ~ {
+fn worldReadersByMap(
+    defs: &List<DefEntry>,
+    sharedData: &List<SharedEnvData>,
+    decls: &HashMap<String, TypeDeclInfo>,
+    variantOwners: &HashMap<String, String>,
+    dropByOwner: &HashMap<String, String>,
+    closureDropDeps: &List<String>,
+    allocImpls: &AllocMethodImpls,
+    checkToImpl: &HashMap<String, String>,
+    fns: &FnTable,
+    names: &List<String>,
+    includeAlloc: Bool
+) -> HashSet<String> ~ {
     let emptySel: List<SelectedBinding> = [];
     let emptyGhost: HashSet<String> = HashSet::new();
-    return worldReadersByMapWithSelected(defs, sharedData, fns, names, &emptySel, &emptyGhost, includeAlloc);
+    return worldReadersByMapWithSelected(defs, sharedData, decls, variantOwners, dropByOwner, closureDropDeps, allocImpls, checkToImpl, fns, names, &emptySel, &emptyGhost, includeAlloc);
 };
 fn worldReadersBy(prog: &FullProgram, includeAlloc: Bool) -> HashSet<String> ~ {
     infos = [];
     for f in &prog.functions {
         infos.push(parseFnInfo(f));
     };
+    mainInfo = parseFnInfo(&prog.entry);
     sharedData = buildSharedEnvData(&prog.shared);
-    return worldReadersByInfos(&prog.defs, &sharedData, &infos, includeAlloc);
+    table = buildTypeTable(prog);
+    dropByOwner = buildDropByOwnerFromRecords(&prog.ownership);
+    closureDropDeps = collectProgramClosureDropDeps(&table.decls, &table.variantOwners, &dropByOwner, &infos, &mainInfo);
+    checkToImpl = defImplNameForCheckNameMap(&prog.defs);
+    allocImpls = collectAllocMethodImpls(&prog.defs, &table.decls, &table.variantOwners, &dropByOwner, &closureDropDeps, &checkToImpl, &infos);
+    return worldReadersByInfos(&prog.defs, &sharedData, &table.decls, &table.variantOwners, &dropByOwner, &closureDropDeps, &allocImpls, &checkToImpl, &infos, includeAlloc);
 };
 fn readersOfInput(prog: &FullProgram) -> HashSet<String> ~ {
     return worldReadersBy(prog, true);

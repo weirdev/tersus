@@ -12,7 +12,10 @@ import data::defs::defs {
     DefEntry,
     DefKind,
     LangItem,
+    defByLangItem,
+    defImplNameForCheckNameMap,
     defIsFnTrait,
+    defIsGhost,
     defNameByLangItem,
     defTrait,
     parseRegionAllocCall
@@ -29,10 +32,14 @@ import mir::abi::nativecalls {
 };
 import mir::abi::selected { SelectedImport, SelectedParam, SelectedParamBinding };
 import mir::analysis::fninfo { bindSplitLocal, bindSplitOldLocal, ownSplitEnv, parseFnInfo };
-import mir::analysis::types { baseNameOf };
+import mir::analysis::types { TypeDeclInfo, baseNameOf, buildTypeTable };
 import mir::encode::analysis {
     WorldReaderNode,
+    addAllocIntrinsicDeps,
+    addAllocMethodImplFromDef,
+    allocMethodImplsFor,
     closeWorldReaders,
+    dropDepsOfFnInfo,
     functionsNamed,
     intListHas,
     readsStatement
@@ -41,7 +48,7 @@ import mir::encode::contracts {
     RuleState, applyEntryContractDefs, calleeEnsuresContractWithDefs, exportContractDefs,
     functionContractWithDefs, functionRequiresContractWithDefs
 };
-import mir::encode::types { ruleProgramEnv };
+import mir::encode::types { AllocMethodImpls, emptyAllocMethodImpls, ruleProgramEnv };
 import mir::encode::wire { ProofRule, emptyBuildWithLocals };
 import mir::full::full { FullFunction, FullProgram, fnIndex };
 import mir::full::records { EnvEntry, entryAt };
@@ -72,6 +79,14 @@ fn computeUnitGraphReaders(
     let boundCalls: HashSet<String> = HashSet::new();
     let fnNames: HashSet<String> = HashSet::new();
     let known: HashSet<String> = HashSet::new();
+    let dropByOwner: HashMap<String, String> = HashMap::new();
+    let mergedDecls: HashMap<String, TypeDeclInfo> = HashMap::new();
+    let mergedVariantOwners: HashMap<String, String> = HashMap::new();
+    let checkToImpl: HashMap<String, String> = HashMap::new();
+    allocImpls = emptyAllocMethodImpls();
+    let seenAllocImpl: HashSet<String> = HashSet::new();
+    let seenResizeImpl: HashSet<String> = HashSet::new();
+    let seenFreeImpl: HashSet<String> = HashSet::new();
     allocTraitName = String::new();
     for s in selected {
         fnNames.insert(clone(s.declaration));
@@ -79,12 +94,40 @@ fn computeUnitGraphReaders(
             known.insert(clone(s.declaration));
         };
     };
-    // Pass 1: pre-collect all defined function names, instance targets, BoundCall defs, and Allocator trait name.
+    // Pass 1: pre-collect all defined function names, instance targets, BoundCall defs, ownership drops, type decls, variant owners, checkToImpl, and Allocator impls.
     for u in units {
         p = &u.program;
+        allocTraitId = defByLangItem(&(*p).defs, LangItem::Allocator);
+        sysAllocId = defByLangItem(&(*p).defs, LangItem::SystemAllocator);
         if size(&allocTraitName.bytes) = 0 {
             at = defNameByLangItem(&(*p).defs, LangItem::Allocator);
             if size(&at.bytes) > 0 { allocTraitName = at; };
+        };
+        for rec in &(*p).ownership {
+            if size(&rec.tokens) >= 5 {
+                df = textAt(&rec.tokens, 4);
+                if size(&df.bytes) > 0 { dropByOwner.insertIfAbsent(clone(rec.name), df); };
+            };
+        };
+        ut = buildTypeTable(p);
+        for ti in 0..ut.decls.size() {
+            if ti < ut.decls.size() {
+                ent = ut.decls.entryRef(ti);
+                mergedDecls.insertIfAbsent(clone((*ent).key), clone((*ent).value));
+            };
+        };
+        for vi in 0..ut.variantOwners.size() {
+            if vi < ut.variantOwners.size() {
+                entV = ut.variantOwners.entryRef(vi);
+                mergedVariantOwners.insertIfAbsent(clone((*entV).key), clone((*entV).value));
+            };
+        };
+        uChk = defImplNameForCheckNameMap(&(*p).defs);
+        for ci in 0..uChk.size() {
+            if ci < uChk.size() {
+                entC = uChk.entryRef(ci);
+                checkToImpl.insertIfAbsent(clone((*entC).key), clone((*entC).value));
+            };
         };
         for rec in &(*p).instances {
             if wordIs(&rec.tokens, 0, "instance") && size(&rec.tokens) >= 3 {
@@ -101,7 +144,18 @@ fn computeUnitGraphReaders(
             f = &get((*p).functions, fi);
             if size(&(*f).header) > 1 {
                 fname = textAt(&(*f).header, 1);
-                if !trailerHas(p, "stubs", &fname) { fnNames.insert(fname); };
+                if !trailerHas(p, "stubs", &fname) {
+                    if (*f).defId >= 0 {
+                        dA = addAllocMethodImplFromDef(&(*p).defs, allocTraitId, sysAllocId, (*f).defId, &fname, &mut seenAllocImpl, &mut seenResizeImpl, &mut seenFreeImpl, &mut allocImpls);
+                    };
+                    fnNames.insert(fname);
+                };
+            };
+        };
+        for di2 in 0..size(&(*p).defs) {
+            d2 = &get((*p).defs, di2);
+            if fnNames.contains(&(*d2).canonicalName) {
+                dA2 = addAllocMethodImplFromDef(&(*p).defs, allocTraitId, sysAllocId, di2, &(*d2).canonicalName, &mut seenAllocImpl, &mut seenResizeImpl, &mut seenFreeImpl, &mut allocImpls);
             };
         };
     };
@@ -148,9 +202,22 @@ fn computeUnitGraphReaders(
                     let deps: List<String> = [];
                     if !direct {
                         rawDeps = functionsNamed(&info);
+                        isGhostFn = defIsGhost(&(*p).defs, info.meta.defId);
+                        let emptyClos: List<String> = [];
+                        let hasOpaqueDrop = false;
+                        dropDeps = dropDepsOfFnInfo(&mergedDecls, &mergedVariantOwners, &dropByOwner, &emptyClos, true, &info, !isGhostFn, &mut hasOpaqueDrop);
+                        if hasOpaqueDrop { direct = true; };
+                        for dd in &dropDeps { rawDeps.push(clone(dd)); };
+                        dAi = addAllocIntrinsicDeps(&allocImpls, &info, &mut rawDeps);
+                        ci = checkToImpl.lookupIndex(&fname);
+                        if ci >= 0 { rawDeps.push(clone(*checkToImpl.valueRefAt(ci))); };
                         for dep in &rawDeps {
-                            if parseRegionAllocCall(&allocTraitName, dep).ok {
-                                if includeAlloc { direct = true; };
+                            rac = parseRegionAllocCall(&allocTraitName, dep);
+                            if rac.ok {
+                                if includeAlloc && !rac.method.eqStr("free") { direct = true; };
+                                for imp in allocMethodImplsFor(&allocImpls, &rac.method) {
+                                    deps.push(clone(imp));
+                                };
                             } else if boundCalls.contains(dep) {
                                 direct = true;
                             } else {
@@ -176,6 +243,15 @@ fn computeUnitGraphReaders(
                         nodes.push(WorldReaderNode { name: fname, deps: deps });
                     };
                 };
+            };
+        };
+    };
+    for ci in 0..checkToImpl.size() {
+        if ci < checkToImpl.size() {
+            entC = checkToImpl.entryRef(ci);
+            chkName = &(*entC).key;
+            if !seenFns.contains(chkName) {
+                nodes.push(WorldReaderNode { name: clone(*chkName), deps: [clone((*entC).value)] });
             };
         };
     };
