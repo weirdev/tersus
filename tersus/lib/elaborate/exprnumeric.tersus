@@ -12,7 +12,8 @@ import data::intrinsics::intrinsics {
     isIntUnaryPrim
 };
 
-import elaborate::calls { coerce, teHead };
+import elaborate::arithkind { intCommonKind };
+import elaborate::calls { coerce, coerceValue, intLiteralName, teHead };
 import elaborate::common::common { TyKind };
 import elaborate::expr { argsCountText, defaultUnknown, inferAll, inferExpr, typed, zonkNorm };
 import elaborate::out { emitIn, emitPrimCall, emitRelCall, emitVal };
@@ -31,6 +32,8 @@ import elaborate::state {
     simpleTy,
     takeTE,
     takeTes,
+    teHeadAt,
+    resolve,
     tyAt,
     typeError,
     zonk,
@@ -47,9 +50,48 @@ fn takeTwoTE(xs: List<TE>) -> (TE, TE) ~ {
     return (clone(get(&xs, 0)), clone(get(&xs, 1)));
 };
 
+fn checkedArithmetic(op: AstPrim) -> Bool {
+    return op is AstPrim::Plus || op is AstPrim::Minus || op is AstPrim::Times || op is AstPrim::Div || op is AstPrim::Mod;
+};
+
+// Infer both sides once, in source order. Only an unsuffixed literal takes
+// its peer's type; otherwise the join depends on the two whole ranges.
+fn inferNumericPair(st: St, args: &List<Int>) -> St ~ {
+    st = inferAll(st, args);
+    if st.status != 0 || st.inGhost || size(&st.tes) != 2 { return st; };
+    at = resolve(&st, teHeadAt(&st.tes, 0));
+    bt = resolve(&st, teHeadAt(&st.tes, 1));
+    if at = bt { return st; };
+    st = zonkNorm(st, at); if st.status != 0 { return st; }; at = st.ty;
+    st = zonkNorm(st, bt); if st.status != 0 { return st; }; bt = st.ty;
+    ax = tyAt(&st, at);
+    bx = tyAt(&st, bt);
+    let Option::Some { value: ak } = intKindOfTy(&ax) else { return st; };
+    let Option::Some { value: bk } = intKindOfTy(&bx) else { return st; };
+    if ak = bk { return st; };
+    (a, b) = takeTwoTE(takeTes(&mut st));
+    target = at;
+    if intLiteralName(&st, a.node) >= 0 { target = bt; }
+    else if intLiteralName(&st, b.node) < 0 {
+        let Option::Some { value: common } = intCommonKind(ak, bk) else {
+            return typeErrorStr(st, "integer operands have no common lossless type");
+        };
+        st = intKindTy(st, common);
+        target = st.ty;
+    };
+    st = coerceValue(st, target, a);
+    if st.status != 0 { return st; };
+    a = takeTE(&mut st);
+    st = coerceValue(st, target, b);
+    if st.status != 0 { return st; };
+    b = takeTE(&mut st);
+    st.tes = [a, b];
+    return st;
+};
+
 fn inferCheckedArith(st: St, op: AstPrim, args: &List<Int>) -> St ~ {
     key = astPrimWord(op);
-    st = inferAll(st, args);
+    st = inferNumericPair(st, args);
     if st.status != 0 { return st; };
     inferred = takeTes(&mut st);
     if size(&inferred) < 2 { return typeError(st, argsCountText(key.toString(), 2, size(&inferred))); };
@@ -140,17 +182,6 @@ fn inferCheckedArith(st: St, op: AstPrim, args: &List<Int>) -> St ~ {
     if bx.kind != TyKind::Var && intKindOfTy(&bx) is Option::None {
         return typeError(st, catStrS("expected Int, got ", render(st, bt)));
     };
-    if (ax.kind = TyKind::Byte || ax.kind = TyKind::Word) && bx.kind = TyKind::Int {
-        st = coerce(st, at, b0);
-        if st.status != 0 { return st; };
-        b0 = takeTE(&mut st);
-        st = zonkNorm(st, teHead(&b0)); if st.status != 0 { return st; }; bt = st.ty;
-    } else if (bx.kind = TyKind::Byte || bx.kind = TyKind::Word) && ax.kind = TyKind::Int {
-        st = coerce(st, bt, a0);
-        if st.status != 0 { return st; };
-        a0 = takeTE(&mut st);
-        st = zonkNorm(st, teHead(&a0)); if st.status != 0 { return st; }; at = st.ty;
-    };
     st = expect(st, "argument 2 of ".concat(key), at, bt);
     if st.status != 0 { return st; };
     st = zonkNorm(st, at); if st.status != 0 { return st; };
@@ -167,7 +198,7 @@ fn inferCheckedArith(st: St, op: AstPrim, args: &List<Int>) -> St ~ {
     return typed(st, st.nid, resTy, &parts);
 };
 fn inferOrdering(st: St, r: AstRel, args: &List<Int>) -> St ~ {
-    st = inferAll(st, args);
+    st = inferNumericPair(st, args);
     if st.status != 0 { return st; };
     inferred = takeTes(&mut st);
     if size(&inferred) < 2 { return typeError(st, argsCountText(astRelWord(r).toString(), 2, size(&inferred))); };
@@ -223,17 +254,6 @@ fn inferOrdering(st: St, r: AstRel, args: &List<Int>) -> St ~ {
     };
     if bx.kind != TyKind::Var && intKindOfTy(&bx) is Option::None {
         return typeError(st, catStrS("expected Int, got ", render(st, bt)));
-    };
-    if (ax.kind = TyKind::Byte || ax.kind = TyKind::Word) && bx.kind = TyKind::Int {
-        st = coerce(st, at, b0);
-        if st.status != 0 { return st; };
-        b0 = takeTE(&mut st);
-        st = zonkNorm(st, teHead(&b0)); if st.status != 0 { return st; }; bt = st.ty;
-    } else if (bx.kind = TyKind::Byte || bx.kind = TyKind::Word) && ax.kind = TyKind::Int {
-        st = coerce(st, bt, a0);
-        if st.status != 0 { return st; };
-        a0 = takeTE(&mut st);
-        st = zonkNorm(st, teHead(&a0)); if st.status != 0 { return st; }; at = st.ty;
     };
     st = expectStr(st, "argument 2 of the comparison", at, bt);
     if st.status != 0 { return st; };
