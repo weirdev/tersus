@@ -141,7 +141,18 @@ fn ceLookup(cs: &ConstEvalSt, name: &String) -> Option<ConstVal> ~ {
     };
     return Option::None;
 };
-fn ceBind(cs: ConstEvalSt, name: String, val: ConstVal) -> ConstEvalSt ~ {
+fn cePushFrame(cs: ConstEvalSt) -> ConstEvalSt ~ {
+    cs.frames.push(ConstFrame { names: [], vals: [] });
+    return cs;
+};
+fn cePopFrame(cs: ConstEvalSt) -> ConstEvalSt ~ {
+    if size(&cs.frames) <= 1 {
+        return ceFail(cs, String::fromStr("const evaluation frame stack underflow"));
+    };
+    cs.frames.pop();
+    return cs;
+};
+fn ceDeclare(cs: ConstEvalSt, name: String, val: ConstVal) -> ConstEvalSt ~ {
     if size(&cs.frames) = 0 {
         csu1 = [ConstFrame { names: [name], vals: [val] }]; cs.frames = csu1;
         return cs;
@@ -160,10 +171,30 @@ fn ceBind(cs: ConstEvalSt, name: String, val: ConstVal) -> ConstEvalSt ~ {
         fr.names.push(name);
         fr.vals.push(val);
     };
-    frames = clone(cs.frames);
-    frames.set(top, fr);
-    cs.frames = frames;
+    cs.frames.set(top, fr);
     return cs;
+};
+fn ceAssign(cs: ConstEvalSt, name: String, val: ConstVal) -> ConstEvalSt ~ {
+    if size(&cs.frames) = 0 {
+        csu1a = [ConstFrame { names: [name], vals: [val] }]; cs.frames = csu1a;
+        return cs;
+    };
+    fi = size(&cs.frames) - 1;
+    while fi >= 0 [{ affirm fi < size(cs.frames); }] shrinks fi + 1 {
+        frRef = &get(cs.frames, fi);
+        j = size(&(*frRef).names) - 1;
+        while j >= 0 [{ affirm j < size((*frRef).names); }] shrinks j + 1 {
+            if get(&(*frRef).names, j) = &name && j < size(&(*frRef).vals) {
+                fr = clone(*frRef);
+                fr.vals.set(j, val);
+                cs.frames.set(fi, fr);
+                return cs;
+            };
+            j = j - 1;
+        };
+        fi = fi - 1;
+    };
+    return ceDeclare(cs, name, val);
 };
 fn ceIntAdd(cs: ConstEvalSt, a: Int, b: Int) -> ConstEvalSt ~ {
     if b > 0 {
@@ -708,14 +739,14 @@ fn ceEvalStmt(st: &St, cs: ConstEvalSt, sid: Int) -> ConstEvalSt ~ {
         nm = nameText(&st.nodes, a.n);
         cs = ceEvalExpr(st, cs, a.e);
         if ceStopped(&cs) { return cs; };
-        return ceBind(cs, nm, clone(cs.val));
+        return ceAssign(cs, nm, clone(cs.val));
     };
     if s is AstStatement::Let {
         lt = s as AstStatement::Let;
         nm = nameText(&st.nodes, lt.n);
         cs = ceEvalExpr(st, cs, lt.e);
         if ceStopped(&cs) { return cs; };
-        return ceBind(cs, nm, clone(cs.val));
+        return ceDeclare(cs, nm, clone(cs.val));
     };
     if s is AstStatement::Return {
         r = s as AstStatement::Return;
@@ -728,30 +759,58 @@ fn ceEvalStmt(st: &St, cs: ConstEvalSt, sid: Int) -> ConstEvalSt ~ {
     };
     if s is AstStatement::Block {
         b = s as AstStatement::Block;
+        cs = cePushFrame(cs);
         for inner in listItems(&st.nodes, b.xs) {
-            cs = ceEvalStmt(st, cs, inner);
-            if ceStopped(&cs) { return cs; };
+            if !ceStopped(&cs) { cs = ceEvalStmt(st, cs, inner); };
         };
-        return cs;
+        return cePopFrame(cs);
     };
     if s is AstStatement::MatchPlan {
         mp = s as AstStatement::MatchPlan;
-        (cs, armNode) = ceEvalMatchPlanArm(st, cs, mp.setup, mp.plan, mp.arms);
-        if armNode < 0 { return cs; };
-        return ceEvalStmt(st, cs, armNode);
+        if mp.wrapped { cs = cePushFrame(cs); };
+        for inner in listItems(&st.nodes, mp.setup) {
+            if !ceStopped(&cs) { cs = ceEvalStmt(st, cs, inner); };
+        };
+        if !ceStopped(&cs) {
+            cs = cePushFrame(cs);
+            armList = listItems(&st.nodes, mp.arms);
+            (cs, armIdx) = ceEvalDecisionPlan(st, cs, mp.plan, size(&armList));
+            if !ceStopped(&cs) {
+                if armIdx < 0 || armIdx >= size(&armList) {
+                    cs = ceFail(cs, String::fromStr("invalid match arm in const evaluation"));
+                } else {
+                    cs = cePushFrame(cs);
+                    cs = ceEvalStmt(st, cs, get(&armList, armIdx));
+                    cs = cePopFrame(cs);
+                };
+            };
+            cs = cePopFrame(cs);
+        };
+        if mp.wrapped { cs = cePopFrame(cs); };
+        return cs;
     };
     if s is AstStatement::LetElsePlan {
         le = s as AstStatement::LetElsePlan;
         for inner in listItems(&st.nodes, le.setup) {
             cs = ceEvalStmt(st, cs, inner);
-            if !cs.ok || cs.returned { return cs; };
+            if ceStopped(&cs) { return cs; };
         };
         (cs, armIdx) = ceEvalDecisionPlan(st, cs, le.plan, 2);
-        if !cs.ok || cs.returned { return cs; };
-        branch = if armIdx = 0 { le.binders } else { le.otherwise };
-        for inner in listItems(&st.nodes, branch) {
-            cs = ceEvalStmt(st, cs, inner);
-            if !cs.ok || cs.returned { return cs; };
+        if ceStopped(&cs) { return cs; };
+        if armIdx = 0 {
+            for inner in listItems(&st.nodes, le.binders) {
+                cs = ceEvalStmt(st, cs, inner);
+                if ceStopped(&cs) { return cs; };
+            };
+            return cs;
+        };
+        cs = cePushFrame(cs);
+        for inner in listItems(&st.nodes, le.otherwise) {
+            if !ceStopped(&cs) { cs = ceEvalStmt(st, cs, inner); };
+        };
+        cs = cePopFrame(cs);
+        if !ceStopped(&cs) {
+            return ceFail(cs, String::fromStr("let ... else failure block fell through in const evaluation"));
         };
         return cs;
     };
@@ -761,11 +820,11 @@ fn ceEvalStmt(st: &St, cs: ConstEvalSt, sid: Int) -> ConstEvalSt ~ {
         if ceStopped(&cs) { return cs; };
         if !(cs.val is ConstVal::CVBool) { return ceFail(cs, String::fromStr("expected Bool condition in const if")); };
         branch = if (cs.val as ConstVal::CVBool).v { ifs.a } else { ifs.b };
+        cs = cePushFrame(cs);
         for inner in listItems(&st.nodes, branch) {
-            cs = ceEvalStmt(st, cs, inner);
-            if ceStopped(&cs) { return cs; };
+            if !ceStopped(&cs) { cs = ceEvalStmt(st, cs, inner); };
         };
-        return cs;
+        return cePopFrame(cs);
     };
     if s is AstStatement::While {
         wh = s as AstStatement::While;
@@ -777,6 +836,7 @@ fn ceEvalStmt(st: &St, cs: ConstEvalSt, sid: Int) -> ConstEvalSt ~ {
             if ceStopped(&cs) { return cs; };
             if !(cs.val is ConstVal::CVBool) { return ceFail(cs, String::fromStr("expected Bool condition in const while")); };
             if !(cs.val as ConstVal::CVBool).v { return cs; };
+            cs = cePushFrame(cs);
             for inner in &stmts {
                 if !ceStopped(&cs) {
                     cs = ceEvalStmt(st, cs, inner);
@@ -785,6 +845,7 @@ fn ceEvalStmt(st: &St, cs: ConstEvalSt, sid: Int) -> ConstEvalSt ~ {
                     cs = ceEvalStmt(st, cs, inner);
                 };
             };
+            cs = cePopFrame(cs);
             if !cs.ok || cs.returned { return cs; };
             if cs.jump is ConstJump::Break { cs.jump = ConstJump::None; return cs; };
             cs.jump = ConstJump::None;
@@ -799,22 +860,25 @@ fn ceEvalStmt(st: &St, cs: ConstEvalSt, sid: Int) -> ConstEvalSt ~ {
         while true ~ {
             cs = ceStep(cs);
             if ceStopped(&cs) { return cs; };
+            cs = cePushFrame(cs);
             for inner in &setupStmts {
-                cs = ceEvalStmt(st, cs, inner);
-                if ceStopped(&cs) { return cs; };
+                if !ceStopped(&cs) { cs = ceEvalStmt(st, cs, inner); };
             };
+            if ceStopped(&cs) { return cePopFrame(cs); };
             (cs, armIdx) = ceEvalDecisionPlan(st, cs, wl.plan, 2);
-            if ceStopped(&cs) { return cs; };
-            if armIdx != 0 { return cs; };
+            if ceStopped(&cs) { return cePopFrame(cs); };
+            if armIdx != 0 { return cePopFrame(cs); };
+            cs = cePushFrame(cs);
             for inner in &binderStmts {
-                cs = ceEvalStmt(st, cs, inner);
-                if ceStopped(&cs) { return cs; };
+                if !ceStopped(&cs) { cs = ceEvalStmt(st, cs, inner); };
             };
             for inner in &bodyStmts {
                 if !ceStopped(&cs) {
                     cs = ceEvalStmt(st, cs, inner);
                 };
             };
+            cs = cePopFrame(cs);
+            cs = cePopFrame(cs);
             if !cs.ok || cs.returned { return cs; };
             if cs.jump is ConstJump::Break { cs.jump = ConstJump::None; return cs; };
             cs.jump = ConstJump::None;
@@ -823,6 +887,81 @@ fn ceEvalStmt(st: &St, cs: ConstEvalSt, sid: Int) -> ConstEvalSt ~ {
     };
     return ceFail(cs, String::fromStr("statement is not supported in const evaluation"));
 };
+fn ceStripGenericArgs(name: &String) -> String ~ {
+    n = size(&(*name).bytes);
+    let out: List<Byte> = List::withCapacity(n);
+    depth = 0;
+    for i in 0..n {
+        b = get(&(*name).bytes, i);
+        if b = 60u8 {
+            depth = depth +| 1;
+        } else if b = 62u8 && depth > 0 {
+            depth = depth -| 1;
+        } else if depth = 0 {
+            out.push(b);
+        };
+    };
+    return String { bytes: out };
+};
+
+fn ceHasAngleBracket(name: &String) -> Bool [{}] [{}] {
+    for i in 0..size(&(*name).bytes) {
+        if get(&(*name).bytes, i) = 60u8 { return true; };
+    };
+    return false;
+};
+
+fn ceOwnerMatches(actual: &String, want: &String) -> Bool ~ {
+    if actual = want { return true; };
+    if !ceHasAngleBracket(actual) && ceHasAngleBracket(want) {
+        return ceStripGenericArgs(want) = actual;
+    };
+    if ceHasAngleBracket(actual) && !ceHasAngleBracket(want) {
+        return ceStripGenericArgs(actual) = want;
+    };
+    return false;
+};
+
+fn ceReadStructField(st: &St, cs: ConstEvalSt, sv: &ConstVal, lookupOwner: &String, fname: &String) -> ConstEvalSt ~ {
+    if !(*sv is ConstVal::CVStruct) { return ceFail(cs, String::fromStr("field read on non-struct in const expression")); };
+    s = (*sv) as ConstVal::CVStruct;
+    ctIdx = st.ctors.lookupIndex(&s.owner);
+    if ctIdx < 0 { ctIdx = st.ctors.lookupIndex(lookupOwner); };
+    if ctIdx < 0 {
+        gIdx = st.generics.lookupIndex(&s.owner);
+        if gIdx >= 0 {
+            gRef = st.generics.valueRefAt(gIdx);
+            fidx = 0 - 1;
+            fi = 0;
+            while fi < size(&(*gRef).names)
+                [{ affirm fi >= 0; }]
+                shrinks size((*gRef).names) - fi
+            {
+                if get(&(*gRef).names, fi) = fname { fidx = fi; };
+                fi = fi + 1;
+            };
+            if fidx >= 0 && fidx < size(&s.fields) {
+                csuG = clone(get(&s.fields, fidx)); cs.val = csuG;
+                return cs;
+            };
+        };
+        return ceFail(cs, catStrS("unknown constructor in const field read: ", clone(s.owner)));
+    };
+    ciRef = st.ctors.valueRefAt(ctIdx);
+    fidx = 0 - 1;
+    fi = 0;
+    while fi < size(&(*ciRef).names)
+        [{ affirm fi >= 0; }]
+        shrinks size((*ciRef).names) - fi
+    {
+        if get(&(*ciRef).names, fi) = fname { fidx = fi; };
+        fi = fi + 1;
+    };
+    if fidx < 0 || fidx >= size(&s.fields) { return ceFail(cs, catStrS("unknown field in const expression: ", clone(*fname))); };
+    csu38 = clone(get(&s.fields, fidx)); cs.val = csu38;
+    return cs;
+};
+
 fn ceEvalBuiltinCall(st: &St, cs: ConstEvalSt, bi: &AstBuiltin, argIds: &List<Int>) -> ConstEvalSt ~ {
     match *bi {
         AstBuiltin::Primitive { op: op } => { return ceEvalPrim(st, cs, &op, argIds); },
@@ -912,49 +1051,16 @@ fn ceEvalBuiltinCall(st: &St, cs: ConstEvalSt, bi: &AstBuiltin, argIds: &List<In
                 csuFl = ConstVal::CVInt { v: sLen }; cs.val = csuFl;
                 return cs;
             };
-            if !(cs.val is ConstVal::CVStruct) { return ceFail(cs, String::fromStr("field read on non-struct in const expression")); };
-            sv = clone(cs.val) as ConstVal::CVStruct;
-            ctIdx = st.ctors.lookupIndex(&sv.owner);
-            if ctIdx < 0 {
-                gIdx = st.generics.lookupIndex(&sv.owner);
-                if gIdx >= 0 {
-                    gRef = st.generics.valueRefAt(gIdx);
-                    fidx = 0 - 1;
-                    fi = 0;
-                    while fi < size(&(*gRef).names)
-                        [{ affirm fi >= 0; }]
-                        shrinks size((*gRef).names) - fi
-                    {
-                        if get(&(*gRef).names, fi) = fname { fidx = fi; };
-                        fi = fi + 1;
-                    };
-                    if fidx >= 0 && fidx < size(&sv.fields) {
-                        csuG = clone(get(&sv.fields, fidx)); cs.val = csuG;
-                        return cs;
-                    };
-                };
-                return ceFail(cs, catStrS("unknown constructor in const field read: ", sv.owner));
-            };
-            ciRef = st.ctors.valueRefAt(ctIdx);
-            fidx = 0 - 1;
-            fi = 0;
-            while fi < size(&(*ciRef).names)
-                [{ affirm fi >= 0; }]
-                shrinks size((*ciRef).names) - fi
-            {
-                if get(&(*ciRef).names, fi) = fname { fidx = fi; };
-                fi = fi + 1;
-            };
-            if fidx < 0 || fidx >= size(&sv.fields) { return ceFail(cs, catStrS("unknown field in const expression: ", fname)); };
-            csu38 = clone(get(&sv.fields, fidx)); cs.val = csu38;
-            return cs;
+            sv = clone(cs.val);
+            ownerName = nameText(&st.nodes, fo);
+            return ceReadStructField(st, cs, &sv, &ownerName, &fname);
         },
         AstBuiltin::Is { n: n } => {
             if size(argIds) != 1 { return ceFail(cs, String::fromStr("is expects 1 argument in const expression")); };
             cs = ceEvalExpr(st, cs, get(argIds, 0));
             if ceStopped(&cs) { return cs; };
             want = nameText(&st.nodes, n);
-            matched = cs.val is ConstVal::CVStruct && (cs.val as ConstVal::CVStruct).owner = want;
+            matched = cs.val is ConstVal::CVStruct && ceOwnerMatches(&(cs.val as ConstVal::CVStruct).owner, &want);
             csu39 = ConstVal::CVBool { v: matched }; cs.val = csu39;
             return cs;
         },
@@ -963,7 +1069,7 @@ fn ceEvalBuiltinCall(st: &St, cs: ConstEvalSt, bi: &AstBuiltin, argIds: &List<In
             cs = ceEvalExpr(st, cs, get(argIds, 0));
             if ceStopped(&cs) { return cs; };
             want = nameText(&st.nodes, n);
-            if !(cs.val is ConstVal::CVStruct) || (cs.val as ConstVal::CVStruct).owner != want {
+            if !(cs.val is ConstVal::CVStruct) || !ceOwnerMatches(&(cs.val as ConstVal::CVStruct).owner, &want) {
                 return ceFail(cs, catStrS("const cast mismatch: expected ", want));
             };
             return cs;
@@ -971,8 +1077,70 @@ fn ceEvalBuiltinCall(st: &St, cs: ConstEvalSt, bi: &AstBuiltin, argIds: &List<In
         _ => { return ceFail(cs, String::fromStr("builtin is not allowed in const expression")); },
     };
 };
+fn ceIsAllowedPrim(op: &AstPrim) -> Bool [{}] [{}] {
+    match *op {
+        AstPrim::Plus
+        | AstPrim::Minus
+        | AstPrim::Times
+        | AstPrim::Div
+        | AstPrim::Mod
+        | AstPrim::And
+        | AstPrim::Or
+        | AstPrim::Not
+        | AstPrim::CloneOf
+        | AstPrim::BorrowOf
+        | AstPrim::DerefOf
+        | AstPrim::ArrayFrom
+        | AstPrim::NewArray
+        | AstPrim::StaticBytes
+        | AstPrim::BytesFrom
+        | AstPrim::Get
+        | AstPrim::Size => { return true; },
+        _ => { return false; },
+    };
+};
+
+fn ceIsAllowedBuiltin(bi: &AstBuiltin) -> Bool [{}] [{}] {
+    match *bi {
+        AstBuiltin::Primitive { op: op } => { return ceIsAllowedPrim(&op); },
+        AstBuiltin::Rel { .. }
+        | AstBuiltin::ToWord { .. }
+        | AstBuiltin::FromWord { .. }
+        | AstBuiltin::Ctor { .. }
+        | AstBuiltin::FieldBuiltin { .. }
+        | AstBuiltin::Is { .. }
+        | AstBuiltin::Cast { .. } => { return true; },
+        _ => { return false; },
+    };
+};
+
+// 0 = none, 1 = sliceGetByte, 2 = Str::same / String::eqStr, 3 = String::fromStr, 4 = String::new
+fn ceConstHelperKind(st: &St, callee: &String, arity: Int) -> Int ~ {
+    trusted = false;
+    di = st.defState.importedDefs.lookupIndex(callee);
+    if di < 0 {
+        base = ceStripGenericArgs(callee);
+        di = st.defState.importedDefs.lookupIndex(&base);
+    };
+    if di >= 0 {
+        de = st.defState.importedDefs.valueRefAt(di);
+        if (*de).pkg.eqStr("std") && !(*de).isGhost && size(&(*de).externSymbol.bytes) = 0 {
+            trusted = (*de).modu.eqStr("core") || (*de).modu.eqStr("string");
+        };
+    } else if st.defState.unitTrustedStd && st.defState.unitPkg.eqStr("std") {
+        trusted = true;
+    };
+    if !trusted { return 0; };
+    if ceCalleeMatches(callee, "std$core$storage$sliceGetByte") && arity = 2 { return 1; };
+    if (ceCalleeMatches(callee, "<std$string$string$Str>::same") || ceCalleeMatches(callee, "<std$string$string$String>::eqStr")) && arity = 2 { return 2; };
+    if ceCalleeMatches(callee, "<std$string$string$String>::fromStr") && arity = 1 { return 3; };
+    if ceCalleeMatches(callee, "<std$string$string$String>::new") && arity = 0 { return 4; };
+    return 0;
+};
+
 fn ceEvalConstFnCall(st: &St, cs: ConstEvalSt, head: Int, callee: String, argIds: &List<Int>) -> ConstEvalSt ~ {
-    if ceCalleeMatches(&callee, "std$core$storage$sliceGetByte") && size(argIds) = 2 {
+    hKind = ceConstHelperKind(st, &callee, size(argIds));
+    if hKind = 1 && size(argIds) = 2 {
         cs = ceEvalExpr(st, cs, get(argIds, 0));
         if ceStopped(&cs) { return cs; };
         sVal = clone(cs.val);
@@ -987,7 +1155,7 @@ fn ceEvalConstFnCall(st: &St, cs: ConstEvalSt, head: Int, callee: String, argIds
         csuGb = ConstVal::CVByte { v: toInt(get(&bstr.bytes, idx)) }; cs.val = csuGb;
         return cs;
     };
-    if (ceCalleeMatches(&callee, "<std$string$string$Str>::same") || ceCalleeMatches(&callee, "<std$string$string$String>::eqStr")) && size(argIds) = 2 {
+    if hKind = 2 && size(argIds) = 2 {
         cs = ceEvalExpr(st, cs, get(argIds, 0));
         if ceStopped(&cs) { return cs; };
         v0 = clone(cs.val);
@@ -1001,7 +1169,7 @@ fn ceEvalConstFnCall(st: &St, cs: ConstEvalSt, head: Int, callee: String, argIds
         csuEq = ConstVal::CVBool { v: eqRes }; cs.val = csuEq;
         return cs;
     };
-    if ceCalleeMatches(&callee, "<std$string$string$String>::fromStr") && size(argIds) = 1 {
+    if hKind = 3 && size(argIds) = 1 {
         cs = ceEvalExpr(st, cs, get(argIds, 0));
         if ceStopped(&cs) { return cs; };
         bs = ceBytesFromVal(&cs.val);
@@ -1015,7 +1183,7 @@ fn ceEvalConstFnCall(st: &St, cs: ConstEvalSt, head: Int, callee: String, argIds
         cs.val = csuFs;
         return cs;
     };
-    if ceCalleeMatches(&callee, "<std$string$string$String>::new") && size(argIds) = 0 {
+    if hKind = 4 && size(argIds) = 0 {
         csuSn = ConstVal::CVStruct { owner: String::fromStr("std$string$string$String"), fields: [ConstVal::CVArray { elems: [], count: 0 - 1 }] };
         cs.val = csuSn;
         return cs;
@@ -1117,16 +1285,22 @@ fn ceEvalExpr(st: &St, cs: ConstEvalSt, eid: Int) -> ConstEvalSt ~ {
             return ceEvalExpr(st, cs, b);
         },
         AstExpression::BlockExpr { xs: xs0, e: e0 } => {
+            cs = cePushFrame(cs);
             for sid in listItems(&st.nodes, xs0) {
-                cs = ceEvalStmt(st, cs, sid);
-                if ceStopped(&cs) { return cs; };
+                if !ceStopped(&cs) { cs = ceEvalStmt(st, cs, sid); };
             };
-            return ceEvalExpr(st, cs, e0);
+            if !ceStopped(&cs) { cs = ceEvalExpr(st, cs, e0); };
+            return cePopFrame(cs);
         },
         AstExpression::MatchPlanExpr { setup: setup, plan: plan, arms: arms } => {
+            cs = cePushFrame(cs);
             (cs, armNode) = ceEvalMatchPlanArm(st, cs, setup, plan, arms);
-            if armNode < 0 { return cs; };
-            return ceEvalExpr(st, cs, armNode);
+            if armNode >= 0 && !ceStopped(&cs) {
+                cs = cePushFrame(cs);
+                cs = ceEvalExpr(st, cs, armNode);
+                cs = cePopFrame(cs);
+            };
+            return cePopFrame(cs);
         },
         AstExpression::F { f: f0, xs: xs0 } => {
             argIds = listItems(&st.nodes, xs0);
