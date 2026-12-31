@@ -146,6 +146,7 @@ def manifest(compiler):
                 native('cache_and_seed_refusal', ('compiler',), entry_finish=True),
                 native('failure_workers', mir),
                 python('test_supervisor'),
+                Suite('sync_model', ['python3', 'tests/integration/sync_model.py'], expect_zero_line=True),
             ]),
             Lane(2, [
                 python('failure_stages'),

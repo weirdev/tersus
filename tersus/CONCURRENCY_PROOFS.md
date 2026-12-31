@@ -2,6 +2,8 @@
 
 > This is the phased plan for proving data-race freedom, deadlock freedom, and lock-free / state-machine protocol properties in Tersus, extending Stage 6 concurrency (`REFERENCES.md`, `POINTERS.md`, `LANGUAGE.md`). All five phases (Phases 1–5) are implemented (see Status at the end).
 
+[Verifying synchronization in Tersus](SYNCHRONIZATION.md) proposes replacing the single-word invariant model. Its [bounded SC checks](SYNCHRONIZATION.md#bounded-sc-checks) exercise the `left-right` design, not the validator or the generated code.
+
 ## Motivation
 
 Tersus's validator reasons over single-threaded sequential MIR paths using congruence closure, difference constraints, linear arithmetic, one-level `forall`, struct invariants, and `shrinks` termination. Today `Thread::spawn` (`lib/std/thread/thread.tersus`) enforces share-nothing concurrency (`MirMoves.checkSpawns` rejects closures or results holding references) and is modeled sequentially as `f()`.

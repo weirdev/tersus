@@ -149,7 +149,7 @@ class ManifestTest(unittest.TestCase):
             ['flat-patterns-b2'], ['check_max_flow_certificate'],
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
-            ['cache_and_seed_refusal:checked', 'failure_workers:checked', 'test_supervisor'],
+            ['cache_and_seed_refusal:checked', 'failure_workers:checked', 'test_supervisor', 'sync_model'],
             ['failure_stages', 'direct_loop_guards', 'clone_elision', 'worker_wire',
              'source_fixtures', 'native_declarations', 'test_reports', 'test_schedule:checked', 'test_weights', 'test_integration_worker'],
         ])
@@ -256,6 +256,10 @@ class ManifestTest(unittest.TestCase):
 
     def test_result_contract_matches_each_fixture_entry(self):
         for suite in self.suites:
+            if suite.name == 'sync_model':
+                self.assertEqual(suite.argv, ['python3', 'tests/integration/sync_model.py'])
+                self.assertTrue(suite.expect_zero_line)
+                continue
             if suite.argv[0] != './tersus':
                 self.assertFalse(suite.expect_zero_line, suite.name)
                 continue
