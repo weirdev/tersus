@@ -17,7 +17,7 @@ import data::validator::validator {
 import validation::context { canonicalContext, canonicalFacts, integerValueIn };
 import validation::differences { semanticFacts };
 import validation::model { IntegerLookup, LinFact, LinPivot, LinTerm };
-import validation::relations { canonicalIn, hasEquality, leastClasses };
+import validation::relations { canonicalIn, hasEquality, leastClasses, ufFind };
 import validation::valint {
     viAdd,
     viEq,
@@ -203,6 +203,101 @@ fn linFact2(t1: Int, c1: Int, t2: Int, c2: Int, bound: ValInt) -> LinFact {
     return LinFact { terms: terms, bound: bound };
 };
 
+// Mathematical-integer right-successor product primitive (over unbounded Z):
+// for existing terms Mul(x, m) and Mul(x, n) sharing left factor x in valueClasses,
+// whenever m = n + 1 (Add(n, 1) = m, Add(1, n) = m, Sub(m, 1) = n, or their -1 forms),
+// emit the exact linear equality Mul(x, m) = Mul(x, n) + x.
+// Zero and unit base cases (x * 0 = 0, 0 * x = 0, x * 1 = x, 1 * x = x) come from
+// constant-factor Mul; runtime overflow/range and definedness checks are unaffected.
+fn linHasSuccPair(succMap: &MultiMap<Int, Int>, prev: Int, succ: Int) -> Bool {
+    cur = succMap.headIndex(&prev);
+    lim = succMap.totalValues();
+    while cur >= 0 [{ affirm cur >= 0 - 1; affirm cur < lim; }] shrinks cur + 1 {
+        if *succMap.valueRefAt(cur) = succ { return true; };
+        cur = succMap.nextIndex(cur);
+    };
+    return false;
+};
+
+@noinline
+fn linRecordUnitStep(
+    succMap: &mut MultiMap<Int, Int>,
+    context: &ValidatorContext,
+    valueClasses: &HashMap<Int, Int>,
+    probe: Int,
+    lo: Int,
+    hi: Int
+) -> Bool writes(succMap) {
+    v = integerValueIn(valueClasses, &context.constants, probe);
+    if v is IntegerLookup::Found {
+        val = (v as IntegerLookup::Found).value;
+        if val is ValInt::Small {
+            sv = (val as ValInt::Small).v;
+            if sv = 1i128 { succMap.insert(lo, hi); return true; };
+            if sv = -1i128 { succMap.insert(hi, lo); return true; };
+        };
+    };
+    return false;
+};
+
+fn addMulSuccFacts(context: &ValidatorContext, valueClasses: &HashMap<Int, Int>, symMuls: &List<Int>, facts: &mut List<LinFact>) -> () writes(facts) {
+    nMuls = size(symMuls);
+    if nMuls < 2 { return (); };
+    let succMap: MultiMap<Int, Int> = MultiMap::new();
+    hasSucc = false;
+    nApps = size(context.applications);
+    for appPosition in 0..nApps {
+        app = &get(context.applications, appPosition);
+        if size(&(*app).arguments) = 2 && ((*app).function is ValidatorFn::Builtin) {
+            op = ((*app).function as ValidatorFn::Builtin).op;
+            isAdd = op is ValidatorBuiltin::Add;
+            isSub = !isAdd && (op is ValidatorBuiltin::Sub);
+            if isAdd || isSub {
+                uRep = ufFind(valueClasses, get(&(*app).arguments, 0));
+                vRep = ufFind(valueClasses, get(&(*app).arguments, 1));
+                rRep = ufFind(valueClasses, (*app).id);
+                if isAdd {
+                    if linRecordUnitStep(&mut succMap, context, valueClasses, get(&(*app).arguments, 1), uRep, rRep) { hasSucc = true; };
+                    if linRecordUnitStep(&mut succMap, context, valueClasses, get(&(*app).arguments, 0), vRep, rRep) { hasSucc = true; };
+                } else {
+                    if linRecordUnitStep(&mut succMap, context, valueClasses, get(&(*app).arguments, 1), rRep, uRep) { hasSucc = true; };
+                    if linRecordUnitStep(&mut succMap, context, valueClasses, (*app).id, vRep, uRep) { hasSucc = true; };
+                };
+            };
+        };
+    };
+    if !hasSucc { return (); };
+    for i in 0..nMuls {
+        hiIdx = get(symMuls, i);
+        if hiIdx >= 0 && hiIdx < nApps {
+            hiApp = &get(context.applications, hiIdx);
+            if size(&(*hiApp).arguments) = 2 {
+                xTerm = get(&(*hiApp).arguments, 0);
+                xRep = ufFind(valueClasses, xTerm);
+                mRep = ufFind(valueClasses, get(&(*hiApp).arguments, 1));
+                for j in 0..nMuls {
+                    if i != j {
+                        loIdx = get(symMuls, j);
+                        if loIdx >= 0 && loIdx < nApps {
+                            loApp = &get(context.applications, loIdx);
+                            if size(&(*loApp).arguments) = 2 && ufFind(valueClasses, get(&(*loApp).arguments, 0)) = xRep {
+                                nRep = ufFind(valueClasses, get(&(*loApp).arguments, 1));
+                                if nRep != mRep && linHasSuccPair(&succMap, nRep, mRep) {
+                                    t1 = linAddSmall(linAddSmall(linAddSmall(List::withCapacity(3), (*hiApp).id, 1), (*loApp).id, -1), xTerm, -1);
+                                    facts.push(LinFact { terms: t1, bound: ValInt::Small { v: 0i128 } });
+                                    t2 = linAddSmall(linAddSmall(linAddSmall(List::withCapacity(3), (*hiApp).id, -1), (*loApp).id, 1), xTerm, 1);
+                                    facts.push(LinFact { terms: t2, bound: ValInt::Small { v: 0i128 } });
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return ();
+};
+
 fn linFacts(context: &ValidatorContext) -> List<LinFact> {
     needValClasses = false;
     for appPosition in 0..size(context.applications) {
@@ -218,6 +313,7 @@ fn linFacts(context: &ValidatorContext) -> List<LinFact> {
     let valueClasses: HashMap<Int, Int> = if needValClasses { leastClasses(semanticFacts(context.equalities, context.applications, context.constants)) } else { HashMap::new() };
     capLin = ((size(context.orders) + size(context.differences)) + size(context.equalities) * 2) + (size(context.constants) * 2 + size(context.applications) * 2);
     facts = List::withCapacity(capLin);
+    let symMuls: List<Int> = [];
     one = viOne();
     for orderPosition in 0..size(context.orders) {
         order = get(context.orders, orderPosition);
@@ -498,6 +594,8 @@ fn linFacts(context: &ValidatorContext) -> List<LinFact> {
                     t = linAddSmall([], app.id, -1);
                     t = linAddTerm(t, b, &c);
                     facts.push(LinFact { terms: t, bound: viZero() });
+                } else {
+                    symMuls.push(appPosition);
                 };
                 bv = integerValueIn(valueClasses, context.constants, b);
                 if bv is IntegerLookup::Found {
@@ -512,6 +610,9 @@ fn linFacts(context: &ValidatorContext) -> List<LinFact> {
                 };
             };
         };
+    };
+    if size(&symMuls) >= 2 {
+        addMulSuccFacts(context, &valueClasses, &symMuls, &mut facts);
     };
     return facts;
 };
