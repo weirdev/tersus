@@ -2295,9 +2295,10 @@ affirm x + 1 > 0;
 
 Rule names share one validation rule namespace. Defining the same name twice fails validation. Rule bodies contain validation statements only.
 
-Rule declarations and applications obey three additional rules:
+Rule declarations and applications obey four additional rules:
 
 - **Binding parity and closedness.** Rule formal parameters must be distinct. A `define` inside a rule's input contract, body, or output contract may not shadow a formal parameter or an earlier `define` in scope. A `proof` rule's output contract is checked against its formal parameters and input-contract definitions only (retaining facts proved by the body, never body-local variable bindings), so body-local helper `define`s can establish facts about formal parameters without leaking body-only names into the output contract. Neither `proof` nor `axiom` input/output clauses may reference unbound ambient variables from the caller's environment. At a `rewrite` site, every rule argument is evaluated once (including definedness checks even for unused parameters) and bound into an isolated rule-local environment, so caller names cannot be captured by `forall` binders inside a rule's clauses.
+- **One meaning for a builtin.** `newArray`, `toByte` and `toInt` are builtins in a rule when no function of that name is imported (the prelude imports a `toByte` and a `toInt`). Such a rule cannot be applied where the name is a function instead: a `proof` or an `axiom` if the entry module defines one, an `axiom` also if one is in scope at the `rewrite`.
 - **Complete proof coverage.** Every declared `proof` rule must encode and pass validation; an unencodable `proof` rule fails validation rather than being skipped. Explicit `axiom` declarations remain trusted and attributed by `tersus assumptions`.
 - **Acyclicity.** Rewrite dependencies across rule input contracts, bodies, and output contracts must be acyclic; direct self-rewrites and mutually recursive rule cycles are rejected before any rule is assumed.
 
