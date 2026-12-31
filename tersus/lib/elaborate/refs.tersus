@@ -1,3 +1,4 @@
+import std::bitset::bitset { BitSet };
 import std::core::types { Option };
 import std::string { CowStr };
 
@@ -570,6 +571,48 @@ fn joinBranchReferences(st: St, left: &Refs) -> St ~ {
     };
     return st;
 };
+@noinline
+fn normalizeLoopPlaceStepCount(nSteps: Int) -> Int
+    [{}]
+    [{
+        affirm return >= 0;
+        affirm return <= 2;
+        affirm (nSteps = 0) => (return = 0);
+        affirm (nSteps = 1) => (return = 1);
+        affirm (nSteps >= 2) => (return = 2);
+    }]
+{
+    if nSteps <= 0 { return 0; };
+    if nSteps = 1 { return 1; };
+    return 2;
+};
+@noinline
+fn isStrongStoreStepCount(nSteps: Int) -> Bool
+    [{}]
+    [{
+        affirm (nSteps = 0) => return;
+        affirm (nSteps = 1) => return;
+        affirm (nSteps < 0) => !return;
+        affirm (nSteps >= 2) => !return;
+    }]
+{
+    if nSteps = 0 { return true; };
+    if nSteps = 1 { return true; };
+    return false;
+};
+ghost fn deepPlaceNeverStrongAfterLoop(nSteps: Int) -> Int
+    [{ affirm nSteps >= 2; }]
+    [{
+        affirm normalizeLoopPlaceStepCount(nSteps) = 2;
+        affirm !isStrongStoreStepCount(normalizeLoopPlaceStepCount(nSteps));
+    }]
+{
+    k = normalizeLoopPlaceStepCount(nSteps);
+    s = isStrongStoreStepCount(k);
+    affirm k = 2;
+    affirm !s;
+    return 0;
+};
 fn namedReferences(st: &St, entry: &Refs) -> Refs ~ {
     names = [];
     aliases = [];
@@ -579,9 +622,11 @@ fn namedReferences(st: &St, entry: &Refs) -> Refs ~ {
         if !isExpressionOrigin(name) {
             place = clone(get(st.aliasPlaces, i));
             steps = [];
-            if size(place.steps) > 0 { p4v2 = clone(get(place.steps, 0)); steps.push(p4v2); };
+            normN = normalizeLoopPlaceStepCount(size(&place.steps));
+            if normN >= 1 { p4v2 = clone(get(place.steps, 0)); steps.push(p4v2); };
+            if normN >= 2 { steps.push(String::new()); };
             names.push(clone(name));
-            aliases.push(Place { steps: steps, ..place });
+            aliases.push(Place { ok: place.ok, root: place.root, steps: steps });
         };
         i = i + 1;
     };
@@ -659,15 +704,20 @@ fn writesText(st: &St) -> String ~ {
 };
 
 // A call that is given a place of an update parameter for updating may change it (checkCallWrites)
+@noinline
 fn checkDynMutWrites(st: St, e: Int) -> St ~ {
     if st.status != 0 { return st; };
     if size(&st.writes) = 0 { return st; };
     places0 = expressionPlaces(&st, e);
     cur = e;
-    for depth in 0..8 {
+    let peelSeen: BitSet = BitSet::new();
+    peeling = true;
+    while peeling && cur >= 0 && peelSeen.insert(cur) ~ {
         c = callViewOf(&st, cur);
         if c.ok && size(&c.args) = 1 && (callPrim(&c, AstPrim::BorrowOf) || callPrim(&c, AstPrim::BorrowMutOf) || callPrim(&c, AstPrim::DerefOf)) {
             cur = get(&c.args, 0);
+        } else {
+            peeling = false;
         };
     };
     let allNames: List<String> = [];
@@ -1191,12 +1241,19 @@ fn declaredOrigin(st: &St, name: &String) -> String ~ {
     for param in &st.params { if parameterContents(param) = clone(name) { return clone(param); }; };
     return clone(name);
 };
-fn ownSrcTyHasProj(st: &St, t: Int, depth: Int) -> Bool ~ {
-    if depth > 48 { return false; };
-    x = tyAt(st, resolve(st, t));
+@noinline
+fn ownSrcTyHasProjGo(st: &St, t: Int, seen: &mut BitSet) -> Bool ~ {
+    r = resolve(st, t);
+    if r < 0 || !(*seen).insert(r) { return false; };
+    x = tyAt(st, r);
     if x.kind = TyKind::Proj { return true; };
-    for a in &x.args { if ownSrcTyHasProj(st, a, depth +| 1) { return true; }; };
+    for a in &x.args { if ownSrcTyHasProjGo(st, a, seen) { return true; }; };
     return false;
+};
+@noinline
+fn ownSrcTyHasProj(st: &St, t: Int) -> Bool ~ {
+    let seen: BitSet = BitSet::new();
+    return ownSrcTyHasProjGo(st, t, &mut seen);
 };
 fn ownParameterSources(st: &St, value: &TE) -> List<String> ~ {
     out = [];
@@ -1222,7 +1279,7 @@ fn ownParameterSources(st: &St, value: &TE) -> List<String> ~ {
         a = ex as AstExpression::F;
         callHead = exprOf(st, a.f);
         if !(callHead is AstExpression::Var) && !(callHead is AstExpression::Val) { children.push(a.f); };
-        if !ownSrcTyHasProj(st, get(value.types, 0), 0) {
+        if !ownSrcTyHasProj(st, get(value.types, 0)) {
             for arg in listItems(&st.nodes, a.xs) { children.push(arg); };
         };
     };
@@ -1246,7 +1303,7 @@ fn ownParameterSources(st: &St, value: &TE) -> List<String> ~ {
 fn strongStore(st: St, targets: &List<Place>, place: &Place) -> St ~ {
     if size(targets) != 1 { st.ok = false; return st; };
     if size(place.steps) = 0 { st.ok = true; return st; };
-    if size(place.steps) != 1 || size(get(place.steps, 0).bytes) = 0 { st.ok = false; return st; };
+    if !isStrongStoreStepCount(size(&place.steps)) || size(get(place.steps, 0).bytes) = 0 { st.ok = false; return st; };
     t = scopeLookup(st, &place.root);
     if t < 0 { st.ok = false; return st; };
     dP4v6 = zonk(&mut st, t);
@@ -1351,6 +1408,7 @@ fn reachableIn(originNames: &List<String>, originRoots: &List<List<String>>, ini
     };
     return roots;
 };
+@noinline
 fn mutableReferenceStores(st: St, t: Int, seen: List<String>) -> St ~ {
     resolvedType = t;
     if zonkChanges(&st, t) {
@@ -1369,6 +1427,15 @@ fn mutableReferenceStores(st: St, t: Int, seen: List<String>) -> St ~ {
             if size(get(st.tys, resolvedType).args) < 1 { return typeErrorStr(st, "a reference, array, List or Box type has no element type"); };
             inner = get(&get(st.tys, resolvedType).args, 0);
             return mutableReferenceStores(st, inner, seen);
+        },
+        TyKind::Tuple => {
+            elems = clone(get(st.tys, resolvedType).args);
+            for elem in &elems {
+                st = mutableReferenceStores(st, elem, clone(seen));
+                if st.status != 0 || st.ok { return st; };
+            };
+            st.ok = false;
+            return st;
         },
         TyKind::Named => {
             if isStorageTy(&st, resolvedType) {

@@ -1,3 +1,4 @@
+import std::bitset::bitset { BitSet };
 import std::core::types { Option };
 
 import data::arena::arena { remapNode };
@@ -188,6 +189,23 @@ fn mkPeAndProof(nodes: &mut List<AstNode>, lhs: Int, rhs: Int) -> Int ~ {
     return pePush(nodes, AstNode::Proof { value: AstProof::FApp { f: headId, xs: xsId } });
 };
 
+@noinline
+fn mkPeOldProof(nodes: &mut List<AstNode>, arg: Int) -> Int ~ {
+    nx = emitPeName(nodes, String::fromStr("x"));
+    nEnd = pePush(nodes, AstNode::Names { value: AstNames::End });
+    psId = pePush(nodes, AstNode::Names { value: AstNames::Cons { head: nx, tail: nEnd } });
+    vIns = pePush(nodes, AstNode::Validations { value: AstValidations::End });
+    vOuts = pePush(nodes, AstNode::Validations { value: AstValidations::End });
+    pEnd = pePush(nodes, AstNode::Proofs { value: AstProofs::End });
+    biId = pePush(nodes, AstNode::Builtin { value: AstBuiltin::Primitive { op: AstPrim::OldOf } });
+    bodyId = pePush(nodes, AstNode::Body { value: AstBody::BuiltinFunct { b: biId } });
+    valId = pePush(nodes, AstNode::Value { value: AstValue::VFunct { ps: psId, ins: vIns, outs: vOuts, body: bodyId, exports: pEnd } });
+    headId = pePush(nodes, AstNode::Proof { value: AstProof::CTerm { v: valId } });
+    single = [arg];
+    xsId = emitPeProofsList(nodes, &single);
+    return pePush(nodes, AstNode::Proof { value: AstProof::FApp { f: headId, xs: xsId } });
+};
+
 fn foldPeAnd(nodes: &mut List<AstNode>, ids: &List<Int>) -> Int ~ {
     n = size(ids);
     if n = 0 { return 0 - 1; };
@@ -217,6 +235,24 @@ fn substPeProof(
             for k in 0..size(params) {
                 if k < size(args) && get(params, k) = nm {
                     return get(args, k);
+                };
+            };
+            return id;
+        },
+        AstProof::OldTerm { n: n } => {
+            nm = nameText(nodes, n);
+            for k in 0..size(params) {
+                if k < size(args) && get(params, k) = nm {
+                    argId = get(args, k);
+                    aNd = nodeIn(nodes, argId);
+                    if aNd is AstNode::Proof {
+                        ap = (aNd as AstNode::Proof).value;
+                        if ap is AstProof::ATerm {
+                            return pePush(nodes, AstNode::Proof { value: AstProof::OldTerm { n: (ap as AstProof::ATerm).n } });
+                        };
+                        if ap is AstProof::OldTerm { return argId; };
+                    };
+                    return mkPeOldProof(nodes, argId);
                 };
             };
             return id;
@@ -758,6 +794,12 @@ fn peExpandStatement(pe: &mut PredExp, preds: &List<ResolvedPred>, s: Int) -> In
         AstStatement::Let { n: n, e: e } => { return peExpandExpr(pe, preds, e); },
         AstStatement::Return { e: e } => { return peExpandExpr(pe, preds, e); },
         AstStatement::ConstDef { n: n, ty: ty, e: e, isPub: ip } => { return peExpandExpr(pe, preds, e); },
+        AstStatement::TraitConstDef { n: n, ty: ty, ins: ins, defExpr: defExpr } => {
+            d0 = peExpandValidations(pe, preds, ins);
+            if defExpr >= 0 { return peExpandExpr(pe, preds, defExpr); };
+            return 0;
+        },
+        AstStatement::ImplConstDef { n: n, ty: ty, e: e } => { return peExpandExpr(pe, preds, e); },
         AstStatement::Block { xs: xs } => { return peExpandStatements(pe, preds, xs); },
         AstStatement::With { target: t, xs: xs } => { return peExpandStatements(pe, preds, xs); },
         AstStatement::LoopStep { s: inner } => { return peExpandStatement(pe, preds, inner); },
@@ -857,6 +899,13 @@ fn checkPredProofClosed(nodes: &List<AstNode>, id: Int, bound: &HashSet<String>,
             };
             return catStrings(catSStr(catStrS("unresolved name '", nm), "' in pred '"), catSStr(clone(*predName), "'"));
         },
+        AstProof::OldTerm { n: n } => {
+            nm = nameText(nodes, n);
+            if HashSet::contains(bound, &nm) || HashSet::contains(resolvedDecls, &nm) {
+                return String::new();
+            };
+            return catStrings(catSStr(catStrS("unresolved name '", nm), "' in pred '"), catSStr(clone(*predName), "'"));
+        },
         AstProof::FApp { f: f, xs: xs } => {
             ef = checkPredProofClosed(nodes, f, bound, resolvedDecls, proofBuiltins, predName, true);
             if size(&ef.bytes) > 0 { return ef; };
@@ -944,115 +993,112 @@ fn predProofBuiltinOnly(nodes: &List<AstNode>, id: Int, params: &List<String>, t
 };
 
 @noinline
-fn copyPredNode(old: &List<AstNode>, id: Int, out: &mut List<AstNode>, depth: Int) -> Int ~ {
-    if depth > 64 || id < 0 || id >= size(old) { return 0 - 1; };
+fn copyPredNode(old: &List<AstNode>, id: Int, out: &mut List<AstNode>, seen: &mut BitSet) -> Int ~ {
+    if id < 0 || id >= size(old) { return 0 - 1; };
+    if !(*seen).insert(id) { return 0 - 1; };
+    res = 0 - 1;
     nd = &get(*old, id);
     match *nd {
         AstNode::Name { value: nv } => {
-            if nv is AstName::End { return pePush(out, AstNode::Name { value: AstName::End }); };
-            p = nv as AstName::Part;
-            nt = copyPredNode(old, p.tail, out, depth +| 1);
-            if nt < 0 { return 0 - 1; };
-            return pePush(out, AstNode::Name { value: AstName::Part { text: clone(p.text), tail: nt } });
+            if nv is AstName::End { res = pePush(out, AstNode::Name { value: AstName::End }); }
+            else {
+                p = nv as AstName::Part;
+                nt = copyPredNode(old, p.tail, out, seen);
+                if nt >= 0 { res = pePush(out, AstNode::Name { value: AstName::Part { text: clone(p.text), tail: nt } }); };
+            };
         },
         AstNode::Names { value: nsv } => {
-            if nsv is AstNames::End { return pePush(out, AstNode::Names { value: AstNames::End }); };
-            c = nsv as AstNames::Cons;
-            nt = copyPredNode(old, c.tail, out, depth +| 1);
-            nh = copyPredNode(old, c.head, out, depth +| 1);
-            if nt < 0 || nh < 0 { return 0 - 1; };
-            return pePush(out, AstNode::Names { value: AstNames::Cons { head: nh, tail: nt } });
+            if nsv is AstNames::End { res = pePush(out, AstNode::Names { value: AstNames::End }); }
+            else {
+                c = nsv as AstNames::Cons;
+                nt = copyPredNode(old, c.tail, out, seen);
+                nh = copyPredNode(old, c.head, out, seen);
+                if nt >= 0 && nh >= 0 { res = pePush(out, AstNode::Names { value: AstNames::Cons { head: nh, tail: nt } }); };
+            };
         },
         AstNode::Validations { value: vsv } => {
-            if vsv is AstValidations::End { return pePush(out, AstNode::Validations { value: AstValidations::End }); };
-            c = vsv as AstValidations::Cons;
-            nt = copyPredNode(old, c.tail, out, depth +| 1);
-            nh = copyPredNode(old, c.head, out, depth +| 1);
-            if nt < 0 || nh < 0 { return 0 - 1; };
-            return pePush(out, AstNode::Validations { value: AstValidations::Cons { head: nh, tail: nt } });
+            if vsv is AstValidations::End { res = pePush(out, AstNode::Validations { value: AstValidations::End }); }
+            else {
+                c = vsv as AstValidations::Cons;
+                nt = copyPredNode(old, c.tail, out, seen);
+                nh = copyPredNode(old, c.head, out, seen);
+                if nt >= 0 && nh >= 0 { res = pePush(out, AstNode::Validations { value: AstValidations::Cons { head: nh, tail: nt } }); };
+            };
         },
         AstNode::Validation { value: vv } => {
-            if !(vv is AstValidation::ProofAssert) { return 0 - 1; };
-            np = copyPredNode(old, (vv as AstValidation::ProofAssert).p, out, depth +| 1);
-            if np < 0 { return 0 - 1; };
-            return pePush(out, AstNode::Validation { value: AstValidation::ProofAssert { p: np } });
+            if vv is AstValidation::ProofAssert {
+                np = copyPredNode(old, (vv as AstValidation::ProofAssert).p, out, seen);
+                if np >= 0 { res = pePush(out, AstNode::Validation { value: AstValidation::ProofAssert { p: np } }); };
+            };
         },
         AstNode::Proofs { value: psv } => {
-            if psv is AstProofs::End { return pePush(out, AstNode::Proofs { value: AstProofs::End }); };
-            c = psv as AstProofs::Cons;
-            nt = copyPredNode(old, c.tail, out, depth +| 1);
-            nh = copyPredNode(old, c.head, out, depth +| 1);
-            if nt < 0 || nh < 0 { return 0 - 1; };
-            return pePush(out, AstNode::Proofs { value: AstProofs::Cons { head: nh, tail: nt } });
+            if psv is AstProofs::End { res = pePush(out, AstNode::Proofs { value: AstProofs::End }); }
+            else {
+                c = psv as AstProofs::Cons;
+                nt = copyPredNode(old, c.tail, out, seen);
+                nh = copyPredNode(old, c.head, out, seen);
+                if nt >= 0 && nh >= 0 { res = pePush(out, AstNode::Proofs { value: AstProofs::Cons { head: nh, tail: nt } }); };
+            };
         },
         AstNode::Proof { value: pv } => {
             if pv is AstProof::ATerm {
-                nn = copyPredNode(old, (pv as AstProof::ATerm).n, out, depth +| 1);
-                if nn < 0 { return 0 - 1; };
-                return pePush(out, AstNode::Proof { value: AstProof::ATerm { n: nn } });
-            };
-            if pv is AstProof::CTerm {
-                nv2 = copyPredNode(old, (pv as AstProof::CTerm).v, out, depth +| 1);
-                if nv2 < 0 { return 0 - 1; };
-                return pePush(out, AstNode::Proof { value: AstProof::CTerm { v: nv2 } });
-            };
-            if pv is AstProof::FApp {
+                nn = copyPredNode(old, (pv as AstProof::ATerm).n, out, seen);
+                if nn >= 0 { res = pePush(out, AstNode::Proof { value: AstProof::ATerm { n: nn } }); };
+            } else if pv is AstProof::CTerm {
+                nv2 = copyPredNode(old, (pv as AstProof::CTerm).v, out, seen);
+                if nv2 >= 0 { res = pePush(out, AstNode::Proof { value: AstProof::CTerm { v: nv2 } }); };
+            } else if pv is AstProof::FApp {
                 fa = pv as AstProof::FApp;
-                nf = copyPredNode(old, fa.f, out, depth +| 1);
-                nxs = copyPredNode(old, fa.xs, out, depth +| 1);
-                if nf < 0 || nxs < 0 { return 0 - 1; };
-                return pePush(out, AstNode::Proof { value: AstProof::FApp { f: nf, xs: nxs } });
-            };
-            if pv is AstProof::Implies {
+                nf = copyPredNode(old, fa.f, out, seen);
+                nxs = copyPredNode(old, fa.xs, out, seen);
+                if nf >= 0 && nxs >= 0 { res = pePush(out, AstNode::Proof { value: AstProof::FApp { f: nf, xs: nxs } }); };
+            } else if pv is AstProof::Implies {
                 im = pv as AstProof::Implies;
-                nl = copyPredNode(old, im.lhs, out, depth +| 1);
-                nr = copyPredNode(old, im.rhs, out, depth +| 1);
-                if nl < 0 || nr < 0 { return 0 - 1; };
-                return pePush(out, AstNode::Proof { value: AstProof::Implies { lhs: nl, rhs: nr } });
+                nl = copyPredNode(old, im.lhs, out, seen);
+                nr = copyPredNode(old, im.rhs, out, seen);
+                if nl >= 0 && nr >= 0 { res = pePush(out, AstNode::Proof { value: AstProof::Implies { lhs: nl, rhs: nr } }); };
             };
-            return 0 - 1;
         },
         AstNode::Value { value: valv } => {
             if valv is AstValue::VInt {
-                nn = copyPredNode(old, (valv as AstValue::VInt).n, out, depth +| 1);
-                if nn < 0 { return 0 - 1; };
-                return pePush(out, AstNode::Value { value: AstValue::VInt { n: nn } });
-            };
-            if valv is AstValue::VBool {
-                return pePush(out, AstNode::Value { value: AstValue::VBool { b: (valv as AstValue::VBool).b } });
-            };
-            if valv is AstValue::VFunct {
+                nn = copyPredNode(old, (valv as AstValue::VInt).n, out, seen);
+                if nn >= 0 { res = pePush(out, AstNode::Value { value: AstValue::VInt { n: nn } }); };
+            } else if valv is AstValue::VBool {
+                res = pePush(out, AstNode::Value { value: AstValue::VBool { b: (valv as AstValue::VBool).b } });
+            } else if valv is AstValue::VFunct {
                 vf = valv as AstValue::VFunct;
-                nps = copyPredNode(old, vf.ps, out, depth +| 1);
-                nins = copyPredNode(old, vf.ins, out, depth +| 1);
-                nouts = copyPredNode(old, vf.outs, out, depth +| 1);
-                nb = copyPredNode(old, vf.body, out, depth +| 1);
-                nex = copyPredNode(old, vf.exports, out, depth +| 1);
-                if nps < 0 || nins < 0 || nouts < 0 || nb < 0 || nex < 0 { return 0 - 1; };
-                return pePush(out, AstNode::Value { value: AstValue::VFunct { ps: nps, ins: nins, outs: nouts, body: nb, exports: nex } });
+                nps = copyPredNode(old, vf.ps, out, seen);
+                nins = copyPredNode(old, vf.ins, out, seen);
+                nouts = copyPredNode(old, vf.outs, out, seen);
+                nb = copyPredNode(old, vf.body, out, seen);
+                nex = copyPredNode(old, vf.exports, out, seen);
+                if nps >= 0 && nins >= 0 && nouts >= 0 && nb >= 0 && nex >= 0 {
+                    res = pePush(out, AstNode::Value { value: AstValue::VFunct { ps: nps, ins: nins, outs: nouts, body: nb, exports: nex } });
+                };
             };
-            return 0 - 1;
         },
         AstNode::Body { value: bv } => {
-            if !(bv is AstBody::BuiltinFunct) { return 0 - 1; };
-            nb = copyPredNode(old, (bv as AstBody::BuiltinFunct).b, out, depth +| 1);
-            if nb < 0 { return 0 - 1; };
-            return pePush(out, AstNode::Body { value: AstBody::BuiltinFunct { b: nb } });
+            if bv is AstBody::BuiltinFunct {
+                nb = copyPredNode(old, (bv as AstBody::BuiltinFunct).b, out, seen);
+                if nb >= 0 { res = pePush(out, AstNode::Body { value: AstBody::BuiltinFunct { b: nb } }); };
+            };
         },
         AstNode::Builtin { value: biv } => {
             if biv is AstBuiltin::Primitive || biv is AstBuiltin::Rel || biv is AstBuiltin::ToWord || biv is AstBuiltin::FromWord {
-                return pePush(out, AstNode::Builtin { value: clone(biv) });
+                res = pePush(out, AstNode::Builtin { value: clone(biv) });
             };
-            return 0 - 1;
         },
-        _ => { return 0 - 1; },
+        _ => { },
     };
+    dRm = (*seen).remove(id);
+    return res;
 };
 
 @noinline
 fn copyPredSubtree(old: &List<AstNode>, root: Int) -> AstProgram ~ {
     let out: List<AstNode> = List::withCapacity(32);
-    nr = copyPredNode(old, root, &mut out, 0);
+    let seen: BitSet = BitSet::new();
+    nr = copyPredNode(old, root, &mut out, &mut seen);
     return AstProgram { stage: String::fromStr("pred"), nodes: out, root: nr };
 };
 
