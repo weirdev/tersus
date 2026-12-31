@@ -8,6 +8,7 @@ import data::defs::defs {
     DefEntry,
     DefKind,
     LangItem,
+    defBaseDef,
     defByLangItem,
     defFnIndexMap,
     defTypeIndexMap,
@@ -582,6 +583,7 @@ struct MoveProgram {
     pub dynNonStoringFns: HashSet<String>,
     pub boundCalls: HashSet<String>,
     pub futurePollBoundCalls: HashSet<String>,
+    pub futurePollFns: HashSet<String>,
     pub ghostFns: HashSet<String>,
     pub ghostStructs: HashSet<String>,
     pub nonDropParams: HashMap<String, List<String>>,
@@ -778,6 +780,37 @@ fn collectNamedArgsFromTokens(out: &mut HashMap<String, List<List<Token>>>, ts: 
     };
     return 0;
 };
+fn fnInfoMatchesPollSig(
+    fns: &FnTable,
+    fnName: &String,
+    isLinearPoll: Bool,
+    pollCanon: &String,
+    linearPollCanon: &String,
+    ctxCanon: &String
+) -> Bool ~ {
+    fi = fnTableIndex(fns, fnName);
+    if fi < 0 || fi >= size(&fns.items) { return false; };
+    f = &get(fns.items, fi);
+    if size(&(*f).params) != 2 || !(*f).hasReturn { return false; };
+    p0 = get(&(*f).params, 0);
+    p1 = get(&(*f).params, 1);
+    if !intListContains(&(*f).borrowed, p1) { return false; };
+    if size(&ctxCanon.bytes) > 0 {
+        p1Idx = (*f).locals.lookupIndex(&p1);
+        if p1Idx < 0 { return false; };
+        p1Ty = &(*(*f).locals.valueRefAt(p1Idx)).ty;
+        if !wordIs(p1Ty, 0, "named") || textAt(p1Ty, 1) != *ctxCanon { return false; };
+    };
+    if isLinearPoll {
+        if intListContains(&(*f).borrowed, p0) || intListContains(&(*f).mutBorrowed, p0) { return false; };
+        if intListContains(&(*f).mutBorrowed, p1) { return false; };
+        if size(&linearPollCanon.bytes) = 0 { return false; };
+        return wordIs(&(*f).retType, 0, "named") && textAt(&(*f).retType, 1) = *linearPollCanon && numberAt(&(*f).retType, 2) = 2;
+    };
+    if !intListContains(&(*f).mutBorrowed, p0) { return false; };
+    if size(&pollCanon.bytes) = 0 { return false; };
+    return wordIs(&(*f).retType, 0, "named") && textAt(&(*f).retType, 1) = *pollCanon && numberAt(&(*f).retType, 2) = 1;
+};
 fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
     storage = protocolStorageOf(program);
     // Move checking computes its own loan facts, including scoped lifetimes.
@@ -869,7 +902,15 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
     };
     let boundCalls: HashSet<String> = HashSet::new();
     let futurePollBoundCalls: HashSet<String> = HashSet::new();
+    let futurePollFns: HashSet<String> = HashSet::new();
     futureTraitDef = defByLangItem(&program.defs, LangItem::Future);
+    linearFutureTraitDef = defByLangItem(&program.defs, LangItem::LinearFuture);
+    pollTypeDef = defByLangItem(&program.defs, LangItem::Poll);
+    linearPollTypeDef = defByLangItem(&program.defs, LangItem::LinearPoll);
+    ctxTypeDef = defByLangItem(&program.defs, LangItem::Context);
+    pollCanon = if pollTypeDef >= 0 && pollTypeDef < size(&program.defs) { clone(get(&program.defs, pollTypeDef).canonicalName) } else { String::new() };
+    linearPollCanon = if linearPollTypeDef >= 0 && linearPollTypeDef < size(&program.defs) { clone(get(&program.defs, linearPollTypeDef).canonicalName) } else { String::new() };
+    ctxCanon = if ctxTypeDef >= 0 && ctxTypeDef < size(&program.defs) { clone(get(&program.defs, ctxTypeDef).canonicalName) } else { String::new() };
     let ghostFns: HashSet<String> = HashSet::new();
     let ghostStructs: HashSet<String> = HashSet::new();
     let localCloseFns: HashSet<String> = HashSet::new();
@@ -877,10 +918,20 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
     typeDefIds = defTypeIndexMap(&program.defs);
     for di in 0..size(&program.defs) {
         d = &get(program.defs, di);
+        baseDi = defBaseDef(&program.defs, di);
+        effTraitDef = if (*d).traitDef >= 0 { (*d).traitDef } else if baseDi >= 0 && baseDi < size(&program.defs) { get(&program.defs, baseDi).traitDef } else { 0 - 1 };
+        isFutPollDef = futureTraitDef >= 0 && effTraitDef = futureTraitDef && (*d).displayName.eqStr("poll");
+        isLinPollDef = linearFutureTraitDef >= 0 && effTraitDef = linearFutureTraitDef && (*d).displayName.eqStr("pollLinear");
         if (*d).kind = DefKind::BoundCall {
             boundCalls.insert(clone((*d).canonicalName));
-            if futureTraitDef >= 0 && (*d).traitDef = futureTraitDef && (*d).displayName.eqStr("poll") {
+            if isFutPollDef || isLinPollDef {
                 futurePollBoundCalls.insert(clone((*d).canonicalName));
+            };
+        } else if (*d).kind = DefKind::TraitImpl || (*d).kind = DefKind::Fn {
+            if isFutPollDef && fnInfoMatchesPollSig(&fns, &(*d).canonicalName, false, &pollCanon, &linearPollCanon, &ctxCanon) {
+                futurePollFns.insert(clone((*d).canonicalName));
+            } else if isLinPollDef && fnInfoMatchesPollSig(&fns, &(*d).canonicalName, true, &pollCanon, &linearPollCanon, &ctxCanon) {
+                futurePollFns.insert(clone((*d).canonicalName));
             };
         };
         if (*d).isGhost {
@@ -889,6 +940,18 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
         };
         if (*d).kind = DefKind::Fn && defLocalInvariantGenRole(&program.defs, di).eqStr("close") {
             localCloseFns.insert(clone((*d).canonicalName));
+        };
+    };
+    for iiPoll in 0..instances.size() {
+        if iiPoll < instances.size() {
+            iePoll = instances.entryRef(iiPoll);
+            if HashSet::contains(&futurePollFns, &(*iePoll).value.generic) {
+                if fnInfoMatchesPollSig(&fns, &(*iePoll).key, false, &pollCanon, &linearPollCanon, &ctxCanon)
+                    || fnInfoMatchesPollSig(&fns, &(*iePoll).key, true, &pollCanon, &linearPollCanon, &ctxCanon)
+                {
+                    futurePollFns.insert(clone((*iePoll).key));
+                };
+            };
         };
     };
     for gfi in 0..size(&program.ghostFns) {
@@ -1078,6 +1141,7 @@ fn buildMoveProgram(program: &FullProgram) -> MoveProgram ~ {
         dynNonStoringFns: dynNonStoringFns,
         boundCalls: boundCalls,
         futurePollBoundCalls: futurePollBoundCalls,
+        futurePollFns: futurePollFns,
         ghostFns: ghostFns,
         ghostStructs: ghostStructs,
         nonDropParams: nonDropParams,

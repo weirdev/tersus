@@ -22,6 +22,7 @@ import data::ast::ast {
     AstWherePreds
 };
 import data::codec::codec {
+    GenericArg,
     catStrS,
     catSStr,
     Lifetime,
@@ -43,10 +44,14 @@ import elaborate::asyncfn {
     asyncAssocFutureName,
     asyncFutureName,
     emitAsyncAssocBoundsNode,
+    emitAsyncAssocBoundsNodeWithMode,
     isAsyncDecl,
     isHiddenAsyncAssocName,
+    isLinearAsyncDecl,
     preRegisterAsyncFnWithBounds,
-    traitMethodIsAsync
+    traitMethodIsAffineAsync,
+    traitMethodIsAsync,
+    traitMethodIsLinearAsync
 };
 pub import elaborate::asyncspecs {
     asyncSpecPredSpec,
@@ -90,7 +95,14 @@ pub import elaborate::closures {
     synthesizeClosure
 };
 import elaborate::consteval { ConstVal, evalConstExpr };
-import elaborate::core { assocLinearError, baseNameOf, checkType, holdsGhost, isDroppable, unrefOf };
+import elaborate::core {
+    assocLinearError,
+    baseNameOf,
+    checkType,
+    holdsGhost,
+    isDroppable,
+    unrefOf
+};
 import elaborate::dyn { tyMayHoldMutDyn };
 import elaborate::expr { inferAll, typesHeads };
 import elaborate::out {
@@ -1115,7 +1127,7 @@ fn normalizeRelaxedDropBounds(st: &mut St, typeParams: &List<String>, rawBounds:
                     err = catStrS("only Drop can be relaxed with ?, not ?", base);
                 } else if size(&(*b).ts) > 0 {
                     err = String::fromStr("relaxed ?Drop bound cannot take type arguments");
-                } else if isProjOwnerKey(&(*b).p) || !isPlainTypeParam(&(*b).p) || (*b).p.eqStr("Self") {
+                } else if isProjOwnerKey(&(*b).p) || (!isPlainTypeParam(&(*b).p) && !isHiddenAsyncAssocName(&(*b).p)) || (*b).p.eqStr("Self") {
                     err = catStrS("relaxed ?Drop bound is only allowed on type parameters, not ", clone((*b).p));
                 } else if indexIn(&relaxed, &(*b).p) >= 0 {
                     err = catStrS("duplicate ?Drop relaxation on type parameter ", clone((*b).p));
@@ -1864,7 +1876,10 @@ fn checkTraitOneMethod(st: St, name: &String, params: &List<String>, f: Int, sel
             st = substSelfAs(st, String::fromStr("Self"), selfParamTy, pt);
             ptysSelf.push(st.ty);
         };
-        if traitMethodIsAsync(&st, name, &tfName) {
+        if traitMethodIsLinearAsync(&st, name, &tfName) && (size(listItems(&st.nodes, tf.ins)) > 0 || size(listItems(&st.nodes, tf.outs)) > 0) {
+            st = typeError(st, catStrS("contracts (requires/ensures) on linear async fn ", catSStr(clone(fname), " are not yet supported")));
+        };
+        if st.status = 0 && traitMethodIsAsync(&st, name, &tfName) && !traitMethodIsLinearAsync(&st, name, &tfName) {
             for api in 0..size(&ptysSelf) {
                 if st.status = 0 && api < size(&fs.params) {
                     apTy = get(&ptysSelf, api);
@@ -2280,13 +2295,17 @@ fn collectTraitAssocItems(st: St, name: &String, params: &List<String>, fns: &Li
             if size(&tfAsyncTps) > 0 || size(&tfAsyncSzs) > 0 {
                 return typeError3S(st, name, "::", catSStr(tfAsyncName, ": generic async fn methods in traits are not yet supported"));
             };
-            futProtoTr = protocolName(&st, "Future");
+            isLinTrM = traitMethodIsLinearAsync(&st, name, &tfAsyncName);
+            futProtoTr = if isLinTrM { protocolName(&st, "LinearFuture") } else { protocolName(&st, "Future") };
             if size(&futProtoTr.bytes) = 0 {
+                if isLinTrM {
+                    return typeErrorStr(st, "linear async fn in trait requires std::future::LinearFuture");
+                };
                 return typeErrorStr(st, "async fn in trait requires std::future::Future");
             };
             aFutName = asyncAssocFutureName(&tfAsyncName);
             if indexIn(&assocNames, &aFutName) < 0 {
-                st = emitAsyncAssocBoundsNode(st, &aFutName, &futProtoTr, tfAsyncSig.ret);
+                st = emitAsyncAssocBoundsNodeWithMode(st, &aFutName, &futProtoTr, tfAsyncSig.ret, isLinTrM);
                 aBsNode = st.nid;
                 dEm9 = emitIn(&mut st, AstNode::WherePreds { value: AstWherePreds::End });
                 aWhNode = st.nid;
@@ -2385,8 +2404,39 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
         lfPt0 = get(&lfPTys, 0);
         lfSelfOk = (lfPt0 is Type::TNamed && (lfPt0 as Type::TNamed).base.eqStr("Self") && size(&(lfPt0 as Type::TNamed).args) = 0) || (lfPt0 is Type::TParam && (lfPt0 as Type::TParam).name.eqStr("Self"));
         lfPt1 = get(&lfPTys, 1);
-        if !lfSelfOk || !(lfPt1 is Type::TRef) {
+        ctxProtoLf = protocolName(&st, "Context");
+        lpProtoLf = protocolName(&st, "LinearPoll");
+        lfCtxOk = false;
+        if lfPt1 is Type::TRef {
+            lfCtxIn = *(lfPt1 as Type::TRef).inner;
+            if lfCtxIn is Type::TNamed {
+                lfCtxN = lfCtxIn as Type::TNamed;
+                if size(&lfCtxN.args) = 0 && (size(&ctxProtoLf.bytes) = 0 || lfCtxN.base = ctxProtoLf || lfCtxN.base.eqStr("Context")) {
+                    lfCtxOk = true;
+                };
+            };
+        };
+        if !lfSelfOk || !lfCtxOk {
             return typeError(st, catStrS("@lang(\"linear_future\") trait ", catSStr(clone(name), "::pollLinear must take (self: Self, cx: &Context)")));
+        };
+        lfRetC = codecTypeAt(&st.nodes, lfSig0.ret);
+        lfRetOk = false;
+        if lfRetC is Type::TNamed {
+            lfRetN = lfRetC as Type::TNamed;
+            if size(&lfRetN.args) = 2 && (size(&lpProtoLf.bytes) = 0 || lfRetN.base = lpProtoLf || lfRetN.base.eqStr("LinearPoll")) {
+                a0Lf = get(&lfRetN.args, 0);
+                a1Lf = get(&lfRetN.args, 1);
+                a0Ok = a0Lf is GenericArg::TypeArg && ((a0Lf as GenericArg::TypeArg).ty is Type::TProj) && ((a0Lf as GenericArg::TypeArg).ty as Type::TProj).assoc.eqStr("Output");
+                a1Ok = false;
+                if a1Lf is GenericArg::TypeArg {
+                    a1Ty = (a1Lf as GenericArg::TypeArg).ty;
+                    a1Ok = (a1Ty is Type::TNamed && (a1Ty as Type::TNamed).base.eqStr("Self") && size(&(a1Ty as Type::TNamed).args) = 0) || (a1Ty is Type::TParam && (a1Ty as Type::TParam).name.eqStr("Self"));
+                };
+                if a0Ok && a1Ok { lfRetOk = true; };
+            };
+        };
+        if !lfRetOk {
+            return typeError(st, catStrS("@lang(\"linear_future\") trait ", catSStr(clone(name), "::pollLinear must return LinearPoll<Self::Output, Self>")));
         };
         if st.checkedAsyncFnSeen {
             return typeErrorStr(st, "@lang(\"linear_future\") trait must be declared before any impl Future or async fn in the same module");
@@ -2518,6 +2568,15 @@ fn traitDefaultTemplate(st: St, tname: &String, tparams: &List<String>, f: Int, 
     fname = nameText(&st.nodes, tf.n);
     dname = defaultFnName(tname, &fname);
     isAsyncDef = traitMethodIsAsync(&st, tname, &fname);
+    if isAsyncDef {
+        let defAttrsA: List<DeclAttr> = [DeclAttr { name: String::fromStr("$async"), argKind: 0, arg: String::new() }];
+        if traitMethodIsLinearAsync(&st, tname, &fname) {
+            defAttrsA.push(DeclAttr { name: String::fromStr("$asyncLinear"), argKind: 0, arg: String::new() });
+        } else if traitMethodIsAffineAsync(&st, tname, &fname) {
+            defAttrsA.push(DeclAttr { name: String::fromStr("$asyncAffine"), argKind: 0, arg: String::new() });
+        };
+        st.declAttrs.insert(clone(dname), defAttrsA);
+    };
     dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: String::fromStr("Self"), args: [], n: 0, flag: false, sizes: [], types: [] });
     selfTy = st.ty;
     let targs: List<Int> = [];
@@ -2603,6 +2662,12 @@ fn traitDefaultTemplate(st: St, tname: &String, tparams: &List<String>, f: Int, 
         st = preRegisterAsyncFnWithBounds(st, clone(dname), &defFs, &bounds, boundsNode, defWhNode, &defProjEqs, &defConstEqs, isMayDiverge(&st, tf.term), true, hasSpecDef, hasPostDef, spPredDef, tf.ins, tf.outs, tf.body);
         if st.status != 0 { return st; };
         st.genericOut.push(st.nid);
+        if isLinearAsyncDecl(&st, &dname) {
+            dLnD = emitName(&mut st, asyncFutureName(&dname));
+            lnDId = st.nid;
+            dLdD = emitIn(&mut st, AstNode::Statement { value: AstStatement::LinearDef { n: lnDId } });
+            st.genericOut.push(st.nid);
+        };
         tmRty = st.ty;
         tmFroms = takeNames(&mut st);
         tmWrites = [];
@@ -3872,6 +3937,12 @@ fn declareTemplate(st: St, name: String, bounds: List<BoundInfo>, tm: Template) 
         st.relaxedDropParams = savedRelDecl;
         if st.status != 0 { return st; };
         st.genericOut.push(st.nid);
+        if isLinearAsyncDecl(&st, &name) {
+            dLnG = emitName(&mut st, asyncFutureName(&name));
+            lnGId = st.nid;
+            dLdG = emitIn(&mut st, AstNode::Statement { value: AstStatement::LinearDef { n: lnGId } });
+            st.genericOut.push(st.nid);
+        };
         futTyD = st.ty;
         scopedFromsD = takeNames(&mut st);
         st = emitGenericAsyncSpec(st, &name, &fs, &bounds, tm.boundsNode, tm.whereNode, &tm.projEqs, &tm.constEqs, tm.ins, tm.outs, tm.body, hasSpecD, hasPostD);

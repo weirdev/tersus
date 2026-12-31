@@ -79,6 +79,7 @@ import elaborate::asyncfn {
     asyncSpecPredBase,
     asyncSpecPredOutByRef,
     attrsHaveAsync,
+    attrsHaveLinearAsync,
     isAsyncDecl,
     preRegisterAsyncFn,
     preRegisterAsyncFnPredeclare,
@@ -184,6 +185,7 @@ import elaborate::state {
     ConstEq,
     ConstInfo,
     CtorInfo,
+    DeclAttr,
     DefState,
     FnSig,
     Generic,
@@ -260,6 +262,7 @@ import elaborate::traits {
     drainPendingBoundCalls,
     emitInstances,
     finishImplHeaders,
+    hasNonDropAttr,
     implFunctionName,
     isClosureValue,
     loadOutlivesFromWhere,
@@ -1161,6 +1164,19 @@ fn loadInterfaceFunctions(st: St, nodes: &List<AstNode>, fnsNode: Int) -> St ~ {
 };
 // What an interface whose records start at base gives the checker (Interface.interfaceImportEnv, merged so that the first
 // interface wins a name)
+fn loadNamesIntoSet(nodes: &List<AstNode>, listId: Int, dst: &mut HashSet<String>) -> Int writes(dst) ~ {
+    cur = listId;
+    while cur >= 0 && cur < size(nodes) [{}] ~ {
+        (h, nxt) = nodeConsPair(&get(*nodes, cur));
+        if h < 0 { cur = 0 - 1; } else {
+            nm = nameStr(nodes, h);
+            nmS = nm.asStr();
+            if !(*dst).contains(&nmS) { (*dst).insert(nm.intoOwned()); };
+            cur = nxt;
+        };
+    };
+    return 0;
+};
 fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -> St ~ {
     root = nodeIn(&iface.nodes, iface.root);
     st = wireLoad(st, iface, &root, collectBindings);
@@ -1425,10 +1441,10 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
             curIm = nxtIm;
         };
     };
-    for n in namesText(nodes, v.linearTypes) { st.linearTypes.insertBorrowed(&n); };
-    for n in namesText(nodes, v.drops) { st.drops.insertBorrowed(&n); };
-    if v.ghostTypes >= 0 { for n in namesText(nodes, v.ghostTypes) { st.ghostTypes.insertBorrowed(&n); }; };
-    if v.ghostFns >= 0 { for n in namesText(nodes, v.ghostFns) { st.ghostFns.insertBorrowed(&n); }; };
+    dLn0 = loadNamesIntoSet(nodes, v.linearTypes, &mut st.linearTypes);
+    dLn1 = loadNamesIntoSet(nodes, v.drops, &mut st.drops);
+    if v.ghostTypes >= 0 { dLn2 = loadNamesIntoSet(nodes, v.ghostTypes, &mut st.ghostTypes); };
+    if v.ghostFns >= 0 { dLn3 = loadNamesIntoSet(nodes, v.ghostFns, &mut st.ghostFns); };
     if v.attrs >= 0 {
         for e in listItems(nodes, v.attrs) {
             entry = entryOf(nodes, e);
@@ -1437,8 +1453,11 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                 aname = nameText(nodes, ae.n);
                 if !HashMap::contains(&st.declAttrs, &aname) {
                     parsedAttrs = readAstAttrs(nodes, ae.attrs);
+                    hasNdAttr = false;
                     for a in &parsedAttrs {
-                        if (a.name.eqStr("$localInvariantObs") || a.name.eqStr("$atomicInvariantObs") || a.name.eqStr("$atomicInvariantPeek")) && a.argKind = 1 && size(&a.arg.bytes) > 0 {
+                        if a.name.eqStr("$nondrop") {
+                            hasNdAttr = true;
+                        } else if (a.name.eqStr("$localInvariantObs") || a.name.eqStr("$atomicInvariantObs") || a.name.eqStr("$atomicInvariantPeek")) && a.argKind = 1 && size(&a.arg.bytes) > 0 {
                             st.defState.localInvObsOwner.insertIfAbsentBorrowed(&aname, clone(a.arg));
                             if a.name.eqStr("$atomicInvariantPeek") {
                                 st.defState.localInvMethodRole.insertIfAbsentBorrowed(&aname, String::fromStr("atomicPeek"));
@@ -1447,17 +1466,55 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                             st.defState.localInvMethodRole.insertIfAbsentBorrowed(&aname, clone(a.arg));
                         };
                     };
-                    st.declAttrs.insert(aname, parsedAttrs);
+                    if hasNdAttr {
+                        st.declAttrs.insert(clone(aname), parsedAttrs);
+                        gNdIdx = st.generics.lookupIndex(&aname);
+                        if gNdIdx >= 0 {
+                            gNdRef = st.generics.valueRefAt(gNdIdx);
+                            if size(&(*gNdRef).bounds) > 0 {
+                                let keptNdBounds: List<BoundInfo> = [];
+                                droppedAnyNd = false;
+                                for biNd in 0..size(&(*gNdRef).bounds) {
+                                    bNd = &get((*gNdRef).bounds, biNd);
+                                    if isDropBoundName(&st, &(*bNd).n) && hasNonDropAttr(&st, &aname, &(*bNd).p) {
+                                        droppedAnyNd = true;
+                                    } else {
+                                        keptNdBounds.push(clone(*bNd));
+                                    };
+                                };
+                                if droppedAnyNd {
+                                    eqsNd = clone((*gNdRef).projEqs);
+                                    qbsNd = clone((*gNdRef).quantBounds);
+                                    whNd = (*gNdRef).whereNode;
+                                    dNdB = mapSetGenericBoundsAt(&mut st.generics, gNdIdx, keptNdBounds, eqsNd, qbsNd, whNd);
+                                };
+                            };
+                        };
+                    } else {
+                        st.declAttrs.insert(aname, parsedAttrs);
+                    };
                 };
             };
         };
     };
     if v.spans >= 0 {
-        for e in listItems(nodes, v.spans) {
-            entry = entryOf(nodes, e);
-            if entry is AstEntry::SpanEntry {
-                se = entry as AstEntry::SpanEntry;
-                st.declSpans.insert(nameText(nodes, se.n), Span { line: se.line, col: se.col });
+        curSp = v.spans;
+        while curSp >= 0 && curSp < size(nodes) [{}] ~ {
+            (e, nxtSp) = nodeConsPair(&get(*nodes, curSp));
+            if e < 0 { curSp = 0 - 1; } else {
+                entry = entryOf(nodes, e);
+                if entry is AstEntry::SpanEntry {
+                    se = entry as AstEntry::SpanEntry;
+                    spCs = nameStr(nodes, se.n);
+                    spS = spCs.asStr();
+                    spIdx = st.declSpans.lookupIndex(&spS);
+                    if spIdx >= 0 {
+                        *st.declSpans.valueMutAt(spIdx) = Span { line: se.line, col: se.col };
+                    } else {
+                        st.declSpans.insert(spCs.intoOwned(), Span { line: se.line, col: se.col });
+                    };
+                };
+                curSp = nxtSp;
             };
         };
     };
@@ -2287,9 +2344,11 @@ fn gatherSignatures(st: St, stmts: &List<Int>) -> St ~ {
     for s in stmts {
         stmt = stmtOf(st, s);
         isAsync = false;
+        isLinAsyncPre = false;
         if stmt is AstStatement::AttrDef {
             ad = stmt as AstStatement::AttrDef;
             isAsync = attrsHaveAsync(&st.nodes, ad.attrs);
+            isLinAsyncPre = isAsync && attrsHaveLinearAsync(&st.nodes, ad.attrs);
             stmt = stmtOf(st, ad.s);
         };
         if stmt is AstStatement::Assign {
@@ -2298,6 +2357,18 @@ fn gatherSignatures(st: St, stmts: &List<Int>) -> St ~ {
             name = nameText(&st.nodes, a.n);
             if v >= 0 && !isClosureValue(&st, v) && !HashMap::contains(&st.stdNames, &name) && !HashMap::contains(&st.ghostNames, &name) {
                 if isAsync {
+                    if isLinAsyncPre {
+                        daPreIdx = st.declAttrs.lookupIndex(&name);
+                        let daPre: List<DeclAttr> = if daPreIdx >= 0 { clone(*st.declAttrs.valueRefAt(daPreIdx)) } else { [] };
+                        hasAP = false; hasLAP = false;
+                        for dap in &daPre {
+                            if dap.name.eqStr("$async") { hasAP = true; };
+                            if dap.name.eqStr("$asyncLinear") { hasLAP = true; };
+                        };
+                        if !hasAP { daPre.push(DeclAttr { name: String::fromStr("$async"), argKind: 0, arg: String::new() }); };
+                        if !hasLAP { daPre.push(DeclAttr { name: String::fromStr("$asyncLinear"), argKind: 0, arg: String::new() }); };
+                        st.declAttrs.insert(clone(name), daPre);
+                    };
                     value = nativeFn(&st.nodes, v);
                     fs = fnSigOfSystemRegion(&mut st, value.ps, value.sig);
                     if st.status != 0 {
@@ -2503,7 +2574,7 @@ fn assocConstMetaLine(st: &St, trSpec: &String, owner: &String, ic: &ImplAssocCo
     d8 = pushIntDigits(&mut line, ic.intVal);
     return line;
 };
-fn takeUnitMeta(st: &mut St) -> UnitMeta writes(st) ~ {
+fn takeUnitMeta(st: &mut St, bridgeEligU: Bool) -> UnitMeta writes(st) ~ {
     attrs = HashMap::withCapacity((*st).declAttrs.size());
     for ai in 0..(*st).declAttrs.size() {
         if ai < (*st).declAttrs.size() {
@@ -2540,7 +2611,6 @@ fn takeUnitMeta(st: &mut St) -> UnitMeta writes(st) ~ {
         };
     };
     let assocLines: List<String> = [];
-    bridgeEligU = futureBridgeEligible(st);
     lfProtoU = if bridgeEligU { protocolName(st, "LinearFuture") } else { String::new() };
     for ii in 0..(*st).implAssocTypes.size() {
         if ii < (*st).implAssocTypes.size() {
@@ -2550,9 +2620,10 @@ fn takeUnitMeta(st: &mut St) -> UnitMeta writes(st) ~ {
             isFutureBrU = bridgeEligU && protocolIs(st, "Future", trSpec);
             for iai in 0..size(&(*e).value) {
                 if iai < size(&(*e).value) {
-                    assocLines.push(assocTypeMetaLine(st, trSpec, ownName, &get((*e).value, iai)));
-                    if isFutureBrU {
-                        assocLines.push(assocTypeMetaLine(st, &lfProtoU, ownName, &get((*e).value, iai)));
+                    iaItem = &get((*e).value, iai);
+                    assocLines.push(assocTypeMetaLine(st, trSpec, ownName, iaItem));
+                    if isFutureBrU && (*iaItem).name.eqStr("Output") {
+                        assocLines.push(assocTypeMetaLine(st, &lfProtoU, ownName, iaItem));
                     };
                 };
             };
@@ -2656,7 +2727,7 @@ fn takeUnitAnswer(st: &mut St, out: AstProgram, iface: AstProgram, facts: AstPro
         specOutByRef: asyncSpecPredOutByRef(st, &futureProtoU),
         futureBridgeEligible: futureBridgeEligible(st)
     };
-    meta = takeUnitMeta(st);
+    meta = takeUnitMeta(st, providers.futureBridgeEligible);
     return Answer {
         status: (*st).status,
         msg: mem::replace(&mut (*st).msg, String::new()),

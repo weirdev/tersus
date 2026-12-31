@@ -72,7 +72,7 @@ import parser::syntax::arena {
     emptyProofs
 };
 import parser::syntax::proofs { optContract };
-import parser::syntax::stmts { curlyBlock, makeAsyncAttr, parseAttrs };
+import parser::syntax::stmts { curlyBlock, parseAsyncFnModeAttrs, parseAttrs };
 import parser::syntax::syntax {
     ArgV,
     ClosureParamOut,
@@ -85,6 +85,7 @@ import parser::syntax::syntax {
     ParamOut,
     Res,
     St,
+    atAffineAsyncAt,
     atKind,
     atKindAt,
     cat3,
@@ -1570,53 +1571,88 @@ fn parseImplConstItem(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     if tnOk is Option::None { return Res<Int> { st: tnState, out: Option::None }; };
     return stmtNode(tnState, AstStatement::ImplConstDef { n: (nnOk as Option::Some).value, ty: (tnOk as Option::Some).value, e: (eOk as Option::Some).value });
 };
-fn parseTraitBodyItems(sourceText: &lex::LexedSource, st: St, outerParams: &List<String>) -> Res<(List<Int>, List<String>, List<Int>)> ~ {
+struct TraitBodyItemsOut {
+    pub fns: List<Int>,
+    pub asyncMethods: List<String>,
+    pub asyncLinearMethods: List<String>,
+    pub asyncAffineMethods: List<String>,
+    pub traitItems: List<Int>,
+};
+fn parseTraitBodyItems(sourceText: &lex::LexedSource, st: St, outerParams: &List<String>) -> Res<TraitBodyItemsOut> ~ {
     s = st;
     fns = [];
     asyncMethods = [];
+    asyncLinearMethods = [];
+    asyncAffineMethods = [];
     traitItems = [];
     loop = true;
     while loop ~ {
         if atKind(sourceText, s, lex::TokenKind::RBrace) { s.pos = s.pos +| 1; loop = false; }
         else if atKind(sourceText, s, lex::TokenKind::KwType) {
             Res { st: tiState, out: tiOk } = parseTraitTypeItem(sourceText, s);
-            if tiOk is Option::None { return Res<(List<Int>, List<String>, List<Int>)> { st: withTypeParams(tiState, clone(*outerParams)), out: Option::None }; };
+            if tiOk is Option::None { return Res<TraitBodyItemsOut> { st: withTypeParams(tiState, clone(*outerParams)), out: Option::None }; };
             s = tiState;
             traitItems.push((tiOk as Option::Some).value);
             if atKind(sourceText, s, lex::TokenKind::Semi) { while atKind(sourceText, s, lex::TokenKind::Semi) ~ { s.pos = s.pos +| 1; }; };
         }
         else if atKind(sourceText, s, lex::TokenKind::KwConst) {
             Res { st: ciState, out: ciOk } = parseTraitConstItem(sourceText, s);
-            if ciOk is Option::None { return Res<(List<Int>, List<String>, List<Int>)> { st: withTypeParams(ciState, clone(*outerParams)), out: Option::None }; };
+            if ciOk is Option::None { return Res<TraitBodyItemsOut> { st: withTypeParams(ciState, clone(*outerParams)), out: Option::None }; };
             s = ciState;
             traitItems.push((ciOk as Option::Some).value);
             if atKind(sourceText, s, lex::TokenKind::Semi) { while atKind(sourceText, s, lex::TokenKind::Semi) ~ { s.pos = s.pos +| 1; }; };
         }
         else {
             isGhostTf = false;
-            isAsyncTf = false;
+            asyncModeTf = 0;
             if atKind(sourceText, &s, lex::TokenKind::KwGhost) {
-                if atKindAt(sourceText, &s, 1, lex::TokenKind::KwAsync) { return failStr(s, "a ghost fn cannot be async"); };
+                if atKindAt(sourceText, &s, 1, lex::TokenKind::KwAsync) || (atKindAt(sourceText, &s, 1, lex::TokenKind::KwLinear) && atKindAt(sourceText, &s, 2, lex::TokenKind::KwAsync)) || atAffineAsyncAt(sourceText, s.pos +| 1) { return failStr(s, "a ghost fn cannot be async"); };
                 if !atKindAt(sourceText, &s, 1, lex::TokenKind::KwFn) { return failStr(s, "ghost inside a trait can only be written before fn"); };
                 isGhostTf = true;
                 s.pos = s.pos +| 1;
+            } else if atKind(sourceText, &s, lex::TokenKind::KwLinear) && atKindAt(sourceText, &s, 1, lex::TokenKind::KwAsync) {
+                if !atKindAt(sourceText, &s, 2, lex::TokenKind::KwFn) { return failStr(s, "linear async can only be written before fn"); };
+                asyncModeTf = 2;
+                s.pos = s.pos +| 2;
+            } else if atAffineAsyncAt(sourceText, s.pos) {
+                if !atKindAt(sourceText, &s, 2, lex::TokenKind::KwFn) { return failStr(s, "affine async can only be written before fn"); };
+                asyncModeTf = 3;
+                s.pos = s.pos +| 2;
             } else if atKind(sourceText, &s, lex::TokenKind::KwAsync) {
                 if !atKindAt(sourceText, &s, 1, lex::TokenKind::KwFn) { return failStr(s, "async can only be written before fn"); };
-                isAsyncTf = true;
+                asyncModeTf = 1;
                 s.pos = s.pos +| 1;
             };
             Res { st: tfState, out: tfOk } = traitFunction(sourceText, s, isGhostTf);
-            if tfOk is Option::None { return Res<(List<Int>, List<String>, List<Int>)> { st: tfState, out: Option::None }; };
+            if tfOk is Option::None { return Res<TraitBodyItemsOut> { st: tfState, out: Option::None }; };
             tfVal = (tfOk as Option::Some).value;
             s = tfState;
             fns.push(tfVal);
-            if isAsyncTf { asyncMethods.push(traitFnNameOf(&s, tfVal)); };
+            if asyncModeTf > 0 {
+                amNm = traitFnNameOf(&s, tfVal);
+                asyncMethods.push(clone(amNm));
+                if asyncModeTf = 2 { asyncLinearMethods.push(amNm); }
+                else if asyncModeTf = 3 { asyncAffineMethods.push(amNm); };
+            };
             if atKind(sourceText, s, lex::TokenKind::Semi) { while atKind(sourceText, s, lex::TokenKind::Semi) ~ { s.pos = s.pos +| 1; }; };
         };
     };
-    return ok(s, (fns, asyncMethods, traitItems));
+    return ok(s, TraitBodyItemsOut { fns: fns, asyncMethods: asyncMethods, asyncLinearMethods: asyncLinearMethods, asyncAffineMethods: asyncAffineMethods, traitItems: traitItems });
 };
-fn emitTraitStatement(st: St, name: String, params: List<String>, superIds: List<Int>, fns: List<Int>, traitItems: List<Int>, asyncMethods: List<String>, traitWhereIds: List<Int>) -> Res<Int> ~ {
+fn appendStrAttrNodes(st: St, attrName: Str<'static>, vals: &List<String>, out: &mut List<Int>) -> Res<Int> writes(out) ~ {
+    s = st;
+    for am in vals {
+        Res { st: a1, out: anOk } = putName(s, String::fromStr(attrName));
+        Res { st: a2, out: avOk } = putName(a1, am);
+        if anOk is Option::None || avOk is Option::None { return Res<Int> { st: a2, out: Option::None }; };
+        Res { st: a3, out: aOk } = emit(a2, AstNode::Attr { value: AstAttr { n: (anOk as Option::Some).value, arg: AstAttrArg::StrArg { v: (avOk as Option::Some).value } } });
+        if aOk is Option::None { return Res<Int> { st: a3, out: Option::None }; };
+        s = a3;
+        (*out).push((aOk as Option::Some).value);
+    };
+    return ok(s, 0);
+};
+fn emitTraitStatement(st: St, name: String, params: List<String>, superIds: List<Int>, fns: List<Int>, traitItems: List<Int>, asyncMethods: List<String>, asyncLinearMethods: List<String>, asyncAffineMethods: List<String>, traitWhereIds: List<Int>) -> Res<Int> ~ {
     s = st;
     tnames = [];
     for fid in &fns { tnames.push(traitFnNameOf(&s, fid)); };
@@ -1635,15 +1671,11 @@ fn emitTraitStatement(st: St, name: String, params: List<String>, superIds: List
     traitNode = (tdOk as Option::Some).value;
     if size(&asyncMethods) > 0 {
         attrNodes = [];
-        for am in &asyncMethods {
-            Res { st: a1, out: anOk } = putName(s, String::fromStr("$asyncMethod"));
-            Res { st: a2, out: avOk } = putName(a1, am);
-            if anOk is Option::None || avOk is Option::None { return Res<Int> { st: a2, out: Option::None }; };
-            Res { st: a3, out: aOk } = emit(a2, AstNode::Attr { value: AstAttr { n: (anOk as Option::Some).value, arg: AstAttrArg::StrArg { v: (avOk as Option::Some).value } } });
-            if aOk is Option::None { return Res<Int> { st: a3, out: Option::None }; };
-            s = a3;
-            attrNodes.push((aOk as Option::Some).value);
-        };
+        Res { st: sA1, out: oA1 } = appendStrAttrNodes(s, "$asyncMethod", &asyncMethods, &mut attrNodes);
+        if oA1 is Option::None { return Res<Int> { st: sA1, out: Option::None }; };
+        Res { st: sA2, out: oA2 } = appendStrNodes2(sA1, &asyncLinearMethods, &asyncAffineMethods, &mut attrNodes);
+        if oA2 is Option::None { return Res<Int> { st: sA2, out: Option::None }; };
+        s = sA2;
         Res { st: alSt, out: alOk } = attrsList(s, &attrNodes);
         if alOk is Option::None { return Res<Int> { st: alSt, out: Option::None }; };
         Res { st: adSt, out: adOk } = stmtNode(alSt, AstStatement::AttrDef { attrs: (alOk as Option::Some).value, s: traitNode });
@@ -1652,6 +1684,11 @@ fn emitTraitStatement(st: St, name: String, params: List<String>, superIds: List
         traitNode = (adOk as Option::Some).value;
     };
     return wrapWithWhere(s, &traitWhereIds, traitNode);
+};
+fn appendStrNodes2(st: St, linMs: &List<String>, affMs: &List<String>, out: &mut List<Int>) -> Res<Int> writes(out) ~ {
+    Res { st: s1, out: o1 } = appendStrAttrNodes(st, "$asyncLinearMethod", linMs, out);
+    if o1 is Option::None { return Res<Int> { st: s1, out: Option::None }; };
+    return appendStrAttrNodes(s1, "$asyncAffineMethod", affMs, out);
 };
 fn traitStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     k = eatKind(sourceText, st, lex::TokenKind::KwTrait); Res { st: resultPartskState, out: resultPartskOk } = k;
@@ -1739,9 +1776,9 @@ fn traitStatement(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     s.pos = s.pos +| 1;
     Res { st: bState, out: bOk } = parseTraitBodyItems(sourceText, s, &outerParams);
     if bOk is Option::None { return Res<Int> { st: bState, out: Option::None }; };
-    (fns, asyncMethods, traitItems) = (bOk as Option::Some).value;
+    tb = (bOk as Option::Some).value;
     bState.typeParams = outerParams;
-    return emitTraitStatement(bState, name, params, superIds, fns, traitItems, asyncMethods, traitWhereIds);
+    return emitTraitStatement(bState, name, params, superIds, tb.fns, tb.traitItems, tb.asyncMethods, tb.asyncLinearMethods, tb.asyncAffineMethods, traitWhereIds);
 };
 fn traitFnNameOf(st: &St, id: Int) -> String ~ {
     n = nodeAt(st, id);
@@ -2893,14 +2930,9 @@ fn parseImplBodyItems(sourceText: &lex::LexedSource, s: St, typeName: &String, h
                 isConstMethod = true;
                 s.pos = s.pos +| 1;
             };
-            if atKind(sourceText, &s, lex::TokenKind::KwAsync) {
-                if !atKindAt(sourceText, &s, 1, lex::TokenKind::KwFn) { return fail(s, String::fromStr("async can only be written before fn")); };
-                s.pos = s.pos +| 1;
-                aa = makeAsyncAttr(s); Res { st: aaState, out: aaOk } = aa;
-                if aaOk is Option::None { return Res<List<Int>> { st: aaState, out: Option::None }; };
-                s = aaState;
-                methodAttrs.push((aaOk as Option::Some).value);
-            };
+            Res { st: amMSt, out: amMOk } = parseAsyncFnModeAttrs(sourceText, s, &mut methodAttrs);
+            if amMOk is Option::None { return Res<List<Int>> { st: amMSt, out: Option::None }; };
+            s = amMSt;
             isGhostMethod = false;
             if atKind(sourceText, s, lex::TokenKind::KwGhost) {
                 gm = eatKind(sourceText, s, lex::TokenKind::KwGhost); Res { st: gmState, out: gmOk } = gm;
