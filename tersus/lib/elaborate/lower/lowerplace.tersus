@@ -1,7 +1,10 @@
+import std::bitset::bitset { BitSet };
+
 import data::ast::ast { AstExpression, AstNode };
 import data::intrinsics::intrinsics { AstPrim };
 
 import elaborate::common::common { listItems, nameText, nodeIn, TyKind };
+import elaborate::lower::lower { AssignmentScan, scanExpression };
 import elaborate::lower::lowerbuild {
     biOf,
     borrowRv,
@@ -19,7 +22,7 @@ import elaborate::lower::lowerbuild {
     useRv,
     varNameOf
 };
-import elaborate::lower::lowerexpr { captureOperand, exprEffects, lowerOperand };
+import elaborate::lower::lowerexpr { captureOperand, lowerOperand };
 import elaborate::lower::lowerstate {
     lwMalformed,
     LowSt,
@@ -83,15 +86,15 @@ fn placeResult(ls: LowSt, root: Int, steps: List<Step>, ty: Int) -> LowSt ~ {
 fn fieldStep(ctor: String, field: String) -> Step ~ { return Step { isField: true, isTuple: false, tupleIndex: 0, ctor: ctor, field: field, index: noOp() }; };
 fn tupleStep(idx: Int) -> Step ~ { return Step { isField: false, isTuple: true, tupleIndex: idx, ctor: String::new(), field: String::new(), index: noOp() }; };
 fn indexStep(o: Op) -> Step ~ { return Step { isField: false, isTuple: false, tupleIndex: 0, ctor: String::new(), field: String::new(), index: o }; };
-fn lowerPlace(ls: LowSt, src: &List<AstNode>, e: Int) -> LowSt ~ {
+fn lowerPlace(ls: LowSt, src: &List<AstNode>, e: Int, reference: Int) -> LowSt ~ {
     if !ls.ok { return ls; };
     if !(nodeIn(src, e) is AstNode::Expression) { return lwMalformed(ls, "an expression"); };
     form = lwPlaceForm(src, e);
     if form.kind = 0 { return varPlace(ls, &form.name); };
-    if form.kind = 1 { return fieldPlace(ls, src, &form); };
-    if form.kind = 6 { return tupleIndexPlace(ls, src, &form); };
-    if form.kind = 2 { return castPlace(ls, src, &form); };
-    if form.kind = 3 { return indexPlace(ls, src, &form); };
+    if form.kind = 1 { return fieldPlace(ls, src, &form, reference); };
+    if form.kind = 6 { return tupleIndexPlace(ls, src, &form, reference); };
+    if form.kind = 2 { return castPlace(ls, src, &form, reference); };
+    if form.kind = 3 { return indexPlace(ls, src, &form, reference); };
     if form.kind = 4 {
         // (a place through a reference starts at the reference: its loans are what it is to)
         ls = claim(ls);
@@ -103,7 +106,7 @@ fn lowerPlace(ls: LowSt, src: &List<AstNode>, e: Int) -> LowSt ~ {
             held = ls.root;
             return placeResult(ls, held, [], t);
         };
-        ls = lowerPlace(ls, src, form.sub);
+        ls = lowerPlace(ls, src, form.sub, reference);
         ls.ty = t;
         return ls;
     };
@@ -120,10 +123,10 @@ fn varPlace(ls: LowSt, name: &String) -> LowSt ~ {
     if found.found && found.b.isLocal { return placeResult(ls, found.b.local, [], t); };
     return lfail(ls, lwCat3(String::fromStr("Lowering failed: "), name, String::fromStr(" is not a value that a place can start from")));
 };
-fn fieldPlace(ls: LowSt, src: &List<AstNode>, form: &PlaceForm) -> LowSt ~ {
+fn fieldPlace(ls: LowSt, src: &List<AstNode>, form: &PlaceForm, reference: Int) -> LowSt ~ {
     ls = claim(ls);
     fieldTy = ls.ty;
-    ls = lowerPlace(ls, src, form.sub);
+    ls = lowerPlace(ls, src, form.sub, reference);
     if !ls.ok { return ls; };
     root = ls.root;
     steps = clone(ls.steps);
@@ -134,10 +137,10 @@ fn fieldPlace(ls: LowSt, src: &List<AstNode>, form: &PlaceForm) -> LowSt ~ {
     p4t1 = steps; p4t1.push(fieldStep(ctor, clone(form.field)));
     return placeResult(ls, root, p4t1, fieldTy);
 };
-fn tupleIndexPlace(ls: LowSt, src: &List<AstNode>, form: &PlaceForm) -> LowSt ~ {
+fn tupleIndexPlace(ls: LowSt, src: &List<AstNode>, form: &PlaceForm, reference: Int) -> LowSt ~ {
     ls = claim(ls);
     elemTy = ls.ty;
-    ls = lowerPlace(ls, src, form.sub);
+    ls = lowerPlace(ls, src, form.sub, reference);
     if !ls.ok { return ls; };
     root = ls.root;
     steps = clone(ls.steps);
@@ -146,10 +149,10 @@ fn tupleIndexPlace(ls: LowSt, src: &List<AstNode>, form: &PlaceForm) -> LowSt ~ 
 };
 
 // (the variant is checked without an owned copy of it: a borrow of the place, and a ghost that it is the variant)
-fn castPlace(ls: LowSt, src: &List<AstNode>, form: &PlaceForm) -> LowSt ~ {
+fn castPlace(ls: LowSt, src: &List<AstNode>, form: &PlaceForm, reference: Int) -> LowSt ~ {
     ls = claim(ls);
     variantTy = ls.ty;
-    ls = lowerPlace(ls, src, form.sub);
+    ls = lowerPlace(ls, src, form.sub, reference);
     if !ls.ok { return ls; };
     root = ls.root;
     steps = clone(ls.steps);
@@ -169,14 +172,14 @@ fn castPlace(ls: LowSt, src: &List<AstNode>, form: &PlaceForm) -> LowSt ~ {
     };
     return placeResult(ls, root, steps, variantTy);
 };
-fn indexPlace(ls: LowSt, src: &List<AstNode>, form: &PlaceForm) -> LowSt ~ {
+fn indexPlace(ls: LowSt, src: &List<AstNode>, form: &PlaceForm, reference: Int) -> LowSt ~ {
     ls = claim(ls);
     elementTy = ls.ty;
-    ls = lowerPlace(ls, src, form.sub);
+    ls = lowerPlace(ls, src, form.sub, reference);
     if !ls.ok { return ls; };
     steps = clone(ls.steps);
     base = ls.root;
-    ls = capturePlaceRoot(ls, src, base, form.index);
+    ls = capturePlaceRoot(ls, src, base, form.index, reference);
     root = ls.root;
     ls = lowerOperand(ls, src, form.index);
     if !ls.ok { return ls; };
@@ -187,21 +190,22 @@ fn indexPlace(ls: LowSt, src: &List<AstNode>, form: &PlaceForm) -> LowSt ~ {
     return placeResult(ls, root, p4t2, elementTy);
 };
 
-// A reference the place starts from, copied before an index that can change it (ls.root)
-fn capturePlaceRoot(ls: LowSt, src: &List<AstNode>, root: Int, later: Int) -> LowSt ~ {
-    if exprEffects(&ls, src, later) && root >= 0 && root < size(ls.bLocals) {
-        d = clone(get(ls.bLocals, root));
-        if d.present && isRefTy(&ls, d.ty) {
-            ls = captureOperand(ls, 0 - 1, copyOp(root), d.ty);
-            if ls.op.k = 0 {
-                stable = ls.op.l;
-                ls.root = stable;
-                return ls;
-            };
-        };
-    };
+// A reference the place starts from, copied before an index that gives its variable another (ls.root). A place to be read
+// lends an update reference again, which leaves the variable its own; one to be written takes it (reference: 0, -1)
+fn capturePlaceRoot(ls: LowSt, src: &List<AstNode>, root: Int, later: Int, reference: Int) -> LowSt ~ {
     ls.root = root;
+    if root >= 0 && root < size(ls.bLocals) && isRefTy(&ls, get(ls.bLocals, root).ty) && localAssigned(&ls, src, root, later) {
+        ls = captureOperand(ls, reference, copyOp(root), get(ls.bLocals, root).ty);
+        ls.root = ls.op.l;
+    };
     return ls;
+};
+// Whether an expression gives a local another value, which a write through the reference it holds does not
+fn localAssigned(ls: &LowSt, src: &List<AstNode>, local: Int, e: Int) -> Bool ~ {
+    names = HashMap::new();
+    for i in 0..size(&ls.bScopeNames) { if i < size(&ls.bScopeBinds) { names.insert(clone(get(ls.bScopeNames, i)), get(ls.bScopeBinds, i).local); }; };
+    scan = scanExpression(src, e, &names, AssignmentScan { writes: BitSet::new(), definitions: HashMap::new(), functions: false });
+    return local >= 0 && scan.writes.contains(local);
 };
 fn captureIndex(ls: LowSt, o: Op) -> LowSt ~ {
     if o.k = 2 { ls.op = o; return ls; };
@@ -283,7 +287,7 @@ fn lowerDerefPlace(ls: LowSt, src: &List<AstNode>, e: Int) -> LowSt ~ {
         if !ls.ok { return ls; };
         steps = clone(ls.steps);
         base = ls.root;
-    ls = capturePlaceRoot(ls, src, base, form.index);
+    ls = capturePlaceRoot(ls, src, base, form.index, 0 - 1);
         root = ls.root;
         ls = lowerOperand(ls, src, form.index);
         if !ls.ok { return ls; };
