@@ -6,7 +6,7 @@ import data::defs::defs { DefKind, FnTraitKind, regionAllocCallName, wireOwnersh
 import elaborate::asyncblocks { synthesizeAsyncBlock };
 import elaborate::asyncfn { asyncFutureCtxByRef, isAsyncDecl, isLinearAsyncDecl };
 import elaborate::builtins { builtinAt, builtinIndexStr, builtinKey, builtinOfIndex, builtinOfValue, builtinPrimAt, builtinRelAt, isLookThroughBuiltin, relKeyStr, substitute };
-import elaborate::calls { OuterLtConstraint, solveCallOuterLifetimes, namedCovariantInLifetimeIdx, scopeLookup, argContext, argsOfFn, bodyFunction, builtinHead, builtinIndexType, builtinRecord, checkCall, coerce, ctorArgTypes, emitIntValue, head, headPrim, inScope, inScopeStr, instantiateGenerics, intLiteral, keyType, lookupVar, popScope, pushScope, sizeArgument, teHead, typedChild, valueType, withResultType };
+import elaborate::calls { OuterLtConstraint, solveCallOuterLifetimes, namedCovariantInLifetimeIdx, scopeLookup, argContext, argsOfFn, bodyFunction, builtinHead, builtinIndexType, builtinRecord, checkCall, coerce, coroFlushClosedBlockTys, coroRecordClosingScope, coroRecordDeferredTy, ctorArgTypes, emitIntValue, head, headPrim, inScope, inScopeStr, instantiateGenerics, intLiteral, keyType, lookupVar, popScope, pushScope, sizeArgument, teHead, typedChild, valueType, withResultType };
 import elaborate::check { checkStatements, emitProofAssertPair, expandPhysicalRefSlots, expandPhysicalRefSlotsTopMut, fnSigOf, mentionsParameter, FlatSubjectResult, flatCoverage, flatExpressionArm, flatExpressionChain, flatMatchDemand, flatPatternExpr, FlatArmCtor, flatVariant, prepareFlatSubject, stabilizeFlatSubject };
 import elaborate::core { arrayOk, baseNameOf, checkConstruct, checkNoInteriorMutability, checkType, ctorInfo, ctorInfoRef, ensureInstance, ensureInstanceAt, fieldOf, hasFunction, holdsGhost, holdsRef, isDroppable, literalOk, noGhostIn, ownsHeap, readField, readTupleIndex, splitVariantName, tupleType, typeCtors, typeCtorsRef, typeHasDeclAttr, unrefOf };
 import elaborate::dyn { dynIsScopedSharedRef, inferDynRefMethodCall, isDynRefBorrowExpr, isDynRefFromExpr, isDynRefTy, tryDynRefBorrow, tryDynRefFrom, tryDynRefInto };
@@ -46,11 +46,38 @@ fn typesHeads(tes: &List<TE>) -> List<Int> ~ {
     };
     return out;
 };
+fn coroRecordSiblingTempTy(st: &mut St, te: &TE, beforeAwaits: Int) -> Int writes(st) ~ {
+    if (*st).coroCollectActive && size(&(*st).coroAwaitTys) > beforeAwaits {
+        tHead = teHead(te);
+        if tHead >= 0 { (*st).coroLiveAcrossAwaitTys.push(tHead); };
+        if (*te).node >= 0 { (*st).defState.coroDeferredNodes.push((*te).node); };
+    };
+    return 0;
+};
+fn coroRecordSiblingTemps(st: &mut St, tes: &List<TE>, beforeAwaits: Int) -> Int writes(st) ~ {
+    if (*st).coroCollectActive && size(&(*st).coroAwaitTys) > beforeAwaits {
+        for ti in 0..size(tes) {
+            if ti < size(tes) {
+                te = &get(*tes, ti);
+                tHead = teHead(te);
+                if tHead >= 0 {
+                    (*st).coroLiveAcrossAwaitTys.push(tHead);
+                };
+                if (*te).node >= 0 {
+                    (*st).defState.coroDeferredNodes.push((*te).node);
+                };
+            };
+        };
+    };
+    return 0;
+};
 fn inferAll(st: St, args: &List<Int>) -> St ~ {
     let tes: List<TE> = List::withCapacity(size(args));
     for a in args {
+        beforeA = if st.coroCollectActive { size(&st.coroAwaitTys) } else { 0 };
         st = inferExpr(st, a);
         if st.status != 0 { st.tes = tes; return st; };
+        dSib = coroRecordSiblingTemps(&mut st, &tes, beforeA);
         tes.push(takeTE(&mut st));
     };
     st.tes = tes; return st;
@@ -309,6 +336,7 @@ fn inferArgs(st: St, ft: Int, args: &List<Int>) -> St ~ {
     tes = [];
     i = 0;
     while i < size(args) [{ affirm i >= 0; affirm size(params) = size(args); }] ~ {
+        beforeA = if st.coroCollectActive { size(&st.coroAwaitTys) } else { 0 };
         a = get(args, i);
         rawP = get(params, i);
         p = unrefOf(st, rawP);
@@ -336,6 +364,7 @@ fn inferArgs(st: St, ft: Int, args: &List<Int>) -> St ~ {
             } else { st = inferExpected(st, String::fromStr("expression result"), p, a, false); };
         } else { st = inferExpr(st, a); };
         if st.status != 0 { st.tes = tes; return st; };
+        dSib = coroRecordSiblingTemps(&mut st, &tes, beforeA);
         tes.push(takeTE(&mut st));
         i = i + 1;
     };
@@ -1031,6 +1060,7 @@ fn inferExpectedExtraArgs(st: St, resolvedFn: &String, recvNode: Int, recvArg: T
                 let out: List<TE> = [recvArg];
                 for ei in 0..size(extraArgs) {
                     if ei < size(extraArgs) && ei + 1 < size(&pts) {
+                        beforeEa = if st.coroCollectActive { size(&st.coroAwaitTys) } else { 0 };
                         ea = get(extraArgs, ei);
                         rawP = get(&pts, ei + 1);
                         p = unrefOf(&st, rawP);
@@ -1047,6 +1077,7 @@ fn inferExpectedExtraArgs(st: St, resolvedFn: &String, recvNode: Int, recvArg: T
                             st = inferExpr(st, ea);
                         };
                         if st.status != 0 { return (st, out); };
+                        dSibEa = coroRecordSiblingTemps(&mut st, &out, beforeEa);
                         out.push(takeTE(&mut st));
                     };
                 };
@@ -1166,8 +1197,10 @@ fn inferExpectedCore(st: St, context: String, wanted: Int, e: Int, returning: Bo
                 let tElemTys: List<Int> = [];
                 for ti in 0..size(&tparts2) {
                     if ti < size(&wxArgs) {
+                        beforeTp = if st.coroCollectActive { size(&st.coroAwaitTys) } else { 0 };
                         st = inferExpected(st, String::fromStr("tuple element"), get(&wxArgs, ti), get(&tparts2, ti), false);
                         if st.status != 0 { return st; };
+                        dSibTp = coroRecordSiblingTemps(&mut st, &tElems, beforeTp);
                         tElems.push(clone(st.te));
                         tElemTys.push(teHead(&st.te));
                     };
@@ -1296,8 +1329,10 @@ fn routePush(st: St, cHead: Int, cArgs: &List<Int>, wanted: Int) -> St ~ {
         built = takeTE(&mut st);
         return captureExpression(st, built);
     };
+    beforeRp = if st.coroCollectActive { size(&st.coroAwaitTys) } else { 0 };
     st = inferExpr(st, x);
     if st.status != 0 { return st; };
+    dSibRp = coroRecordSiblingTempTy(&mut st, &receiver, beforeRp);
     inferred = [receiver, takeTE(&mut st)];
     st = dispatchOrdinary(st, cHead, functT, head(&functT.types), &inferred);
     st = refResultKnown(st, cHead);
@@ -1339,8 +1374,10 @@ fn completed(st: St) -> St ~ {
 // push(list, x) of the builtin, the list already given the wanted type
 fn pushOnto(st: St, funct: Int, wanted: Int, list: TE, x: Int) -> St ~ {
     element = storageShape(&st, wanted).elem;
+    beforePo = if st.coroCollectActive { size(&st.coroAwaitTys) } else { 0 };
     st = inferExpected(st, String::fromStr("argument 2 of push"), element, x, false);
     if st.status != 0 { return st; };
+    dSibPo = coroRecordSiblingTempTy(&mut st, &list, beforePo);
     value = takeTE(&mut st);
     args = [list.node, value.node];
     dP4v9 = emitCall(&mut st, funct, &args);
@@ -1416,6 +1453,7 @@ fn inferFlatControl(st: St, ex: &AstExpression, wanted: Int, returning: Bool, co
     else { st = inferExpr(st, e); };
     if st.status != 0 { return st; };
     result = takeTE(&mut st);
+    dCoroFm = coroRecordClosingScope(&mut st);
     st = popScope(st);
     dP4v10 = emitStatements(&mut st, &subject.lets);
     nd = AstNode::Expression { value: AstExpression::BlockExpr { xs: st.nid, e: result.node } };
@@ -1596,6 +1634,7 @@ fn inferValueBlock(st: St, xs: Int, e: Int, wanted: Int, returning: Bool, contex
     st = captureExpression(st, result);
     if st.status != 0 { st.lifetimeOutlives = savedBlkExprLtOut; st.typeOutlives = savedBlkExprTyOut; return st; };
     result = takeTE(&mut st);
+    dCoroVb = coroRecordClosingScope(&mut st);
     st = popScope(st);
     st.lifetimeOutlives = savedBlkExprLtOut;
     st.typeOutlives = savedBlkExprTyOut;
@@ -2345,6 +2384,8 @@ fn inferVariantCall<'a>(st: St, funct: Int, key: Str<'a>, arg: Int) -> St ~ {
             st = inferExpr(st, arg);
             if st.status != 0 { return st; };
             argTE = takeTE(&mut st);
+            preNodeS = argTE.node;
+            preTyS = teHead(&argTE);
             st = derefExpr(st, argTE);
             if st.status != 0 { return st; };
             argTE = takeTE(&mut st);
@@ -2381,6 +2422,10 @@ fn inferVariantCall<'a>(st: St, funct: Int, key: Str<'a>, arg: Int) -> St ~ {
                     resTy = ft;
                 };
             };
+            if key.same("Project") {
+                st = coroRecordProjectBase(st, arg, preNodeS, argTE.node, preTyS, argTy, resTy);
+                if st.status != 0 { return st; };
+            };
             st = emitVariantBuiltinValue(st, key, instName, fname);
             pr4a35 = st.nid; dP4v36 = emitVal(&mut st, pr4a35);
             headNode = st.nid;
@@ -2398,13 +2443,16 @@ fn inferVariantCall<'a>(st: St, funct: Int, key: Str<'a>, arg: Int) -> St ~ {
     st = inferExpr(st, arg);
     if st.status != 0 { return st; };
     argTE = takeTE(&mut st);
+    preNodeV = argTE.node;
+    preTyV = teHead(&argTE);
     st = derefExpr(st, argTE);
     if st.status != 0 { return st; };
     argTE = takeTE(&mut st);
     rawArgTy = teHead(&argTE);
     st = zonkNorm(st, rawArgTy);
     if st.status != 0 { return st; };
-    unwrapped = unwrapVariantOwnerTy(&st, st.ty);
+    argTyV = st.ty;
+    unwrapped = unwrapVariantOwnerTy(&st, argTyV);
     ux = tyAt(st, unwrapped);
     if ux.kind != TyKind::Named || !base.sameString(&ux.name) || size(ux.args) = 0 {
         return typeError(st, catStrings(catSStr(catStrS("expected ", clone(owner)), ", got "), render(st, unwrapped)));
@@ -2447,6 +2495,10 @@ fn inferVariantCall<'a>(st: St, funct: Int, key: Str<'a>, arg: Int) -> St ~ {
             if ft < 0 { return typeError(st, catStrings(catSStr(clone(resolved), " has no field "), clone(fname))); };
             resTy = ft;
         };
+    };
+    if key.same("Project") {
+        st = coroRecordProjectBase(st, arg, preNodeV, argTE.node, preTyV, argTyV, resTy);
+        if st.status != 0 { return st; };
     };
     st = emitVariantBuiltinValue(st, key, resolved, fname);
     pr4a38 = st.nid; dP4v39 = emitVal(&mut st, pr4a38);
@@ -2519,8 +2571,10 @@ fn inferTupleCons(st: St, args: &List<Int>) -> St ~ {
     st = inferExpr(st, nth(args, 0));
     if st.status != 0 { return st; };
     headTE = takeTE(&mut st);
+    beforeTc = if st.coroCollectActive { size(&st.coroAwaitTys) } else { 0 };
     st = inferExpr(st, nth(args, 1));
     if st.status != 0 { return st; };
+    dSibTc = coroRecordSiblingTempTy(&mut st, &headTE, beforeTc);
     tailTE = takeTE(&mut st);
     dP4v41 = zonk(&mut st, teHead(&tailTE));
     tailTy = st.ty;
@@ -2888,8 +2942,10 @@ fn inferNewArray(st: St, funct: Int, args: &List<Int>) -> St ~ {
     st = simpleTy(st, TyKind::Int);
     intTy = st.ty;
     st = expect(st, String::fromStr("argument 1 of array"), intTy, head(&n.types));
+    beforeNa = if st.coroCollectActive { size(&st.coroAwaitTys) } else { 0 };
     st = inferExpr(st, nth(args, 1));
     if st.status != 0 { return st; };
+    dSibNa = coroRecordSiblingTempTy(&mut st, &n, beforeNa);
     x = takeTE(&mut st);
     st = arraySize(st, n.node);
     if st.status != 0 { return st; };
@@ -3415,7 +3471,8 @@ fn borrowCall(st: St, mutable: Bool, place: Int) -> St ~ {
             placeT = takeTE(&mut st);
         };
     } else {
-        st = inferExpr(st, place);
+        let borrowBases: List<Int> = [];
+        st = inferFieldPlaceExpr(st, place, &mut borrowBases);
         if st.status != 0 { return st; };
         placeT = takeTE(&mut st);
     };
@@ -3681,6 +3738,19 @@ fn awaitCall(st: St, inner: Int) -> St ~ {
     };
     st = fnTy(st, [selfArgTy, ctxArgTy], pollRetTy);
     pollFnTy = st.ty;
+    if st.coroCollectActive {
+        st.coroAwaitTys.push(futTy);
+        for vi in 0..size(&st.scopes.types) {
+            if vi < size(&st.scopes.types) && vi < size(&st.scopes.names) {
+                vnm = &get(st.scopes.names, vi);
+                if (indexIn(&st.readOnly, vnm) < 0 || indexIn(&st.withTargets, vnm) >= 0) && indexIn(&st.mutParams, vnm) < 0 {
+                    vty = get(&st.scopes.types, vi);
+                    if vty >= 0 { st.coroLiveAcrossAwaitTys.push(vty); };
+                };
+            };
+        };
+        dCoroFl = coroFlushClosedBlockTys(&mut st);
+    };
     dP4v100 = emitVar(&mut st, resolvedCallee);
     calleeNode = st.nid;
     calleeTe = TE { node: calleeNode, types: [pollFnTy] };
@@ -3794,18 +3864,71 @@ fn inferCtorCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
     if !(rec is AstBuiltin::Ctor) { return notModelled(st, String::fromStr("a constructor the data does not give")); };
     return inferCtor(st, funct, rec as AstBuiltin::Ctor, args);
 };
+fn coroRecordProjectBase(st: St, argNode: Int, preNode: Int, postNode: Int, preTy: Int, subjTy: Int, fieldTy: Int) -> St ~ {
+    if !st.coroCollectActive || st.inGhost { return st; };
+    argCv = callViewOf(&st, argNode);
+    throughDeref = argCv.ok && biPrim(&argCv.bi, AstPrim::DerefOf);
+    didDeref = postNode != preNode;
+    preK = kindOf(&st, resolve(&st, preTy));
+    subjRes = resolve(&st, subjTy);
+    subjK = kindOf(&st, subjRes);
+    if !didDeref && !throughDeref && preK != TyKind::Ref && preK != TyKind::MutRef && subjK != TyKind::Ref && subjK != TyKind::MutRef {
+        dZp = zonk(&mut st, subjRes);
+        bases = [st.ty];
+        return coroFlushNonCopyFieldBases(st, fieldTy, &bases);
+    };
+    return st;
+};
+fn coroFlushNonCopyFieldBases(st: St, fieldTy: Int, chainBases: &List<Int>) -> St ~ {
+    if size(chainBases) = 0 { return st; };
+    fRes = resolve(&st, fieldTy);
+    isCopyF = false;
+    if kindOf(&st, fRes) != TyKind::Var {
+        st = implementsMarker(st, String::fromStr("Copy"), fRes);
+        if st.status != 0 { return st; };
+        isCopyF = st.ok;
+    };
+    if !isCopyF {
+        for cbi in 0..size(chainBases) {
+            if cbi < size(chainBases) {
+                st.defState.coroNonCopyFieldBases.push(get(*chainBases, cbi));
+            };
+        };
+    };
+    return st;
+};
+fn inferFieldPlaceExpr(st: St, e: Int, chainBases: &mut List<Int>) -> St writes(chainBases) ~ {
+    ex = exprOf(&st, e);
+    if ex is AstExpression::TupleIndex {
+        ti = ex as AstExpression::TupleIndex;
+        return inferTupleIndexWith(st, ti.target, ti.index, false, chainBases);
+    };
+    CallView { ok: cOk, head: cHead, args: cArgs, bi: cBi, callee: cCalleeP, field: cFieldP } = callViewOf(&st, e);
+    if cOk && biIsField(&cBi) && size(&cArgs) = 1 {
+        rec = headBuiltin(st, cHead);
+        if rec is AstBuiltin::FieldBuiltin {
+            return inferFieldWith(st, cHead, rec as AstBuiltin::FieldBuiltin, nth(&cArgs, 0), false, chainBases);
+        };
+    };
+    return inferExpr(st, e);
+};
 fn inferField(st: St, funct: Int, field: AstBuiltin::FieldBuiltin, structExpr: Int) -> St ~ {
+    let chainBases: List<Int> = [];
+    return inferFieldWith(st, funct, field, structExpr, true, &mut chainBases);
+};
+fn inferFieldWith(st: St, funct: Int, field: AstBuiltin::FieldBuiltin, structExpr: Int, isMoveCtx: Bool, chainBases: &mut List<Int>) -> St writes(chainBases) ~ {
     owner = String::new();
     on = nodeIn(&st.nodes, field.owner);
     if on is AstNode::OptName && (on as AstNode::OptName).value is AstOptName::SomeName {
         owner = nameText(&st.nodes, ((on as AstNode::OptName).value as AstOptName::SomeName).n);
     };
     name = nameText(&st.nodes, field.n);
-    st = inferExpr(st, structExpr);
+    st = inferFieldPlaceExpr(st, structExpr, chainBases);
     if st.status != 0 { return st; };
     s = takeTE(&mut st);
     // (a field of the value itself is read as it is, and so is one of each value it is looked through to in turn; a field
     // none of them has is read from the last of them, which is where the error names it)
+    didDeref = false;
     reading = true;
     while reading [{ }] ~ {
         next = st.next;
@@ -3815,7 +3938,7 @@ fn inferField(st: St, funct: Int, field: AstBuiltin::FieldBuiltin, structExpr: I
             st = undoTry(st, next);
             st = derefStepExpr(st, clone(s));
             if st.status != 0 { return st; };
-            if st.ok { s = takeTE(&mut st); } else {
+            if st.ok { s = takeTE(&mut st); didDeref = true; } else {
                 st = readField(st, &owner, &name, head(&s.types));
                 reading = false;
             };
@@ -3825,6 +3948,18 @@ fn inferField(st: St, funct: Int, field: AstBuiltin::FieldBuiltin, structExpr: I
     t = st.ty;
     dP4v105 = zonk(&mut st, head(&s.types));
     ty = st.ty;
+    if st.coroCollectActive && !st.inGhost {
+        baseK = kindOf(&st, ty);
+        baseCv = callViewOf(&st, structExpr);
+        throughDeref = baseCv.ok && biPrim(&baseCv.bi, AstPrim::DerefOf);
+        if !didDeref && !throughDeref && baseK != TyKind::Ref && baseK != TyKind::MutRef {
+            (*chainBases).push(ty);
+        };
+        if isMoveCtx {
+            st = coroFlushNonCopyFieldBases(st, t, &*chainBases);
+            if st.status != 0 { return st; };
+        };
+    };
     f = funct;
     // concrete struct ghost fields record their owner so ghost non-interference sees them even in nested scopes
     if size(owner.bytes) = 0 && kindOf(st, ty) = TyKind::Named && size(tyAt(st, ty).args) = 0 {
@@ -3945,9 +4080,14 @@ fn inferTupleLit(st: St, xsNode: Int) -> St ~ {
     return typed(st, st.nid, t, &inferred);
 };
 fn inferTupleIndex(st: St, targetExpr: Int, index: Int) -> St ~ {
-    st = inferExpr(st, targetExpr);
+    let chainBases: List<Int> = [];
+    return inferTupleIndexWith(st, targetExpr, index, true, &mut chainBases);
+};
+fn inferTupleIndexWith(st: St, targetExpr: Int, index: Int, isMoveCtx: Bool, chainBases: &mut List<Int>) -> St writes(chainBases) ~ {
+    st = inferFieldPlaceExpr(st, targetExpr, chainBases);
     if st.status != 0 { return st; };
     s = takeTE(&mut st);
+    didDeref = false;
     reading = true;
     while reading [{ }] ~ {
         next = st.next;
@@ -3957,7 +4097,7 @@ fn inferTupleIndex(st: St, targetExpr: Int, index: Int) -> St ~ {
             st = undoTry(st, next);
             st = derefStepExpr(st, clone(s));
             if st.status != 0 { return st; };
-            if st.ok { s = takeTE(&mut st); } else {
+            if st.ok { s = takeTE(&mut st); didDeref = true; } else {
                 st = readTupleIndex(st, index, head(&s.types));
                 reading = false;
             };
@@ -3965,6 +4105,20 @@ fn inferTupleIndex(st: St, targetExpr: Int, index: Int) -> St ~ {
     };
     if st.status != 0 { return st; };
     t = st.ty;
+    if st.coroCollectActive && !st.inGhost {
+        dZTi = zonk(&mut st, head(&s.types));
+        tiBaseTy = st.ty;
+        tiBaseK = kindOf(&st, tiBaseTy);
+        tiCv = callViewOf(&st, targetExpr);
+        tiDeref = tiCv.ok && biPrim(&tiCv.bi, AstPrim::DerefOf);
+        if !didDeref && !tiDeref && tiBaseK != TyKind::Ref && tiBaseK != TyKind::MutRef {
+            (*chainBases).push(tiBaseTy);
+        };
+        if isMoveCtx {
+            st = coroFlushNonCopyFieldBases(st, t, &*chainBases);
+            if st.status != 0 { return st; };
+        };
+    };
     dEm9 = emitIn(&mut st, AstNode::Expression { value: AstExpression::TupleIndex { target: s.node, index: index } });
     parts = [s];
     return typed(st, st.nid, t, &parts);
@@ -4281,6 +4435,7 @@ fn inferCtor(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -> St
     if size(declared) = size(args) {
         i = 0;
         while i < size(args) [{ affirm i >= 0; affirm size(declared) = size(args); }] ~ {
+            beforeCt = if st.coroCollectActive { size(&st.coroAwaitTys) } else { 0 };
             a = get(args, i);
             ty = get(declared, i);
             if isDynRefTy(&st, ty) && (mentionsParameter(st, ty) || mentionsRegionParam(&st, ty)) {
@@ -4309,6 +4464,7 @@ fn inferCtor(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -> St
                 st = inferExpected(st, catStrings(catSStr(catStrS("field ", fieldName), " of "), clone(name)), ty, a, false);
             };
             if st.status != 0 { return st; };
+            dSibCt = coroRecordSiblingTemps(&mut st, &inferred, beforeCt);
             inferred.push(takeTE(&mut st));
             i = i + 1;
         };
@@ -4464,8 +4620,10 @@ fn regionMethodCall(st: St, rname: String, method: String, args: &List<Int>) -> 
     inferred = [];
     i = 1;
     while i < size(args) [{ affirm i >= 0; }] ~ {
+        beforeRm = if st.coroCollectActive { size(&st.coroAwaitTys) } else { 0 };
         st = inferExpr(st, get(args, i));
         if st.status != 0 { return st; };
+        dSibRm = coroRecordSiblingTemps(&mut st, &inferred, beforeRm);
         inferred.push(takeTE(&mut st));
         i = i + 1;
     };
@@ -4807,8 +4965,10 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
                 for a in args {
                     if isClosureExpr(&st, a) { inferred.push(TE { node: a, types: [] }); }
                     else {
+                        beforeTrC = if st.coroCollectActive { size(&st.coroAwaitTys) } else { 0 };
                         st = inferExpr(st, a);
                         if st.status != 0 { return st; };
+                        dSibTrC = coroRecordSiblingTemps(&mut st, &inferred, beforeTrC);
                         inferred.push(takeTE(&mut st));
                     };
                 };
@@ -5142,8 +5302,10 @@ fn general(st: St, funct: Int, args: &List<Int>) -> St ~ {
             for a in args {
                 if isClosureExpr(&st, a) { inferred.push(TE { node: a, types: [] }); }
                 else {
+                    beforeTm = if st.coroCollectActive { size(&st.coroAwaitTys) } else { 0 };
                     st = inferExpr(st, a);
                     if st.status != 0 { return st; };
+                    dSibTm = coroRecordSiblingTemps(&mut st, &inferred, beforeTm);
                     inferred.push(takeTE(&mut st));
                 };
             };
@@ -5166,12 +5328,32 @@ fn refResultKnown(st: St, funct: Int) -> St ~ {
         if fex is AstExpression::Var {
             callee = nameText(&st.nodes, (fex as AstExpression::Var).n);
             named = refResultIndex(st, &callee) >= 0 || callee = st.current;
+            if !named {
+                tmIdxR = st.templates.lookupIndex(&callee);
+                if tmIdxR >= 0 {
+                    tmRK = kindOf(&st, resolve(&st, (*st.templates.valueRefAt(tmIdxR)).rty));
+                    if tmRK = TyKind::Proj || tmRK = TyKind::Param { named = true; };
+                };
+            };
         };
         // (or the function the call was resolved to: the copy of a function with bounds, or a function a bound gives)
         emitted = callViewOf(&st, st.te.node);
         if emitted.ok && !emitted.callee.isEmpty() {
             ecv = emitted.callee.asStr();
             if refResultIndexStr(&st, ecv) >= 0 { named = true; };
+            if !named {
+                ecvStr = emitted.callee.asStr().toString();
+                brAtR = 0;
+                while brAtR < size(&ecvStr.bytes) && toInt(get(&ecvStr.bytes, brAtR)) != 91 [{ affirm brAtR >= 0; }] shrinks size(ecvStr.bytes) - brAtR {
+                    brAtR = brAtR + 1;
+                };
+                ecvBase = if brAtR < size(&ecvStr.bytes) { ecvStr.slice(0, brAtR) } else { ecvStr };
+                tmIdxR2 = st.templates.lookupIndex(&ecvBase);
+                if tmIdxR2 >= 0 {
+                    tmRK2 = kindOf(&st, resolve(&st, (*st.templates.valueRefAt(tmIdxR2)).rty));
+                    if tmRK2 = TyKind::Proj || tmRK2 = TyKind::Param { named = true; };
+                };
+            };
         };
         if !(named || fex is AstExpression::Val) {
             return fail(st, String::fromStr("Type error: this call returns a reference, but what the result is from is not known: a reference result comes from a function whose signature names it (as in -> &T from xs), called by name"));
@@ -5274,8 +5456,10 @@ fn generalCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
             };
         };
         if size(traitName.bytes) > 0 {
+            beforeFnP = if st.coroCollectActive { size(&st.coroAwaitTys) } else { 0 };
             st = inferAll(st, args);
             if st.status != 0 { return st; };
+            dSibFnP = coroRecordSiblingTempTy(&mut st, &functT, beforeFnP);
             inferred = prependTE(functT, takeTes(&mut st));
             return callResolved(st, implFunctionNameStr(&owner, &traitName, "call"), &inferred);
         };
@@ -5335,8 +5519,13 @@ fn headTExpr(st: &St, functT: &TE) -> List<TE> ~ {
     return [];
 };
 fn ordinary(st: St, funct: Int, functT: TE, ft: Int, args: &List<Int>) -> St ~ {
+    beforeOrd = if st.coroCollectActive { size(&st.coroAwaitTys) } else { 0 };
     st = inferArgs(st, ft, args);
     if st.status != 0 { return st; };
+    fexOrd = exprOf(&st, funct);
+    if !(fexOrd is AstExpression::Var) && !(fexOrd is AstExpression::Val) {
+        dSibOrd = coroRecordSiblingTempTy(&mut st, &functT, beforeOrd);
+    };
     inferred0 = takeTes(&mut st);
     return dispatchOrdinary(st, funct, functT, ft, &inferred0);
 };
@@ -5383,12 +5572,15 @@ fn dispatchOrdinary(st: St, funct: Int, functT: TE, ft: Int, inferred: &List<TE>
 fn ordinaryBuiltin(st: St, funct: Int, functT: TE, ft: Int, inferred0: &List<TE>) -> St ~ {
     hbOpt = builtinAt(&st, builtinHead(&st, funct));
     hasPrim = false;
+    isProjBuilt = false;
     primOp = AstPrim::Size;
     if hbOpt is Option::Some {
         hbvP = (hbOpt as Option::Some).value;
         if hbvP is AstBuiltin::Primitive {
             hasPrim = true;
             primOp = (hbvP as AstBuiltin::Primitive).op;
+        } else if hbvP is AstBuiltin::Project {
+            isProjBuilt = true;
         };
     };
     mutation = hasPrim && isListMutationAstPrim(primOp);
@@ -5426,6 +5618,12 @@ fn ordinaryBuiltin(st: St, funct: Int, functT: TE, ft: Int, inferred0: &List<TE>
     st = checkBuiltinCall(st, hbOpt, describe(st, funct), ft, &ats);
     if st.status != 0 { return st; };
     resultT = st.ty;
+    if isProjBuilt && size(inferred0) > 0 && size(&looked) > 0 && size(&ats) > 0 {
+        preP0 = &get(*inferred0, 0);
+        postP0 = &get(looked, 0);
+        st = coroRecordProjectBase(st, (*preP0).node, (*preP0).node, (*postP0).node, teHead(preP0), get(&ats, 0), resultT);
+        if st.status != 0 { return st; };
+    };
     if hasPrim && (primOp is AstPrim::ListPush || primOp is AstPrim::Push) && size(&ats) >= 2 {
         st = noGhostIn(st, String::fromStr("a list"), get(&ats, 1));
         if st.status != 0 { return st; };
@@ -5473,6 +5671,7 @@ fn coerceArguments(st: St, ft: Int, inferred: &List<TE>) -> St ~ {
     i = 0;
     while i < size(inferred) [{ affirm i >= 0; }] ~ {
         arg = clone(get(inferred, i));
+        origNodeC = arg.node;
         dP4v198 = zonk(&mut st, get(x.args, i));
         ptz = st.ty;
         dP4v199 = zonk(&mut st, head(&arg.types));
@@ -5570,6 +5769,9 @@ fn coerceArguments(st: St, ft: Int, inferred: &List<TE>) -> St ~ {
             };
         };
         if st.status != 0 { return st; };
+        if st.coroCollectActive && origNodeC >= 0 {
+            dCoroCa = coroRecordDeferredTy(&mut st, origNodeC, arg.node, teHead(&arg));
+        };
         out.push(arg);
         i = i + 1;
     };
@@ -5755,6 +5957,7 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
         if st.status != 0 { return st; };
         pk0 = kindOf(st, ptz);
         arg = clone(get(inferred, i));
+        origNodeG = arg.node;
         if pk0 != TyKind::MutRef {
             st = coerce(st, unrefOf(st, ptz), arg);
             if st.status != 0 { return st; };
@@ -5765,7 +5968,15 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
         pk = kindOf(st, ptz);
         ak = kindOf(st, atz);
         preserveRefReg = HashSet::contains(&st.defState.traitWrappers, &st.current) || isCloneImplFn(&st, &name);
+        valAsRefG = false;
         if pk = TyKind::Ref && (ak = TyKind::Ref || ak = TyKind::MutRef) {
+            pInGK = kindOf(&st, resolve(&st, argAt(&st, ptz, 0)));
+            aInGK = kindOf(&st, resolve(&st, argAt(&st, atz, 0)));
+            if (pInGK = TyKind::Ref || pInGK = TyKind::MutRef) && aInGK != TyKind::Ref && aInGK != TyKind::MutRef && aInGK != TyKind::Var {
+                valAsRefG = true;
+            };
+        };
+        if pk = TyKind::Ref && (ak = TyKind::Ref || ak = TyKind::MutRef) && !valAsRefG {
             if !preserveRefReg {
                 prevIg = st.ignoreRegions;
                 p0 = argAt(st, ptz, 0);
@@ -5855,6 +6066,9 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
             };
         };
         if st.status != 0 { return st; };
+        if st.coroCollectActive && origNodeG >= 0 {
+            dCoroGa = coroRecordDeferredTy(&mut st, origNodeG, arg.node, teHead(&arg));
+        };
         out.push(arg);
         i = i + 1;
     };

@@ -44,7 +44,7 @@ struct DropCx { pub shapes: List<LocalShape>, pub shapePos: List<Int> };
 impl Clone for DropCx { };
 struct DropFlag { pub key: Key, pub local: Int };
 impl Clone for DropFlag { };
-struct DropBuild { pub blocks: List<MirBlock>, pub nextBlock: Int, pub nextLocal: Int, pub decls: List<LocalDecl> };
+struct DropBuild { pub blocks: List<MirBlock>, pub nextBlock: Int, pub nextLocal: Int, pub decls: List<LocalDecl>, pub sharedRetBid: Int, pub retSimpleCache: HashMap<String, Int> };
 impl Clone for DropBuild { };
 struct Built { pub acc: DropBuild, pub block: Int };
 impl Clone for Built { };
@@ -650,20 +650,24 @@ fn dropWithStatementFlags(names: &List<FieldName>, flags: &List<DropFlag>, st: &
 // The build is passed by value, so that adding a block moves the list rather than copying it through a reference
 fn dropWithLocal(acc: DropBuild, ty: Type) -> DropBuild ~ {
     local = acc.nextLocal;
-    acc.decls.push(LocalDecl { id: local, kind: LocalKind::Temp, named: false, name: String::new(), ty: ty }); return DropBuild { nextLocal: local + 1, ..acc };
+    acc.decls.push(LocalDecl { id: local, kind: LocalKind::Temp, named: false, name: String::new(), ty: ty });
+    acc.nextLocal = local + 1;
+    return acc;
 };
 fn dropWithTaggedLocal(acc: DropBuild, ty: Type, tag: String) -> DropBuild ~ {
     local = acc.nextLocal;
     hasTag = size(tag.bytes) > 0;
     acc.decls.push(LocalDecl { id: local, kind: LocalKind::Temp, named: hasTag, name: tag, ty: ty });
-    return DropBuild { nextLocal: local + 1, ..acc };
+    acc.nextLocal = local + 1;
+    return acc;
 };
 fn dropWithBlock(acc: DropBuild) -> DropBuild ~ {
-    block = acc.nextBlock;
-    return DropBuild { nextBlock: block + 1, ..acc };
+    acc.nextBlock = acc.nextBlock + 1;
+    return acc;
 };
 fn dropAddBlock(acc: DropBuild, block: Int, stmts: List<Statement>, term: Terminator) -> Built ~ {
-    acc.blocks.push(MirBlock { id: block, stmts: stmts, term: term }); p4t0 = mem::replace(&mut acc.blocks, []); return Built { acc: DropBuild { blocks: p4t0, ..acc }, block: block };
+    acc.blocks.push(MirBlock { id: block, stmts: stmts, term: term });
+    return Built { acc: acc, block: block };
 };
 fn dropLocalActs(names: &List<FieldName>, dc: &DropCx, isTracked: &List<Bool>, parts: &List<OwnPart>, local: Int, plan: &DropPlan, acc: DropBuild) -> BuiltActs ~ {
     out = [];
@@ -829,6 +833,68 @@ fn dropPlainCall(bid: Int, stmts: List<Statement>, term: &Terminator, flags: &Li
     };
     return dropAddBlock(acc, bid, stmts, clone(term));
 };
+fn dropBuildActsRet(acts: &List<DropAct>, index: Int, cont: Int, flags: &List<DropFlag>, acc: DropBuild) -> Built [{ affirm index >= 0; }] ~ {
+    if index >= size(acts) { return Built { acc: acc, block: cont }; };
+    act = get(acts, index);
+    built = dropBuildActsRet(acts, index + 1, cont, flags, acc);
+    rest = built.block;
+    acc = built.acc;
+    if act is DropAct::SpliceAct {
+        spSub = (act as DropAct::SpliceAct).sub;
+        return dropBuildActsRet(&spSub, 0, rest, flags, acc);
+    };
+    if act is DropAct::GroupAct {
+        group = act as DropAct::GroupAct;
+        inner = dropBuildActsRet(&group.sub, 0, rest, flags, acc);
+        sub = inner.block;
+        acc = inner.acc;
+        flG = dropFlagLocal(flags, &group.key);
+        sFlG = String::fromInt(flG);
+        sSubG = String::fromInt(sub);
+        sRestG = String::fromInt(rest);
+        ckG = String::fromStr("g:").concat(&sFlG).concatStr(":").concat(&sSubG).concatStr(":").concat(&sRestG);
+        cIdxG = acc.retSimpleCache.lookupIndex(&ckG);
+        if cIdxG >= 0 {
+            return Built { acc: acc, block: *acc.retSimpleCache.valueRefAt(cIdxG) };
+        };
+        testG = acc.nextBlock;
+        acc = dropWithBlock(acc);
+        addedG = dropAddBlock(acc, testG, [], Terminator::Switch { cond: Operand::Copy { local: flG }, yes: sub, no: rest });
+        acc = addedG.acc;
+        acc.retSimpleCache.insert(ckG, testG);
+        return Built { acc: acc, block: testG };
+    };
+    if act is DropAct::Act {
+        simple = act as DropAct::Act;
+        if size(&simple.stmts) = 1 && get(&simple.stmts, 0) is Statement::Drop {
+            dLocal = (get(&simple.stmts, 0) as Statement::Drop).local;
+            fl = if simple.conditional { dropFlagLocal(flags, &simple.key) } else { 0 - 1 };
+            sFl = String::fromInt(fl);
+            sRest = String::fromInt(rest);
+            ck = String::fromInt(dLocal).concatStr(":").concat(&sFl).concatStr(":").concat(&sRest);
+            cIdx = acc.retSimpleCache.lookupIndex(&ck);
+            if cIdx >= 0 {
+                return Built { acc: acc, block: *acc.retSimpleCache.valueRefAt(cIdx) };
+            };
+            bid = acc.nextBlock;
+            acc = dropWithBlock(acc);
+            added = dropAddBlock(acc, bid, clone(simple.stmts), Terminator::Goto { block: rest });
+            acc = added.acc;
+            entryB = bid;
+            if simple.conditional {
+                test = acc.nextBlock;
+                acc = dropWithBlock(acc);
+                addedT = dropAddBlock(acc, test, [], Terminator::Switch { cond: Operand::Copy { local: fl }, yes: bid, no: rest });
+                acc = addedT.acc;
+                entryB = test;
+            };
+            acc.retSimpleCache.insert(ck, entryB);
+            return Built { acc: acc, block: entryB };
+        };
+    };
+    oneAct = singleton(clone(act));
+    return dropBuildActs(&oneAct, 0, rest, flags, acc);
+};
 fn dropFinishTerm(names: &List<FieldName>, dc: &DropCx, locals: &List<LocalDecl>, localPos: &List<Int>, tracked: &List<Int>, isTracked: &List<Bool>, flags: &List<DropFlag>, bid: Int, stmts: List<Statement>, parts: &List<OwnPart>, aliases: &List<Loan>, term: &Terminator, acc: DropBuild) -> Built ~ {
     if term is Terminator::Return {
         acts = [];
@@ -843,12 +909,16 @@ fn dropFinishTerm(names: &List<FieldName>, dc: &DropCx, locals: &List<LocalDecl>
             ti = ti - 1;
         };
         if size(acts) = 0 { return dropAddBlock(acc, bid, stmts, Terminator::Return); };
-        finalBid = acc.nextBlock;
-        acc = dropWithBlock(acc);
-        built = dropBuildActs(&acts, 0, finalBid, flags, acc);
-        entry = built.block;
-        added = dropAddBlock(built.acc, finalBid, [], Terminator::Return);
-        return dropAddBlock(added.acc, bid, stmts, Terminator::Goto { block: entry });
+        finalBid = acc.sharedRetBid;
+        if finalBid < 0 {
+            finalBid = acc.nextBlock;
+            acc = dropWithBlock(acc);
+            addedR = dropAddBlock(acc, finalBid, [], Terminator::Return);
+            acc = addedR.acc;
+            acc.sharedRetBid = finalBid;
+        };
+        built = dropBuildActsRet(&acts, 0, finalBid, flags, acc);
+        return dropAddBlock(built.acc, bid, stmts, Terminator::Goto { block: built.block });
     };
     if term is Terminator::Call && dropCallNeeded(isTracked, parts, term) {
         call = term as Terminator::Call;
@@ -1043,7 +1113,7 @@ fn elaborateDrops(ix: &OwnIndex, p: &Program, func: &Function, tracked: &List<In
         info = buildLocalInfo(p, ix, &locals, &func.borrowed, &func.mutBorrowed);
         loans = loanEntriesFast(p, ix, &locals, &info, &func.borrowed, &func.mutBorrowed, &ordered);
     };
-    acc = DropBuild { blocks: [], nextBlock: nextBlock, nextLocal: next, decls: [] };
+    acc = DropBuild { blocks: [], nextBlock: nextBlock, nextLocal: next, decls: [], sharedRetBid: 0 - 1, retSimpleCache: HashMap::new() };
     for block in &ordered {
         acc = dropProcessBlock(&ix.names, &dc, func, &info, &locals, &allLocals, &owned, &isTracked, &flags, &entries, &loans, discovered.hasOverwrites, block, acc);
     };

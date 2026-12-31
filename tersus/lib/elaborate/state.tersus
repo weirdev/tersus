@@ -5,8 +5,8 @@ import data::meta::meta { Span, mirModelAttr };
 import data::defs::defs { DefEntry, FnTraitKind, ModelKind, modelKindFromWord };
 import data::codec::codec { ClosureMode, closureModeTag, catStrS, catSStr, FnContract, GenericArg, Token, Type, WordKind, IntKind, wordKindFromName, wordKindSigned, wordKindName, wordKindTag, wordKindFromTag, wordKindToIntKind, wordSpecName, primitiveFromName, catStrings, countAt, fnClausesAt, namesAt, parseInt, pushIntDigits, pushQuotedBytes, renderFnClauses, tokenize, boxedClosureKey, boxedClosureInSpan, isInterfaceParamName, interfaceParamBase, isLifetimeParamName, isRegionParamName, regionParamBase, FloatKind, floatKindFromName, floatKindIsRaw, floatKindName, floatKindTag, floatKindFromTag };
 import elaborate::out { typeTokenText };
-import data::transfer::transfer { TransferVerdict, transferMarkerNeed };
-import elaborate::transfer { evaluateTransfer };
+import data::transfer::transfer { TransferVerdict, isDormantMarkerName, transferMarkerNeed };
+import elaborate::transfer { evaluateDormant, evaluateTransfer };
 import elaborate::calls { BoundCallInfo, teHead };
 
 enum TyKind {
@@ -296,6 +296,10 @@ struct DefState {
     pub tryPendingBoundCallsLens: List<Int>,
     pub forallBinderTys: HashMap<String, Int>,
     pub asyncStubOutTys: HashMap<String, Int>,
+    pub pendingAsyncImpls: HashSet<String>,
+    pub coroDeferredNodes: List<Int>,
+    pub coroNonCopyFieldBases: List<Int>,
+    pub coroClosedBlockTys: List<Int>,
 };
 fn emptyDefState() -> DefState ~ {
     return DefState {
@@ -321,6 +325,10 @@ fn emptyDefState() -> DefState ~ {
         tryPendingBoundCallsLens: [],
         forallBinderTys: HashMap::new(),
         asyncStubOutTys: HashMap::new(),
+        pendingAsyncImpls: HashSet::new(),
+        coroDeferredNodes: [],
+        coroNonCopyFieldBases: [],
+        coroClosedBlockTys: [],
     };
 };
 fn copyDefState(ds: &DefState) -> DefState ~ {
@@ -347,6 +355,10 @@ fn copyDefState(ds: &DefState) -> DefState ~ {
         tryPendingBoundCallsLens: clone(ds.tryPendingBoundCallsLens),
         forallBinderTys: clone(ds.forallBinderTys),
         asyncStubOutTys: clone(ds.asyncStubOutTys),
+        pendingAsyncImpls: clone(ds.pendingAsyncImpls),
+        coroDeferredNodes: clone(ds.coroDeferredNodes),
+        coroNonCopyFieldBases: clone(ds.coroNonCopyFieldBases),
+        coroClosedBlockTys: clone(ds.coroClosedBlockTys),
     };
 };
 
@@ -530,6 +542,9 @@ struct St {
     pub defChecking: Bool,
     pub hasGenericAsync: Bool,
     pub checkedAsyncFnSeen: Bool,
+    pub coroCollectActive: Bool,
+    pub coroAwaitTys: List<Int>,
+    pub coroLiveAcrossAwaitTys: List<Int>,
     pub defAddedStubKeys: List<String>,
     pub defAddedCallKeys: List<String>,
     pub defAddedRefKeys: List<String>,
@@ -724,6 +739,9 @@ fn copyState(st: &St) -> St ~ {
         defChecking: clone(st.defChecking),
         hasGenericAsync: st.hasGenericAsync,
         checkedAsyncFnSeen: st.checkedAsyncFnSeen,
+        coroCollectActive: st.coroCollectActive,
+        coroAwaitTys: clone(st.coroAwaitTys),
+        coroLiveAcrossAwaitTys: clone(st.coroLiveAcrossAwaitTys),
         defAddedStubKeys: clone(st.defAddedStubKeys),
         defAddedCallKeys: clone(st.defAddedCallKeys),
         defAddedRefKeys: clone(st.defAddedRefKeys),
@@ -2208,7 +2226,7 @@ fn freshenRegions(st: St, t: Int) -> St ~ {
     };
     if !changed { return withTy(st, r); };
     x = tyAt(&st, r);
-    dAt9 = addTyIn(&mut st, Ty { args: args, ..x }); return st;
+    x.args = args; dAt9 = addTyIn(&mut st, x); return st;
 };
 
 // Bind any still-unresolved RVar inside a type to `fallback` (the caller's active context region)
@@ -2389,7 +2407,7 @@ fn zonk(st: &mut St, t: Int) -> Int writes(st) ~ {
         args.push(za);
     };
     if !changed { st.ty = r; return r; };
-    return addTyIn(st, Ty { args: args, ..x });
+    x.args = args; return addTyIn(st, x);
 };
 
 // Whether two types are the same, as Haskell's == on zonked types says
@@ -3926,6 +3944,10 @@ fn typeSatisfiesTraitInState(st: &mut St, trName: &String, t: Int, wantedArgs: &
         verdict = evaluateTransfer(st, r, (transferNeed as Option::Some).value, depth + 64);
         return verdict = TransferVerdict::Proved;
     };
+    if isDormantMarkerName(trName) {
+        if size(wantedArgs) != 0 { return false; };
+        return evaluateDormant(st, r, 64);
+    };
     if isDropBoundName(st, trName) {
         if size(wantedArgs) != 0 { return false; };
         dk = (*(&get(st.tys, r))).kind;
@@ -4173,7 +4195,7 @@ fn normalizeSizeIn(st: &mut St, s: Int) -> Int writes(st) ~ {
     if selfN != get(&x.args, 0) || (size(&x.types) > 0 && trName != get(&x.types, 0)) {
         newArgs = clone(x.args);
         newArgs.set(0, selfN);
-        return addTyIn(st, Ty { args: newArgs, types: [trName], ..x });
+        x.args = newArgs; xTs1 = [trName]; x.types = xTs1; return addTyIn(st, x);
     };
     st.ty = r; return r;
 };
@@ -4361,7 +4383,7 @@ fn substAssocTyIn(st: &mut St, t: Int, names: &List<String>, vals: &List<Int>) -
     };
     if !changed { st.ty = r; return r; };
     x = tyAt(st, r);
-    return addTyIn(st, Ty { args: newArgs, ..x });
+    x.args = newArgs; return addTyIn(st, x);
 };
 fn substAssocTy(st: St, t: Int, names: &List<String>, vals: &List<Int>) -> St ~ {
     dSa = substAssocTyIn(&mut st, t, names, vals); return st;
@@ -4706,7 +4728,7 @@ fn normalizeTyGoIn(st: &mut St, t: Int, stack: &List<String>, fuel: Int) -> Int 
             };
         };
         if !changed { st.ty = r; return r; };
-        return addTyIn(st, Ty { args: newArgs, ..x });
+        x.args = newArgs; return addTyIn(st, x);
     };
     // Step 1: normalize selfTy and args
     if size(&x.args) = 0 { st.ty = r; return r; };
@@ -4739,7 +4761,7 @@ fn normalizeTyGoIn(st: &mut St, t: Int, stack: &List<String>, fuel: Int) -> Int 
     };
     nTrait = if size(&x.sizes) > 0 { parseIntCount(get(&x.sizes, 0)) } else { 0 };
     projArgs = clone(newArgs);
-    projId = addTyIn(st, Ty { args: newArgs, types: [clone(trName)], ..x });
+    x.args = newArgs; xTs2 = [clone(trName)]; x.types = xTs2; projId = addTyIn(st, x);
     // Step 2: Pending projection (selfTy or traitArgs contain unresolved TVar/SVar/LVar)
     headHasVar = tyContainsVar(st, selfN);
     if !headHasVar && nTrait > 0 {

@@ -1,8 +1,8 @@
 import data::codec::codec { ClosureMode, closureModeTag, isRegionParamName };
 import data::defs::defs { DefKind, LangItem, langItemRoleName };
-import data::transfer::transfer { TransferNeed, TransferVerdict, closureTransferVerdict, combineTransfer, fractionalTransferNeed, opaqueTransferAttr, sharedTransferNeed, transferMarkerName };
-import elaborate::core { ctorInfoRef, genericRef, instanceFieldsIn, typeCtorsRef };
-import elaborate::state { St, StrPair, TyKind, argAt, argsLen, instanceName, isLifetimeKind, kindOf, nameOf, namedTyIn, normalizeTyIn, parameterOwner, projOwnerKey, protocolIs, rSystemIn, resolve, sameTy, traitHasSuperInState, tyRef, zonk };
+import data::transfer::transfer { TransferNeed, TransferVerdict, closureTransferVerdict, combineTransfer, fractionalTransferNeed, isDormantMarkerName, opaqueTransferAttr, sharedTransferNeed, transferMarkerName };
+import elaborate::core { ctorInfoRef, genericRef, instanceFieldsIn, typeCtorsRef, typeIsSharedMutableElab };
+import elaborate::state { St, StrPair, TyKind, argAt, argsLen, instanceName, isLifetimeKind, kindOf, nameOf, namedTyIn, normalizeTyIn, parameterOwner, projOwnerKey, protocolIs, protocolStr, rSystemIn, resolve, sameTy, traitHasSuperInState, tyRef, zonk };
 
 fn evaluateTransfer(st: &mut St, t: Int, need: TransferNeed, fuel: Int) -> TransferVerdict writes(st) ~ {
     let seen: List<(Int, TransferNeed)> = [];
@@ -228,4 +228,216 @@ fn transferFields(st: &mut St, ty: Int, base: &String) -> (Bool, List<Int>) writ
         };
     };
     return instanceFieldsIn(st, &params, &args, &fields);
+};
+
+enum CoroFieldRecovery { Inert, DirectRecoverable, Unsafe };
+impl Clone for CoroFieldRecovery { };
+impl Copy for CoroFieldRecovery { };
+impl Eq for CoroFieldRecovery { };
+
+fn traitHasDormantSuper(st: &St, trName: &String, depth: Int) -> Bool ~ {
+    if isDormantMarkerName(trName) { return true; };
+    if depth <= 0 { return false; };
+    sIdx = st.traitSupers.lookupIndex(trName);
+    if sIdx >= 0 {
+        sups = st.traitSupers.valueRefAt(sIdx);
+        for i in 0..size(*sups) {
+            if i < size(*sups) && traitHasDormantSuper(st, &(*(&get(*sups, i))).name, depth - 1) { return true; };
+        };
+    };
+    return false;
+};
+
+fn hasDormantBound(st: &St, key: &String) -> Bool ~ {
+    for b in &st.activeBounds {
+        if b.p = *key && traitHasDormantSuper(st, &b.n, 8) { return true; };
+    };
+    owner = if key.startsWith("$proj ") { clone(*key) } else { parameterOwner(key) };
+    if st.defChecking {
+        if st.impls.contains(StrPair { a: "Dormant", b: owner.asStr() })
+            || st.impls.contains(StrPair { a: "$Dormant", b: owner.asStr() })
+            || st.impls.contains(StrPair { a: "std$core$ownership$Dormant", b: owner.asStr() })
+            || st.impls.contains(StrPair { a: "std$future$Dormant", b: owner.asStr() }) {
+            return true;
+        };
+    };
+    return false;
+};
+
+fn typeHasCoroStructAttr(st: &St, base: &String) -> Bool ~ {
+    ai = st.declAttrs.lookupIndex(base);
+    if ai >= 0 && ai < st.declAttrs.size() {
+        attrs = st.declAttrs.valueRefAt(ai);
+        for i in 0..size(attrs) {
+            if i < size(attrs) {
+                nm = &(*(&get(*attrs, i))).name;
+                if (*nm).eqStr("$coroFuture") || (*nm).eqStr("$coroState") { return true; };
+            };
+        };
+    };
+    di = st.defState.importedDefs.lookupIndex(base);
+    if di >= 0 && di < st.defState.importedDefs.size() {
+        dattrs = &(*st.defState.importedDefs.valueRefAt(di)).attrs;
+        for j in 0..size(dattrs) {
+            if j < size(dattrs) {
+                dnm = &(*(&get(*dattrs, j))).name;
+                if (*dnm).eqStr("$coroFuture") || (*dnm).eqStr("$coroState") { return true; };
+            };
+        };
+    };
+    return false;
+};
+
+fn hasProtocolImpl<'a>(st: &St, role: Str<'a>, base: &String, instNm: &String) -> Bool ~ {
+    proto = protocolStr(st, role);
+    if proto.isEmpty() { return false; };
+    kBase = StrPair { a: proto, b: base.asStr() };
+    if st.impls.contains(&kBase) || st.implSpecs.lookupIndex(&kBase) >= 0 { return true; };
+    if *instNm != *base {
+        kInst = StrPair { a: proto, b: instNm.asStr() };
+        if st.impls.contains(&kInst) || st.implSpecs.lookupIndex(&kInst) >= 0 { return true; };
+    };
+    return false;
+};
+
+fn hasAsyncProtocolImpl(st: &St, base: &String, instNm: &String) -> Bool ~ {
+    if (*st).defState.pendingAsyncImpls.contains(base)
+        || (*st).defState.pendingAsyncImpls.contains(instNm) {
+        return true;
+    };
+    return hasProtocolImpl(st, "Future", base, instNm)
+        || hasProtocolImpl(st, "LinearFuture", base, instNm)
+        || hasProtocolImpl(st, "Recoverable", base, instNm);
+};
+
+fn isAuditedDormantContainer(st: &St, base: &String) -> Bool ~ {
+    if hasStorageLangItem(st, base, LangItem::ListLiteral)
+        || hasStorageLangItem(st, base, LangItem::Box)
+        || hasStorageLangItem(st, base, LangItem::StringLiteral) {
+        return true;
+    };
+    if base.eqStr("std$slice$slice$BoxSlice")
+        || base.eqStr("std$map$map$HashMap")
+        || base.eqStr("std$set$set$HashSet")
+        || base.eqStr("std$string$string$String") {
+        return true;
+    };
+    return false;
+};
+
+fn dormantSeen(st: &St, seen: &List<Int>, ty: Int) -> Bool ~ {
+    for i in 0..size(seen) {
+        if i < size(seen) && sameTy(st, get(*seen, i), ty) { return true; };
+    };
+    return false;
+};
+
+fn isDormantNonTypeKind(k: TyKind) -> Bool {
+    return isLifetimeKind(k)
+        || k = TyKind::SizeConst || k = TyKind::SizeParam || k = TyKind::SizeVar || k = TyKind::SizeAssoc
+        || k = TyKind::RegionSystem || k = TyKind::RegionParam || k = TyKind::RegionLocal || k = TyKind::RegionVar;
+};
+
+fn evaluateDormant(st: &mut St, t: Int, fuel: Int) -> Bool writes(st) ~ {
+    let seen: List<Int> = [];
+    savedTy = (*st).ty;
+    root = zonk(st, t);
+    ok = dormantType(st, root, &mut seen, fuel);
+    (*st).ty = savedTy;
+    return ok;
+};
+
+fn isDormant(st: &mut St, t: Int) -> Bool writes(st) ~ {
+    return evaluateDormant(st, t, 64);
+};
+
+fn dormantArg(st: &mut St, t: Int, seen: &mut List<Int>, fuel: Int) -> Bool ~ {
+    r = resolve(st, t);
+    k = kindOf(st, r);
+    if isDormantNonTypeKind(k) { return true; };
+    return dormantType(st, r, seen, fuel);
+};
+
+fn dormantArgs(st: &mut St, ty: Int, seen: &mut List<Int>, fuel: Int) -> Bool ~ {
+    for i in 0..argsLen(st, ty) {
+        a = argAt(st, ty, i);
+        if !dormantArg(st, a, seen, fuel) { return false; };
+    };
+    return true;
+};
+
+fn dormantType(st: &mut St, t: Int, seen: &mut List<Int>, fuel: Int) -> Bool ~ {
+    if (*st).status != 0 || fuel <= 0 { return false; };
+    r0 = resolve(st, t);
+    r = if kindOf(st, r0) = TyKind::Proj { normalizeTyIn(st, r0) } else { r0 };
+    k = kindOf(st, r);
+    if k = TyKind::Int || k = TyKind::Byte || k = TyKind::Bool || k = TyKind::Word || k = TyKind::Float
+        || k = TyKind::Fn || k = TyKind::Ref || k = TyKind::MutRef || isDormantNonTypeKind(k) {
+        return true;
+    };
+    if k = TyKind::Addr || k = TyKind::Block || k = TyKind::Uninit || k = TyKind::Closure || k = TyKind::Var || k = TyKind::Forall {
+        return false;
+    };
+    if k = TyKind::Param || k = TyKind::Proj {
+        key = if k = TyKind::Proj { projOwnerKey(st, r) } else { nameOf(st, r) };
+        return hasDormantBound(st, &key);
+    };
+    if k = TyKind::Tuple || k = TyKind::Array {
+        return dormantArgs(st, r, seen, fuel - 1);
+    };
+    if k = TyKind::Variant {
+        variant = nameOf(st, r);
+        info = ctorInfoRef(st, &variant);
+        if !(info is Option::Some) { return false; };
+        ctor = (info as Option::Some).value;
+        owner = (*ctor).ownerTy;
+        if owner < 0 {
+            base = clone((*ctor).owner);
+            owner = namedTyIn(st, base, []);
+        };
+        return dormantType(st, owner, seen, fuel - 1);
+    };
+    if k = TyKind::Named {
+        base = nameOf(st, r);
+        if base.eqStr("Self") {
+            return hasDormantBound(st, &base);
+        };
+        return dormantNamed(st, r, &base, seen, fuel - 1);
+    };
+    return false;
+};
+
+fn dormantNamed(st: &mut St, ty: Int, base: &String, seen: &mut List<Int>, fuel: Int) -> Bool ~ {
+    if (*st).ghostTypes.contains(base) { return true; };
+    if typeHasCoroStructAttr(st, base) { return false; };
+    instNm = instanceName(st, ty);
+    if hasAsyncProtocolImpl(st, base, &instNm) { return false; };
+    if dormantSeen(st, seen, ty) { return true; };
+    seen.push(ty);
+    if typeIsSharedMutableElab(st, base) { return false; };
+    (refuse, shares) = transferAttrs(st, base);
+    if refuse || shares { return false; };
+    if hasStorageLangItem(st, base, LangItem::RawCell)
+        || hasStorageLangItem(st, base, LangItem::CellPerm)
+        || hasStorageLangItem(st, base, LangItem::Thread)
+        || hasStorageLangItem(st, base, LangItem::OsThread) {
+        return false;
+    };
+    if isAuditedDormantContainer(st, base) {
+        return dormantArgs(st, ty, seen, fuel);
+    };
+    if (*st).drops.contains(base) || (*st).drops.contains(&instNm)
+        || (*st).pendingDrops.contains(base) || (*st).pendingDrops.contains(&instNm) {
+        return false;
+    };
+    (ok, fields) = transferFields(st, ty, base);
+    if !ok { return false; };
+    for i in 0..size(&fields) {
+        if i < size(&fields) {
+            field = get(&fields, i);
+            ft = normalizeTyIn(st, field);
+            if !dormantArg(st, ft, seen, fuel) { return false; };
+        };
+    };
+    return true;
 };
