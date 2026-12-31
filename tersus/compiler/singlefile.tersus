@@ -6,7 +6,14 @@ import mir::full::full { printFull };
 import compiler::bootstrap { Toolchain, buildAndRunIrWithOpt };
 import compiler::bootstrap::materialize { materializeBuild };
 import compiler::bootstrap::toolchain { profileBuildEnabled };
-import compiler::capture { CaptureOpts, captureFileEntrySync, captureStdinSync, quoteWire };
+import compiler::capture {
+    CaptureOpts,
+    canonicalSourceCertHash,
+    captureFileEntrySync,
+    captureStdinSync,
+    quoteWire,
+    rewriteRequestStripProofs
+};
 import compiler::cliargs { CliArgs };
 import compiler::clioutput { eprintLine, eprintStr, renderAssumptions, renderFunctionSig };
 import compiler::os { Worker, absPath, getCwd, sha256String, startWorker };
@@ -15,6 +22,7 @@ import compiler::pipeline {
     lowerAndEmitFused, lowerAndEmitProfile, lowerToOwnedMir1
 };
 import compiler::proofassist { runProofCommand };
+import compiler::proofbatch { computeSourceCertKey, hasValidSourceCert, writeSourceCert };
 import compiler::proofreplay { ReplaySettings, runProofEditCommand };
 import compiler::stdcache { emptyStdCache, emptyWorkerCache, selectCatalogFromCells };
 import compiler::validate { ValInfo, validateLinkedProgram };
@@ -76,8 +84,24 @@ fn runSingleFileCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo,
     proofSnapshot = if isProofQuery { sha256String(&cap.request) } else { String::new() };
     editCapture = if isProofQuery && !cli.proofQuery.action.eqStr("explain") { Option::Some { value: clone(cap) } } else { Option::None };
     cwd = if profile { getCwd().value } else { String::new() };
-    req = if profile { withProfilePaths(cap.request, &cwd, &opts.stdRoot) } else { cap.request };
-    linked = elaborateAndLinkWithPositions(&f0, &e0, req, cap.hasStd, &sc, &ws, usedCat, true, isProofQuery || profile);
+    canStrip = cli.cmd.eqStr("llvm") || cli.cmd.eqStr("build") || cli.cmd.eqStr("run");
+    canWriteCert = canStrip || cli.cmd.eqStr("check");
+    sourceCertKey = String::new();
+    if canWriteCert && val.ok && size(&tc.cacheDir.bytes) > 0 {
+        e0Img = e0.exeIdentity();
+        e0H = e0Img.digest;
+        f0H = if f0.inproc && e0.inproc && e0Img.running { clone(e0H) } else { f0.exeIdentity().digest };
+        if f0H.ok && e0H.ok && e0H.value = val.e0Sha {
+            cHash = canonicalSourceCertHash(&cap);
+            if size(&cHash.bytes) = 64 {
+                sourceCertKey = computeSourceCertKey(&f0H.value, &e0H.value, &val.verdictNs, &cHash);
+            };
+        };
+    };
+    stripProofs = canStrip && size(&sourceCertKey.bytes) = 64 && hasValidSourceCert(&tc.cacheDir, &val.verdictNs, &sourceCertKey);
+    req0 = if profile { withProfilePaths(cap.request, &cwd, &opts.stdRoot) } else { cap.request };
+    reqToSend = if stripProofs { rewriteRequestStripProofs(req0) } else { req0 };
+    linked = elaborateAndLinkWithPositions(&f0, &e0, reqToSend, cap.hasStd, &sc, &ws, usedCat, true, isProofQuery || profile);
     if !linked.ok {
         d = eprintLine(&linked.error);
         return 1;
@@ -109,10 +133,12 @@ fn runSingleFileCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo,
         return 0;
     };
 
-    proved = validateLinkedProgram(&e0, val, &tc.cacheDir, &linked, false);
-    if !proved.ok {
-        d = eprintLine(&proved.error);
-        return 1;
+    if !stripProofs {
+        proved = validateLinkedProgram(&e0, val, &tc.cacheDir, &linked, false);
+        if !proved.ok {
+            d = eprintLine(&proved.error);
+            return 1;
+        };
     };
     dcE0Pre = e0.close();
     e0 = startWorker(&tc.e0Path, false);
@@ -124,6 +150,9 @@ fn runSingleFileCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo,
     if cli.cmd.eqStr("check") {
         erChk = checkPostValidateErase(&e0, linked.linkedProg);
         if !erChk.ok { d = eprintLine(&erChk.error); return 1; };
+        if size(&sourceCertKey.bytes) = 64 {
+            dWscChk = writeSourceCert(&tc.cacheDir, &val.verdictNs, &sourceCertKey);
+        };
         "OK\n".print();
         return 0;
     };
@@ -153,6 +182,9 @@ fn runSingleFileCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo,
     if !ir.ok {
         d = eprintLine(&ir.error);
         return 1;
+    };
+    if !stripProofs && size(&sourceCertKey.bytes) = 64 {
+        dWscRun = writeSourceCert(&tc.cacheDir, &val.verdictNs, &sourceCertKey);
     };
 
     if cli.cmd.eqStr("llvm") {

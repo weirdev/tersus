@@ -36,13 +36,15 @@ import mir::analysis::fninfo {
 import mir::analysis::rows { parseCallTerm };
 import mir::analysis::types {
     TypeTable,
+    baseNameOf,
     boxContent,
     emptyTypeTable,
     fieldTypeLookup,
     listElement,
     listHasString,
     tupleElemTypes,
-    unref
+    unref,
+    variantFamily
 };
 import mir::copies::keys { copyFind, sameTokens };
 import mir::encode::wire {
@@ -204,7 +206,8 @@ struct ProgramEnvAux {
     pub stubBlankets: HashMap<String, BlanketStubSpec>,
     pub genericStructParams: HashMap<String, List<String>>,
     pub dropByOwner: HashMap<String, String>,
-    pub monoByBase: HashMap<String, MonoBaseIndex>
+    pub monoByBase: HashMap<String, MonoBaseIndex>,
+    pub ghostTypes: HashSet<String>
 };
 struct ProgramEnv {
     pub baseArena: List<AstNode>,
@@ -407,7 +410,8 @@ fn ruleProgramEnv(baseArena: List<AstNode>, rules: HashMap<String, ProofRule>) -
             stubBlankets: HashMap::new(),
             genericStructParams: HashMap::new(),
             dropByOwner: HashMap::new(),
-            monoByBase: HashMap::new()
+            monoByBase: HashMap::new(),
+            ghostTypes: HashSet::new()
         }
     };
 };
@@ -415,6 +419,85 @@ fn buildGhostFnSet(ghostFns: &List<FullRecord>) -> HashSet<String> ~ {
     let out: HashSet<String> = HashSet::new();
     for gr in ghostFns { out.insert(clone(gr.name)); };
     return out;
+};
+fn buildGhostTypeSet(defs: &List<DefEntry>, ghostTypes: &List<FullRecord>) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    for gr in ghostTypes {
+        out.insert(clone(gr.name));
+        bn = baseNameOf(&gr.name);
+        if size(&bn.bytes) > 0 { out.insert(bn); };
+    };
+    for d in defs {
+        if d.isGhost && (d.kind = DefKind::Struct || d.kind = DefKind::Enum) {
+            out.insert(clone(d.canonicalName));
+            bn = baseNameOf(&d.canonicalName);
+            if size(&bn.bytes) > 0 { out.insert(bn); };
+        };
+    };
+    return out;
+};
+fn isGhostTypeTokensAt(penv: &ProgramEnv, ty: &List<Token>, p: Int, seen: &mut HashSet<String>) -> Bool ~ {
+    if p < 0 || p >= size(ty) { return false; };
+    if wordIs(ty, p, "block") || wordIs(ty, p, "blockr") { return true; };
+    if wordIs(ty, p, "ref") || wordIs(ty, p, "mutref") || wordIs(ty, p, "sref") || wordIs(ty, p, "lref") || wordIs(ty, p, "lmutref") {
+        nextP = if wordIs(ty, p, "lref") || wordIs(ty, p, "lmutref") { p +| 2 } else { p +| 1 };
+        return isGhostTypeTokensAt(penv, ty, nextP, seen);
+    };
+    if wordIs(ty, p, "tuple") {
+        n = numberAt(ty, p +| 1);
+        if n <= 0 { return false; };
+        pos = p +| 2;
+        for i in 0..n {
+            if pos < 0 || pos >= size(ty) { return false; };
+            if !isGhostTypeTokensAt(penv, ty, pos, seen) { return false; };
+            pos = typeEnd(ty, pos);
+        };
+        return true;
+    };
+    if wordIs(ty, p, "named") || wordIs(ty, p, "generic") {
+        nm = textAt(ty, p +| 1);
+        if penv.aux.ghostTypes.contains(&nm) { return true; };
+        bn = baseNameOf(&nm);
+        if penv.aux.ghostTypes.contains(&bn) { return true; };
+        di = penv.table.decls.lookupIndex(&nm);
+        key = if di >= 0 { nm } else { bn };
+        if di < 0 { di = penv.table.decls.lookupIndex(&key); };
+        if di >= 0 {
+            if (*seen).contains(&key) { return false; };
+            decl = penv.table.decls.valueRefAt(di);
+            if (*decl).isStruct && size(&(*decl).structFields) > 0 {
+                (*seen).insert(clone(key));
+                allG = true;
+                for f in &(*decl).structFields {
+                    if !isGhostTypeTokensAt(penv, &f.ty, 0, seen) { allG = false; };
+                };
+                (*seen).remove(&key);
+                if allG { return true; };
+            };
+        };
+        return false;
+    };
+    if wordIs(ty, p, "variant") {
+        vn = textAt(ty, p +| 1);
+        vo = penv.table.variantOwners.lookupIndex(&vn);
+        if vo >= 0 {
+            own = penv.table.variantOwners.valueRefAt(vo);
+            if penv.aux.ghostTypes.contains(own) { return true; };
+            obn = baseNameOf(own);
+            if penv.aux.ghostTypes.contains(&obn) { return true; };
+        };
+        vf = variantFamily(&vn);
+        if penv.aux.ghostTypes.contains(&vf) { return true; };
+        vbn = baseNameOf(&vf);
+        return penv.aux.ghostTypes.contains(&vbn);
+    };
+    return false;
+};
+fn localIsGhostTyped(penv: &ProgramEnv, fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    li = fnInfo.locals.lookupIndex(&local);
+    if li < 0 { return false; };
+    let seen: HashSet<String> = HashSet::new();
+    return isGhostTypeTokensAt(penv, &(*fnInfo.locals.valueRefAt(li)).ty, 0, &mut seen);
 };
 fn isGhostLocalOrFn(penv: &ProgramEnv, fnInfo: &FnInfo, local: Int) -> Bool ~ {
     if HashSet::contains(&penv.ghostFns, &fnInfo.name) { return true; };

@@ -4,9 +4,12 @@ import data::ast::ast {
     AstBody,
     AstBounds,
     AstNode,
+    AstOptTermination,
     AstSignature,
     AstStatement,
+    AstStatements,
     AstValidation,
+    AstValidations,
     AstValue
 };
 import data::codec::codec {
@@ -61,6 +64,7 @@ import elaborate::checkdecls {
     checkLoopJump,
     checkStatementEnumDef,
     checkStatementGenericEnumDef,
+    checkStatementLetWithGhost,
     checkStatementReturn,
     checkStatementStructDef,
     exprHaveDecl,
@@ -87,8 +91,10 @@ pub import elaborate::checkfn {
     fnTypeOf,
     functionValue,
     indexOfByte,
+    proofLifetimeOpKind,
     refResultFrom,
     resolveTermination,
+    validationNeededWhenStripping,
     validationsUseLifetimeOutlives,
     validationsUseLiveRef
 };
@@ -103,7 +109,14 @@ import elaborate::checkfn {
     stmtsUseLifetimeRebind,
     typeMayHaveUserDrop
 };
-import elaborate::checkghost { checkDefineUsesStmts, checkGhostStmts, isGhostTy };
+import elaborate::checkghost {
+    checkDefineUsesStmts,
+    checkGhostFnStmts,
+    checkGhostPureExpr,
+    checkGhostStmts,
+    isGhostTy,
+    tyContainsNonGhostMutRef
+};
 import elaborate::common::common { TyKind, nodeIn };
 import elaborate::core {
     baseNameOf,
@@ -168,6 +181,7 @@ import elaborate::refs {
     sameReferences
 };
 import elaborate::state {
+    baseTyCount,
     Scopes,
     StrPair,
     ConstFnInfo,
@@ -369,7 +383,7 @@ fn checkStatements(st: St, top: Bool, stmts: &List<Int>) -> St ~ {
         };
         out = out2;
     };
-    if top && (st.ghostTypes.size() > 0 || st.ghostFns.size() > 0) {
+    if !st.defState.stripProofs && top && (st.ghostTypes.size() > 0 || st.ghostFns.size() > 0 || st.defState.hasGhostBinding) {
         gInit = HashSet::new();
         rInit = HashSet::new();
         gRes = checkGhostStmts(&st, false, 0 - 1, &out, gInit, rInit);
@@ -410,6 +424,19 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
     if stmt is AstStatement::PredDef {
         stu4 = []; st.outs = stu4; stu5 = TE { node: 0 - 1, types: [] }; st.te = stu5;
         return st;
+    };
+    if st.defState.stripProofs {
+        if stmt is AstStatement::AxiomDef || stmt is AstStatement::ProofDef {
+            stuSp0 = []; st.outs = stuSp0; stuSp1 = TE { node: 0 - 1, types: [] }; st.te = stuSp1;
+            return st;
+        };
+        if stmt is AstStatement::ValidationStatement {
+            vsId = (stmt as AstStatement::ValidationStatement).v;
+            if !validationNeededWhenStripping(&st, vsId, true) {
+                stuSp2 = []; st.outs = stuSp2; stuSp3 = TE { node: 0 - 1, types: [] }; st.te = stuSp3;
+                return st;
+            };
+        };
     };
     if stmt is AstStatement::AttrDef {
         if !top { return fail(st, String::fromStr("Type error: attributes can only be written on top-level declarations")); };
@@ -784,11 +811,11 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
 fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
     stmt = stmtOf(st, s);
     match stmt {
-        AstStatement::Assign { n: n, e: e } => {
-            return checkStatementAssign(st, top, n, e);
+        AstStatement::Assign { n: n, e: e, isGhost: isGhost } => {
+            return checkStatementAssign(st, top, n, e, isGhost);
         },
-        AstStatement::Let { n: n, e: e } => {
-            return checkStatementLet(st, n, e);
+        AstStatement::Let { n: n, e: e, isGhost: isGhost } => {
+            return checkStatementLetWithGhost(st, n, e, isGhost);
         },
         AstStatement::Return { e: e } => {
             if st.inLocalOpen { return typeErrorStr(st, "return is not allowed inside a local(...) invariant block"); };
@@ -925,7 +952,7 @@ fn checkStatement(st: St, top: Bool, s: Int) -> St ~ {
     };
     return st;
 };
-fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
+fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int, isGhost: Bool) -> St ~ {
     name = nameText(&st.nodes, n);
     if !isClosureExpr(&st, e) {
         v = functionValue(st, e);
@@ -978,7 +1005,19 @@ fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
     st = recordAlias(st, &name, head(&texpr.types), texpr.node);
     st = recordOrigins(st, &name, head(&texpr.types), texpr.node);
     if st.status != 0 { return st; };
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: n, e: texpr.node } });
+    if isGhost { st.defState.hasGhostBinding = true; };
+    rhsIsGhostTy = size(&texpr.types) > 0 && isGhostTy(&st, head(&texpr.types));
+    if isGhost && !rhsIsGhostTy && !st.defState.stripProofs {
+        if size(&texpr.types) > 0 && tyContainsNonGhostMutRef(&st, head(&texpr.types), 0) {
+            return typeErrorStr(st, "a ghost binding cannot hold a mutable reference to runtime state");
+        };
+        let emptyRV: HashSet<String> = HashSet::new();
+        pe = checkGhostPureExpr(&st, texpr.node, &emptyRV);
+        if size(&pe.bytes) > 0 { return typeError(st, pe); };
+    };
+    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: n, e: texpr.node, isGhost: isGhost } });
+    if rhsIsGhostTy { st.defState.rtGhostNodes.insert(0 -| st.nid -| 1); }
+    else if isGhost { st.defState.rtGhostNodes.insert(st.nid); };
     p9v7 = TE { node: st.nid, types: texpr.types }; st.te = p9v7;
     return st;
 };
@@ -1608,7 +1647,9 @@ fn restoreArena(nodes: List<AstNode>, mark: Int, rewrites: &List<NodeRewrite>) -
 
 // The type arena as it was at mark (types are only ever added to it)
 fn truncateTypes(tys: List<Ty>, mark: Int) -> List<Ty> ~ {
-    while size(tys) > mark && size(tys) > 0 shrinks size(tys) { tys.pop(); };
+    minMark = baseTyCount();
+    keep = if mark < minMark { minMark } else { mark };
+    while size(tys) > keep && size(tys) > 0 shrinks size(tys) { tys.pop(); };
     return tys;
 };
 
@@ -1689,7 +1730,7 @@ fn checkFunctionWith(st: St, top: Bool, name: String, n: Int, v: Int, fs: FnSig,
     dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: nth(&parts, 2), stmts: nth(&parts, 3) } });
     ndEm9 = AstNode::Value { value: AstValue::VFunct { ps: value.ps, ins: nth(&parts, 0), outs: nth(&parts, 1), body: st.nid, exports: value.exports } }; dEm9 = emitIn(&mut st, ndEm9);
     pr4a45 = st.nid; dP4v46 = emitVal(&mut st, pr4a45);
-    ndEm9 = AstNode::Statement { value: AstStatement::Assign { n: n, e: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    ndEm9 = AstNode::Statement { value: AstStatement::Assign { n: n, e: st.nid, isGhost: false } }; dEm9 = emitIn(&mut st, ndEm9);
     p9v24 = TE { node: st.nid, types: bodyTypes }; st.te = p9v24; st.sigNode = sigNode; st.fnSig = fs;
     return st;
 };
@@ -1701,11 +1742,36 @@ fn checkFunctionBody(
     realSizes: &List<String>, types: &List<String>, writes: &List<String>,
     paramScope: Scopes, ins: Int, outs: Int, term: Int, body: Int
 ) -> St ~ {
-    if validationsUseLifetimeOutlives(&st.nodes, outs) {
-        return typeErrorStr(st, "outlives assertions in function postconditions (ensures) are not supported; use requires or body affirm");
+    isGhostFn = HashSet::contains(&st.ghostFns, name);
+    if st.defState.stripProofs && isGhostFn {
+        insOutlivesRawG = extractInsOutlives(&st.nodes, ins);
+        if isTopFn {
+            if size(&insOutlivesRawG.ltReqs) > 0 { st.fnLtRequires.insert(clone(*name), clone(insOutlivesRawG.ltReqs)); }
+            else { st.fnLtRequires.remove(name); };
+            if size(&insOutlivesRawG.tyReqs) > 0 { st.fnTyRequires.insert(clone(*name), clone(insOutlivesRawG.tyReqs)); }
+            else { st.fnTyRequires.remove(name); };
+        };
+        dEg0 = emitIn(&mut st, AstNode::Validations { value: AstValidations::End });
+        emptyValsG = st.nid;
+        dEg1 = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+        noTermG = st.nid;
+        dEg2 = emitIn(&mut st, AstNode::Statements { value: AstStatements::End });
+        emptyBodyG = st.nid;
+        if size(realSizes) > 0 || size(types) > 0 {
+            if st.templates.contains(name) || !bodyFunction(&st, name) { st.genericBodies.insert(clone(name), [bodyStart, size(st.tys)]); } else { st.genericNested.push(bodyStart); st.genericNested.push(size(st.tys)); };
+        };
+        stu58g = [emptyValsG, emptyValsG, noTermG, emptyBodyG];
+        st.outs = stu58g;
+        st.te = TE { node: emptyBodyG, types: [] };
+        return st;
     };
-    if validationsUseLiveRef(&st, ins) || validationsUseLiveRef(&st, outs) {
-        return typeErrorStr(st, "affirm live(...) is only allowed as a statement in a function body, not in requires/ensures contracts");
+    if !st.defState.stripProofs {
+        if validationsUseLifetimeOutlives(&st.nodes, outs) {
+            return typeErrorStr(st, "outlives assertions in function postconditions (ensures) are not supported; use requires or body affirm");
+        };
+        if validationsUseLiveRef(&st, ins) || validationsUseLiveRef(&st, outs) {
+            return typeErrorStr(st, "affirm live(...) is only allowed as a statement in a function body, not in requires/ensures contracts");
+        };
     };
     insOutlivesRaw = extractInsOutlives(&st.nodes, ins);
     pendingStart = size(&st.defState.pendingBoundCalls);
@@ -1723,17 +1789,23 @@ fn checkFunctionBody(
     st = resolveTermination(st, term);
     if st.status != 0 { return st; };
     termNode = st.nid;
-    savedOutsLtOut = clone(st.lifetimeOutlives);
-    savedOutsTyOut = clone(st.typeOutlives);
-    st = bindOldParams(st, params, ptys);
-    st = bindInner(st, String::fromStr("return"), rty);
-    st = rewriteOldStatements(st, outs);
-    outsOld = st.nid;
-    st = checkValidations(st, outsOld);
-    st.lifetimeOutlives = savedOutsLtOut;
-    st.typeOutlives = savedOutsTyOut;
-    if st.status != 0 { return st; };
-    outsNode = st.nid;
+    outsNode = 0 - 1;
+    if st.defState.stripProofs {
+        dEo = emitIn(&mut st, AstNode::Validations { value: AstValidations::End });
+        outsNode = st.nid;
+    } else {
+        savedOutsLtOut = clone(st.lifetimeOutlives);
+        savedOutsTyOut = clone(st.typeOutlives);
+        st = bindOldParams(st, params, ptys);
+        st = bindInner(st, String::fromStr("return"), rty);
+        st = rewriteOldStatements(st, outs);
+        outsOld = st.nid;
+        st = checkValidations(st, outsOld);
+        st.lifetimeOutlives = savedOutsLtOut;
+        st.typeOutlives = savedOutsTyOut;
+        if st.status != 0 { return st; };
+        outsNode = st.nid;
+    };
     st.scopes = paramScope; stu56 = HashMap::new(); st.contractParams.old = stu56;
     if size(writes) > 0 && HashSet::contains(&st.defState.traitWrappers, name) { stu57 = []; st.writes = stu57; };
     st = pushScope(st);
@@ -1751,7 +1823,7 @@ fn checkFunctionBody(
     st = drainPendingOutlives(st);
     if st.status != 0 { return st; };
     checkedBodyStmts = listItems(&st.nodes, bodyTE.node);
-    needLtFacts = validationsUseLifetimeOutlives(&st.nodes, ins) || stmtsUseLifetimeRebind(&st.nodes, &checkedBodyStmts);
+    needLtFacts = !st.defState.stripProofs && (validationsUseLifetimeOutlives(&st.nodes, ins) || stmtsUseLifetimeRebind(&st.nodes, &checkedBodyStmts));
     let entryLtFactStmts: List<Int> = [];
     if needLtFacts {
         for elb in &entryLtBounds {
@@ -1790,48 +1862,53 @@ fn checkFunctionBody(
         dComb = emitStatements(&mut st, &combinedBody);
         bodyTE = TE { node: st.nid, types: bodyTE.types };
     };
-    isGhostFn = HashSet::contains(&st.ghostFns, name);
-    if isGhostFn && size(listItems(&st.nodes, outsNode)) = 0 && !HashSet::contains(&st.defState.traitWrappers, name) {
-        st = synthesizeGhostReturnEnsures(st, bodyTE.node);
-        if st.ok { outsNode = st.nid; };
-    };
-    if isGhostFn {
-        if isMayDiverge(&st, term) {
-            return typeErrorSStr(st, catStrS("ghost function ", name), " must terminate and cannot be marked ~");
+    if !st.defState.stripProofs {
+        if isGhostFn && size(listItems(&st.nodes, outsNode)) = 0 && !HashSet::contains(&st.defState.traitWrappers, name) {
+            st = synthesizeGhostReturnEnsures(st, bodyTE.node);
+            if st.ok { outsNode = st.nid; };
         };
-        pi = 0;
-        while pi < size(ptys)
-            [{ affirm pi >= 0; affirm pi <= size(ptys); }]
-            shrinks size(ptys) - pi
-        {
-            pTy = get(ptys, pi);
-            if kindOf(&st, pTy) = TyKind::MutRef && !isGhostTy(&st, argAt(&st, pTy, 0)) {
-                return typeErrorSStr(st, catStrS("ghost function ", name), " cannot take a mutable reference to a runtime value");
+        if isGhostFn {
+            if isMayDiverge(&st, term) {
+                return typeErrorSStr(st, catStrS("ghost function ", name), " must terminate and cannot be marked ~");
             };
-            pi = pi + 1;
+            pi = 0;
+            while pi < size(ptys)
+                [{ affirm pi >= 0; affirm pi <= size(ptys); }]
+                shrinks size(ptys) - pi
+            {
+                pTy = get(ptys, pi);
+                if kindOf(&st, pTy) = TyKind::MutRef && !isGhostTy(&st, argAt(&st, pTy, 0)) {
+                    return typeErrorSStr(st, catStrS("ghost function ", name), " cannot take a mutable reference to a runtime value");
+                };
+                pi = pi + 1;
+            };
         };
-    };
-    hasGhostParam = false;
-    pi0 = 0;
-    while pi0 < size(ptys)
-        [{ affirm pi0 >= 0; affirm pi0 <= size(ptys); }]
-        shrinks size(ptys) - pi0
-    {
-        if isGhostTy(&st, get(ptys, pi0)) { hasGhostParam = true; };
-        pi0 = pi0 + 1;
-    };
-    if isGhostFn || hasGhostParam || st.ghostTypes.size() > 0 || st.ghostFns.size() > 0 {
-        gVars = HashSet::new();
-        rVars = HashSet::new();
-        pi = 0;
-        while pi < size(params) && pi < size(ptys) [{ affirm pi >= 0; }] ~ {
-            if isGhostTy(&st, get(ptys, pi)) { gVars.insertBorrowed(&get(params, pi)); }
-            else { rVars.insertBorrowed(&get(params, pi)); };
-            pi = pi + 1;
+        hasGhostParam = false;
+        pi0 = 0;
+        while pi0 < size(ptys)
+            [{ affirm pi0 >= 0; affirm pi0 <= size(ptys); }]
+            shrinks size(ptys) - pi0
+        {
+            if isGhostTy(&st, get(ptys, pi0)) { hasGhostParam = true; };
+            pi0 = pi0 + 1;
         };
-        bodyNodes = listItems(&st.nodes, bodyTE.node);
-        gRes = checkGhostStmts(&st, isGhostFn, rty, &bodyNodes, gVars, rVars);
-        if size(&gRes.err.bytes) > 0 { return typeError(st, gRes.err); };
+        if isGhostFn {
+            bodyNodes = listItems(&st.nodes, bodyTE.node);
+            gErrMsg = checkGhostFnStmts(&st, &bodyNodes);
+            if size(&gErrMsg.bytes) > 0 { return typeError(st, gErrMsg); };
+        } else if hasGhostParam || st.ghostTypes.size() > 0 || st.ghostFns.size() > 0 || st.defState.hasGhostBinding {
+            gVars = HashSet::new();
+            rVars = HashSet::new();
+            pi = 0;
+            while pi < size(params) && pi < size(ptys) [{ affirm pi >= 0; }] ~ {
+                if isGhostTy(&st, get(ptys, pi)) { gVars.insertBorrowed(&get(params, pi)); }
+                else { rVars.insertBorrowed(&get(params, pi)); };
+                pi = pi + 1;
+            };
+            bodyNodes = listItems(&st.nodes, bodyTE.node);
+            gRes = checkGhostStmts(&st, false, rty, &bodyNodes, gVars, rVars);
+            if size(&gRes.err.bytes) > 0 { return typeError(st, gRes.err); };
+        };
     };
     if st.defState.hasDefine {
         let fnReal: HashSet<String> = HashSet::new();
@@ -1983,6 +2060,9 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     outerResultFrom = mem::replace(&mut st.resultFrom, clone(from));
     outerParams = mem::replace(&mut st.params, clone(params));
     outerOriginNames = mem::replace(&mut st.originNames, []);
+    outerHasGhostBinding = st.defState.hasGhostBinding;
+    st.defState.hasGhostBinding = false;
+    outerRtGhostNodes = mem::replace(&mut st.defState.rtGhostNodes, HashSet::new());
     outerOriginRoots = mem::replace(&mut st.originRoots, []);
     i = 0;
     while i < size(params) && i < size(ptys) [{ affirm i >= 0; }] ~ {
@@ -2012,6 +2092,8 @@ fn checkFunction(st: St, name: &String, fs: FnSig, ins: Int, outs: Int, term: In
     outerScopes = mem::replace(&mut st.scopes, stu55);
     st = checkFunctionBody(st, name, isTopFn, bodyStart, &params, &ptys, rty, &realSizes, &types, &writes, paramScope, ins, outs, term, body);
     st.defState.hasDefine = outerHasDefine;
+    st.defState.hasGhostBinding = outerHasGhostBinding;
+    st.defState.rtGhostNodes = outerRtGhostNodes;
     st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions; st.lifetimeScope = outerFnLtScope; st.paramLifetimes = outerParamLifetimes; st.lifetimeOutlives = outerFnLtOut; st.typeOutlives = outerFnTyOut; st.pendingLtOutlives = outerPendingLt; st.pendingTyOutlives = outerPendingTy; st.currentRegion = outerRegion; st.activeLocals = outerActive; st.withTargets = outerWithTargets; st.withLocals = outerWithLocals; st.escapedLocals = outerEscaped; st.current = outerCurrent; st.ret = outerRet; st.scopes = outerScopes; st.contractParams.old = outerOldParams; st.readOnly = outerReadOnly; st.mutParams = outerMut; st.contractParams.mutHolders = outerMutHolders; st.writes = outerWrites; st.aliasNames = outerAliasNames; st.aliasPlaces = outerAliasPlaces; st.resultFrom = outerResultFrom; st.params = outerParams; st.originNames = outerOriginNames; st.originRoots = outerOriginRoots; st.pack = outerPack; st.packType = outerPackType; st.packLent = outerPackLent; st.packTuples = outerPackTuples; st.packIndexNames = outerPackIndexNames; st.packIndexTypes = outerPackIndexTypes; st.packElements = outerPackElements; st.packElementTexts = outerPackElementTexts;
     if st.status = 0 { st.names = from; };
     return st;

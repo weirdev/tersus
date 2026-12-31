@@ -119,6 +119,7 @@ def manifest(compiler):
             Lane(4, [
                 python('proof_program_cache'),
                 python('ghost_validation_modes'),
+                python('ghost_erasure_regression'),
                 python('validation_state_local_laws'),
                 native('parallel_passes_regression'),
                 native('property_models'),

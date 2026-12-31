@@ -1,7 +1,7 @@
 // Post-validation ghost erasure (`mir::erase`), dispatched from `lib/mir/emit/emit.tersus`
 // (`pass erase` and fused backend passes) after validation and before ownership/emission.
 // It reads pre-erasure MIR v2 (`ghostProgramAt`, prepared internally by
-// `compiler/backend/backend.tersus::emitMirForEraseTo`: types include `block T` and `uninit T`,
+// `compiler/backend/wire.tersus::emitMirForEraseTo`: types include `block T` and `uninit T`,
 // statements include `ghost` and `dissolve L`), strips ghost permissions and validator-only constructs,
 // lowers each `Uninit<T>` to `T`, refuses `Block::cast`s whose slot layouts differ, and writes
 // erased MIR v1 through `mir::writer`.
@@ -46,16 +46,32 @@ import data::defs::defs {
     DefEntry,
     DefKind,
     LangItem,
+    defByLangItem,
+    ModelKind,
     defIsGhost,
+    defIsTraitImplById,
     defBaseDef,
     defBaseName,
     defBaseLangItem,
-    defBaseModelAttr,
+    defBaseModelKind,
     defCanonicalName,
-    defHasAttr
+    defHasAttr,
+    defNameByLangItem,
+    mirModelKind,
+    parseRegionAllocCall
 };
-import data::intrinsics::intrinsics { MirIntrinsic, isGhostIntrinsic };
-import data::meta::meta { LocalKind, MirAttr };
+import data::intrinsics::intrinsics {
+    MirIntrinsic,
+    isGhostIntrinsic,
+    isPureIntrinsic,
+    isIntBinOpMir,
+    isIntShiftMir,
+    isIntUnaryMir,
+    isIntBitCountMir,
+    isIntRotateMir,
+    isSyncOrInteriorMutIntrinsic
+};
+import data::meta::meta { FnKind, LocalKind, MirAttr, hasMirAttr };
 
 import mir::reader::reader {
     Field,
@@ -164,9 +180,12 @@ fn typeText(t: &Type) -> String ~ {
 
 // ---- the erasure ----
 
-struct LocalInfo { pub ghostBool: Bool, pub position: Int };
+struct LocalInfo { pub ghostBool: Bool, pub ghostTypeBool: Bool, pub position: Int };
 
 impl Clone for LocalInfo { };
+fn noLocalInfo() -> LocalInfo [{}] [{}] {
+    return LocalInfo { ghostBool: false, ghostTypeBool: false, position: -1 };
+};
 fn isGhostTypeName(defs: &List<DefEntry>, meta: &ProgramMeta, defId: Int, name: &String) -> Bool ~ {
     if defId >= 0 {
         if defIsGhost(defs, defId) { return true; };
@@ -305,10 +324,22 @@ fn buildVariantOwners(defs: &List<DefEntry>) -> HashMap<String, Int> [{}] [{}] {
 fn beforeColon(s: &String) -> String [{}] [{}] {
     i = 0;
     n = size(s.bytes);
-    while i + 1 < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-        if toInt(get(s.bytes, i)) = 58 && toInt(get(s.bytes, i + 1)) = 58 { return s.slice(0, i); };
+    depth = 0;
+    last = 0 - 1;
+    while i < n
+        [{ affirm i >= 0; affirm i <= n; affirm last >= 0 - 1; affirm last < n; }]
+        shrinks n - i
+    {
+        c = toInt(get(s.bytes, i));
+        if c = 60 { depth = depth +| 1; }
+        else if c = 62 && depth > 0 { depth = depth -| 1; }
+        else if depth = 0 && c = 58 && i + 1 < n && toInt(get(s.bytes, i + 1)) = 58 {
+            last = i;
+            i = i + 1;
+        };
         i = i + 1;
     };
+    if last >= 0 { return s.slice(0, last); };
     return clone(s);
 };
 
@@ -600,6 +631,64 @@ fn unErasedOperandType(f: &Function, locals: &HashMap<Int, LocalInfo>, o: &Opera
     if o is Operand::Copy { return unErasedLocalType(f, locals, (o as Operand::Copy).local); };
     if o is Operand::Move { return unErasedLocalType(f, locals, (o as Operand::Move).local); };
     return Type::TInt;
+};
+fn refTargetType(p: &Program, ghostStructs: &GhostIndex, rootTy: &Type, steps: &List<RefStep>) -> Option<Type> ~ {
+    types = &p.types;
+    ty = clone(rootTy);
+    for s in steps {
+        if ty is Type::TRef { ty = Box::unbox((ty as Type::TRef).inner); };
+        if ty is Type::TMutRef { ty = Box::unbox((ty as Type::TMutRef).inner); };
+        if isGhostTypeIn(&p.defs, &p.meta, ghostStructs, &ty, 0) { return Option::Some { value: ty }; };
+        if s is RefStep::TupleIndex {
+            idx = (s as RefStep::TupleIndex).index;
+            cur = unwrapTupleProjectionType(p, &ty);
+            if cur is Type::TTuple {
+                es = (cur as Type::TTuple).elems;
+                if idx >= 0 && idx < size(&es) { ty = clone(get(&es, idx)); } else { return Option::None; };
+            } else { return Option::None; };
+        } else if s is RefStep::Field {
+            sf = s as RefStep::Field;
+            found = false;
+            nextTy = Type::TInt;
+            di = lookupDecl(types, &sf.ctor);
+            if di >= 0 && di < size(types) {
+                d = get(types, di);
+                if d is TypeDecl::DStruct {
+                    for fd in (d as TypeDecl::DStruct).fields {
+                        if fd.name = sf.field { nextTy = clone(fd.ty); found = true; };
+                    };
+                };
+            } else {
+                for d in types {
+                    if !found && d is TypeDecl::DEnum {
+                        for v in (d as TypeDecl::DEnum).variants {
+                            if !found && v.name = sf.ctor {
+                                for fd in &v.fields {
+                                    if fd.name = sf.field { nextTy = clone(fd.ty); found = true; };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+            if !found { return Option::None; };
+            ty = nextTy;
+        } else {
+            cur = clone(ty);
+            if cur is Type::TArray { ty = Box::unbox((cur as Type::TArray).elem); }
+            else if cur is Type::TNamed {
+                nt = cur as Type::TNamed;
+                if size(&nt.args) >= 1 && get(&nt.args, 0) is GenericArg::TypeArg {
+                    inner = clone((get(&nt.args, 0) as GenericArg::TypeArg).ty);
+                    if inner is Type::TArray { ty = Box::unbox((inner as Type::TArray).elem); } else { ty = inner; };
+                } else { return Option::None; };
+            } else { return Option::None; };
+        };
+        if isGhostTypeIn(&p.defs, &p.meta, ghostStructs, &ty, 0) { return Option::Some { value: ty }; };
+    };
+    if ty is Type::TRef { ty = Box::unbox((ty as Type::TRef).inner); };
+    if ty is Type::TMutRef { ty = Box::unbox((ty as Type::TMutRef).inner); };
+    return Option::Some { value: ty };
 };
 fn refTargetIsGhost(p: &Program, ghostStructs: &GhostIndex, rootTy: &Type, steps: &List<RefStep>) -> Bool ~ {
     types = &p.types;
@@ -895,7 +984,7 @@ fn buildGhostStructs(defs: &List<DefEntry>, meta: &ProgramMeta, types: &List<Typ
                 bd = defBaseDef(defs, di);
                 li = defBaseLangItem(defs, di);
                 if (li is Option::Some && (li as Option::Some).value = LangItem::StringLiteral)
-                    || defBaseModelAttr(defs, bd).eqStr("slice") {
+                    || defBaseModelKind(defs, bd) = Option::Some { value: ModelKind::Slice } {
                     staticViews.insert(defBaseName(defs, di));
                 };
             };
@@ -1144,48 +1233,1423 @@ fn emptyLocalIndex() -> HashMap<Int, LocalInfo> [{}] [{}] {
     return HashMap::new();
 };
 fn localInfo(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIndex, d: &LocalDecl, position: Int) -> LocalInfo ~ {
-    return LocalInfo { ghostBool: (d.kind is LocalKind::Ghost) || isGhostTypeIn(defs, meta, ghostStructs, &d.ty, 0), position: position };
-};
-fn rvalueUsesGhostLocal(locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Bool ~ {
-    out = false;
-    match rv {
-        Rvalue::Use { o: o } => { out = ghostOperand(locals, o); },
-        Rvalue::Copy { o: o } => { out = ghostOperand(locals, o); },
-        Rvalue::BinaryOp { a: a, b: b } => { out = ghostOperand(locals, a) || ghostOperand(locals, b); },
-        Rvalue::ReadField { o: o } => { out = ghostOperand(locals, o); },
-        Rvalue::TakeField { local: l } => { out = isGhostLocal(locals, l); },
-        Rvalue::TupleIndex { o: o } => { out = ghostOperand(locals, o); },
-        Rvalue::TakeTupleIndex { local: l } => { out = isGhostLocal(locals, l); },
-        Rvalue::IsVariant { o: o } => { out = ghostOperand(locals, o); },
-        Rvalue::AsVariant { o: o } => { out = ghostOperand(locals, o); },
-        Rvalue::Borrow { root: root } => { out = isGhostLocal(locals, root); },
-        Rvalue::Deref { o: o } => { out = ghostOperand(locals, o); },
-        Rvalue::ListOp { op: op } => { out = isGhostIntrinsic(op); },
-        // Aggregates keep their runtime parts; eraseRvalue drops ghost operands one by one.
-        Rvalue::MakeTuple { values: values } => { out = false; },
-        Rvalue::MakeData { values: values } => { out = false; },
-        Rvalue::PackClosure { env: env } => { out = false; },
-    };
-    return out;
+    gTy = isGhostTypeIn(defs, meta, ghostStructs, &d.ty, 0);
+    return LocalInfo { ghostBool: gTy || d.kind = LocalKind::Ghost, ghostTypeBool: gTy, position: position };
 };
 fn isGhostIntrinsicRvalue(rv: &Rvalue) -> Bool ~ {
     return rv is Rvalue::ListOp && isGhostIntrinsic((rv as Rvalue::ListOp).op);
 };
-fn indexLocals(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIndex, f: &Function) -> HashMap<Int, LocalInfo> ~ {
+fn isImpureExternalIntrinsic(op: MirIntrinsic) -> Bool [{}] [{}] {
+    if isSyncOrInteriorMutIntrinsic(op) { return true; };
+    return op is MirIntrinsic::WriteByte || op is MirIntrinsic::WriteError
+        || op is MirIntrinsic::WriteBytes || op is MirIntrinsic::WriteErrorBytes
+        || op is MirIntrinsic::ReadByte || op is MirIntrinsic::ArgCount || op is MirIntrinsic::ArgByte
+        || op is MirIntrinsic::Syscall0 || op is MirIntrinsic::Syscall1 || op is MirIntrinsic::Syscall2
+        || op is MirIntrinsic::Syscall3 || op is MirIntrinsic::Syscall4 || op is MirIntrinsic::Syscall5
+        || op is MirIntrinsic::Syscall6 || op is MirIntrinsic::RuntimeState
+        || op is MirIntrinsic::CellId || op is MirIntrinsic::Trap;
+};
+fn rvalueMayAbortSeqGrow(rv: &Rvalue) -> Bool [{}] [{}] {
+    if rv is Rvalue::ListOp {
+        op = (rv as Rvalue::ListOp).op;
+        return op is MirIntrinsic::NewArray || op is MirIntrinsic::Trap;
+    };
+    return false;
+};
+fn isSeqGrowModelKindErase(mk: Option<ModelKind>) -> Bool [{}] [{}] {
+    if !(mk is Option::Some) { return false; };
+    k = (mk as Option::Some).value;
+    return k = ModelKind::SeqPush || k = ModelKind::SeqPushMut || k = ModelKind::SeqExtend;
+};
+fn isSliceCopyModelKindErase(mk: Option<ModelKind>) -> Bool [{}] [{}] {
+    return mk is Option::Some && (mk as Option::Some).value = ModelKind::SeqSliceCopy;
+};
+fn fnIsLengthPreservingCloneErase(defs: &List<DefEntry>, cloneTid: Int, f: &Function) -> Bool ~ {
+    if cloneTid >= 0 && defIsTraitImplById(defs, f.defId, cloneTid) { return true; };
+    if isSliceCopyModelKindErase(mirModelKind(&f.meta.attrs)) { return true; };
+    return isSliceCopyModelKindErase(defBaseModelKind(defs, f.defId));
+};
+fn rvalueIsGhostErasable(rv: &Rvalue) -> Bool [{}] [{}] {
+    if rv is Rvalue::Borrow { return !(rv as Rvalue::Borrow).mutable; };
+    if rv is Rvalue::ListOp {
+        op = (rv as Rvalue::ListOp).op;
+        if isImpureExternalIntrinsic(op) || op is MirIntrinsic::UninitDiscard || op is MirIntrinsic::UninitTake { return false; };
+        if isGhostIntrinsic(op) || isPureIntrinsic(op)
+            || isIntBinOpMir(op) || isIntShiftMir(op) || isIntUnaryMir(op) || isIntBitCountMir(op) || isIntRotateMir(op) { return true; };
+        return op is MirIntrinsic::AddrGet || op is MirIntrinsic::AddrGetRef || op is MirIntrinsic::AddrGetAt
+            || op is MirIntrinsic::UninitEmpty || op is MirIntrinsic::UninitNew || op is MirIntrinsic::UninitGet
+            || op is MirIntrinsic::Set || op is MirIntrinsic::NewArray || op is MirIntrinsic::FromList
+            || op is MirIntrinsic::DynRefToAddr || op is MirIntrinsic::DynCheckShared;
+    };
+    return true;
+};
+fn isHeapMutatingIntrinsic(op: MirIntrinsic) -> Bool [{}] [{}] {
+    return op is MirIntrinsic::AddrWrite || op is MirIntrinsic::AddrTake
+        || op is MirIntrinsic::AddrDropValue || op is MirIntrinsic::AddrDropRange
+        || op is MirIntrinsic::AddrResize || op is MirIntrinsic::AddrFree
+        || op is MirIntrinsic::AddrCopy || op is MirIntrinsic::AddrFillRaw
+        || op is MirIntrinsic::AddrAlloc || op is MirIntrinsic::SetMut
+        || op is MirIntrinsic::Replace || op is MirIntrinsic::BlockAssume
+        || op is MirIntrinsic::BlockAssumeShared || op is MirIntrinsic::UninitTake
+        || op is MirIntrinsic::UninitDiscard;
+};
+fn rvalueIsExternallyPure(rv: &Rvalue, allowBlockAssume: Bool) -> Bool [{}] [{}] {
+    if rv is Rvalue::ListOp {
+        op = (rv as Rvalue::ListOp).op;
+        if isImpureExternalIntrinsic(op) { return false; };
+        if !allowBlockAssume && (op is MirIntrinsic::BlockAssume || op is MirIntrinsic::BlockAssumeShared) { return false; };
+    };
+    return true;
+};
+fn rvalueUsesHeapMut(rv: &Rvalue) -> Bool [{}] [{}] {
+    if rv is Rvalue::ListOp { return isHeapMutatingIntrinsic((rv as Rvalue::ListOp).op); };
+    return false;
+};
+fn eraseBlockSuccessors(t: &Terminator) -> List<Int> ~ {
+    if t is Terminator::Goto { return [(t as Terminator::Goto).block]; };
+    if t is Terminator::Switch {
+        sw = t as Terminator::Switch;
+        return [sw.yes, sw.no];
+    };
+    if t is Terminator::Call { return [(t as Terminator::Call).next]; };
+    return [];
+};
+fn fnCfgIsAcyclic(f: &Function) -> Bool ~ {
+    n = size(&f.blocks);
+    if n = 0 { return false; };
+    if n = 1 {
+        b = &get(f.blocks, 0);
+        return (*b).id = 0 && (*b).term is Terminator::Return;
+    };
+    maxBid = 0;
+    for b in &f.blocks { if b.id > maxBid { maxBid = b.id; }; };
+    bspan = maxBid +| 1;
+    if bspan <= 0 { return false; };
+    let pos: List<Int> = List::withCapacity(bspan);
+    for i in 0..bspan { pos.push(0 - 1); };
+    for i in 0..n {
+        bid = get(&f.blocks, i).id;
+        if bid >= 0 && bid < size(&pos) { pos.set(bid, i); };
+    };
+    if size(&pos) = 0 || get(&pos, 0) < 0 { return false; };
+    let incoming: List<Int> = List::withCapacity(n);
+    for i in 0..n { incoming.push(0); };
+    for b in &f.blocks {
+        for succ in eraseBlockSuccessors(&b.term) {
+            if succ < 0 || succ >= size(&pos) { return false; };
+            idx = get(&pos, succ);
+            if idx < 0 || idx >= size(&incoming) { return false; };
+            inc = get(&incoming, idx) +| 1;
+            incoming.set(idx, inc);
+        };
+    };
+    let ready: List<Int> = [];
+    for i in 0..size(&incoming) { if get(&incoming, i) = 0 { ready.push(i); }; };
+    at = 0;
+    while at < size(&ready) [{ affirm at >= 0; }] ~ {
+        i = get(&ready, at);
+        at = at + 1;
+        if i < 0 || i >= size(&f.blocks) { return false; };
+        b = &get(f.blocks, i);
+        for succ in eraseBlockSuccessors(&(*b).term) {
+            if succ < 0 || succ >= size(&pos) { return false; };
+            j = get(&pos, succ);
+            if j < 0 || j >= size(&incoming) { return false; };
+            left = get(&incoming, j) -| 1;
+            incoming.set(j, left);
+            if left = 0 { ready.push(j); };
+        };
+    };
+    return at = n;
+};
+struct PureFnIndex {
+    pub fnIdx: HashMap<String, Int>,
+    pub typeIdx: HashMap<String, Int>,
+    pub extPure: List<Bool>,
+    pub usesHeapMut: List<Bool>,
+    pub mayAbortSeqGrow: List<Bool>,
+    pub callErasable: List<Bool>,
+    pub polyCallBaseOk: List<Bool>,
+    pub dropByOwner: HashMap<String, List<String>>,
+};
+struct CallerEdge { pub caller: Int, pub next: Int };
+fn pushUniqueStr(xs: &mut List<String>, s: String) -> Int ~ {
+    for i in 0..size(xs) {
+        if i < size(xs) && get(*xs, i) = s { return 0; };
+    };
+    (*xs).push(s);
+    return 0;
+};
+fn mapPushUniqueDrop(m: &mut HashMap<String, List<String>>, key: String, val: String) -> Int ~ {
+    idx = (*m).lookupIndex(&key);
+    if idx >= 0 {
+        r = (*m).valueMutAt(idx);
+        return pushUniqueStr(r, val);
+    };
+    (*m).insert(key, [val]);
+    return 0;
+};
+fn buildDropByOwner(defs: &List<DefEntry>) -> HashMap<String, List<String>> ~ {
+    let out: HashMap<String, List<String>> = HashMap::new();
+    dropTid = defByLangItem(defs, LangItem::Drop);
+    if dropTid < 0 { return out; };
+    nDefs = size(defs);
+    for i in 0..nDefs {
+        if i < size(defs) {
+            d = &get(*defs, i);
+            if (*d).kind = DefKind::TraitImpl && defIsTraitImplById(defs, (*d).id, dropTid) && (*d).owner >= 0 && (*d).owner < size(defs) {
+                ownerName = clone(get(*defs, (*d).owner).canonicalName);
+                if size(&ownerName.bytes) > 0 {
+                    d1 = mapPushUniqueDrop(&mut out, ownerName, clone((*d).canonicalName));
+                };
+                baseId = defBaseDef(defs, (*d).owner);
+                if baseId >= 0 && baseId < size(defs) && baseId != (*d).owner {
+                    baseName = clone(get(*defs, baseId).canonicalName);
+                    if size(&baseName.bytes) > 0 {
+                        d2 = mapPushUniqueDrop(&mut out, baseName, clone((*d).canonicalName));
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
+fn buildTypeDeclIdx(types: &List<TypeDecl>) -> HashMap<String, Int> ~ {
+    n = size(types);
+    out = HashMap::withCapacity(n);
+    for i in 0..n {
+        if i < size(types) {
+            td = &get(*types, i);
+            nm = if (*td) is TypeDecl::DStruct { clone(((*td) as TypeDecl::DStruct).name) } else { clone(((*td) as TypeDecl::DEnum).name) };
+            out.insertIfAbsent(nm, i);
+        };
+    };
+    return out;
+};
+fn typeWithoutLifetimes(t: &Type) -> Type ~ {
+    if t is Type::TNamed {
+        nt = t as Type::TNamed;
+        let outArgs: List<GenericArg<Type>> = [];
+        for a in &nt.args {
+            if !(a is GenericArg::LifetimeArg) {
+                if a is GenericArg::TypeArg {
+                    outArgs.push(GenericArg::TypeArg { ty: typeWithoutLifetimes(&(a as GenericArg::TypeArg).ty) });
+                } else {
+                    outArgs.push(clone(a));
+                };
+            };
+        };
+        return Type::TNamed { defId: nt.defId, base: clone(nt.base), args: outArgs };
+    };
+    if t is Type::TTuple {
+        let outEls: List<Type> = [];
+        for el in &(t as Type::TTuple).elems { outEls.push(typeWithoutLifetimes(el)); };
+        return Type::TTuple { elems: outEls };
+    };
+    if t is Type::TRef {
+        tr = t as Type::TRef;
+        normLt = if tr.lt is Lifetime::LStatic { Lifetime::LStatic } else { Lifetime::LScoped };
+        return Type::TRef { inner: Box::new(typeWithoutLifetimes(Box::unbox(tr.inner))), lt: normLt };
+    };
+    if t is Type::TMutRef {
+        tmr = t as Type::TMutRef;
+        return Type::TMutRef { inner: Box::new(typeWithoutLifetimes(Box::unbox(tmr.inner))), lt: Lifetime::LScoped };
+    };
+    if t is Type::TAddr { return Type::TAddr { inner: Box::new(typeWithoutLifetimes(Box::unbox((t as Type::TAddr).inner))) }; };
+    if t is Type::TBlock {
+        tb = t as Type::TBlock;
+        return Type::TBlock { inner: Box::new(typeWithoutLifetimes(Box::unbox(tb.inner))), region: clone(tb.region) };
+    };
+    if t is Type::TUninit { return Type::TUninit { inner: Box::new(typeWithoutLifetimes(Box::unbox((t as Type::TUninit).inner))) }; };
+    if t is Type::TArray {
+        ta = t as Type::TArray;
+        return Type::TArray { elem: Box::new(typeWithoutLifetimes(Box::unbox(ta.elem))), size: clone(ta.size) };
+    };
+    return clone(*t);
+};
+fn typeHasLifetime(t: &Type) -> Bool ~ {
+    if t is Type::TNamed {
+        for a in &(t as Type::TNamed).args {
+            if a is GenericArg::LifetimeArg { return true; };
+            if a is GenericArg::TypeArg && typeHasLifetime(&(a as GenericArg::TypeArg).ty) { return true; };
+        };
+        return false;
+    };
+    if t is Type::TTuple {
+        for el in &(t as Type::TTuple).elems { if typeHasLifetime(el) { return true; }; };
+        return false;
+    };
+    if t is Type::TRef {
+        tr = t as Type::TRef;
+        return tr.lt is Lifetime::LParam || typeHasLifetime(Box::unbox(tr.inner));
+    };
+    if t is Type::TMutRef {
+        tmr = t as Type::TMutRef;
+        return tmr.lt is Lifetime::LParam || tmr.lt is Lifetime::LStatic || typeHasLifetime(Box::unbox(tmr.inner));
+    };
+    if t is Type::TAddr { return typeHasLifetime(Box::unbox((t as Type::TAddr).inner)); };
+    if t is Type::TBlock { return typeHasLifetime(Box::unbox((t as Type::TBlock).inner)); };
+    if t is Type::TUninit { return typeHasLifetime(Box::unbox((t as Type::TUninit).inner)); };
+    if t is Type::TArray { return typeHasLifetime(Box::unbox((t as Type::TArray).elem)); };
+    return false;
+};
+fn lookupTypeDeclIdx(typeIdx: &HashMap<String, Int>, t: &Type, base: &String, hasArgs: Bool) -> Int ~ {
+    key = typeNamedKey(t);
+    di = typeIdx.lookup(&key, 0 - 1);
+    if di >= 0 { return di; };
+    if hasArgs {
+        if typeHasLifetime(t) {
+            tNoLt = typeWithoutLifetimes(t);
+            keyNoLt = typeNamedKey(&tNoLt);
+            di = typeIdx.lookup(&keyNoLt, 0 - 1);
+            if di >= 0 { return di; };
+        };
+    } else {
+        di = typeIdx.lookup(base, 0 - 1);
+    };
+    return di;
+};
+fn wireDropListEdges(
+    dropByOwner: &HashMap<String, List<String>>,
+    key: &String,
+    fnIdx: &HashMap<String, Int>,
+    caller: Int,
+    head: &mut List<Int>,
+    edges: &mut List<CallerEdge>
+) -> Bool ~ {
+    idx = dropByOwner.lookupIndex(key);
+    if idx < 0 { return true; };
+    fns = dropByOwner.valueRefAt(idx);
+    for dfn in fns {
+        fi = fnIdx.lookup(dfn, 0 - 1);
+        if fi < 0 || fi >= size(head) { return false; };
+        prev = get(*head, fi);
+        eid = size(edges);
+        (*edges).push(CallerEdge { caller: caller, next: prev });
+        (*head).set(fi, eid);
+    };
+    return true;
+};
+fn wireTypeDropEdgesIn(
+    p: &Program,
+    ghostStructs: &GhostIndex,
+    typeIdx: &HashMap<String, Int>,
+    dropByOwner: &HashMap<String, List<String>>,
+    fnIdx: &HashMap<String, Int>,
+    allowTParam: Bool,
+    caller: Int,
+    t: &Type,
+    visited: &mut HashSet<String>,
+    head: &mut List<Int>,
+    edges: &mut List<CallerEdge>
+) -> Bool ~ {
+    if t is Type::TInt || t is Type::TByte || t is Type::TBool || t is Type::TWord || t is Type::TFloat
+        || t is Type::TAddr || t is Type::TBlock || t is Type::TRef || t is Type::TMutRef
+        || t is Type::TFn || t is Type::TFnContract || t is Type::TForall || t is Type::TVar {
+        return true;
+    };
+    if t is Type::TParam { return allowTParam; };
+    if t is Type::TProj || t is Type::TBoxedClosure { return false; };
+    if t is Type::TVariant {
+        vname = (t as Type::TVariant).name;
+        vIdx = ghostStructs.variantOwners.lookupIndex(&vname);
+        ownerName = if vIdx >= 0 { defCanonicalName(&p.defs, *ghostStructs.variantOwners.valueRefAt(vIdx)) } else { beforeColon(&vname) };
+        if size(&ownerName.bytes) = 0 { return false; };
+        ownerTy = Type::TNamed { defId: 0 - 1, base: ownerName, args: [] };
+        return wireTypeDropEdgesIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, allowTParam, caller, &ownerTy, visited, head, edges);
+    };
+    if isGhostTypeIn(&p.defs, &p.meta, ghostStructs, t, 0) { return true; };
+    if t is Type::TUninit { return wireTypeDropEdgesIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, allowTParam, caller, Box::unbox((t as Type::TUninit).inner), visited, head, edges); };
+    if t is Type::TArray { return wireTypeDropEdgesIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, allowTParam, caller, Box::unbox((t as Type::TArray).elem), visited, head, edges); };
+    if t is Type::TTuple {
+        for el in &(t as Type::TTuple).elems {
+            if !wireTypeDropEdgesIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, allowTParam, caller, el, visited, head, edges) { return false; };
+        };
+        return true;
+    };
+    if t is Type::TNamed {
+        nt = t as Type::TNamed;
+        key = typeNamedKey(t);
+        if (*visited).contains(&key) { return true; };
+        (*visited).insert(clone(key));
+        if !wireDropListEdges(dropByOwner, &key, fnIdx, caller, head, edges) { return false; };
+        if key != nt.base {
+            if !wireDropListEdges(dropByOwner, &nt.base, fnIdx, caller, head, edges) { return false; };
+        };
+        stem = erasedBorrowTypeStem(&key);
+        if stem != key && stem != nt.base {
+            if !wireDropListEdges(dropByOwner, &stem, fnIdx, caller, head, edges) { return false; };
+        };
+        for a in &nt.args {
+            if a is GenericArg::TypeArg {
+                if !wireTypeDropEdgesIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, allowTParam, caller, &(a as GenericArg::TypeArg).ty, visited, head, edges) { return false; };
+            };
+        };
+        di = lookupTypeDeclIdx(typeIdx, t, &nt.base, size(&nt.args) > 0);
+        if di < 0 || di >= size(&p.types) { return false; };
+        td = &get(p.types, di);
+        if (*td) is TypeDecl::DStruct {
+            for fld in &((*td) as TypeDecl::DStruct).fields {
+                if !wireTypeDropEdgesIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, allowTParam, caller, &fld.ty, visited, head, edges) { return false; };
+            };
+        } else if (*td) is TypeDecl::DEnum {
+            for v in &((*td) as TypeDecl::DEnum).variants {
+                for fld in &v.fields {
+                    if !wireTypeDropEdgesIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, allowTParam, caller, &fld.ty, visited, head, edges) { return false; };
+                };
+            };
+        };
+        return true;
+    };
+    return false;
+};
+fn wireTypeDropEdges(
+    p: &Program,
+    ghostStructs: &GhostIndex,
+    typeIdx: &HashMap<String, Int>,
+    dropByOwner: &HashMap<String, List<String>>,
+    fnIdx: &HashMap<String, Int>,
+    allowTParam: Bool,
+    caller: Int,
+    t: &Type,
+    depth: Int,
+    head: &mut List<Int>,
+    edges: &mut List<CallerEdge>
+) -> Bool ~ {
+    let visited: HashSet<String> = HashSet::new();
+    return wireTypeDropEdgesIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, allowTParam, caller, t, &mut visited, head, edges);
+};
+fn rejectUnprovedCycles(
+    n: Int,
+    head: &List<Int>,
+    edges: &List<CallerEdge>,
+    hasTerm: &List<Bool>,
+    extPure: &mut List<Bool>
+) -> Int [{ affirm n >= 0; }] [{}] ~ {
+    anyUnproved = false;
+    for i in 0..n {
+        if i < size(extPure) && i < size(hasTerm) && get(*extPure, i) && !get(*hasTerm, i) {
+            anyUnproved = true;
+        };
+    };
+    if !anyUnproved || n <= 0 { return 0; };
+    let unprovedOut: List<Int> = List::withCapacity(n);
+    for i in 0..n { unprovedOut.push(0); };
+    for ci in 0..n {
+        if ci < size(head) && ci < size(hasTerm) && !get(*hasTerm, ci) {
+            e = get(*head, ci);
+            while e >= 0 && e < size(edges) ~ {
+                caller = get(*edges, e).caller;
+                if caller >= 0 && caller < size(&unprovedOut) && caller < size(extPure) && caller < size(hasTerm)
+                    && get(*extPure, caller) && !get(*hasTerm, caller) {
+                    cnt = get(&unprovedOut, caller) +| 1;
+                    unprovedOut.set(caller, cnt);
+                };
+                e = get(*edges, e).next;
+            };
+        };
+    };
+    let acyclicQ: List<Int> = [];
+    for i in 0..n {
+        if i < size(extPure) && i < size(hasTerm) && i < size(&unprovedOut)
+            && get(*extPure, i) && !get(*hasTerm, i) && get(&unprovedOut, i) = 0 {
+            acyclicQ.push(i);
+        };
+    };
+    ai = 0;
+    while ai < size(&acyclicQ) [{ affirm ai >= 0; }] ~ {
+        ci = get(&acyclicQ, ai);
+        ai = ai + 1;
+        if ci >= 0 && ci < size(head) {
+            e = get(*head, ci);
+            while e >= 0 && e < size(edges) ~ {
+                caller = get(*edges, e).caller;
+                if caller >= 0 && caller < size(&unprovedOut) && caller < size(extPure) && caller < size(hasTerm)
+                    && get(*extPure, caller) && !get(*hasTerm, caller) && get(&unprovedOut, caller) > 0 {
+                    rem = get(&unprovedOut, caller) -| 1;
+                    unprovedOut.set(caller, rem);
+                    if rem = 0 { acyclicQ.push(caller); };
+                };
+                e = get(*edges, e).next;
+            };
+        };
+    };
+    let cycQ: List<Int> = [];
+    for i in 0..n {
+        if i < size(extPure) && i < size(hasTerm) && i < size(&unprovedOut)
+            && get(*extPure, i) && !get(*hasTerm, i) && get(&unprovedOut, i) > 0 {
+            (*extPure).set(i, false);
+            cycQ.push(i);
+        };
+    };
+    cqi = 0;
+    while cqi < size(&cycQ) [{ affirm cqi >= 0; }] ~ {
+        callee = get(&cycQ, cqi);
+        cqi = cqi + 1;
+        if callee >= 0 && callee < size(head) {
+            e = get(*head, callee);
+            while e >= 0 && e < size(edges) ~ {
+                caller = get(*edges, e).caller;
+                if caller >= 0 && caller < size(extPure) && get(*extPure, caller) {
+                    (*extPure).set(caller, false);
+                    cycQ.push(caller);
+                };
+                e = get(*edges, e).next;
+            };
+        };
+    };
+    return 0;
+};
+fn fnIsSysAllocImpl(defs: &List<DefEntry>, defId: Int, allocTid: Int, sysAllocId: Int) -> Bool
+    [{}]
+    [{}]
+{
+    if defId < 0 || defId >= size(defs) || allocTid < 0 || sysAllocId < 0 { return false; };
+    d = &get(*defs, defId);
+    return (*d).kind = DefKind::TraitImpl && defIsTraitImplById(defs, (*d).id, allocTid) && (*d).owner = sysAllocId;
+};
+fn computeAllCallErasable(
+    p: &Program,
+    ghostStructs: &GhostIndex,
+    typeIdx: &HashMap<String, Int>,
+    dropByOwner: &HashMap<String, List<String>>,
+    fnIdx: &HashMap<String, Int>,
+    extPure: &List<Bool>,
+    usesHeapMut: &List<Bool>
+) -> List<Bool> ~ {
+    n = size(&p.functions);
+    let out: List<Bool> = List::withCapacity(n);
+    for i in 0..n {
+        er = false;
+        if i < size(extPure) && i < size(usesHeapMut) && get(*extPure, i) {
+            er = computeOneCallErasable(p, ghostStructs, typeIdx, dropByOwner, fnIdx, extPure, &get(p.functions, i), get(*usesHeapMut, i));
+        };
+        out.push(er);
+    };
+    return out;
+};
+fn computeAllPolyBaseOk(
+    p: &Program,
+    ghostStructs: &GhostIndex,
+    typeIdx: &HashMap<String, Int>,
+    extPure: &List<Bool>,
+    usesHeapMut: &List<Bool>
+) -> List<Bool> ~ {
+    n = size(&p.functions);
+    let out: List<Bool> = List::withCapacity(n);
+    for i in 0..n {
+        ok = false;
+        if i < size(extPure) && i < size(usesHeapMut) && get(*extPure, i) {
+            cf = &get(p.functions, i);
+            if size(&(*cf).typeParams) > 0 && size(&(*cf).mutBorrowed) = 0 {
+                ok = true;
+                hMut = get(*usesHeapMut, i);
+                let paramSet: HashSet<Int> = HashSet::withCapacity(size(&(*cf).params));
+                for pid in &(*cf).params { paramSet.insert(pid); };
+                for ld in &(*cf).locals {
+                    if ok && paramSet.contains(&ld.id) {
+                        if typeIsDirectAddrOrBlock(&ld.ty) { ok = false; };
+                        if ok && hMut && !(ld.ty is Type::TRef) && !intListContains(&(*cf).borrowed, ld.id) && typeContainsAddrOrBlock(p, ghostStructs, typeIdx, &ld.ty, 0) {
+                            ok = false;
+                        };
+                    };
+                };
+            };
+        };
+        out.push(ok);
+    };
+    return out;
+};
+fn buildPureFnIndex(p: &Program, ghostStructs: &GhostIndex) -> PureFnIndex ~ {
+    n = size(&p.functions);
+    fnIdx = HashMap::withCapacity(n);
+    for i in 0..n {
+        fnIdx.insertIfAbsentBorrowed(&get(p.functions, i).name, i);
+    };
+    typeIdx = buildTypeDeclIdx(&p.types);
+    dropByOwner = buildDropByOwner(&p.defs);
+    allocTrait = defNameByLangItem(&p.defs, LangItem::Allocator);
+    allocTid = defByLangItem(&p.defs, LangItem::Allocator);
+    cloneTid = defByLangItem(&p.defs, LangItem::Clone);
+    sysAllocId = defByLangItem(&p.defs, LangItem::SystemAllocator);
+    let allocImplFns: List<Int> = [];
+    allocsFailClosed = allocTid < 0;
+    if allocTid >= 0 {
+        for di in 0..size(&p.defs) {
+            if di < size(&p.defs) {
+                dd = &get(p.defs, di);
+                if (*dd).kind = DefKind::TraitImpl && defIsTraitImplById(&p.defs, (*dd).id, allocTid) {
+                    afi = fnIdx.lookup(&(*dd).canonicalName, 0 - 1);
+                    if afi >= 0 && afi < n {
+                        allocImplFns.push(afi);
+                    } else if sysAllocId < 0 || (*dd).owner != sysAllocId {
+                        allocsFailClosed = true;
+                    };
+                };
+            };
+        };
+    };
+    let extPure: List<Bool> = List::withCapacity(n);
+    let usesHeapMut: List<Bool> = List::withCapacity(n);
+    let mayAbortSeqGrow: List<Bool> = List::withCapacity(n);
+    let hasTerm: List<Bool> = List::withCapacity(n);
+    let head: List<Int> = List::withCapacity(n);
+    for i in 0..n
+        [{
+            affirm size(extPure) = i;
+            affirm size(usesHeapMut) = i;
+            affirm size(mayAbortSeqGrow) = i;
+            affirm size(hasTerm) = i;
+            affirm size(head) = i;
+        }]
+    {
+        extPure.push(true);
+        usesHeapMut.push(false);
+        mayAbortSeqGrow.push(false);
+        hasTerm.push(false);
+        head.push(0 - 1);
+    };
+    let edges: List<CallerEdge> = [];
+    let impureQ: List<Int> = [];
+    let heapMutQ: List<Int> = [];
+    let seqAbortQ: List<Int> = [];
+    for i in 0..n {
+        f = &get(p.functions, i);
+        termOk = hasMirAttr(&(*f).meta.attrs, "$terminates");
+        if i < size(&hasTerm) { hasTerm.set(i, termOk); };
+        allowBA = fnIsSysAllocImpl(&p.defs, (*f).defId, allocTid, sysAllocId);
+        ok = (*f).meta.kind != FnKind::ExternFn
+            && (*f).meta.kind != FnKind::TraitStub
+            && !hasMirAttr(&(*f).meta.attrs, "$mayDiverge");
+        if ok && !termOk && !fnCfgIsAcyclic(f) { ok = false; };
+        hMut = false;
+        isLenClone = fnIsLengthPreservingCloneErase(&p.defs, cloneTid, f);
+        abortsSeq = !isLenClone && (
+            (*f).meta.kind = FnKind::ExternFn
+            || (*f).meta.kind = FnKind::TraitStub
+            || isSeqGrowModelKindErase(mirModelKind(&(*f).meta.attrs))
+            || isSeqGrowModelKindErase(defBaseModelKind(&p.defs, (*f).defId))
+        );
+        if ok {
+            for b in &(*f).blocks {
+                if ok {
+                    for st in &b.stmts {
+                        if ok {
+                            if st is Statement::Assign {
+                                rv = &(st as Statement::Assign).rv;
+                                if !rvalueIsExternallyPure(rv, allowBA) { ok = false; };
+                                if rvalueUsesHeapMut(rv) { hMut = true; };
+                                if !isLenClone && rvalueMayAbortSeqGrow(rv) { abortsSeq = true; };
+                            } else if st is Statement::Peek {
+                                rv = &(st as Statement::Peek).rv;
+                                if !rvalueIsExternallyPure(rv, allowBA) { ok = false; };
+                                if rvalueUsesHeapMut(rv) { hMut = true; };
+                                if !isLenClone && rvalueMayAbortSeqGrow(rv) { abortsSeq = true; };
+                            } else if st is Statement::AssignRef {
+                                rv = &(st as Statement::AssignRef).rv;
+                                if !rvalueIsExternallyPure(rv, allowBA) { ok = false; };
+                                if rvalueUsesHeapMut(rv) { hMut = true; };
+                                if !isLenClone && rvalueMayAbortSeqGrow(rv) { abortsSeq = true; };
+                            };
+                        };
+                    };
+                    if ok && b.term is Terminator::Unreachable {
+                        ok = false;
+                    } else if ok && b.term is Terminator::Call {
+                        c = b.term as Terminator::Call;
+                        if !isGhostCallee(&p.defs, &p.meta, &c.callee) {
+                            if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
+                                cn = ((c.callee as Operand::Const).value as Constant::CFn).name;
+                                ci = fnIdx.lookup(&cn, 0 - 1);
+                                if ci < 0 || ci >= size(&head) {
+                                    if size(&allocTrait.bytes) > 0 && parseRegionAllocCall(&allocTrait, &cn).ok && !allocsFailClosed {
+                                        hMut = true;
+                                        for afi in &allocImplFns {
+                                            if afi >= 0 && afi < size(&head) {
+                                                prevA = get(&head, afi);
+                                                eidA = size(&edges);
+                                                edges.push(CallerEdge { caller: i, next: prevA });
+                                                head.set(afi, eidA);
+                                            };
+                                        };
+                                    } else {
+                                        ok = false;
+                                    };
+                                } else {
+                                    prev = get(&head, ci);
+                                    eid = size(&edges);
+                                    edges.push(CallerEdge { caller: i, next: prev });
+                                    head.set(ci, eid);
+                                };
+                            } else {
+                                ok = false;
+                                if !isLenClone { abortsSeq = true; };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+        if ok {
+            allowTP = size(&(*f).typeParams) > 0;
+            let fnDropVisited: HashSet<String> = HashSet::new();
+            for ld in &(*f).locals {
+                if ok && !(ld.ty is Type::TInt || ld.ty is Type::TByte || ld.ty is Type::TBool || ld.ty is Type::TWord || ld.ty is Type::TFloat || ld.ty is Type::TAddr || ld.ty is Type::TBlock || ld.ty is Type::TRef || ld.ty is Type::TMutRef || ld.ty is Type::TFn || ld.ty is Type::TFnContract || ld.ty is Type::TForall || ld.ty is Type::TVar)
+                    && !intListContains(&(*f).borrowed, ld.id) && !intListContains(&(*f).mutBorrowed, ld.id)
+                    && !wireTypeDropEdgesIn(p, ghostStructs, &typeIdx, &dropByOwner, &fnIdx, allowTP, i, &ld.ty, &mut fnDropVisited, &mut head, &mut edges) {
+                    ok = false;
+                };
+            };
+        };
+        if !ok && i < size(&extPure) {
+            extPure.set(i, false);
+            impureQ.push(i);
+        };
+        if hMut && i < size(&usesHeapMut) {
+            usesHeapMut.set(i, true);
+            heapMutQ.push(i);
+        };
+        if abortsSeq && i < size(&mayAbortSeqGrow) {
+            mayAbortSeqGrow.set(i, true);
+            seqAbortQ.push(i);
+        };
+    };
+    qi = 0;
+    while qi < size(&impureQ) [{ affirm qi >= 0; }] ~ {
+        callee = get(&impureQ, qi);
+        qi = qi + 1;
+        if callee >= 0 && callee < size(&head) {
+            e = get(&head, callee);
+            while e >= 0 && e < size(&edges) ~ {
+                caller = get(&edges, e).caller;
+                if caller >= 0 && caller < size(&extPure) && get(&extPure, caller) {
+                    extPure.set(caller, false);
+                    impureQ.push(caller);
+                };
+                e = get(&edges, e).next;
+            };
+        };
+    };
+    dCyc = rejectUnprovedCycles(n, &head, &edges, &hasTerm, &mut extPure);
+    hi = 0;
+    while hi < size(&heapMutQ) [{ affirm hi >= 0; }] ~ {
+        callee = get(&heapMutQ, hi);
+        hi = hi + 1;
+        if callee >= 0 && callee < size(&head) {
+            e = get(&head, callee);
+            while e >= 0 && e < size(&edges) ~ {
+                caller = get(&edges, e).caller;
+                if caller >= 0 && caller < size(&usesHeapMut) && !get(&usesHeapMut, caller) {
+                    usesHeapMut.set(caller, true);
+                    heapMutQ.push(caller);
+                };
+                e = get(&edges, e).next;
+            };
+        };
+    };
+    si = 0;
+    while si < size(&seqAbortQ) [{ affirm si >= 0; }] ~ {
+        callee = get(&seqAbortQ, si);
+        si = si + 1;
+        if callee >= 0 && callee < size(&head) {
+            e = get(&head, callee);
+            while e >= 0 && e < size(&edges) ~ {
+                caller = get(&edges, e).caller;
+                if caller >= 0 && caller < size(&mayAbortSeqGrow) && !get(&mayAbortSeqGrow, caller)
+                    && caller < size(&p.functions)
+                    && !fnIsLengthPreservingCloneErase(&p.defs, cloneTid, &get(p.functions, caller))
+                {
+                    mayAbortSeqGrow.set(caller, true);
+                    seqAbortQ.push(caller);
+                };
+                e = get(&edges, e).next;
+            };
+        };
+    };
+    callErasable = computeAllCallErasable(p, ghostStructs, &typeIdx, &dropByOwner, &fnIdx, &extPure, &usesHeapMut);
+    polyCallBaseOk = computeAllPolyBaseOk(p, ghostStructs, &typeIdx, &extPure, &usesHeapMut);
+    return PureFnIndex { fnIdx: fnIdx, typeIdx: typeIdx, extPure: extPure, usesHeapMut: usesHeapMut, mayAbortSeqGrow: mayAbortSeqGrow, callErasable: callErasable, polyCallBaseOk: polyCallBaseOk, dropByOwner: dropByOwner };
+};
+fn typeIsDirectAddrOrBlock(t: &Type) -> Bool ~ {
+    if t is Type::TAddr || t is Type::TBlock { return true; };
+    if t is Type::TRef { return typeIsDirectAddrOrBlock(Box::unbox((t as Type::TRef).inner)); };
+    if t is Type::TMutRef { return typeIsDirectAddrOrBlock(Box::unbox((t as Type::TMutRef).inner)); };
+    if t is Type::TUninit { return typeIsDirectAddrOrBlock(Box::unbox((t as Type::TUninit).inner)); };
+    if t is Type::TArray { return typeIsDirectAddrOrBlock(Box::unbox((t as Type::TArray).elem)); };
+    if t is Type::TTuple {
+        for el in &(t as Type::TTuple).elems {
+            if typeIsDirectAddrOrBlock(el) { return true; };
+        };
+    };
+    return false;
+};
+fn typeContainsAddrOrBlockIn(p: &Program, ghostStructs: &GhostIndex, typeIdx: &HashMap<String, Int>, t: &Type, visited: &mut HashSet<String>) -> Bool ~ {
+    if t is Type::TAddr || t is Type::TBlock || t is Type::TParam || t is Type::TProj || t is Type::TBoxedClosure { return true; };
+    if t is Type::TVariant {
+        vname = (t as Type::TVariant).name;
+        vIdx = ghostStructs.variantOwners.lookupIndex(&vname);
+        ownerName = if vIdx >= 0 { defCanonicalName(&p.defs, *ghostStructs.variantOwners.valueRefAt(vIdx)) } else { beforeColon(&vname) };
+        if size(&ownerName.bytes) = 0 { return true; };
+        ownerTy = Type::TNamed { defId: 0 - 1, base: ownerName, args: [] };
+        return typeContainsAddrOrBlockIn(p, ghostStructs, typeIdx, &ownerTy, visited);
+    };
+    if t is Type::TRef { return typeContainsAddrOrBlockIn(p, ghostStructs, typeIdx, Box::unbox((t as Type::TRef).inner), visited); };
+    if t is Type::TMutRef { return typeContainsAddrOrBlockIn(p, ghostStructs, typeIdx, Box::unbox((t as Type::TMutRef).inner), visited); };
+    if t is Type::TUninit { return typeContainsAddrOrBlockIn(p, ghostStructs, typeIdx, Box::unbox((t as Type::TUninit).inner), visited); };
+    if t is Type::TArray { return typeContainsAddrOrBlockIn(p, ghostStructs, typeIdx, Box::unbox((t as Type::TArray).elem), visited); };
+    if t is Type::TTuple {
+        for el in &(t as Type::TTuple).elems {
+            if typeContainsAddrOrBlockIn(p, ghostStructs, typeIdx, el, visited) { return true; };
+        };
+        return false;
+    };
+    if t is Type::TNamed {
+        nt = t as Type::TNamed;
+        key = typeNamedKey(t);
+        if (*visited).contains(&key) { return false; };
+        (*visited).insert(key);
+        for a in &nt.args {
+            if a is GenericArg::TypeArg && typeContainsAddrOrBlockIn(p, ghostStructs, typeIdx, &(a as GenericArg::TypeArg).ty, visited) { return true; };
+        };
+        di = lookupTypeDeclIdx(typeIdx, t, &nt.base, size(&nt.args) > 0);
+        if di < 0 || di >= size(&p.types) { return true; };
+        td = &get(p.types, di);
+        if (*td) is TypeDecl::DStruct {
+            for fld in &((*td) as TypeDecl::DStruct).fields {
+                if typeContainsAddrOrBlockIn(p, ghostStructs, typeIdx, &fld.ty, visited) { return true; };
+            };
+        } else if (*td) is TypeDecl::DEnum {
+            for v in &((*td) as TypeDecl::DEnum).variants {
+                for fld in &v.fields {
+                    if typeContainsAddrOrBlockIn(p, ghostStructs, typeIdx, &fld.ty, visited) { return true; };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn typeContainsAddrOrBlock(p: &Program, ghostStructs: &GhostIndex, typeIdx: &HashMap<String, Int>, t: &Type, depth: Int) -> Bool ~ {
+    if t is Type::TInt || t is Type::TByte || t is Type::TBool || t is Type::TWord || t is Type::TFloat || t is Type::TFn || t is Type::TFnContract || t is Type::TForall || t is Type::TVar { return false; };
+    if t is Type::TAddr || t is Type::TBlock || t is Type::TParam || t is Type::TProj || t is Type::TBoxedClosure { return true; };
+    let visited: HashSet<String> = HashSet::new();
+    return typeContainsAddrOrBlockIn(p, ghostStructs, typeIdx, t, &mut visited);
+};
+fn typeContainsMutRefIn(p: &Program, ghostStructs: &GhostIndex, typeIdx: &HashMap<String, Int>, t: &Type, visited: &mut HashSet<String>) -> Bool ~ {
+    if t is Type::TMutRef {
+        inner = Box::unbox((t as Type::TMutRef).inner);
+        return !isGhostTypeIn(&p.defs, &p.meta, ghostStructs, &inner, 0) || typeContainsMutRefIn(p, ghostStructs, typeIdx, &inner, visited);
+    };
+    if t is Type::TParam || t is Type::TProj || t is Type::TBoxedClosure { return true; };
+    if t is Type::TVariant {
+        vname = (t as Type::TVariant).name;
+        vIdx = ghostStructs.variantOwners.lookupIndex(&vname);
+        ownerName = if vIdx >= 0 { defCanonicalName(&p.defs, *ghostStructs.variantOwners.valueRefAt(vIdx)) } else { beforeColon(&vname) };
+        if size(&ownerName.bytes) = 0 { return true; };
+        ownerTy = Type::TNamed { defId: 0 - 1, base: ownerName, args: [] };
+        return typeContainsMutRefIn(p, ghostStructs, typeIdx, &ownerTy, visited);
+    };
+    if t is Type::TBlock { return false; };
+    if t is Type::TRef { return typeContainsMutRefIn(p, ghostStructs, typeIdx, Box::unbox((t as Type::TRef).inner), visited); };
+    if t is Type::TAddr { return typeContainsMutRefIn(p, ghostStructs, typeIdx, Box::unbox((t as Type::TAddr).inner), visited); };
+    if t is Type::TUninit { return typeContainsMutRefIn(p, ghostStructs, typeIdx, Box::unbox((t as Type::TUninit).inner), visited); };
+    if t is Type::TArray { return typeContainsMutRefIn(p, ghostStructs, typeIdx, Box::unbox((t as Type::TArray).elem), visited); };
+    if t is Type::TTuple {
+        for el in &(t as Type::TTuple).elems {
+            if typeContainsMutRefIn(p, ghostStructs, typeIdx, el, visited) { return true; };
+        };
+        return false;
+    };
+    if t is Type::TNamed {
+        nt = t as Type::TNamed;
+        key = typeNamedKey(t);
+        if (*visited).contains(&key) { return false; };
+        (*visited).insert(key);
+        for a in &nt.args {
+            if a is GenericArg::TypeArg && typeContainsMutRefIn(p, ghostStructs, typeIdx, &(a as GenericArg::TypeArg).ty, visited) { return true; };
+        };
+        di = lookupTypeDeclIdx(typeIdx, t, &nt.base, size(&nt.args) > 0);
+        if di < 0 || di >= size(&p.types) { return true; };
+        td = &get(p.types, di);
+        if (*td) is TypeDecl::DStruct {
+            for fld in &((*td) as TypeDecl::DStruct).fields {
+                if typeContainsMutRefIn(p, ghostStructs, typeIdx, &fld.ty, visited) { return true; };
+            };
+        } else if (*td) is TypeDecl::DEnum {
+            for v in &((*td) as TypeDecl::DEnum).variants {
+                for fld in &v.fields {
+                    if typeContainsMutRefIn(p, ghostStructs, typeIdx, &fld.ty, visited) { return true; };
+                };
+            };
+        };
+    };
+    return false;
+};
+fn typeContainsMutRef(p: &Program, ghostStructs: &GhostIndex, typeIdx: &HashMap<String, Int>, t: &Type, depth: Int) -> Bool ~ {
+    if t is Type::TInt || t is Type::TByte || t is Type::TBool || t is Type::TWord || t is Type::TFloat || t is Type::TBlock || t is Type::TFn || t is Type::TFnContract || t is Type::TForall || t is Type::TVar { return false; };
+    if t is Type::TParam || t is Type::TProj || t is Type::TBoxedClosure { return true; };
+    let visited: HashSet<String> = HashSet::new();
+    return typeContainsMutRefIn(p, ghostStructs, typeIdx, t, &mut visited);
+};
+fn dropListAllPure(dropByOwner: &HashMap<String, List<String>>, key: &String, fnIdx: &HashMap<String, Int>, extPure: &List<Bool>) -> Bool ~ {
+    idx = dropByOwner.lookupIndex(key);
+    if idx < 0 { return true; };
+    fns = dropByOwner.valueRefAt(idx);
+    for dfn in fns {
+        fi = fnIdx.lookup(dfn, 0 - 1);
+        if fi < 0 || fi >= size(extPure) || !get(*extPure, fi) { return false; };
+    };
+    return true;
+};
+fn typeHasPureDropWithIn(
+    p: &Program,
+    ghostStructs: &GhostIndex,
+    typeIdx: &HashMap<String, Int>,
+    dropByOwner: &HashMap<String, List<String>>,
+    fnIdx: &HashMap<String, Int>,
+    extPure: &List<Bool>,
+    t: &Type,
+    visited: &mut HashSet<String>
+) -> Bool ~ {
+    if t is Type::TInt || t is Type::TByte || t is Type::TBool || t is Type::TWord || t is Type::TFloat
+        || t is Type::TAddr || t is Type::TBlock || t is Type::TRef || t is Type::TMutRef
+        || t is Type::TFn || t is Type::TFnContract || t is Type::TForall || t is Type::TVar {
+        return true;
+    };
+    if t is Type::TParam || t is Type::TProj || t is Type::TBoxedClosure { return false; };
+    if t is Type::TVariant {
+        vname = (t as Type::TVariant).name;
+        vIdx = ghostStructs.variantOwners.lookupIndex(&vname);
+        ownerName = if vIdx >= 0 { defCanonicalName(&p.defs, *ghostStructs.variantOwners.valueRefAt(vIdx)) } else { beforeColon(&vname) };
+        if size(&ownerName.bytes) = 0 { return false; };
+        ownerTy = Type::TNamed { defId: 0 - 1, base: ownerName, args: [] };
+        return typeHasPureDropWithIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, extPure, &ownerTy, visited);
+    };
+    if isGhostTypeIn(&p.defs, &p.meta, ghostStructs, t, 0) { return true; };
+    if t is Type::TUninit { return typeHasPureDropWithIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, extPure, Box::unbox((t as Type::TUninit).inner), visited); };
+    if t is Type::TArray { return typeHasPureDropWithIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, extPure, Box::unbox((t as Type::TArray).elem), visited); };
+    if t is Type::TTuple {
+        for el in &(t as Type::TTuple).elems {
+            if !typeHasPureDropWithIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, extPure, el, visited) { return false; };
+        };
+        return true;
+    };
+    if t is Type::TNamed {
+        nt = t as Type::TNamed;
+        key = typeNamedKey(t);
+        if (*visited).contains(&key) { return true; };
+        (*visited).insert(clone(key));
+        if !dropListAllPure(dropByOwner, &key, fnIdx, extPure) { return false; };
+        if key != nt.base && !dropListAllPure(dropByOwner, &nt.base, fnIdx, extPure) { return false; };
+        stem = erasedBorrowTypeStem(&key);
+        if stem != key && stem != nt.base && !dropListAllPure(dropByOwner, &stem, fnIdx, extPure) { return false; };
+        for a in &nt.args {
+            if a is GenericArg::TypeArg && !typeHasPureDropWithIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, extPure, &(a as GenericArg::TypeArg).ty, visited) { return false; };
+        };
+        di = lookupTypeDeclIdx(typeIdx, t, &nt.base, size(&nt.args) > 0);
+        if di < 0 || di >= size(&p.types) { return false; };
+        td = &get(p.types, di);
+        if (*td) is TypeDecl::DStruct {
+            for fld in &((*td) as TypeDecl::DStruct).fields {
+                if !typeHasPureDropWithIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, extPure, &fld.ty, visited) { return false; };
+            };
+        } else if (*td) is TypeDecl::DEnum {
+            for v in &((*td) as TypeDecl::DEnum).variants {
+                for fld in &v.fields {
+                    if !typeHasPureDropWithIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, extPure, &fld.ty, visited) { return false; };
+                };
+            };
+        };
+        return true;
+    };
+    return false;
+};
+fn typeHasPureDropWith(
+    p: &Program,
+    ghostStructs: &GhostIndex,
+    typeIdx: &HashMap<String, Int>,
+    dropByOwner: &HashMap<String, List<String>>,
+    fnIdx: &HashMap<String, Int>,
+    extPure: &List<Bool>,
+    t: &Type,
+    depth: Int
+) -> Bool ~ {
+    if t is Type::TInt || t is Type::TByte || t is Type::TBool || t is Type::TWord || t is Type::TFloat
+        || t is Type::TAddr || t is Type::TBlock || t is Type::TRef || t is Type::TMutRef
+        || t is Type::TFn || t is Type::TFnContract || t is Type::TForall || t is Type::TVar {
+        return true;
+    };
+    if t is Type::TParam || t is Type::TProj || t is Type::TBoxedClosure { return false; };
+    let visited: HashSet<String> = HashSet::new();
+    return typeHasPureDropWithIn(p, ghostStructs, typeIdx, dropByOwner, fnIdx, extPure, t, &mut visited);
+};
+fn typeHasPureDrop(p: &Program, ghostStructs: &GhostIndex, pureIdx: &PureFnIndex, t: &Type, depth: Int) -> Bool ~ {
+    return typeHasPureDropWith(p, ghostStructs, &pureIdx.typeIdx, &pureIdx.dropByOwner, &pureIdx.fnIdx, &pureIdx.extPure, t, depth);
+};
+fn intListContains(xs: &List<Int>, target: Int) -> Bool [{}] [{}] {
+    for x in xs { if x = target { return true; }; };
+    return false;
+};
+fn computeOneCallErasable(
+    p: &Program,
+    ghostStructs: &GhostIndex,
+    typeIdx: &HashMap<String, Int>,
+    dropByOwner: &HashMap<String, List<String>>,
+    fnIdx: &HashMap<String, Int>,
+    extPure: &List<Bool>,
+    cf: &Function,
+    hMut: Bool
+) -> Bool ~ {
+    if size(&(*cf).mutBorrowed) > 0 { return false; };
+    let paramSet: HashSet<Int> = HashSet::withCapacity(size(&(*cf).params));
+    for pid in &(*cf).params { paramSet.insert(pid); };
+    for ld in &(*cf).locals {
+        if paramSet.contains(&ld.id) {
+            if typeIsDirectAddrOrBlock(&ld.ty) { return false; };
+            if typeContainsMutRef(p, ghostStructs, typeIdx, &ld.ty, 0) { return false; };
+            if hMut && !(ld.ty is Type::TRef) && !intListContains(&(*cf).borrowed, ld.id) && typeContainsAddrOrBlock(p, ghostStructs, typeIdx, &ld.ty, 0) {
+                return false;
+            };
+            if !(ld.ty is Type::TRef) && !intListContains(&(*cf).borrowed, ld.id)
+                && !typeHasPureDropWith(p, ghostStructs, typeIdx, dropByOwner, fnIdx, extPure, &ld.ty, 0) {
+                return false;
+            };
+        };
+    };
+    if (*cf).hasReturn && !typeHasPureDropWith(p, ghostStructs, typeIdx, dropByOwner, fnIdx, extPure, &(*cf).returns, 0) { return false; };
+    return true;
+};
+fn callIsGhostErasableAt(
+    p: &Program,
+    ghostStructs: &GhostIndex,
+    pureIdx: &PureFnIndex,
+    f: &Function,
+    locals: &HashMap<Int, LocalInfo>,
+    callee: &Operand,
+    args: &List<Operand>,
+    dest: Int
+) -> Bool ~ {
+    if !(callee is Operand::Const) { return false; };
+    cv = (callee as Operand::Const).value;
+    if !(cv is Constant::CFn) { return false; };
+    cn = (cv as Constant::CFn).name;
+    ci = pureIdx.fnIdx.lookup(&cn, 0 - 1);
+    if ci < 0 || ci >= size(&pureIdx.callErasable) { return false; };
+    if get(&pureIdx.callErasable, ci) { return true; };
+    if ci >= size(&pureIdx.polyCallBaseOk) || !get(&pureIdx.polyCallBaseOk, ci) || ci >= size(&p.functions) { return false; };
+    cf = &get(p.functions, ci);
+    nArgs = size(args);
+    if nArgs > size(&(*cf).params) { return false; };
+    ai = 0;
+    while ai < nArgs
+        [{
+            affirm ai >= 0;
+            affirm ai <= nArgs;
+            affirm nArgs = size(args);
+            affirm nArgs <= size((*cf).params);
+        }]
+        shrinks nArgs - ai
+    {
+        a = &get(*args, ai);
+        if (*a) is Operand::Const {
+            ac = ((*a) as Operand::Const).value;
+            if ac is Constant::CData || ac is Constant::CArray { return false; };
+        } else {
+            alid = 0 - 1;
+            if (*a) is Operand::Copy {
+                alid = ((*a) as Operand::Copy).local;
+            } else if (*a) is Operand::Move {
+                alid = ((*a) as Operand::Move).local;
+            } else {
+                return false;
+            };
+            li = locals.lookupIndex(&alid);
+            if li < 0 { return false; };
+            pos = (*locals.valueRefAt(li)).position;
+            if pos < 0 || pos >= size(&f.locals) { return false; };
+            aty = &get(f.locals, pos).ty;
+            skipMutCheck = (*aty) is Type::TRef && ci < size(&pureIdx.usesHeapMut) && !get(&pureIdx.usesHeapMut, ci);
+            if typeIsDirectAddrOrBlock(aty) || (!skipMutCheck && typeContainsMutRef(p, ghostStructs, &pureIdx.typeIdx, aty, 0)) { return false; };
+            pid = get(&(*cf).params, ai);
+            if !((*aty) is Type::TRef) && !intListContains(&(*cf).borrowed, pid) && !typeHasPureDrop(p, ghostStructs, pureIdx, aty, 0) {
+                return false;
+            };
+        };
+        ai = ai + 1;
+    };
+    if dest != 0 {
+        di = locals.lookupIndex(&dest);
+        if di < 0 { return false; };
+        dpos = (*locals.valueRefAt(di)).position;
+        if dpos < 0 || dpos >= size(&f.locals) { return false; };
+        if !typeHasPureDrop(p, ghostStructs, pureIdx, &get(f.locals, dpos).ty, 0) { return false; };
+    };
+    return true;
+};
+fn markFlag(flags: &mut List<Bool>, id: Int) -> Int ~ {
+    if id >= 0 && id < size(flags) { (*flags).set(id, true); };
+    return 0;
+};
+fn markOperandFlag(flags: &mut List<Bool>, o: &Operand) -> Int ~ {
+    if o is Operand::Copy { return markFlag(flags, (o as Operand::Copy).local); };
+    if o is Operand::Move { return markFlag(flags, (o as Operand::Move).local); };
+    return 0;
+};
+fn markOperandsFlag(flags: &mut List<Bool>, os: &List<Operand>) -> Int ~ {
+    for o in os { d = markOperandFlag(flags, o); };
+    return 0;
+};
+fn markRefStepsFlag(flags: &mut List<Bool>, steps: &List<RefStep>) -> Int ~ {
+    for st in steps {
+        if st is RefStep::Index { d = markOperandFlag(flags, &(st as RefStep::Index).o); };
+    };
+    return 0;
+};
+fn markRvalueFlag(flags: &mut List<Bool>, rv: &Rvalue) -> Int ~ {
+    if rv is Rvalue::Use { return markOperandFlag(flags, &(rv as Rvalue::Use).o); };
+    if rv is Rvalue::Copy { return markOperandFlag(flags, &(rv as Rvalue::Copy).o); };
+    if rv is Rvalue::BinaryOp {
+        b = rv as Rvalue::BinaryOp;
+        d1 = markOperandFlag(flags, &b.a);
+        return markOperandFlag(flags, &b.b);
+    };
+    if rv is Rvalue::ListOp { return markOperandsFlag(flags, &(rv as Rvalue::ListOp).args); };
+    if rv is Rvalue::MakeTuple { return markOperandsFlag(flags, &(rv as Rvalue::MakeTuple).values); };
+    if rv is Rvalue::TupleIndex { return markOperandFlag(flags, &(rv as Rvalue::TupleIndex).o); };
+    if rv is Rvalue::TakeTupleIndex { return markFlag(flags, (rv as Rvalue::TakeTupleIndex).local); };
+    if rv is Rvalue::PackClosure { return markOperandFlag(flags, &(rv as Rvalue::PackClosure).env); };
+    if rv is Rvalue::MakeData { return markOperandsFlag(flags, &(rv as Rvalue::MakeData).values); };
+    if rv is Rvalue::ReadField { return markOperandFlag(flags, &(rv as Rvalue::ReadField).o); };
+    if rv is Rvalue::IsVariant { return markOperandFlag(flags, &(rv as Rvalue::IsVariant).o); };
+    if rv is Rvalue::AsVariant { return markOperandFlag(flags, &(rv as Rvalue::AsVariant).o); };
+    if rv is Rvalue::TakeField { return markFlag(flags, (rv as Rvalue::TakeField).local); };
+    if rv is Rvalue::Borrow {
+        b = rv as Rvalue::Borrow;
+        d1 = markFlag(flags, b.root);
+        return markRefStepsFlag(flags, &b.steps);
+    };
+    if rv is Rvalue::Deref { return markOperandFlag(flags, &(rv as Rvalue::Deref).o); };
+    return 0;
+};
+fn isGhostTypeLocal(locals: &HashMap<Int, LocalInfo>, id: Int) -> Bool [{}] [{}] {
+    idx = locals.lookupIndex(&id);
+    if idx < 0 { return false; };
+    return (*locals.valueRefAt(idx)).ghostTypeBool;
+};
+fn constantUsesGhostFn(defs: &List<DefEntry>, meta: &ProgramMeta, c: &Constant) -> Bool ~ {
+    if c is Constant::CFn {
+        cf = c as Constant::CFn;
+        return isGhostFnName(defs, meta, cf.defId, &cf.name);
+    };
+    if c is Constant::CArray {
+        for it in &(c as Constant::CArray).items {
+            if constantUsesGhostFn(defs, meta, it) { return true; };
+        };
+        return false;
+    };
+    if c is Constant::CData {
+        for v in &(c as Constant::CData).values {
+            if constantUsesGhostFn(defs, meta, v) { return true; };
+        };
+        return false;
+    };
+    return false;
+};
+fn operandUsesGhostFn(defs: &List<DefEntry>, meta: &ProgramMeta, o: &Operand) -> Bool ~ {
+    if o is Operand::Const { return constantUsesGhostFn(defs, meta, &(o as Operand::Const).value); };
+    return false;
+};
+fn isRtGhostOperand(defs: &List<DefEntry>, meta: &ProgramMeta, locals: &HashMap<Int, LocalInfo>, o: &Operand) -> Bool ~ {
+    if o is Operand::Copy {
+        l = (o as Operand::Copy).local;
+        return isGhostLocal(locals, l) && !isGhostTypeLocal(locals, l);
+    };
+    if o is Operand::Move {
+        l = (o as Operand::Move).local;
+        return isGhostLocal(locals, l) && !isGhostTypeLocal(locals, l);
+    };
+    return operandUsesGhostFn(defs, meta, o);
+};
+fn callHasRtGhostArg(defs: &List<DefEntry>, meta: &ProgramMeta, locals: &HashMap<Int, LocalInfo>, args: &List<Operand>) -> Bool ~ {
+    for a in args { if isRtGhostOperand(defs, meta, locals, a) { return true; }; };
+    return false;
+};
+fn rvalueUsesGhostLocal(defs: &List<DefEntry>, meta: &ProgramMeta, locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Bool ~ {
+    if rv is Rvalue::Use { u = rv as Rvalue::Use; return ghostOperand(locals, &u.o) || operandUsesGhostFn(defs, meta, &u.o); };
+    if rv is Rvalue::Copy { c = rv as Rvalue::Copy; return ghostOperand(locals, &c.o) || operandUsesGhostFn(defs, meta, &c.o); };
+    if rv is Rvalue::BinaryOp {
+        b = rv as Rvalue::BinaryOp;
+        return ghostOperand(locals, &b.a) || ghostOperand(locals, &b.b) || operandUsesGhostFn(defs, meta, &b.a) || operandUsesGhostFn(defs, meta, &b.b);
+    };
+    if rv is Rvalue::ReadField { rf = rv as Rvalue::ReadField; return ghostOperand(locals, &rf.o) || operandUsesGhostFn(defs, meta, &rf.o); };
+    if rv is Rvalue::TakeField { return isGhostLocal(locals, (rv as Rvalue::TakeField).local); };
+    if rv is Rvalue::TupleIndex { ti = rv as Rvalue::TupleIndex; return ghostOperand(locals, &ti.o) || operandUsesGhostFn(defs, meta, &ti.o); };
+    if rv is Rvalue::TakeTupleIndex { return isGhostLocal(locals, (rv as Rvalue::TakeTupleIndex).local); };
+    if rv is Rvalue::IsVariant { iv = rv as Rvalue::IsVariant; return ghostOperand(locals, &iv.o) || operandUsesGhostFn(defs, meta, &iv.o); };
+    if rv is Rvalue::AsVariant { av = rv as Rvalue::AsVariant; return ghostOperand(locals, &av.o) || operandUsesGhostFn(defs, meta, &av.o); };
+    if rv is Rvalue::PackClosure { pc = rv as Rvalue::PackClosure; return ghostOperand(locals, &pc.env) || operandUsesGhostFn(defs, meta, &pc.env); };
+    if rv is Rvalue::Borrow {
+        br = rv as Rvalue::Borrow;
+        if isGhostLocal(locals, br.root) { return true; };
+        for st in &br.steps {
+            if st is RefStep::Index && (ghostOperand(locals, &(st as RefStep::Index).o) || operandUsesGhostFn(defs, meta, &(st as RefStep::Index).o)) { return true; };
+        };
+        return false;
+    };
+    if rv is Rvalue::Deref { d = rv as Rvalue::Deref; return ghostOperand(locals, &d.o) || operandUsesGhostFn(defs, meta, &d.o); };
+    if rv is Rvalue::MakeTuple {
+        mt = rv as Rvalue::MakeTuple;
+        if size(&mt.values) = 0 { return false; };
+        allG = true;
+        for v in &mt.values {
+            if isRtGhostOperand(defs, meta, locals, v) { return true; };
+            if !ghostOperand(locals, v) { allG = false; };
+        };
+        return allG;
+    };
+    if rv is Rvalue::MakeData {
+        md = rv as Rvalue::MakeData;
+        for v in &md.values { if operandUsesGhostFn(defs, meta, v) { return true; }; };
+        return false;
+    };
+    if rv is Rvalue::ListOp {
+        lo = rv as Rvalue::ListOp;
+        if isGhostIntrinsic(lo.op) { return true; };
+        for a in &lo.args { if isRtGhostOperand(defs, meta, locals, a) { return true; }; };
+        return false;
+    };
+    return false;
+};
+fn refStepsUseRtGhostOperand(defs: &List<DefEntry>, meta: &ProgramMeta, locals: &HashMap<Int, LocalInfo>, steps: &List<RefStep>) -> Bool ~ {
+    for st in steps {
+        if st is RefStep::Index && isRtGhostOperand(defs, meta, locals, &(st as RefStep::Index).o) { return true; };
+    };
+    return false;
+};
+fn rvalueUsesRtGhostOperand(defs: &List<DefEntry>, meta: &ProgramMeta, locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Bool ~ {
+    if rv is Rvalue::Use { return isRtGhostOperand(defs, meta, locals, &(rv as Rvalue::Use).o); };
+    if rv is Rvalue::Copy { return isRtGhostOperand(defs, meta, locals, &(rv as Rvalue::Copy).o); };
+    if rv is Rvalue::BinaryOp {
+        b = rv as Rvalue::BinaryOp;
+        return isRtGhostOperand(defs, meta, locals, &b.a) || isRtGhostOperand(defs, meta, locals, &b.b);
+    };
+    if rv is Rvalue::ReadField { return isRtGhostOperand(defs, meta, locals, &(rv as Rvalue::ReadField).o); };
+    if rv is Rvalue::TakeField {
+        l = (rv as Rvalue::TakeField).local;
+        return isGhostLocal(locals, l) && !isGhostTypeLocal(locals, l);
+    };
+    if rv is Rvalue::TupleIndex { return isRtGhostOperand(defs, meta, locals, &(rv as Rvalue::TupleIndex).o); };
+    if rv is Rvalue::TakeTupleIndex {
+        l = (rv as Rvalue::TakeTupleIndex).local;
+        return isGhostLocal(locals, l) && !isGhostTypeLocal(locals, l);
+    };
+    if rv is Rvalue::IsVariant { return isRtGhostOperand(defs, meta, locals, &(rv as Rvalue::IsVariant).o); };
+    if rv is Rvalue::AsVariant { return isRtGhostOperand(defs, meta, locals, &(rv as Rvalue::AsVariant).o); };
+    if rv is Rvalue::PackClosure { return isRtGhostOperand(defs, meta, locals, &(rv as Rvalue::PackClosure).env); };
+    if rv is Rvalue::Borrow {
+        br = rv as Rvalue::Borrow;
+        if isGhostLocal(locals, br.root) && !isGhostTypeLocal(locals, br.root) { return true; };
+        return refStepsUseRtGhostOperand(defs, meta, locals, &br.steps);
+    };
+    if rv is Rvalue::Deref { return isRtGhostOperand(defs, meta, locals, &(rv as Rvalue::Deref).o); };
+    if rv is Rvalue::MakeTuple { return callHasRtGhostArg(defs, meta, locals, &(rv as Rvalue::MakeTuple).values); };
+    if rv is Rvalue::MakeData { return callHasRtGhostArg(defs, meta, locals, &(rv as Rvalue::MakeData).values); };
+    if rv is Rvalue::ListOp { return callHasRtGhostArg(defs, meta, locals, &(rv as Rvalue::ListOp).args); };
+    return false;
+};
+fn collectDissolvedLocals(f: &Function, locals: &HashMap<Int, LocalInfo>) -> HashSet<Int> ~ {
+    let out: HashSet<Int> = HashSet::new();
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Dissolve {
+                dl = (st as Statement::Dissolve).local;
+                if !isGhostLocal(locals, dl) { out.insert(dl); };
+            };
+        };
+    };
+    return out;
+};
+fn operandInSet(s: &HashSet<Int>, o: &Operand) -> Bool ~ {
+    if o is Operand::Copy { return s.contains(&(o as Operand::Copy).local); };
+    if o is Operand::Move { return s.contains(&(o as Operand::Move).local); };
+    return false;
+};
+fn rvalueMovesFromSet(s: &HashSet<Int>, rv: &Rvalue) -> Bool ~ {
+    if s.size() = 0 { return false; };
+    if rv is Rvalue::Use { return operandInSet(s, &(rv as Rvalue::Use).o); };
+    if rv is Rvalue::ReadField { return operandInSet(s, &(rv as Rvalue::ReadField).o); };
+    if rv is Rvalue::TakeField { return s.contains(&(rv as Rvalue::TakeField).local); };
+    if rv is Rvalue::TupleIndex { return operandInSet(s, &(rv as Rvalue::TupleIndex).o); };
+    if rv is Rvalue::TakeTupleIndex { return s.contains(&(rv as Rvalue::TakeTupleIndex).local); };
+    return false;
+};
+fn callMayAbortSeqGrow(pureIdx: &PureFnIndex, callee: &Operand) -> Bool ~ {
+    if !(callee is Operand::Const) { return true; };
+    cv = (callee as Operand::Const).value;
+    if !(cv is Constant::CFn) { return true; };
+    cn = (cv as Constant::CFn).name;
+    ci = pureIdx.fnIdx.lookup(&cn, 0 - 1);
+    if ci < 0 || ci >= size(&pureIdx.mayAbortSeqGrow) { return true; };
+    return get(&pureIdx.mayAbortSeqGrow, ci);
+};
+fn collectDefUnsafe(p: &Program, ghostStructs: &GhostIndex, pureIdx: &PureFnIndex, f: &Function, locals: &HashMap<Int, LocalInfo>, span: Int) -> List<Bool>
+    [{ affirm span >= 0; }]
+    [{}] ~ {
+    let defUnsafe: List<Bool> = List::withCapacity(span);
+    let isUnnamedTemp: List<Bool> = List::withCapacity(span);
+    for ui in 0..span [{ affirm size(defUnsafe) = ui; affirm size(isUnnamedTemp) = ui; }] {
+        defUnsafe.push(false);
+        isUnnamedTemp.push(false);
+    };
+    dissolved = collectDissolvedLocals(f, locals);
+    for ld in &f.locals {
+        if ld.id > 0 && ld.kind = LocalKind::Temp && !ld.named {
+            dt = markFlag(&mut isUnnamedTemp, ld.id);
+            if !isGhostTypeIn(&p.defs, &p.meta, ghostStructs, &ld.ty, 0)
+                && !typeHasPureDrop(p, ghostStructs, pureIdx, &ld.ty, 0) {
+                d = markFlag(&mut defUnsafe, ld.id);
+            };
+        };
+    };
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign {
+                a = st as Statement::Assign;
+                if !rvalueIsGhostErasable(&a.rv) || rvalueMayAbortSeqGrow(&a.rv) || rvalueMovesFromSet(&dissolved, &a.rv) { d = markFlag(&mut defUnsafe, a.local); };
+            } else if st is Statement::Peek {
+                pk = st as Statement::Peek;
+                if !rvalueIsGhostErasable(&pk.rv) || rvalueMayAbortSeqGrow(&pk.rv) { d = markFlag(&mut defUnsafe, pk.local); };
+            } else if st is Statement::AssignRef {
+                d = markFlag(&mut defUnsafe, (st as Statement::AssignRef).local);
+            };
+        };
+        if b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            if c.dest > 0 && c.dest < size(&isUnnamedTemp) && c.dest < size(&defUnsafe)
+                && get(&isUnnamedTemp, c.dest) && !get(&defUnsafe, c.dest)
+                && !isGhostCallee(&p.defs, &p.meta, &c.callee)
+                && (!callIsGhostErasableAt(p, ghostStructs, pureIdx, f, locals, &c.callee, &c.args, c.dest) || callMayAbortSeqGrow(pureIdx, &c.callee)) {
+                d = markFlag(&mut defUnsafe, c.dest);
+            };
+        };
+    };
+    return defUnsafe;
+};
+fn scanGhostTempUses(p: &Program, ghostStructs: &GhostIndex, f: &Function, locals: &HashMap<Int, LocalInfo>, usedByKept: &mut List<Bool>, usedByErased: &mut List<Bool>) -> Int ~ {
+    d0 = markFlag(usedByKept, 0);
+    for pid in &f.params { dp = markFlag(usedByKept, pid); };
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign {
+                a = st as Statement::Assign;
+                l = a.local;
+                if l = 0 && isGhostLocal(locals, 0) {
+                    if a.rv is Rvalue::ListOp && !isGhostIntrinsic((a.rv as Rvalue::ListOp).op) {
+                        d = markRvalueFlag(usedByKept, &a.rv);
+                    } else {
+                        d = markRvalueFlag(usedByErased, &a.rv);
+                    };
+                } else if !isGhostLocal(locals, l) {
+                    d = markRvalueFlag(usedByKept, &a.rv);
+                } else if a.rv is Rvalue::ListOp && !isGhostIntrinsic((a.rv as Rvalue::ListOp).op) && isGhostTypeLocal(locals, l) {
+                    d = markRvalueFlag(usedByKept, &a.rv);
+                } else {
+                    d = markRvalueFlag(usedByErased, &a.rv);
+                };
+            } else if st is Statement::Peek {
+                pk = st as Statement::Peek;
+                if !isGhostLocal(locals, pk.local) {
+                    d = markRvalueFlag(usedByKept, &pk.rv);
+                } else {
+                    d = markRvalueFlag(usedByErased, &pk.rv);
+                };
+            } else if st is Statement::Drop {
+                dl = (st as Statement::Drop).local;
+                if !isGhostLocal(locals, dl) { d = markFlag(usedByKept, dl); };
+            } else if st is Statement::Dissolve {
+                dl = (st as Statement::Dissolve).local;
+                if !isGhostLocal(locals, dl) { d = markFlag(usedByKept, dl); };
+            } else if st is Statement::AssignRef {
+                ar = st as Statement::AssignRef;
+                keptAr = false;
+                if !isGhostLocal(locals, ar.local) {
+                    lty = unErasedLocalType(f, locals, ar.local);
+                    if !refTargetIsGhost(p, ghostStructs, &lty, &ar.steps) { keptAr = true; };
+                };
+                if keptAr {
+                    d1 = markFlag(usedByKept, ar.local);
+                    d2 = markRefStepsFlag(usedByKept, &ar.steps);
+                    d3 = markRvalueFlag(usedByKept, &ar.rv);
+                } else {
+                    d2 = markRefStepsFlag(usedByErased, &ar.steps);
+                    d3 = markRvalueFlag(usedByErased, &ar.rv);
+                };
+            };
+        };
+        if b.term is Terminator::Switch {
+            d = markOperandFlag(usedByKept, &(b.term as Terminator::Switch).cond);
+        } else if b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            erasedCall = isGhostCallee(&p.defs, &p.meta, &c.callee)
+                || (c.dest != 0 && isGhostLocal(locals, c.dest) && !isGhostTypeLocal(locals, c.dest));
+            if erasedCall {
+                d1 = markOperandFlag(usedByErased, &c.callee);
+                d2 = markOperandsFlag(usedByErased, &c.args);
+            } else {
+                d1 = markOperandFlag(usedByKept, &c.callee);
+                d2 = markOperandsFlag(usedByKept, &c.args);
+            };
+        };
+    };
+    return 0;
+};
+fn pruneGhostOnlyTemps(p: &Program, ghostStructs: &GhostIndex, pureIdx: &PureFnIndex, f: &Function, maxId: Int, locals: HashMap<Int, LocalInfo>) -> HashMap<Int, LocalInfo> ~ {
+    span = maxId +| 1;
+    if span <= 1 { return locals; };
+    defUnsafe = collectDefUnsafe(p, ghostStructs, pureIdx, f, locals, span);
+    nLocs = size(&f.locals);
+    pChanged = 1;
+    while pChanged = 1 [{}] ~ {
+        pChanged = 0;
+        let usedByKept: List<Bool> = List::withCapacity(span);
+        let usedByErased: List<Bool> = List::withCapacity(span);
+        for ui in 0..span { usedByKept.push(false); usedByErased.push(false); };
+        ds = scanGhostTempUses(p, ghostStructs, f, &locals, &mut usedByKept, &mut usedByErased);
+        for li in 0..nLocs {
+            if li < size(&f.locals) {
+                d = &get(f.locals, li);
+                lid = (*d).id;
+                if lid > 0 && lid < size(&usedByErased) && lid < size(&usedByKept) && lid < size(&defUnsafe)
+                    && (*d).kind = LocalKind::Temp && !(*d).named
+                    && !isGhostLocal(&locals, lid)
+                    && get(&usedByErased, lid) && !get(&usedByKept, lid) && !get(&defUnsafe, lid) {
+                    locals.insert(lid, LocalInfo { ghostBool: true, ghostTypeBool: false, position: li });
+                    pChanged = 1;
+                };
+            };
+        };
+    };
+    return locals;
+};
+fn indexLocalsBase(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIndex, f: &Function) -> (HashMap<Int, LocalInfo>, Int, Bool) ~ {
     locals = emptyLocalIndex();
     nLocs = size(&f.locals);
+    maxId = 0;
+    hasGhostLocal = false;
     i = 0;
     while i < nLocs
         [{ affirm i >= 0; affirm i <= nLocs; affirm nLocs = size(f.locals); }]
         shrinks nLocs - i
     {
         d = get(&f.locals, i);
+        if d.id > maxId { maxId = d.id; };
         if !locals.contains(d.id) {
-            locals.insert(d.id, localInfo(defs, meta, ghostStructs, d, i));
+            li = localInfo(defs, meta, ghostStructs, d, i);
+            if li.ghostBool { hasGhostLocal = true; };
+            locals.insert(d.id, li);
         };
         i = i + 1;
     };
-    needsTaint = meta.ghostTypes.size() > 0 || meta.ghostFns.size() > 0;
+    needsTaint = hasGhostLocal || meta.ghostTypes.size() > 0 || meta.ghostFns.size() > 0;
     if !needsTaint {
         for b0 in &f.blocks {
             for st0 in &b0.stmts {
@@ -1202,6 +2666,7 @@ fn indexLocals(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIn
             };
         };
     };
+    hasAnyGhostCall = false;
     if needsTaint {
         changed = 1;
         while changed = 1 [{}] ~ {
@@ -1213,16 +2678,16 @@ fn indexLocals(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIn
                     if st is Statement::Assign {
                         a = st as Statement::Assign;
                         target = a.local;
-                        tainted = rvalueUsesGhostLocal(&locals, &a.rv);
+                        tainted = rvalueUsesGhostLocal(defs, meta, &locals, &a.rv);
                     } else if st is Statement::Peek {
                         pk = st as Statement::Peek;
                         target = pk.local;
-                        tainted = rvalueUsesGhostLocal(&locals, &pk.rv);
+                        tainted = rvalueUsesGhostLocal(defs, meta, &locals, &pk.rv);
                     } else if st is Statement::AssignRef {
                         // A projected store is erased by refTargetIsGhost; only a whole-referent store makes its root ghost.
                         ar = st as Statement::AssignRef;
                         target = ar.local;
-                        tainted = size(&ar.steps) = 0 && rvalueUsesGhostLocal(&locals, &ar.rv);
+                        tainted = size(&ar.steps) = 0 && rvalueUsesGhostLocal(defs, meta, &locals, &ar.rv);
                     };
                     if tainted {
                         tIdx = locals.lookupIndex(&target);
@@ -1231,29 +2696,43 @@ fn indexLocals(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIn
                             if tIdx >= 0 {
                                 (*locals.valueMutAt(tIdx)).ghostBool = true;
                             } else {
-                                locals.insert(target, LocalInfo { ghostBool: true, position: 0 - 1 });
+                                locals.insert(target, LocalInfo { ghostBool: true, ghostTypeBool: false, position: 0 - 1 });
                             };
+                            hasGhostLocal = true;
                             changed = 1;
                         };
                     };
                 };
                 if b.term is Terminator::Call {
                     c = b.term as Terminator::Call;
-                    if isGhostCallee(defs, meta, &c.callee) {
+                    if isGhostCallee(defs, meta, &c.callee) || ghostOperand(&locals, &c.callee) || callHasRtGhostArg(defs, meta, &locals, &c.args) {
+                        if isGhostCallee(defs, meta, &c.callee) { hasAnyGhostCall = true; };
                         cIdx = locals.lookupIndex(&c.dest);
                         cGhost = if cIdx >= 0 { (*locals.valueRefAt(cIdx)).ghostBool } else { false };
                         if !cGhost {
                             if cIdx >= 0 {
                                 (*locals.valueMutAt(cIdx)).ghostBool = true;
                             } else {
-                                locals.insert(c.dest, LocalInfo { ghostBool: true, position: 0 - 1 });
+                                locals.insert(c.dest, LocalInfo { ghostBool: true, ghostTypeBool: false, position: 0 - 1 });
                             };
-                        changed = 1;
+                            hasGhostLocal = true;
+                            changed = 1;
+                        };
                     };
                 };
             };
         };
     };
+    return (locals, maxId, hasGhostLocal || hasAnyGhostCall);
+};
+fn indexLocalsForHeader(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: &GhostIndex, f: &Function) -> HashMap<Int, LocalInfo> ~ {
+    (locals, maxId, hasAny) = indexLocalsBase(defs, meta, ghostStructs, f);
+    return locals;
+};
+fn indexLocals(p: &Program, ghostStructs: &GhostIndex, pureIdx: &PureFnIndex, f: &Function) -> HashMap<Int, LocalInfo> ~ {
+    (locals, maxId, hasAny) = indexLocalsBase(&p.defs, &p.meta, ghostStructs, f);
+    if hasAny {
+        return pruneGhostOnlyTemps(p, ghostStructs, pureIdx, f, maxId, locals);
     };
     return locals;
 };
@@ -1822,8 +3301,16 @@ fn eraseFunctionHeader(defs: &List<DefEntry>, meta: &ProgramMeta, ghostStructs: 
     for pid in f.fromThrough { if !isGhostLocal(locals, pid) { fromThroughList.push(pid); }; };
     returns = eraseTypeIn(defs, meta, ghostStructs, &f.returns, 0);
     if f.hasReturn && isGhostTypeIn(defs, meta, ghostStructs, &f.returns, 0) { returns = Type::TInt; };
+    outMeta = clone(f.meta);
+    let cleanAttrs: List<MirAttr> = [];
+    for a in &outMeta.attrs {
+        if !a.name.eqStr("$terminates") && !a.name.eqStr("$mayDiverge") {
+            cleanAttrs.push(clone(a));
+        };
+    };
+    outMeta.attrs = cleanAttrs;
     return Function {
-        defId: f.defId, name: clone(f.name), meta: clone(f.meta), params: params, hasReturn: f.hasReturn, returns: returns,
+        defId: f.defId, name: clone(f.name), meta: outMeta, params: params, hasReturn: f.hasReturn, returns: returns,
         sizeParams: clone(f.sizeParams), typeParams: clone(f.typeParams), borrowed: borrowed, mutBorrowed: mutBorrowed, from: fromList, fromThrough: fromThroughList,
         locals: [], blocks: []
     };
@@ -1854,7 +3341,7 @@ fn eraseFunction(p: &Program, ghostStructs: &GhostIndex, fnIndex: &HashMap<Strin
                 l = (st as Statement::Assign).local;
                 rv = (st as Statement::Assign).rv;
                 if rv is Rvalue::ListOp && l != 0 && isGhostLocal(locals, l) {
-                    if !isGhostIntrinsic((rv as Rvalue::ListOp).op) {
+                    if !isGhostIntrinsic((rv as Rvalue::ListOp).op) && isGhostTypeLocal(locals, l) {
                         nid = firstFree +| size(newIds);
                         oldIds.push(l);
                         newIds.push(nid);
@@ -1871,7 +3358,7 @@ fn eraseFunction(p: &Program, ghostStructs: &GhostIndex, fnIndex: &HashMap<Strin
         tog = 0 - 1;
         if b.term is Terminator::Call {
             c = b.term as Terminator::Call;
-            if !isGhostCallee(defs, meta, &c.callee) && c.dest != 0 && isGhostLocal(locals, c.dest) {
+            if !isGhostCallee(defs, meta, &c.callee) && c.dest != 0 && isGhostLocal(locals, c.dest) && isGhostTypeLocal(locals, c.dest) {
                 nid = firstFree +| size(newIds);
                 oldIds.push(c.dest);
                 newIds.push(nid);
@@ -1991,7 +3478,7 @@ fn eraseFunction(p: &Program, ghostStructs: &GhostIndex, fnIndex: &HashMap<Strin
                     };
                 };
             };
-            if isGhostCallee(defs, meta, &c.callee) {
+            if isGhostCallee(defs, meta, &c.callee) || (c.dest != 0 && isGhostLocal(locals, c.dest) && !isGhostTypeLocal(locals, c.dest)) {
                 if c.dest = 0 && isGhostLocal(locals, 0) {
                     stmts.push(Statement::Assign { local: 0, rv: Rvalue::Use { o: Operand::Const { value: Constant::CInt { n: 0 } } } });
                 };
@@ -2575,6 +4062,211 @@ fn castProblemIn(types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, Loc
     };
     return String::new();
 };
+fn isFieldViewTemp(locals: &HashMap<Int, LocalInfo>, ld: &LocalDecl, rv: &Rvalue) -> Bool ~ {
+    if (*ld).named { return false; };
+    if rv is Rvalue::ReadField || rv is Rvalue::TupleIndex || rv is Rvalue::Deref { return true; };
+    if rv is Rvalue::TakeField { return isGhostTypeLocal(locals, (rv as Rvalue::TakeField).local); };
+    if rv is Rvalue::TakeTupleIndex { return isGhostTypeLocal(locals, (rv as Rvalue::TakeTupleIndex).local); };
+    return false;
+};
+fn ctorNamedType(p: &Program, ghostStructs: &GhostIndex, defId: Int, name: &String) -> Type ~ {
+    vIdx = ghostStructs.variantOwners.lookupIndex(name);
+    if vIdx >= 0 {
+        ownerId = *ghostStructs.variantOwners.valueRefAt(vIdx);
+        return Type::TNamed { defId: ownerId, base: defCanonicalName(&p.defs, ownerId), args: [] };
+    };
+    ownerName = beforeColon(name);
+    if ownerName != *name && size(&ownerName.bytes) > 0 {
+        return Type::TNamed { defId: 0 - 1, base: ownerName, args: [] };
+    };
+    return Type::TNamed { defId: defId, base: clone(*name), args: [] };
+};
+fn constantHasPureDrop(p: &Program, ghostStructs: &GhostIndex, pureIdx: &PureFnIndex, c: &Constant) -> Bool ~ {
+    if (*c) is Constant::CData {
+        cd = (*c) as Constant::CData;
+        t = ctorNamedType(p, ghostStructs, cd.defId, &cd.name);
+        if !typeHasPureDrop(p, ghostStructs, pureIdx, &t, 0) { return false; };
+        for v in &cd.values {
+            if !constantHasPureDrop(p, ghostStructs, pureIdx, v) { return false; };
+        };
+        return true;
+    };
+    if (*c) is Constant::CArray { return false; };
+    return true;
+};
+fn operandHasPureDrop(p: &Program, ghostStructs: &GhostIndex, pureIdx: &PureFnIndex, f: &Function, locals: &HashMap<Int, LocalInfo>, o: &Operand) -> Bool ~ {
+    if o is Operand::Copy {
+        l = (o as Operand::Copy).local;
+        li = locals.lookupIndex(&l);
+        if li < 0 { return false; };
+        pos = (*locals.valueRefAt(li)).position;
+        if pos < 0 || pos >= size(&f.locals) { return false; };
+        return typeHasPureDrop(p, ghostStructs, pureIdx, &get(f.locals, pos).ty, 0);
+    };
+    if o is Operand::Move {
+        l = (o as Operand::Move).local;
+        li = locals.lookupIndex(&l);
+        if li < 0 { return false; };
+        pos = (*locals.valueRefAt(li)).position;
+        if pos < 0 || pos >= size(&f.locals) { return false; };
+        return typeHasPureDrop(p, ghostStructs, pureIdx, &get(f.locals, pos).ty, 0);
+    };
+    if o is Operand::Const {
+        return constantHasPureDrop(p, ghostStructs, pureIdx, &(o as Operand::Const).value);
+    };
+    return false;
+};
+fn rvalueAssignRefHasPureDrop(p: &Program, ghostStructs: &GhostIndex, pureIdx: &PureFnIndex, f: &Function, locals: &HashMap<Int, LocalInfo>, rv: &Rvalue) -> Bool ~ {
+    if rv is Rvalue::BinaryOp || rv is Rvalue::IsVariant || rv is Rvalue::Borrow { return true; };
+    if rv is Rvalue::Use { return operandHasPureDrop(p, ghostStructs, pureIdx, f, locals, &(rv as Rvalue::Use).o); };
+    if rv is Rvalue::Copy { return operandHasPureDrop(p, ghostStructs, pureIdx, f, locals, &(rv as Rvalue::Copy).o); };
+    if rv is Rvalue::MakeData {
+        md = rv as Rvalue::MakeData;
+        t = ctorNamedType(p, ghostStructs, md.defId, &md.name);
+        if !typeHasPureDrop(p, ghostStructs, pureIdx, &t, 0) { return false; };
+        for v in &md.values {
+            if !operandHasPureDrop(p, ghostStructs, pureIdx, f, locals, v) { return false; };
+        };
+        return true;
+    };
+    if rv is Rvalue::MakeTuple {
+        for v in &(rv as Rvalue::MakeTuple).values {
+            if !operandHasPureDrop(p, ghostStructs, pureIdx, f, locals, v) { return false; };
+        };
+        return true;
+    };
+    if rv is Rvalue::ListOp {
+        for a in &(rv as Rvalue::ListOp).args {
+            if !operandHasPureDrop(p, ghostStructs, pureIdx, f, locals, a) { return false; };
+        };
+        return true;
+    };
+    return false;
+};
+fn ghostEraseProblemIn(p: &Program, ghostStructs: &GhostIndex, pureIdx: &PureFnIndex, f: &Function, locals: &HashMap<Int, LocalInfo>) -> String ~ {
+    if isGhostLocal(locals, 0) && !isGhostTypeLocal(locals, 0) {
+        return "in ".concatString(clone(f.name)).concatStr(": runtime return local _0 cannot be ghost-tainted");
+    };
+    dissolved = collectDissolvedLocals(f, locals);
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Assign {
+                a = st as Statement::Assign;
+                isKeptListOp = a.rv is Rvalue::ListOp && !isGhostIntrinsic((a.rv as Rvalue::ListOp).op);
+                kept = if a.local = 0 {
+                    !isGhostLocal(locals, 0) || isKeptListOp
+                } else {
+                    !isGhostLocal(locals, a.local) || (isGhostTypeLocal(locals, a.local) && isKeptListOp)
+                };
+                if kept {
+                    if rvalueUsesRtGhostOperand(&p.defs, &p.meta, locals, &a.rv) {
+                        return "in ".concatString(clone(f.name)).concatStr(": kept assignment to _").concat(showInt(a.local)).concatStr(" uses erased ghost local");
+                    };
+                } else if a.local != 0 && !isGhostTypeLocal(locals, a.local) {
+                    if !rvalueIsGhostErasable(&a.rv) {
+                        return "in ".concatString(clone(f.name)).concatStr(": cannot erase impure operation assigned to ghost local _").concat(showInt(a.local));
+                    };
+                    if rvalueMovesFromSet(&dissolved, &a.rv) {
+                        return "in ".concatString(clone(f.name)).concatStr(": cannot erase ghost move from dissolved local into _").concat(showInt(a.local));
+                    };
+                    li = locals.lookupIndex(&a.local);
+                    if li >= 0 {
+                        pos = (*locals.valueRefAt(li)).position;
+                        if pos >= 0 && pos < size(&f.locals) {
+                            ld = &get(f.locals, pos);
+                            if !isFieldViewTemp(locals, ld, &a.rv) && !typeHasPureDrop(p, ghostStructs, pureIdx, &(*ld).ty, 0) {
+                                return "in ".concatString(clone(f.name)).concatStr(": cannot erase ghost local _").concat(showInt(a.local)).concatStr(" whose type has a non-pure Drop");
+                            };
+                        };
+                    };
+                };
+            } else if st is Statement::Peek {
+                pk = st as Statement::Peek;
+                if !isGhostLocal(locals, pk.local) {
+                    if rvalueUsesRtGhostOperand(&p.defs, &p.meta, locals, &pk.rv) {
+                        return "in ".concatString(clone(f.name)).concatStr(": kept peek into _").concat(showInt(pk.local)).concatStr(" uses erased ghost local");
+                    };
+                } else if pk.local != 0 && !isGhostTypeLocal(locals, pk.local) && !rvalueIsGhostErasable(&pk.rv) {
+                    return "in ".concatString(clone(f.name)).concatStr(": cannot erase impure peek assigned to ghost local _").concat(showInt(pk.local));
+                };
+            } else if st is Statement::AssignRef {
+                ar = st as Statement::AssignRef;
+                ltyAr = unErasedLocalType(f, locals, ar.local);
+                keptAr = !isGhostLocal(locals, ar.local) && !refTargetIsGhost(p, ghostStructs, &ltyAr, &ar.steps);
+                if keptAr {
+                    if refStepsUseRtGhostOperand(&p.defs, &p.meta, locals, &ar.steps) || rvalueUsesRtGhostOperand(&p.defs, &p.meta, locals, &ar.rv) {
+                        return "in ".concatString(clone(f.name)).concatStr(": kept reference write to _").concat(showInt(ar.local)).concatStr(" uses erased ghost local");
+                    };
+                } else {
+                    if isGhostLocal(locals, ar.local) && typeContainsMutRef(p, ghostStructs, &pureIdx.typeIdx, &ltyAr, 0) {
+                        return "in ".concatString(clone(f.name)).concatStr(": cannot erase reference write through ghost mutable reference _").concat(showInt(ar.local));
+                    };
+                    if !rvalueIsGhostErasable(&ar.rv) {
+                        return "in ".concatString(clone(f.name)).concatStr(": cannot erase impure reference write to ghost local _").concat(showInt(ar.local));
+                    };
+                    if rvalueMovesFromSet(&dissolved, &ar.rv) {
+                        return "in ".concatString(clone(f.name)).concatStr(": cannot erase ghost move from dissolved local into _").concat(showInt(ar.local));
+                    };
+                    tgtOpt = refTargetType(p, ghostStructs, &ltyAr, &ar.steps);
+                    if tgtOpt is Option::None {
+                        return "in ".concatString(clone(f.name)).concatStr(": cannot erase reference write to unresolved target type in _").concat(showInt(ar.local));
+                    };
+                    tgtTy = (tgtOpt as Option::Some).value;
+                    if !isGhostTypeIn(&p.defs, &p.meta, ghostStructs, &tgtTy, 0) && !typeHasPureDrop(p, ghostStructs, pureIdx, &tgtTy, 0) {
+                        return "in ".concatString(clone(f.name)).concatStr(": cannot erase reference write to non-pure Drop target in _").concat(showInt(ar.local));
+                    };
+                    if !rvalueAssignRefHasPureDrop(p, ghostStructs, pureIdx, f, locals, &ar.rv) {
+                        return "in ".concatString(clone(f.name)).concatStr(": cannot erase reference write of non-pure Drop value into _").concat(showInt(ar.local));
+                    };
+                };
+            };
+        };
+        if b.term is Terminator::Switch {
+            sw = b.term as Terminator::Switch;
+            if ghostOperand(locals, &sw.cond) {
+                return "in ".concatString(clone(f.name)).concatStr(": kept branch switches on erased ghost local");
+            };
+        } else if b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            if !isGhostCallee(&p.defs, &p.meta, &c.callee) {
+                keptCall = c.dest = 0 || !isGhostLocal(locals, c.dest) || isGhostTypeLocal(locals, c.dest);
+                if keptCall {
+                    if ghostOperand(locals, &c.callee) || callHasRtGhostArg(&p.defs, &p.meta, locals, &c.args) {
+                        return "in ".concatString(clone(f.name)).concatStr(": kept call passes erased ghost argument");
+                    };
+                } else if !callIsGhostErasableAt(p, ghostStructs, pureIdx, f, locals, &c.callee, &c.args, c.dest) {
+                    return "in ".concatString(clone(f.name)).concatStr(": cannot erase non-pure or potentially diverging call assigned to ghost local _").concat(showInt(c.dest));
+                };
+            };
+        };
+    };
+    return String::new();
+};
+fn ghostEraseProblem(p: &Program, ghostStructs: &GhostIndex, pureIdx: &PureFnIndex, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex: &HashMap<Int, LocalInfo>) -> String ~ {
+    r = ghostEraseProblemIn(p, ghostStructs, pureIdx, &p.entry, entryIndex);
+    if !r.eqStr("") { return r; };
+    nFns = size(&p.functions);
+    nIdx = size(indexes);
+    lim = if nFns < nIdx { nFns } else { nIdx };
+    i = 0;
+    while i < lim
+        [{
+            affirm i >= 0;
+            affirm i <= lim;
+            affirm lim <= size(p.functions);
+            affirm lim <= size(indexes);
+        }]
+        shrinks lim - i
+    {
+        f = &get(p.functions, i);
+        if !isGhostFnName(&p.defs, &p.meta, (*f).defId, &(*f).name) {
+            r = ghostEraseProblemIn(p, ghostStructs, pureIdx, f, &get(*indexes, i));
+            if !r.eqStr("") { return r; };
+        };
+        i = i + 1;
+    };
+    return String::new();
+};
 fn castProblem(p: &Program, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex: &HashMap<Int, LocalInfo>) -> String ~ {
     r = castProblemIn(&p.types, &p.entry, entryIndex);
     if !r.eqStr("") { return r; };
@@ -2676,11 +4368,15 @@ fn eraseLines(lines: &List<List<Token>>) -> Bool ~ {
     indexes = [];
     prog = (program.out as Option::Some).value;
     ghostStructs = buildGhostStructs(&prog.defs, &prog.meta, &prog.types);
+    pureIdx = buildPureFnIndex(&prog, &ghostStructs);
     for fi in 0..size(&prog.functions) {
-        indexes.push(indexLocals(&prog.defs, &prog.meta, &ghostStructs, &get(prog.functions, fi)));
+        indexes.push(indexLocals(&prog, &ghostStructs, &pureIdx, &get(prog.functions, fi)));
     };
-    entryIndex = indexLocals(&prog.defs, &prog.meta, &ghostStructs, &prog.entry);
+    entryIndex = indexLocals(&prog, &ghostStructs, &pureIdx, &prog.entry);
     problem = castProblem(&prog, &indexes, &entryIndex);
+    if problem.eqStr("") {
+        problem = ghostEraseProblem(&prog, &ghostStructs, &pureIdx, &indexes, &entryIndex);
+    };
     if !problem.eqStr("") {
         problem.printError();
         writeError(toByte(10));
