@@ -4,7 +4,8 @@ import data::codec::codec { catStrS, catSStr, catStrings, isRegionParamName, isL
 import elaborate::builtins { substituteIn, substitute };
 import elaborate::check { fnSigOf };
 import elaborate::common::common { TyKind };
-import elaborate::core { holdsRef };
+import elaborate::core { holdsRef, unrefOf };
+import elaborate::elabstate { truncateStringList };
 import elaborate::records { nameText, namesText, signatureOf };
 import elaborate::refs { fromsOfStr, traitResultFrom };
 import elaborate::state {
@@ -195,6 +196,34 @@ fn checkTraitTyRequires(
     return st;
 };
 
+@noinline
+fn refParamFlags(st: &St, ptys: &List<Int>) -> List<Bool> ~ {
+    out = [];
+    for t in ptys {
+        k = kindOf(st, t);
+        out.push((k = TyKind::Ref && !isStaticRefTy(st, t)) || k = TyKind::MutRef);
+    };
+    return out;
+};
+@noinline
+fn holdsRefWithExtraScope(st: St, ty: Int, extra: &List<String>, addSelf: Bool, ignoreErr: Bool) -> St ~ {
+    savedLen = size(&st.typeScope);
+    if addSelf {
+        selfStr = String::fromStr("Self");
+        if indexIn(&st.typeScope, &selfStr) < 0 { st.typeScope.push(selfStr); };
+    };
+    for dt in extra {
+        if indexIn(&st.typeScope, &dt) < 0 { st.typeScope.push(clone(dt)); };
+    };
+    st = holdsRef(st, ty);
+    if ignoreErr && st.status != 0 {
+        st.status = 0;
+        st.msg = String::new();
+        st.ok = false;
+    };
+    dPop = truncateStringList(&mut st.typeScope, savedLen);
+    return st;
+};
 fn checkTraitEffects(
     st: St,
     here: &String,
@@ -239,36 +268,15 @@ fn checkTraitEffects(
     };
     rtyIsRefTr = kindOf(&st, fs.rty) = TyKind::Ref || kindOf(&st, fs.rty) = TyKind::MutRef;
     if !rtyIsRefTr && size(&fs.froms) = 0 {
-        savedTsTr = clone(st.typeScope);
-        selfStrTr = String::fromStr("Self");
-        if indexIn(&st.typeScope, &selfStrTr) < 0 { st.typeScope.push(selfStrTr); };
-        for dtTr in &fs.types {
-            if indexIn(&st.typeScope, &dtTr) < 0 { st.typeScope.push(clone(dtTr)); };
-        };
-        st = holdsRef(st, fs.rty);
-        if st.status != 0 {
-            st.status = 0;
-            st.msg = String::new();
-            rtyIsRefTr = false;
-        } else {
-            rtyIsRefTr = st.ok;
-        };
-        st.typeScope = savedTsTr;
+        st = holdsRefWithExtraScope(st, fs.rty, &fs.types, true, true);
+        rtyIsRefTr = st.ok;
     };
     effTraitFroms = clone(fs.froms);
     if size(&effTraitFroms) = 0 && rtyIsRefTr {
-        traitIsRef = [];
-        for tTr in &fs.ptys {
-            kTr = kindOf(st, tTr);
-            traitIsRef.push((kTr = TyKind::Ref && !isStaticRefTy(&st, tTr)) || kTr = TyKind::MutRef);
-        };
+        traitIsRef = refParamFlags(&st, &fs.ptys);
         effTraitFroms = traitResultFrom(&fs.froms, &fs.params, &traitIsRef);
     };
-    isRef = [];
-    for t in &d.ptys {
-        k = kindOf(st, t);
-        isRef.push((k = TyKind::Ref && !isStaticRefTy(&st, t)) || k = TyKind::MutRef);
-    };
+    isRef = refParamFlags(&st, &d.ptys);
     actualFrom = namesText(&st.nodes, sig.fs);
     if size(&actualFrom) = 0 {
         actualFrom = fromsOfStr(&st, fullImplFn.asStr()).froms;
@@ -284,24 +292,28 @@ fn checkTraitEffects(
             };
         };
     } else {
+        hasSelfReceiverZ = false;
+        if size(&fs.ptys) > 0 {
+            uIdZ = resolve(&st, unrefOf(&st, resolve(&st, get(&fs.ptys, 0))));
+            if uIdZ >= 0 && uIdZ < size(&st.tys) {
+                uTrZ = &get(st.tys, uIdZ);
+                if ((*uTrZ).kind = TyKind::Named || (*uTrZ).kind = TyKind::Param) && (*uTrZ).name.eqStr("Self") && size(&(*uTrZ).args) = 0 {
+                    hasSelfReceiverZ = true;
+                };
+            };
+        };
         hasNonSelfFromZ = false;
         for pZ in &actualFrom {
             iZ = indexIn(&d.params, pZ);
-            if iZ != 0 {
+            if !hasSelfReceiverZ || iZ != 0 {
                 hasNonSelfFromZ = true;
             };
         };
         rtyLtsZ = if hasNonSelfFromZ { collectLifetimesInTy(&st, d.rty, [], 0) } else { [] };
         if hasNonSelfFromZ && size(&rtyLtsZ) = 0 {
-            savedTsZ = clone(st.typeScope);
             sigPsZ = namesText(&st.nodes, sig.ps);
-            for dtZ in &sigPsZ {
-                if indexIn(&st.typeScope, &dtZ) < 0 { st.typeScope.push(clone(dtZ)); };
-            };
-            st = holdsRef(st, d.rty);
-            holdsZ = st.ok;
-            st.typeScope = savedTsZ;
-            if holdsZ {
+            st = holdsRefWithExtraScope(st, d.rty, &sigPsZ, false, false);
+            if st.ok {
                 return typeError3S(st, here, ": ", catSStr(fname, " borrows from a non-self parameter not declared in the trait's from clause"));
             };
         };

@@ -114,6 +114,7 @@ import elaborate::state {
     typeErrorStr,
     cat3S
 };
+import elaborate::statenorm { stateShortTraitIdent };
 import elaborate::traits { localImplHeader, normalizeHeaderTy };
 
 fn asyncAssocFutureName(method: &String) -> String ~ { return catSStr(catStrS("$", clone(*method)), "$Future"); };
@@ -669,8 +670,9 @@ fn asyncFieldNameOfVal(nodes: &List<AstNode>, valId: Int) -> String ~ {
     };
     return String::new();
 };
-fn asyncCollectLinearObsGo(nodes: &List<AstNode>, id: Int, linearParamSet: &HashSet<String>, out: &mut List<(String, String)>, depth: Int) -> Int writes(out) ~ {
-    if id < 0 || depth > 48 { return 0; };
+fn asyncCollectLinearObsGo(nodes: &List<AstNode>, id: Int, linearParamSet: &HashSet<String>, out: &mut List<(String, String)>, seen: &mut HashSet<Int>) -> Int writes(out, seen) ~ {
+    if id < 0 || (*seen).contains(&id) { return 0; };
+    (*seen).insert(id);
     nd = nodeIn(nodes, id);
     if nd is AstNode::Proof {
         pr = (nd as AstNode::Proof).value;
@@ -696,68 +698,73 @@ fn asyncCollectLinearObsGo(nodes: &List<AstNode>, id: Int, linearParamSet: &Hash
                         };
                     };
                 };
-                d1 = asyncCollectLinearObsGo(nodes, f, linearParamSet, out, depth +| 1);
-                for x in &xsList { d2 = asyncCollectLinearObsGo(nodes, x, linearParamSet, out, depth +| 1); };
+                d1 = asyncCollectLinearObsGo(nodes, f, linearParamSet, &mut *out, &mut *seen);
+                for x in &xsList { d2 = asyncCollectLinearObsGo(nodes, x, linearParamSet, &mut *out, &mut *seen); };
                 return 0;
             },
             AstProof::Implies { lhs: l, rhs: r } => {
-                d1 = asyncCollectLinearObsGo(nodes, l, linearParamSet, out, depth +| 1);
-                return asyncCollectLinearObsGo(nodes, r, linearParamSet, out, depth +| 1);
+                d1 = asyncCollectLinearObsGo(nodes, l, linearParamSet, &mut *out, &mut *seen);
+                return asyncCollectLinearObsGo(nodes, r, linearParamSet, &mut *out, &mut *seen);
             },
             AstProof::Forall { n: bn, gs: gs, b: b } => {
                 bnm = nameText(nodes, bn);
                 if HashSet::contains(linearParamSet, &bnm) {
                     let shadowSet: HashSet<String> = clone(*linearParamSet);
                     shadowSet.remove(&bnm);
-                    for g in listItems(nodes, gs) { d1 = asyncCollectLinearObsGo(nodes, g, &shadowSet, out, depth +| 1); };
-                    return asyncCollectLinearObsGo(nodes, b, &shadowSet, out, depth +| 1);
+                    for g in listItems(nodes, gs) { d1 = asyncCollectLinearObsGo(nodes, g, &shadowSet, &mut *out, &mut *seen); };
+                    return asyncCollectLinearObsGo(nodes, b, &shadowSet, &mut *out, &mut *seen);
                 };
-                for g in listItems(nodes, gs) { d1 = asyncCollectLinearObsGo(nodes, g, linearParamSet, out, depth +| 1); };
-                return asyncCollectLinearObsGo(nodes, b, linearParamSet, out, depth +| 1);
+                for g in listItems(nodes, gs) { d1 = asyncCollectLinearObsGo(nodes, g, linearParamSet, &mut *out, &mut *seen); };
+                return asyncCollectLinearObsGo(nodes, b, linearParamSet, &mut *out, &mut *seen);
             },
             AstProof::TupleIndex { target: tgt } => {
-                return asyncCollectLinearObsGo(nodes, tgt, linearParamSet, out, depth +| 1);
+                return asyncCollectLinearObsGo(nodes, tgt, linearParamSet, &mut *out, &mut *seen);
             },
             _ => { return 0; },
         };
     };
     return 0;
 };
-fn asyncObsTypeIsCopy(st: &St, ty: Int, depth: Int) -> Bool ~ {
-    if depth <= 0 { return false; };
+fn asyncObsTypeIsCopy(st: &St, ty: Int, seen: &mut HashSet<Int>) -> Bool writes(seen) ~ {
     r = resolve(st, ty);
-    if r < 0 || r >= size(&st.tys) { return false; };
+    if r < 0 || r >= size(&st.tys) || (*seen).contains(&r) { return false; };
     x = &get(st.tys, r);
     k = (*x).kind;
     if k = TyKind::Int || k = TyKind::Byte || k = TyKind::Bool || k = TyKind::Word || k = TyKind::Float || k = TyKind::Addr { return true; };
+    (*seen).insert(r);
+    res = false;
     if k = TyKind::Named {
         copyP = protocolName(st, "Copy");
         copyPair = (clone(copyP), clone((*x).name));
         if size(&copyP.bytes) > 0 && st.impls.contains(&copyPair) {
+            ok = true;
             instCopyNm = instanceName(st, r);
             cCopyIdx = st.ctors.lookupIndex(&instCopyNm);
             if cCopyIdx < 0 { cCopyIdx = st.ctors.lookupIndex(&(*x).name); };
             if cCopyIdx >= 0 {
                 ciCopy = st.ctors.valueRefAt(cCopyIdx);
                 for fti in 0..size(&(*ciCopy).types) {
-                    if !asyncObsTypeIsCopy(st, get(&(*ciCopy).types, fti), depth -| 1) { return false; };
+                    if ok && !asyncObsTypeIsCopy(st, get(&(*ciCopy).types, fti), &mut *seen) { ok = false; };
                 };
             };
             for a in &(*x).args {
-                ak = kindOf(st, a);
-                if ak = TyKind::LifetimeStatic || ak = TyKind::LifetimeScoped || ak = TyKind::LifetimeParam || ak = TyKind::LifetimeVar { return false; };
-                if !isSizeKind(ak) && ak != TyKind::RegionParam && ak != TyKind::RegionVar && ak != TyKind::RegionSystem {
-                    if !asyncObsTypeIsCopy(st, a, depth -| 1) { return false; };
+                if ok {
+                    ak = kindOf(st, a);
+                    if ak = TyKind::LifetimeStatic || ak = TyKind::LifetimeScoped || ak = TyKind::LifetimeParam || ak = TyKind::LifetimeVar { ok = false; }
+                    else if !isSizeKind(ak) && ak != TyKind::RegionParam && ak != TyKind::RegionVar && ak != TyKind::RegionSystem {
+                        if !asyncObsTypeIsCopy(st, a, &mut *seen) { ok = false; };
+                    };
                 };
             };
-            return true;
+            res = ok;
         };
+    } else if k = TyKind::Tuple {
+        okT = true;
+        for a in &(*x).args { if okT && !asyncObsTypeIsCopy(st, a, &mut *seen) { okT = false; }; };
+        res = okT;
     };
-    if k = TyKind::Tuple {
-        for a in &(*x).args { if !asyncObsTypeIsCopy(st, a, depth -| 1) { return false; }; };
-        return true;
-    };
-    return false;
+    (*seen).remove(&r);
+    return res;
 };
 fn asyncLinearObsFieldTy(st: &St, ownerTy: Int, fieldName: &String) -> Int ~ {
     r = resolve(st, ownerTy);
@@ -832,16 +839,17 @@ fn asyncSpecFields(st: &St, params: &List<String>, ptys: &List<Int>, insNode: In
     };
     if linParamSet.size() > 0 {
         let obsPairs: List<(String, String)> = [];
+        let obsSeen: HashSet<Int> = HashSet::new();
         for vid in listItems(&st.nodes, insNode) {
             vnd = nodeIn(&st.nodes, vid);
             if vnd is AstNode::Validation && (vnd as AstNode::Validation).value is AstValidation::ProofAssert {
-                dO1 = asyncCollectLinearObsGo(&st.nodes, ((vnd as AstNode::Validation).value as AstValidation::ProofAssert).p, &linParamSet, &mut obsPairs, 0);
+                dO1 = asyncCollectLinearObsGo(&st.nodes, ((vnd as AstNode::Validation).value as AstValidation::ProofAssert).p, &linParamSet, &mut obsPairs, &mut obsSeen);
             };
         };
         for vid in listItems(&st.nodes, outsNode) {
             vnd = nodeIn(&st.nodes, vid);
             if vnd is AstNode::Validation && (vnd as AstNode::Validation).value is AstValidation::ProofAssert {
-                dO2 = asyncCollectLinearObsGo(&st.nodes, ((vnd as AstNode::Validation).value as AstValidation::ProofAssert).p, &linParamSet, &mut obsPairs, 0);
+                dO2 = asyncCollectLinearObsGo(&st.nodes, ((vnd as AstNode::Validation).value as AstValidation::ProofAssert).p, &linParamSet, &mut obsPairs, &mut obsSeen);
             };
         };
         for oi in 0..size(&obsPairs) {
@@ -849,7 +857,8 @@ fn asyncSpecFields(st: &St, params: &List<String>, ptys: &List<Int>, insNode: In
             pTyIdx = linParamTys.lookupIndex(&(*op).0);
             if pTyIdx >= 0 {
                 fTy = asyncLinearObsFieldTy(st, *linParamTys.valueRefAt(pTyIdx), &(*op).1);
-                if fTy >= 0 && asyncObsTypeIsCopy(st, fTy, 8) && !asyncTypeIsLinear(st, fTy) && !asyncTypeHasInteriorMut(st, fTy) {
+                let copySeen: HashSet<Int> = HashSet::new();
+                if fTy >= 0 && asyncObsTypeIsCopy(st, fTy, &mut copySeen) && !asyncTypeIsLinear(st, fTy) && !asyncTypeHasInteriorMut(st, fTy) {
                     names.push(catStrings(catSStr(clone((*op).0), "$"), clone((*op).1)));
                     types.push(fTy);
                 };
@@ -888,16 +897,7 @@ fn isSelfCodecType(t: &Type) -> Bool ~ {
     return false;
 };
 
-fn asyncShortTraitIdent(tname: &String) -> String ~ {
-    n = size(&tname.bytes);
-    i = n;
-    while i > 0 [{ affirm i >= 0; affirm i <= n; affirm n = size(tname.bytes); }] shrinks i {
-        b = toInt(get(&tname.bytes, i - 1));
-        if b = 36 || b = 58 { return tname.slice(i, n); };
-        i = i - 1;
-    };
-    return clone(*tname);
-};
+fn asyncShortTraitIdent(tname: &String) -> String ~ { return stateShortTraitIdent(tname); };
 
 fn asyncSpecPredBase(st: &St, futureProto: &String) -> String ~ {
     if size(&futureProto.bytes) = 0 { return String::new(); };
@@ -1348,6 +1348,36 @@ fn asyncRegisterPollFnOrTmpl(
     };
     return st;
 };
+@noinline
+fn asyncAddAssocMethod(st: &mut St, owner: &String, method: String, traitSpec: &String) -> Int ~ {
+    k = (clone(*owner), method);
+    idx = findEntryMap(&(*st).assoc, &k);
+    if idx >= 0 {
+        ex = (*st).assoc.valueMutAt(idx);
+        if indexIn(ex, traitSpec) < 0 { ex.push(clone(*traitSpec)); };
+    } else {
+        (*st).assoc.insertAbsent(k, [clone(*traitSpec)]);
+    };
+    return 0;
+};
+@noinline
+fn asyncAddImplBounds(st: &mut St, isGeneric: Bool, traitSpec: &String, owner: &String, bounds: &List<BoundInfo>, projEqs: &List<ProjEq>, constEqs: &List<ConstEq>, effBoundsNode: Int, whereNode: Int) -> Int ~ {
+    if !isGeneric { return 0; };
+    if size(bounds) > 0 {
+        (*st).implBounds.insert(asyncPairKey(traitSpec, owner), clone(*bounds));
+        (*st).implBoundsNodes.insert(asyncPairKey(traitSpec, owner), effBoundsNode);
+    };
+    if size(projEqs) > 0 {
+        (*st).implProjEqs.insert(asyncPairKey(traitSpec, owner), clone(*projEqs));
+    };
+    if size(constEqs) > 0 {
+        (*st).defState.implConstEqs.insert(asyncPairKey(traitSpec, owner), clone(*constEqs));
+    };
+    if whereNode >= 0 {
+        (*st).implWhereNodes.insert(asyncPairKey(traitSpec, owner), whereNode);
+    };
+    return 0;
+};
 fn registerAsyncLinearFutureBridge(
     st: St,
     futName: &String,
@@ -1388,52 +1418,24 @@ fn registerAsyncLinearFutureBridge(
     if st.status != 0 { return st; };
     st.implArgs.insert(asyncPairKey(&lfProtoA, futName), clone(lfArgsA));
     st.implSpecs.insert(asyncPairKey(&lfProtoA, futName), [clone(lfProtoA)]);
-    assocKPl = (clone(*futName), String::fromStr("pollLinear"));
-    aplIdx = findEntryMap(&st.assoc, &assocKPl);
-    if aplIdx >= 0 {
-        existingAssocPl = st.assoc.valueMutAt(aplIdx);
-        if indexIn(existingAssocPl, &lfProtoA) < 0 { existingAssocPl.push(clone(lfProtoA)); };
-    } else {
-        st.assoc.insertAbsent(assocKPl, [clone(lfProtoA)]);
-    };
+    dApl = asyncAddAssocMethod(&mut st, futName, String::fromStr("pollLinear"), &lfProtoA);
     effBoundsNodeA = boundsNode;
     if isGeneric && effBoundsNodeA < 0 {
         dEB = emitIn(&mut st, AstNode::Bounds { value: AstBounds::End });
         effBoundsNodeA = st.nid;
     };
-    if isGeneric {
-        if size(bounds) > 0 {
-            st.implBounds.insert(asyncPairKey(&lfProtoA, futName), clone(*bounds));
-            st.implBoundsNodes.insert(asyncPairKey(&lfProtoA, futName), effBoundsNodeA);
-        };
-        if size(projEqs) > 0 {
-            st.implProjEqs.insert(asyncPairKey(&lfProtoA, futName), clone(*projEqs));
-        };
-        if size(constEqs) > 0 {
-            st.defState.implConstEqs.insert(asyncPairKey(&lfProtoA, futName), clone(*constEqs));
-        };
-        if whereNode >= 0 {
-            st.implWhereNodes.insert(asyncPairKey(&lfProtoA, futName), whereNode);
-        };
-    };
+    dIbA = asyncAddImplBounds(&mut st, isGeneric, &lfProtoA, futName, bounds, projEqs, constEqs, effBoundsNodeA, whereNode);
     let noWsPl: List<String> = [];
     st = asyncRegisterPollFnOrTmpl(st, &pollLinName, &plCheckName, futTy, ctxRefTyA, lpRetTyA, &noWsPl, fs, bounds, projEqs, constEqs, effBoundsNodeA, whereNode, isGeneric);
     plMethodNm = String::fromStr("pollLinear");
     dRmB = asyncRegPollDefMeta(&mut st, &pollLinName, &plCheckName, futName, &plMethodNm, &lfProtoA);
     fProtoA = protocolName(&st, "Future");
-    futSpecNameA = asyncImplFnName(futName, &fProtoA, String::fromStr("spec"));
+    futSpecNameA = asyncImplFnNameS(futName, &fProtoA, "spec");
     if asyncProtoHasSpec(&st, &lfProtoA) && (HashMap::contains(&st.fns, &futSpecNameA) || HashMap::contains(&st.templates, &futSpecNameA)) {
-        linSpecNameA = asyncImplFnName(futName, &lfProtoA, String::fromStr("spec"));
+        linSpecNameA = asyncImplFnNameS(futName, &lfProtoA, "spec");
         if !HashMap::contains(&st.fns, &linSpecNameA) && !HashMap::contains(&st.templates, &linSpecNameA) {
             linSpecChkA = catSStr(cat3S(lfProtoA, " for ", *futName), "::spec");
-            assocKSp = (clone(*futName), String::fromStr("spec"));
-            aspIdx = findEntryMap(&st.assoc, &assocKSp);
-            if aspIdx >= 0 {
-                existingAssocSp = st.assoc.valueMutAt(aspIdx);
-                if indexIn(existingAssocSp, &lfProtoA) < 0 { existingAssocSp.push(clone(lfProtoA)); };
-            } else {
-                st.assoc.insertAbsent(assocKSp, [clone(lfProtoA)]);
-            };
+            dAsp = asyncAddAssocMethod(&mut st, futName, String::fromStr("spec"), &lfProtoA);
             if isGeneric {
                 ftSpIdx = st.templates.lookupIndex(&futSpecNameA);
                 if ftSpIdx >= 0 {
@@ -1582,30 +1584,9 @@ fn preRegisterAsyncSpecAndHolds(
     st = localImplHeader(st, specPredSpec, specName, String::new(), String::new(), clone(specArgs), true);
     if st.status != 0 { return st; };
     st.implArgs.insert(asyncPairKey(specPredSpec, specName), clone(specArgs));
-    if isGeneric {
-        if size(bounds) > 0 {
-            st.implBounds.insert(asyncPairKey(specPredSpec, specName), clone(*bounds));
-            st.implBoundsNodes.insert(asyncPairKey(specPredSpec, specName), effBoundsNode);
-        };
-        if size(projEqs) > 0 {
-            st.implProjEqs.insert(asyncPairKey(specPredSpec, specName), clone(*projEqs));
-        };
-        if size(constEqs) > 0 {
-            st.defState.implConstEqs.insert(asyncPairKey(specPredSpec, specName), clone(*constEqs));
-        };
-        if whereNode >= 0 {
-            st.implWhereNodes.insert(asyncPairKey(specPredSpec, specName), whereNode);
-        };
-    };
+    dIbS = asyncAddImplBounds(&mut st, isGeneric, specPredSpec, specName, bounds, projEqs, constEqs, effBoundsNode, whereNode);
     st.implSpecs.insert(asyncPairKey(&specPredBase, specName), [clone(*specPredSpec)]);
-    assocKHolds = (clone(*specName), String::fromStr("holds"));
-    ahIdx = findEntryMap(&st.assoc, &assocKHolds);
-    if ahIdx >= 0 {
-        existingHolds = st.assoc.valueMutAt(ahIdx);
-        if indexIn(existingHolds, specPredSpec) < 0 { existingHolds.push(clone(*specPredSpec)); };
-    } else {
-        st.assoc.insertAbsent(assocKHolds, [clone(*specPredSpec)]);
-    };
+    dAh = asyncAddAssocMethod(&mut st, specName, String::fromStr("holds"), specPredSpec);
 
     dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Ref, name: String::new(), args: [specTy], n: 0, flag: false, sizes: [], types: [] });
     specRefTy = st.ty;
@@ -1887,21 +1868,7 @@ fn preRegisterAsyncFnWithBoundsFull(
         dEm9 = emitIn(&mut st, AstNode::Bounds { value: AstBounds::End });
         effBoundsNode = st.nid;
     };
-    if isGeneric {
-        if size(bounds) > 0 {
-            st.implBounds.insert(asyncPairKey(&futureProto, &futName), clone(*bounds));
-            st.implBoundsNodes.insert(asyncPairKey(&futureProto, &futName), effBoundsNode);
-        };
-        if size(projEqs) > 0 {
-            st.implProjEqs.insert(asyncPairKey(&futureProto, &futName), clone(*projEqs));
-        };
-        if size(constEqs) > 0 {
-            st.defState.implConstEqs.insert(asyncPairKey(&futureProto, &futName), clone(*constEqs));
-        };
-        if whereNode >= 0 {
-            st.implWhereNodes.insert(asyncPairKey(&futureProto, &futName), whereNode);
-        };
-    };
+    dIbF = asyncAddImplBounds(&mut st, isGeneric, &futureProto, &futName, bounds, projEqs, constEqs, effBoundsNode, whereNode);
     let assocBindings: List<ImplAssocType> = [
         ImplAssocType { name: String::fromStr("Output"), gatParams: [], selfPatTy: futTy, rhsTy: outputTy, rhsNode: outTyNode }
     ];
@@ -1911,23 +1878,9 @@ fn preRegisterAsyncFnWithBoundsFull(
     st.implAssocTypes.insert(asyncPairKey(&futureProto, &futName), assocBindings);
     st.hasProjections = true;
     st.implSpecs.insert(asyncPairKey(&futureProto, &futName), [clone(futureProto)]);
-    assocK = (clone(futName), clone(pollMethodName));
-    aIdx = findEntryMap(&st.assoc, &assocK);
-    if aIdx >= 0 {
-        existingAssoc = st.assoc.valueMutAt(aIdx);
-        if indexIn(existingAssoc, &futureProto) < 0 { existingAssoc.push(clone(futureProto)); };
-    } else {
-        st.assoc.insertAbsent(assocK, [clone(futureProto)]);
-    };
+    dAp = asyncAddAssocMethod(&mut st, &futName, clone(pollMethodName), &futureProto);
     if !isLinear || protoHasSpec {
-        assocKSpec = (clone(futName), String::fromStr("spec"));
-        asIdx = findEntryMap(&st.assoc, &assocKSpec);
-        if asIdx >= 0 {
-            existingAssocSpec = st.assoc.valueMutAt(asIdx);
-            if indexIn(existingAssocSpec, &futureProto) < 0 { existingAssocSpec.push(clone(futureProto)); };
-        } else {
-            st.assoc.insertAbsent(assocKSpec, [clone(futureProto)]);
-        };
+        dAs = asyncAddAssocMethod(&mut st, &futName, String::fromStr("spec"), &futureProto);
     };
 
     if (!isLinear || protoHasSpec) && effHasPost && effHasSpec && size(&specPredSpec.bytes) > 0 {

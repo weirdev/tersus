@@ -65,7 +65,11 @@ pub import elaborate::asyncspecs {
     bodyMentionsAsyncTemplate,
     emitAsyncSpecDefs
 };
-import elaborate::asyncspecs { emitAsyncTraitStubOuts, emitAsyncTraitStubOutsFor, emitGenericAsyncSpec };
+import elaborate::asyncspecs {
+    emitAsyncTraitStubOuts,
+    emitAsyncTraitStubOutsFor,
+    emitGenericAsyncSpec
+};
 import elaborate::builtins { substituteIn, substitute };
 import elaborate::calls { bindIn, bindInner, head, lookupVar };
 import elaborate::check {
@@ -276,6 +280,11 @@ import elaborate::state {
     typeErrorStrS,
     typeErrorSStr,
     typeErrorCat
+};
+import elaborate::statenorm {
+    stateShortTraitIdent,
+    stateSpecBodyReturnsNone,
+    traitSpecOptionBaseInState
 };
 pub import elaborate::templates {
     drainPendingBoundCalls,
@@ -2388,23 +2397,13 @@ fn isSelfCodecTy(ty: &Type) -> Bool ~ {
     };
     return false;
 };
-fn shortTraitIdent(tname: &String) -> String ~ {
-    n = size(&tname.bytes);
-    i = n;
-    while i > 0 [{ affirm i >= 0; affirm i <= n; affirm n = size(tname.bytes); }] shrinks i {
-        b = toInt(get(&tname.bytes, i - 1));
-        if b = 36 || b = 58 { return tname.slice(i, n); };
-        i = i - 1;
-    };
-    return clone(*tname);
-};
 fn isSelfAssocCodecTyFor<'a>(ty: &Type, trName: &String, assocName: Str<'a>) -> Bool ~ {
     if !(*ty is Type::TProj) { return false; };
     tp = (*ty) as Type::TProj;
     if !tp.assoc.eqStr(assocName) || size(&tp.traitArgs) != 0 || size(&tp.assocArgs) != 0 { return false; };
     selfIn = *tp.selfTy;
     if !isSelfCodecTy(&selfIn) { return false; };
-    return size(&tp.traitName.bytes) = 0 || tp.traitName = *trName || tp.traitName = shortTraitIdent(trName);
+    return size(&tp.traitName.bytes) = 0 || tp.traitName = *trName || tp.traitName = stateShortTraitIdent(trName);
 };
 fn proofIsATermName<'a>(nodes: &List<AstNode>, p: Int, want: Str<'a>) -> Bool ~ {
     nd = nodeIn(nodes, p);
@@ -2464,7 +2463,7 @@ fn proofFieldOfCastArg<'a, 'b>(nodes: &List<AstNode>, p0: Int, fieldName: Str<'a
 };
 fn proofMethodNameMatches<'a>(fnm: &String, trName: &String, meth: Str<'a>) -> Bool ~ {
     if *fnm = catSStr(catSStr(clone(*trName), "::"), meth) { return true; };
-    return *fnm = catSStr(catSStr(shortTraitIdent(trName), "::"), meth);
+    return *fnm = catSStr(catSStr(stateShortTraitIdent(trName), "::"), meth);
 };
 fn proofSpecCallArg(nodes: &List<AstNode>, p: Int, trName: &String) -> Int ~ {
     nd = nodeIn(nodes, p);
@@ -2532,11 +2531,23 @@ fn isCodecParamNamed(t: &Type, want: &String) -> Bool ~ {
     };
     return false;
 };
+@noinline
+fn isSingleDropBound(st: &St, boundsNode: Int) -> Bool ~ {
+    bs = listItems(&st.nodes, boundsNode);
+    if size(&bs) != 1 { return false; };
+    bn = nodeIn(&st.nodes, get(&bs, 0));
+    if !(bn is AstNode::Bound) { return false; };
+    bv = (bn as AstNode::Bound).value;
+    bName = nameText(&st.nodes, bv.n);
+    if !bName.startsWith("?") || !listIsEmpty(&st.nodes, bv.ts) { return false; };
+    bRest = bName.slice(1, size(&bName.bytes));
+    return isDropBoundName(st, &bRest);
+};
 fn specPredTraitShapeOk(st: &St, predName: &String) -> Bool ~ {
     if !HashSet::contains(&st.traits, predName) { return false; };
     tpIdx = st.traitParams.lookupIndex(predName);
     if tpIdx < 0 || size(st.traitParams.valueRefAt(tpIdx)) != 1 { return false; };
-    outParam = clone(get(*st.traitParams.valueRefAt(tpIdx), 0));
+    outParam = &get(*st.traitParams.valueRefAt(tpIdx), 0);
     supIdx = st.traitSupers.lookupIndex(predName);
     if supIdx >= 0 && size(st.traitSupers.valueRefAt(supIdx)) > 0 { return false; };
     atIdx = st.traitAssocTypes.lookupIndex(predName);
@@ -2550,98 +2561,34 @@ fn specPredTraitShapeOk(st: &St, predName: &String) -> Bool ~ {
             if !(wndP is AstNode::WherePred) || !((wndP as AstNode::WherePred).value is AstWherePred::TypeBound) { return false; };
             tbP = (wndP as AstNode::WherePred).value as AstWherePred::TypeBound;
             subjP = codecTypeAt(&st.nodes, tbP.ty);
-            if !isCodecParamNamed(&subjP, &outParam) { return false; };
-            bsP = listItems(&st.nodes, tbP.bs);
-            if size(&bsP) != 1 { return false; };
-            bnP = nodeIn(&st.nodes, get(&bsP, 0));
-            if !(bnP is AstNode::Bound) { return false; };
-            bvP = (bnP as AstNode::Bound).value;
-            bNameP = nameText(&st.nodes, bvP.n);
-            if !bNameP.startsWith("?") || size(listItems(&st.nodes, bvP.ts)) > 0 { return false; };
-            bRestP = bNameP.slice(1, size(&bNameP.bytes));
-            if !isDropBoundName(st, &bRestP) { return false; };
+            if !isCodecParamNamed(&subjP, outParam) || !isSingleDropBound(st, tbP.bs) { return false; };
         };
     };
     tfIdx = st.traitFns.lookupIndex(predName);
     if tfIdx < 0 || size(st.traitFns.valueRefAt(tfIdx)) != 1 { return false; };
     htf = traitFnOf(st, get(*st.traitFns.valueRefAt(tfIdx), 0));
     if !htf.isGhost || !nameText(&st.nodes, htf.n).eqStr("holds") { return false; };
-    if size(listItems(&st.nodes, htf.wh)) > 0 || size(listItems(&st.nodes, htf.ins)) > 0 || size(listItems(&st.nodes, htf.outs)) > 0 { return false; };
+    if !listIsEmpty(&st.nodes, htf.wh) || !listIsEmpty(&st.nodes, htf.ins) || !listIsEmpty(&st.nodes, htf.outs) { return false; };
     hsig = signatureOf(&st.nodes, htf.sig);
-    if size(listItems(&st.nodes, hsig.ps)) > 0 || size(listItems(&st.nodes, hsig.ss)) > 0 || size(listItems(&st.nodes, hsig.ws)) > 0 || size(listItems(&st.nodes, hsig.fs)) > 0 { return false; };
+    if !listIsEmpty(&st.nodes, hsig.ps) || !listIsEmpty(&st.nodes, hsig.ss) || !listIsEmpty(&st.nodes, hsig.ws) || !listIsEmpty(&st.nodes, hsig.fs) { return false; };
     hptys = codecTypesAt(&st.nodes, hsig.ts);
     if size(&hptys) != 2 { return false; };
-    p0 = get(&hptys, 0);
-    p1 = get(&hptys, 1);
-    if !(p0 is Type::TRef) { return false; };
-    p0In = *(p0 as Type::TRef).inner;
-    if !isSelfCodecTy(&p0In) { return false; };
-    p1Ok = if p1 is Type::TRef {
-        p1In = *(p1 as Type::TRef).inner;
-        isCodecParamNamed(&p1In, &outParam)
+    p0 = &get(hptys, 0);
+    p1 = &get(hptys, 1);
+    if !(*p0 is Type::TRef) || !isSelfCodecTy(&*((*p0) as Type::TRef).inner) { return false; };
+    p1Ok = if *p1 is Type::TRef {
+        isCodecParamNamed(&*((*p1) as Type::TRef).inner, outParam)
     } else {
-        isCodecParamNamed(&p1, &outParam)
+        isCodecParamNamed(p1, outParam)
     };
     if !p1Ok { return false; };
     return codecTypeAt(&st.nodes, hsig.ret) is Type::TBool;
-};
-fn specDefaultBodyReturnsNone(nodes: &List<AstNode>, bodyNode: Int) -> Bool ~ {
-    stmts = listItems(nodes, bodyNode);
-    retE = 0 - 1;
-    realCount = 0;
-    for sid in &stmts {
-        sn = nodeIn(nodes, sid);
-        if sn is AstNode::Statement {
-            sv = (sn as AstNode::Statement).value;
-            if !(sv is AstStatement::Mark) {
-                realCount = realCount +| 1;
-                if sv is AstStatement::Return { retE = (sv as AstStatement::Return).e; };
-            };
-        };
-    };
-    if realCount != 1 || retE < 0 { return false; };
-    en = nodeIn(nodes, retE);
-    if !(en is AstNode::Expression) { return false; };
-    ev = (en as AstNode::Expression).value;
-    cn = String::new();
-    if ev is AstExpression::Val {
-        vn = nodeIn(nodes, (ev as AstExpression::Val).v);
-        if vn is AstNode::Value && (vn as AstNode::Value).value is AstValue::VData {
-            vd = (vn as AstNode::Value).value as AstValue::VData;
-            if size(listItems(nodes, vd.xs)) = 0 { cn = nameText(nodes, vd.n); };
-        };
-    } else if ev is AstExpression::Var {
-        cn = nameText(nodes, (ev as AstExpression::Var).n);
-    } else if ev is AstExpression::F {
-        fe = ev as AstExpression::F;
-        if size(listItems(nodes, fe.xs)) = 0 {
-            fn2 = nodeIn(nodes, fe.f);
-            if fn2 is AstNode::Expression {
-                fev = (fn2 as AstNode::Expression).value;
-                if fev is AstExpression::Var {
-                    cn = nameText(nodes, (fev as AstExpression::Var).n);
-                } else if fev is AstExpression::Val {
-                    vn2 = nodeIn(nodes, (fev as AstExpression::Val).v);
-                    if vn2 is AstNode::Value && (vn2 as AstNode::Value).value is AstValue::VFunct {
-                        bn2 = nodeIn(nodes, ((vn2 as AstNode::Value).value as AstValue::VFunct).body);
-                        if bn2 is AstNode::Body && (bn2 as AstNode::Body).value is AstBody::BuiltinFunct {
-                            btn2 = nodeIn(nodes, ((bn2 as AstNode::Body).value as AstBody::BuiltinFunct).b);
-                            if btn2 is AstNode::Builtin && (btn2 as AstNode::Builtin).value is AstBuiltin::Ctor {
-                                cn = nameText(nodes, ((btn2 as AstNode::Builtin).value as AstBuiltin::Ctor).n);
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    return cn.eqStr("None") || cn.endsWith("::None");
 };
 fn langTraitErr<'a, 'b>(tag: Str<'a>, name: &String, detail: Str<'b>) -> String ~ {
     return cat3S(catStrS("@lang(\"", String::fromStr(tag)), "\") trait ", catSStr(clone(*name), detail));
 };
 fn checkLinearFutureSpecShape(st: &St, name: &String, whNode: Int, specTa: &TraitAssocType, specTf: &AstTraitFn, pollTf: &AstTraitFn) -> String ~ {
-    if size(&(*specTa).gatParams) > 0 || !(*specTa).hasDefault || ((*specTa).boundsNode >= 0 && size(listItems(&st.nodes, (*specTa).boundsNode)) > 0) || ((*specTa).whereNode >= 0 && size(listItems(&st.nodes, (*specTa).whereNode)) > 0) {
+    if size(&(*specTa).gatParams) > 0 || !(*specTa).hasDefault || ((*specTa).boundsNode >= 0 && !listIsEmpty(&st.nodes, (*specTa).boundsNode)) || ((*specTa).whereNode >= 0 && !listIsEmpty(&st.nodes, (*specTa).whereNode)) {
         return langTraitErr("linear_future", name, "::Spec must be a non-GAT associated type with a default and no bounds or where clause");
     };
     whItems = if whNode >= 0 { listItems(&st.nodes, whNode) } else { [] };
@@ -2674,11 +2621,12 @@ fn checkLinearFutureSpecShape(st: &St, name: &String, whNode: Int, specTa: &Trai
         return langTraitErr("linear_future", name, " with Spec must declare exact where Self::Spec: SpecPred<Self::Output> for a single-method unconstrained ghost SpecPred trait");
     };
     specNmLf = String::fromStr("spec");
-    if !(*specTf).isGhost || traitMethodIsAsync(st, name, &specNmLf) || !(*specTf).hasDefault || !specDefaultBodyReturnsNone(&st.nodes, (*specTf).body) {
+    noOptB = String::new();
+    if !(*specTf).isGhost || traitMethodIsAsync(st, name, &specNmLf) || !(*specTf).hasDefault || !stateSpecBodyReturnsNone(&st.nodes, (*specTf).body, &noOptB) {
         return langTraitErr("linear_future", name, "::spec must be a ghost non-async method whose default body returns Option::None");
     };
     spSig = signatureOf(&st.nodes, (*specTf).sig);
-    if size(listItems(&st.nodes, spSig.ps)) > 0 || size(listItems(&st.nodes, spSig.ss)) > 0 || size(listItems(&st.nodes, (*specTf).wh)) > 0 || size(listItems(&st.nodes, (*specTf).ins)) > 0 || size(listItems(&st.nodes, (*specTf).outs)) > 0 || size(listItems(&st.nodes, spSig.ws)) > 0 || size(listItems(&st.nodes, spSig.fs)) > 0 {
+    if !listIsEmpty(&st.nodes, spSig.ps) || !listIsEmpty(&st.nodes, spSig.ss) || size(listItems(&st.nodes, (*specTf).wh)) > 0 || size(listItems(&st.nodes, (*specTf).ins)) > 0 || size(listItems(&st.nodes, (*specTf).outs)) > 0 || !listIsEmpty(&st.nodes, spSig.ws) || !listIsEmpty(&st.nodes, spSig.fs) {
         return langTraitErr("linear_future", name, "::spec cannot have generic parameters, where clauses, contracts, writes, or from clauses");
     };
     spPTys = codecTypesAt(&st.nodes, spSig.ts);
@@ -2752,7 +2700,7 @@ fn checkLinearFutureSpecShape(st: &St, name: &String, whNode: Int, specTa: &Trai
 fn isCtxNamedCodec(ty: &Type, ctxProto: &String) -> Bool ~ {
     if !(*ty is Type::TNamed) { return false; };
     cn = (*ty) as Type::TNamed;
-    return size(&cn.args) = 0 && (size(&ctxProto.bytes) = 0 || cn.base = *ctxProto || cn.base = shortTraitIdent(ctxProto));
+    return size(&cn.args) = 0 && (size(&ctxProto.bytes) = 0 || cn.base = *ctxProto || cn.base = stateShortTraitIdent(ctxProto));
 };
 fn checkFutureLangTrait(
     st: &St,
@@ -2785,7 +2733,7 @@ fn checkFutureLangTrait(
         return langTraitErr("future", name, "::poll must be a non-ghost, non-async method without a default body");
     };
     fSig = signatureOf(&st.nodes, fTf.sig);
-    if size(listItems(&st.nodes, fSig.ps)) > 0 || size(listItems(&st.nodes, fSig.ss)) > 0 || size(listItems(&st.nodes, fSig.fs)) > 0 {
+    if !listIsEmpty(&st.nodes, fSig.ps) || !listIsEmpty(&st.nodes, fSig.ss) || !listIsEmpty(&st.nodes, fSig.fs) {
         return langTraitErr("future", name, "::poll cannot have generic parameters or from clauses");
     };
     fPTys = codecTypesAt(&st.nodes, fSig.ts);
@@ -2816,7 +2764,7 @@ fn checkFutureLangTrait(
     fRetOk = false;
     if fRetC is Type::TNamed {
         fRetN = fRetC as Type::TNamed;
-        if size(&fRetN.args) = 1 && (size(&pollProtoF.bytes) = 0 || fRetN.base = pollProtoF || fRetN.base = shortTraitIdent(&pollProtoF)) {
+        if size(&fRetN.args) = 1 && (size(&pollProtoF.bytes) = 0 || fRetN.base = pollProtoF || fRetN.base = stateShortTraitIdent(&pollProtoF)) {
             a0F = get(&fRetN.args, 0);
             if a0F is GenericArg::TypeArg {
                 a0FTy = (a0F as GenericArg::TypeArg).ty;
@@ -2844,10 +2792,10 @@ fn checkLinearFutureLangTrait(
         return langTraitErr("linear_future", name, " must have no generic parameters, supertraits, or where clauses");
     };
     lfHasSpecShape = size(assocTypes) = 2 && size(fns) = 2;
-    if !lfHasSpecShape && whNode >= 0 && size(listItems(&st.nodes, whNode)) > 0 {
+    if !lfHasSpecShape && whNode >= 0 && !listIsEmpty(&st.nodes, whNode) {
         return langTraitErr("linear_future", name, " must have no generic parameters, supertraits, or where clauses");
     };
-    lfHasLegacyShape = size(assocTypes) = 1 && size(fns) = 1 && (whNode < 0 || size(listItems(&st.nodes, whNode)) = 0);
+    lfHasLegacyShape = size(assocTypes) = 1 && size(fns) = 1 && (whNode < 0 || listIsEmpty(&st.nodes, whNode));
     if !lfHasLegacyShape && !lfHasSpecShape {
         return langTraitErr("linear_future", name, " must declare Output: ?Drop + pollLinear (and optionally Spec + ghost fn spec)");
     };
@@ -2861,24 +2809,11 @@ fn checkLinearFutureLangTrait(
     if lfOutIdx < 0 || lfOutIdx >= size(assocTypes) || (lfHasSpecShape && lfSpecIdx < 0) {
         return langTraitErr("linear_future", name, " must declare associated type Output: ?Drop (and optional Spec)");
     };
-    lfTa0 = get(assocTypes, lfOutIdx);
-    if size(&lfTa0.gatParams) > 0 || lfTa0.hasDefault || (lfTa0.whereNode >= 0 && size(listItems(&st.nodes, lfTa0.whereNode)) > 0) {
+    lfTa0 = &get(*assocTypes, lfOutIdx);
+    if size(&(*lfTa0).gatParams) > 0 || (*lfTa0).hasDefault || ((*lfTa0).whereNode >= 0 && !listIsEmpty(&st.nodes, (*lfTa0).whereNode)) {
         return langTraitErr("linear_future", name, " must declare non-GAT associated type Output: ?Drop without default or where clause");
     };
-    lfOutBs = listItems(&st.nodes, lfTa0.boundsNode);
-    lfOutOk = false;
-    if size(&lfOutBs) = 1 {
-        bnLf = nodeIn(&st.nodes, get(&lfOutBs, 0));
-        if bnLf is AstNode::Bound {
-            bvLf = (bnLf as AstNode::Bound).value;
-            bNameLf = nameText(&st.nodes, bvLf.n);
-            if bNameLf.startsWith("?") && size(listItems(&st.nodes, bvLf.ts)) = 0 {
-                bRestLf = bNameLf.slice(1, size(&bNameLf.bytes));
-                lfOutOk = isDropBoundName(st, &bRestLf);
-            };
-        };
-    };
-    if !lfOutOk {
+    if !isSingleDropBound(st, (*lfTa0).boundsNode) {
         return langTraitErr("linear_future", name, "::Output must have exact bound : ?Drop");
     };
     lfPollIdx = 0 - 1;
@@ -2893,9 +2828,9 @@ fn checkLinearFutureLangTrait(
     };
     lfTf0 = traitFnOf(st, get(fns, lfPollIdx));
     if lfHasSpecShape && lfSpecIdx >= 0 && lfSpecIdx < size(assocTypes) && lfSpecFnIdx >= 0 && lfSpecFnIdx < size(fns) {
-        lfSpecTa = get(assocTypes, lfSpecIdx);
+        lfSpecTa = &get(*assocTypes, lfSpecIdx);
         lfSpecTf = traitFnOf(st, get(fns, lfSpecFnIdx));
-        specErr = checkLinearFutureSpecShape(st, name, whNode, &lfSpecTa, &lfSpecTf, &lfTf0);
+        specErr = checkLinearFutureSpecShape(st, name, whNode, lfSpecTa, &lfSpecTf, &lfTf0);
         if size(&specErr.bytes) > 0 { return specErr; };
     };
     lfTfName = nameText(&st.nodes, lfTf0.n);
@@ -2903,44 +2838,33 @@ fn checkLinearFutureLangTrait(
         return langTraitErr("linear_future", name, "::pollLinear must be a non-ghost, non-async method without a default body");
     };
     lfSig0 = signatureOf(&st.nodes, lfTf0.sig);
-    if size(listItems(&st.nodes, lfSig0.ps)) > 0 || size(listItems(&st.nodes, lfSig0.ss)) > 0 || size(listItems(&st.nodes, lfTf0.wh)) > 0 || size(listItems(&st.nodes, lfTf0.ins)) > 0 || (!lfHasSpecShape && size(listItems(&st.nodes, lfTf0.outs)) > 0) || size(listItems(&st.nodes, lfSig0.ws)) > 0 || size(listItems(&st.nodes, lfSig0.fs)) > 0 {
+    if !listIsEmpty(&st.nodes, lfSig0.ps) || !listIsEmpty(&st.nodes, lfSig0.ss) || !listIsEmpty(&st.nodes, lfTf0.wh) || !listIsEmpty(&st.nodes, lfTf0.ins) || (!lfHasSpecShape && !listIsEmpty(&st.nodes, lfTf0.outs)) || !listIsEmpty(&st.nodes, lfSig0.ws) || !listIsEmpty(&st.nodes, lfSig0.fs) {
         return langTraitErr("linear_future", name, "::pollLinear cannot have generic parameters, where clauses, contracts, writes, or from clauses");
     };
     lfPTys = codecTypesAt(&st.nodes, lfSig0.ts);
     if size(&lfPTys) != 2 {
         return langTraitErr("linear_future", name, "::pollLinear must take (self: Self, cx: &Context)");
     };
-    lfPt0 = get(&lfPTys, 0);
-    lfSelfOk = isSelfCodecTy(&lfPt0);
-    lfPt1 = get(&lfPTys, 1);
+    lfPt0 = &get(lfPTys, 0);
+    lfPt1 = &get(lfPTys, 1);
     ctxProtoLf = protocolName(st, "Context");
-    lpProtoLf = protocolName(st, "LinearPoll");
-    lfCtxOk = false;
-    if lfPt1 is Type::TRef {
-        lfCtxIn = *(lfPt1 as Type::TRef).inner;
-        lfCtxOk = isCtxNamedCodec(&lfCtxIn, &ctxProtoLf);
-    };
-    if !lfSelfOk || !lfCtxOk {
+    lfCtxOk = *lfPt1 is Type::TRef && isCtxNamedCodec(&*((*lfPt1) as Type::TRef).inner, &ctxProtoLf);
+    if !isSelfCodecTy(lfPt0) || !lfCtxOk {
         return langTraitErr("linear_future", name, "::pollLinear must take (self: Self, cx: &Context)");
     };
+    lpProtoLf = protocolName(st, "LinearPoll");
     lfRetC = codecTypeAt(&st.nodes, lfSig0.ret);
     lfRetOk = false;
     if lfRetC is Type::TNamed {
         lfRetN = lfRetC as Type::TNamed;
-        if size(&lfRetN.args) = 2 && (size(&lpProtoLf.bytes) = 0 || lfRetN.base = lpProtoLf || lfRetN.base = shortTraitIdent(&lpProtoLf)) {
-            a0Lf = get(&lfRetN.args, 0);
-            a1Lf = get(&lfRetN.args, 1);
-            a0Ok = false;
-            if a0Lf is GenericArg::TypeArg {
-                a0LfTy = (a0Lf as GenericArg::TypeArg).ty;
-                a0Ok = isSelfAssocCodecTyFor(&a0LfTy, name, "Output");
+        if size(&lfRetN.args) = 2 && (size(&lpProtoLf.bytes) = 0 || lfRetN.base = lpProtoLf || lfRetN.base = stateShortTraitIdent(&lpProtoLf)) {
+            a0Lf = &get(lfRetN.args, 0);
+            a1Lf = &get(lfRetN.args, 1);
+            if *a0Lf is GenericArg::TypeArg && *a1Lf is GenericArg::TypeArg {
+                a0LfTy = &((*a0Lf) as GenericArg::TypeArg).ty;
+                a1LfTy = &((*a1Lf) as GenericArg::TypeArg).ty;
+                if isSelfAssocCodecTyFor(a0LfTy, name, "Output") && isSelfCodecTy(a1LfTy) { lfRetOk = true; };
             };
-            a1Ok = false;
-            if a1Lf is GenericArg::TypeArg {
-                a1LfTy = (a1Lf as GenericArg::TypeArg).ty;
-                a1Ok = isSelfCodecTy(&a1LfTy);
-            };
-            if a0Ok && a1Ok { lfRetOk = true; };
         };
     };
     if !lfRetOk {
@@ -2964,6 +2888,21 @@ fn checkLinearFutureLangTrait(
     return String::new();
 };
 
+fn recordFutureSpecDefaultNoneAttr(st: &mut St, name: &String) -> Int ~ {
+    if protocolIs(st, "Future", name) || protocolIs(st, "LinearFuture", name) {
+        sdnOptB = traitSpecOptionBaseInState(st, name);
+        if size(&sdnOptB.bytes) > 0 {
+            sdnAttr = DeclAttr { name: String::fromStr("$specDefaultNone"), argKind: 0, arg: String::new() };
+            daIdxSdn = (*st).declAttrs.lookupIndex(name);
+            if daIdxSdn >= 0 && daIdxSdn < (*st).declAttrs.size() {
+                (*st).declAttrs.valueMutAt(daIdxSdn).push(sdnAttr);
+            } else {
+                (*st).declAttrs.insert(clone(*name), [sdnAttr]);
+            };
+        };
+    };
+    return 0;
+};
 fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSuper>, fns: List<Int>, items: List<Int>, fnKind: Option<FnTraitKind>, whNode: Int) -> St ~ {
     if transferMarkerNeed(&name) is Option::Some && (size(&params) > 0 || size(&supers) > 0 || size(&fns) > 0 || size(&items) > 0 || !listIsEmpty(&st.nodes, whNode) || fnKind is Option::Some) {
         return typeErrorStr(st, "compiler-owned Send and Sync must be empty marker traits");
@@ -3088,6 +3027,7 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     };
     st.lifetimeOutlives = outerTrLtOut; st.typeOutlives = outerTrTyOut;
     p9v1a = []; p9v1b = TE { node: 0 - 1, types: [] }; st.outs = p9v1a; st.te = p9v1b;
+    dSdn = recordFutureSpecDefaultNoneAttr(&mut st, &name);
     return st;
 };
 

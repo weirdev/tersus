@@ -4,7 +4,9 @@ import std::sync::parallel { parallel };
 import data::codec::codec { Token, pushIntDigits, isRegionParamName, regionParamBase };
 import data::defs::defs {
     DefKind,
+    LangItem,
     defBaseDef,
+    defByLangItem,
     defCoroDoneVariantName,
     defIsCoroLinear,
     defIsCoroSpec,
@@ -1309,6 +1311,44 @@ fn coroTemplateMayHoldGeneric(program: &FullProgram, mp: &MoveProgram) -> Bool ~
     };
     return false;
 };
+fn scanGenericPollBaseDefs(program: &FullProgram) -> HashSet<Int> ~ {
+    let out: HashSet<Int> = HashSet::new();
+    futureTraitDef = defByLangItem(&program.defs, LangItem::Future);
+    linearFutureTraitDef = defByLangItem(&program.defs, LangItem::LinearFuture);
+    if futureTraitDef < 0 && linearFutureTraitDef < 0 { return out; };
+    futurePollMethodDef = 0 - 1;
+    linearPollMethodDef = 0 - 1;
+    for diM in 0..size(&program.defs) {
+        dM = &get(program.defs, diM);
+        if (*dM).kind = DefKind::TraitMethod {
+            if futureTraitDef >= 0 && (*dM).traitDef = futureTraitDef && (*dM).displayName.eqStr("poll") {
+                futurePollMethodDef = diM;
+            } else if linearFutureTraitDef >= 0 && (*dM).traitDef = linearFutureTraitDef && (*dM).displayName.eqStr("pollLinear") {
+                linearPollMethodDef = diM;
+            };
+        };
+    };
+    if futurePollMethodDef < 0 && linearPollMethodDef < 0 { return out; };
+    for fi in 0..size(&program.functions) {
+        f = &get(program.functions, fi);
+        isStub = (*f).meta.kind = FnKind::TraitStub || (*f).meta.kind = FnKind::ExternFn || size(&(*f).blocks) = 0;
+        if !isStub && monoGeneric(f) && (*f).defId >= 0 && (*f).defId < size(&program.defs) {
+            d = &get(program.defs, (*f).defId);
+            if (*d).kind = DefKind::TraitImpl && !defIsCoroType(&program.defs, (*d).owner) {
+                bdef = defBaseDef(&program.defs, (*f).defId);
+                tgt = (*d).targetDef;
+                if tgt < 0 && bdef >= 0 && bdef < size(&program.defs) {
+                    bd = &get(program.defs, bdef);
+                    tgt = (*bd).targetDef;
+                };
+                if (futurePollMethodDef >= 0 && tgt = futurePollMethodDef) || (linearPollMethodDef >= 0 && tgt = linearPollMethodDef) {
+                    out.insert(bdef);
+                };
+            };
+        };
+    };
+    return out;
+};
 fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
     if programHasDuplicateFullLocal(&program) {
         return MoveCheckResult { ok: false, program: program, error: String::fromStr("duplicate local id") };
@@ -1319,7 +1359,9 @@ fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
     polyScan = scanPolyGhostRecheck(&program);
     hasPolyA = polyScan.setA.size() > 0;
     hasPolyB = polyScan.setBNames.size() > 0;
-    if !hasCoro && !hasSpawn && !hasEntryThread && !hasPolyA && !hasPolyB {
+    genericPollBases = scanGenericPollBaseDefs(&program);
+    hasGenericPoll = genericPollBases.size() > 0;
+    if !hasCoro && !hasSpawn && !hasEntryThread && !hasPolyA && !hasPolyB && !hasGenericPoll {
         return MoveCheckResult { ok: true, program: program, error: String::new() };
     };
     let errs: List<String> = [];
@@ -1349,13 +1391,13 @@ fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
         errs = checkMovesFiltered(&copiesA, &linearA, &dropsA, &polyScan.setA, true, false, &compA);
     };
     needSpawnMono = templateMono || coroMono || (hasMonoTemplates(&program) && (sendPack || programHasSymbolicBoxCapture(&program)));
-    // Worker boxes, parameter-typed box captures, generic coroutine specs or unbounded generic functions using poly ghost structs trigger monomorphize.
-    if size(&errs) = 0 && (needSpawnMono || hasPolyB) {
-        monoRes = if hasPolyB { monomorphizeForMoves(clone(program)) } else { monomorphize(clone(program)) };
+    // Worker boxes, parameter-typed box captures, generic coroutine specs, generic poll impls, or unbounded generic functions using poly ghost structs trigger monomorphize.
+    if size(&errs) = 0 && (needSpawnMono || hasPolyB || hasGenericPoll) {
+        monoRes = if hasPolyB || hasGenericPoll { monomorphizeForMoves(clone(program)) } else { monomorphize(clone(program)) };
         if !monoRes.ok {
             return MoveCheckResult { ok: false, program: program, error: monoRes.error };
         };
-        monoProg = if hasCoro || hasPolyB { completeInstances(monoRes.program) } else { monoRes.program };
+        monoProg = if hasCoro || hasPolyB || hasGenericPoll { completeInstances(monoRes.program) } else { monoRes.program };
         if needSpawnMono {
             mpMono = buildMoveProgram(&monoProg);
             checksMono = checkSpawnsOnProgramWith(&monoProg, &mpMono, true, !templateMono, &original);
@@ -1364,8 +1406,21 @@ fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
                 errs = checkCoroStateSafetyWith(&monoProg, &mpMono, false, errs);
             };
         };
-        if size(&errs) = 0 && hasPolyB {
-            monoTargets = collectPolyGhostMonoTargets(&monoProg, &polyScan);
+        if size(&errs) = 0 && (hasPolyB || hasGenericPoll) {
+            monoTargets = if hasPolyB { collectPolyGhostMonoTargets(&monoProg, &polyScan) } else { HashSet::new() };
+            if hasGenericPoll {
+                for fiP in 0..size(&monoProg.functions) {
+                    mfP = &get(monoProg.functions, fiP);
+                    isStubP = (*mfP).meta.kind = FnKind::TraitStub || (*mfP).meta.kind = FnKind::ExternFn || size(&(*mfP).blocks) = 0;
+                    if !isStubP && !monoGeneric(mfP) && (*mfP).defId >= 0 && (*mfP).defId < size(&monoProg.defs) {
+                        bdefP = defBaseDef(&monoProg.defs, (*mfP).defId);
+                        if genericPollBases.contains(&bdefP) {
+                            mfNmP = textStrAt(&(*mfP).header, 1);
+                            monoTargets.insert(mfNmP.toString());
+                        };
+                    };
+                };
+            };
             if monoTargets.size() > 0 {
                 copiesB = trailerNameSet(&monoProg.trailer, 0);
                 linearB = trailerNameSet(&monoProg.trailer, 1);
