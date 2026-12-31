@@ -1,6 +1,8 @@
 import std::core::types { Option };
 
 import data::ast::ast {
+    AstArg,
+    AstArgs,
     AstBounds,
     AstName,
     AstNode,
@@ -10,6 +12,7 @@ import data::ast::ast {
     AstWherePreds
 };
 import data::codec::codec {
+    GenericArg,
     catStrS,
     catSStr,
     Type,
@@ -718,6 +721,151 @@ fn traitMethodIsUnconstrainedContract(st: &St, trName: &String, methName: &Strin
     };
     return true;
 };
+fn stateNodeIsNonEmptyList(nodes: &List<AstNode>, id: Int) -> Bool ~ {
+    if id < 0 || id >= size(nodes) { return false; };
+    nd = &get(*nodes, id);
+    if *nd is AstNode::Validations { return ((*nd) as AstNode::Validations).value is AstValidations::Cons; };
+    if *nd is AstNode::WherePreds { return ((*nd) as AstNode::WherePreds).value is AstWherePreds::Cons; };
+    if *nd is AstNode::Bounds { return ((*nd) as AstNode::Bounds).value is AstBounds::Cons; };
+    if *nd is AstNode::Types { return ((*nd) as AstNode::Types).value is AstTypes::Cons; };
+    if *nd is AstNode::Args { return ((*nd) as AstNode::Args).value is AstArgs::Cons; };
+    return false;
+};
+fn stateShortTraitIdent(tname: &String) -> String ~ {
+    n = size(&tname.bytes);
+    i = n;
+    while i > 0 [{ affirm i >= 0; affirm i <= n; affirm n = size(tname.bytes); }] shrinks i {
+        b = toInt(get(&tname.bytes, i - 1));
+        if b = 36 || b = 58 { return tname.slice(i, n); };
+        i = i - 1;
+    };
+    return clone(*tname);
+};
+fn stateIsSelfType(ty: &Type) -> Bool ~ {
+    if *ty is Type::TParam { return ((*ty) as Type::TParam).name.eqStr("Self"); };
+    if *ty is Type::TNamed {
+        tn = (*ty) as Type::TNamed;
+        return tn.base.eqStr("Self") && size(&tn.args) = 0;
+    };
+    return false;
+};
+fn stateIsSelfAssocType<'a>(ty: &Type, trName: &String, assoc: Str<'a>) -> Bool ~ {
+    if !(*ty is Type::TProj) { return false; };
+    tp = (*ty) as Type::TProj;
+    if !tp.assoc.eqStr(assoc) || size(&tp.traitArgs) != 0 || size(&tp.assocArgs) != 0 { return false; };
+    selfIn = *tp.selfTy;
+    if !stateIsSelfType(&selfIn) { return false; };
+    if size(&tp.traitName.bytes) = 0 { return true; };
+    return tp.traitName = *trName || tp.traitName = stateShortTraitIdent(trName);
+};
+fn wherePredSpecName(nodes: &List<AstNode>, trName: &String, predId: Int) -> String ~ {
+    if predId < 0 || predId >= size(nodes) { return String::new(); };
+    wn = &get(*nodes, predId);
+    if !(*wn is AstNode::WherePred) || !(((*wn) as AstNode::WherePred).value is AstWherePred::TypeBound) { return String::new(); };
+    tb = ((*wn) as AstNode::WherePred).value as AstWherePred::TypeBound;
+    if tb.ty < 0 || tb.ty >= size(nodes) { return String::new(); };
+    tnd = &get(*nodes, tb.ty);
+    if !(*tnd is AstNode::Type) || !stateIsSelfAssocType(&((*tnd) as AstNode::Type).value, trName, "Spec") { return String::new(); };
+    if tb.bs < 0 || tb.bs >= size(nodes) { return String::new(); };
+    bnd = &get(*nodes, tb.bs);
+    if !(*bnd is AstNode::Bounds) || !(((*bnd) as AstNode::Bounds).value is AstBounds::Cons) { return String::new(); };
+    bcons = ((*bnd) as AstNode::Bounds).value as AstBounds::Cons;
+    if stateNodeIsNonEmptyList(nodes, bcons.tail) { return String::new(); };
+    if bcons.head < 0 || bcons.head >= size(nodes) { return String::new(); };
+    b0 = &get(*nodes, bcons.head);
+    if !(*b0 is AstNode::Bound) { return String::new(); };
+    bv = ((*b0) as AstNode::Bound).value;
+    if bv.ts < 0 || bv.ts >= size(nodes) { return String::new(); };
+    tsNd = &get(*nodes, bv.ts);
+    argTyId = 0 - 1;
+    if *tsNd is AstNode::Types && ((*tsNd) as AstNode::Types).value is AstTypes::Cons {
+        tsC = ((*tsNd) as AstNode::Types).value as AstTypes::Cons;
+        if stateNodeIsNonEmptyList(nodes, tsC.tail) { return String::new(); };
+        argTyId = tsC.head;
+    } else if *tsNd is AstNode::Args && ((*tsNd) as AstNode::Args).value is AstArgs::Cons {
+        asC = ((*tsNd) as AstNode::Args).value as AstArgs::Cons;
+        if stateNodeIsNonEmptyList(nodes, asC.tail) { return String::new(); };
+        if asC.head >= 0 && asC.head < size(nodes) {
+            aNd = &get(*nodes, asC.head);
+            if *aNd is AstNode::Arg && ((*aNd) as AstNode::Arg).value is AstArg::ArgType {
+                argTyId = (((*aNd) as AstNode::Arg).value as AstArg::ArgType).t;
+            };
+        };
+    } else {
+        return String::new();
+    };
+    if argTyId < 0 || argTyId >= size(nodes) { return String::new(); };
+    argNd = &get(*nodes, argTyId);
+    if !(*argNd is AstNode::Type) || !stateIsSelfAssocType(&((*argNd) as AstNode::Type).value, trName, "Output") { return String::new(); };
+    return stateNameText(nodes, bv.n);
+};
+fn traitSpecPredNameInState(st: &St, trName: &String) -> String ~ {
+    cur = HashMap::lookup(&st.traitWhere, trName, 0 - 1);
+    while cur >= 0 && cur < size(&st.nodes) [{ }] ~ {
+        cnd = &get(st.nodes, cur);
+        if !(*cnd is AstNode::WherePreds) || !(((*cnd) as AstNode::WherePreds).value is AstWherePreds::Cons) { return String::new(); };
+        cons = ((*cnd) as AstNode::WherePreds).value as AstWherePreds::Cons;
+        hit = wherePredSpecName(&st.nodes, trName, cons.head);
+        if size(&hit.bytes) > 0 { return hit; };
+        cur = cons.tail;
+    };
+    return String::new();
+};
+fn traitSpecOptionBaseInState(st: &St, trName: &String) -> String ~ {
+    tfIdx = st.traitFns.lookupIndex(trName);
+    if tfIdx < 0 { return String::new(); };
+    fIds = st.traitFns.valueRefAt(tfIdx);
+    for fi in 0..size(*fIds) {
+        fid = get(*fIds, fi);
+        if fid >= 0 && fid < size(&st.nodes) {
+            fnNd = &get(st.nodes, fid);
+            if *fnNd is AstNode::TraitFn {
+                tf = ((*fnNd) as AstNode::TraitFn).value;
+                if tf.isGhost && stateNameText(&st.nodes, tf.n).eqStr("spec") && tf.sig >= 0 && tf.sig < size(&st.nodes) {
+                    snd = &get(st.nodes, tf.sig);
+                    if *snd is AstNode::Signature {
+                        retId = ((*snd) as AstNode::Signature).value.ret;
+                        if retId >= 0 && retId < size(&st.nodes) {
+                            rnd = &get(st.nodes, retId);
+                            if *rnd is AstNode::Type && ((*rnd) as AstNode::Type).value is Type::TNamed {
+                                rn = ((*rnd) as AstNode::Type).value as Type::TNamed;
+                                if size(&rn.args) = 1 {
+                                    ra0 = get(&rn.args, 0);
+                                    if ra0 is GenericArg::TypeArg {
+                                        ra0Ty = (ra0 as GenericArg::TypeArg).ty;
+                                        if stateIsSelfAssocType(&ra0Ty, trName, "Spec") {
+                                            return clone(rn.base);
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return String::new();
+};
+fn traitMethodHasNoRequiresOrWhere(st: &St, trName: &String, methName: &String) -> Bool ~ {
+    tfIdx = st.traitFns.lookupIndex(trName);
+    if tfIdx < 0 { return false; };
+    fIds = st.traitFns.valueRefAt(tfIdx);
+    for fi in 0..size(*fIds) {
+        fid = get(*fIds, fi);
+        if fid >= 0 && fid < size(&st.nodes) {
+            fnNd = &get(st.nodes, fid);
+            if *fnNd is AstNode::TraitFn {
+                tf = ((*fnNd) as AstNode::TraitFn).value;
+                if stateNameText(&st.nodes, tf.n) = *methName {
+                    if stateNodeIsNonEmptyList(&st.nodes, tf.wh) || stateNodeIsNonEmptyList(&st.nodes, tf.ins) { return false; };
+                    return true;
+                };
+            };
+        };
+    };
+    return false;
+};
 fn futureBridgeEligible(st: &St) -> Bool ~ {
     fProto = protocolStr(st, "Future");
     if fProto.isEmpty() { return false; };
@@ -735,11 +883,22 @@ fn futureBridgeEligible(st: &St) -> Bool ~ {
     if lfTpIdx >= 0 && size(st.traitParams.valueRefAt(lfTpIdx)) > 0 { return false; };
     lfSupIdx = st.traitSupers.lookupIndex(&lfProto);
     if lfSupIdx >= 0 && size(st.traitSupers.valueRefAt(lfSupIdx)) > 0 { return false; };
-    lfWhIdx = st.traitWhere.lookupIndex(&lfProto);
-    lfWhNode = if lfWhIdx >= 0 { *st.traitWhere.valueRefAt(lfWhIdx) } else { 0 - 1 };
-    if lfWhNode >= 0 && lfWhNode < size(&st.nodes) {
-        lwn = &get(st.nodes, lfWhNode);
-        if *lwn is AstNode::WherePreds && (((*lwn) as AstNode::WherePreds).value is AstWherePreds::Cons) { return false; };
+    specNmBr = String::fromStr("Spec");
+    bothHaveSpecBr = traitDeclaresAssoc(st, &lfStr, &specNmBr, 1) && traitDeclaresAssoc(st, &fStr, &specNmBr, 1);
+    if bothHaveSpecBr {
+        fPredBr = traitSpecPredNameInState(st, &fStr);
+        lfPredBr = traitSpecPredNameInState(st, &lfStr);
+        if size(&fPredBr.bytes) = 0 || fPredBr != lfPredBr { return false; };
+        fOptBr = traitSpecOptionBaseInState(st, &fStr);
+        lfOptBr = traitSpecOptionBaseInState(st, &lfStr);
+        if size(&fOptBr.bytes) = 0 || fOptBr != lfOptBr { return false; };
+    } else {
+        lfWhIdx = st.traitWhere.lookupIndex(&lfProto);
+        lfWhNode = if lfWhIdx >= 0 { *st.traitWhere.valueRefAt(lfWhIdx) } else { 0 - 1 };
+        if lfWhNode >= 0 && lfWhNode < size(&st.nodes) {
+            lwn = &get(st.nodes, lfWhNode);
+            if *lwn is AstNode::WherePreds && (((*lwn) as AstNode::WherePreds).value is AstWherePreds::Cons) { return false; };
+        };
     };
     if !traitImpliesDropInState(st, &fStr, 16) { return false; };
     outNmF = String::fromStr("Output");
@@ -749,7 +908,12 @@ fn futureBridgeEligible(st: &St) -> Bool ~ {
     if !traitMethodParam1IsSharedRef(st, &fStr, &mPoll) { return false; };
     mPollLin = String::fromStr("pollLinear");
     if !traitMethodParam1IsSharedRef(st, &lfStr, &mPollLin) { return false; };
-    if !traitMethodIsUnconstrainedContract(st, &lfStr, &mPollLin) { return false; };
+    if bothHaveSpecBr {
+        if !traitMethodHasNoRequiresOrWhere(st, &fStr, &mPoll) { return false; };
+        if !traitMethodHasNoRequiresOrWhere(st, &lfStr, &mPollLin) { return false; };
+    } else if !traitMethodIsUnconstrainedContract(st, &lfStr, &mPollLin) {
+        return false;
+    };
     return true;
 };
 fn traitLookupMergeWithBridge(st: &St, cur: TraitLookup, next: TraitLookup) -> TraitLookup ~ {
@@ -1865,7 +2029,7 @@ fn headOwnerOfTy(st: &St, t: Int) -> String ~ {
 fn resolveShorthandProjTrait(st: &mut St, selfTy: Int, assoc: &String, stack: &List<String>, fuel: Int) -> TraitLookup writes(st) ~ {
     sr = resolve(st, selfTy);
     sx = tyAt(st, sr);
-    if st.inTrait && ((sx.kind = TyKind::Param && sx.name.eqStr("Self")) || (sx.kind = TyKind::Named && sx.name.eqStr("Self"))) {
+    if (st.inTrait || size(st.currentTrait.bytes) > 0) && ((sx.kind = TyKind::Param && sx.name.eqStr("Self")) || (sx.kind = TyKind::Named && sx.name.eqStr("Self"))) {
         if size(st.currentTrait.bytes) > 0 {
             found = findAssocTraitInSuper(st, &st.currentTrait, assoc, 16);
             if !(found is TraitLookup::NotFound) { return found; };
