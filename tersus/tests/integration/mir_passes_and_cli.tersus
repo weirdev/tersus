@@ -155,6 +155,8 @@ import data::validator::verdict {
     parseVerdictInts
 };
 import mir::abi::layout {
+    DeclLayout,
+    TagLayout,
     frameDeclTag,
     frameDeclTagByName,
     frameFieldOffsetAt,
@@ -164,6 +166,7 @@ import mir::abi::layout {
     frameTupleLayout,
     frameVariantFieldOffsets,
     frameVariantFieldOffsetsByName,
+    pointerRegAggregateTextOf,
     tagLlvmType
 };
 import mir::abi::nativecalls {
@@ -1043,6 +1046,111 @@ fn testFrameLayouts() -> String ~ {
     };
     return String::new();
 };
+
+fn setDeclAt(decls: &mut List<DeclLayout>, idx: Int, decl: DeclLayout) -> Int writes(decls) ~ {
+    if idx >= 0 && idx < size(&(*decls)) { (*decls).set(idx, decl); };
+    return 0;
+};
+
+fn optEqStr(opt: Option<String>, want: Str<'static>) -> Bool ~ {
+    return opt is Option::Some && (opt as Option::Some).value.eqStr(want);
+};
+
+// pointerRegAggregateTextOf must walk struct and tuple fields in FrameLayouts memory offset order,
+// not declaration order, so reordered structs preserve pointer provenance in register aggregates.
+fn testPointerRegAggregateOffsetOrder() -> String ~ {
+    ptrByte = Type::TAddr { inner: Box::new(Type::TByte) };
+    ptrInt = Type::TAddr { inner: Box::new(Type::TInt) };
+    ptrIntStruct = frameNamed(0, "PtrInt");
+    threeStruct = frameNamed(1, "Three");
+    outerStruct = frameNamed(2, "Outer");
+    emptyStruct = frameNamed(3, "Empty");
+    withZstStruct = frameNamed(4, "WithZst");
+    types = [
+        TypeDecl::DStruct { defId: 0, name: String::fromStr("PtrInt"), fields: [
+            frameField("a", clone(ptrByte)),
+            frameField("b", Type::TInt)
+        ] },
+        TypeDecl::DStruct { defId: 1, name: String::fromStr("Three"), fields: [
+            frameField("a", clone(ptrByte)),
+            frameField("b", Type::TInt),
+            frameField("c", clone(ptrInt))
+        ] },
+        TypeDecl::DStruct { defId: 2, name: String::fromStr("Outer"), fields: [
+            frameField("inner", clone(ptrIntStruct)),
+            frameField("n", Type::TInt)
+        ] },
+        TypeDecl::DStruct { defId: 3, name: String::fromStr("Empty"), fields: [] },
+        TypeDecl::DStruct { defId: 4, name: String::fromStr("WithZst"), fields: [
+            frameField("z", clone(emptyStruct)),
+            frameField("a", clone(ptrByte)),
+            frameField("b", Type::TInt)
+        ] }
+    ];
+    let index: HashMap<String, Int> = HashMap::new();
+    names = [
+        String::fromStr("PtrInt"),
+        String::fromStr("Three"),
+        String::fromStr("Outer"),
+        String::fromStr("Empty"),
+        String::fromStr("WithZst"),
+    ];
+    for i in 0..size(&names) { index.insertIfAbsent(clone(get(&names, i)), i); };
+    fl = frameLayouts(&types, &index);
+    if size(&fl.decls) < 5 { return String::fromStr("expected 5 settled declarations"); };
+    untagged = TagLayout { tagged: false, offset: 0, bytes: 0 };
+
+    // Baseline declaration-order offsets.
+    if !optEqStr(pointerRegAggregateTextOf(&types, &index, &fl, &ptrIntStruct, 2), "{ ptr, i64 }") {
+        return String::fromStr("baseline PtrInt must flatten to { ptr, i64 }");
+    };
+    if !optEqStr(pointerRegAggregateTextOf(&types, &index, &fl, &threeStruct, 3), "{ ptr, i64, ptr }") {
+        return String::fromStr("baseline Three must flatten to { ptr, i64, ptr }");
+    };
+    if !optEqStr(pointerRegAggregateTextOf(&types, &index, &fl, &outerStruct, 3), "{ ptr, i64, i64 }") {
+        return String::fromStr("baseline Outer must flatten to { ptr, i64, i64 }");
+    };
+    if !optEqStr(pointerRegAggregateTextOf(&types, &index, &fl, &withZstStruct, 2), "{ ptr, i64 }") {
+        return String::fromStr("baseline WithZst must flatten to { ptr, i64 }");
+    };
+    tupAB = Type::TTuple { elems: [clone(ptrByte), Type::TInt] };
+    tupBA = Type::TTuple { elems: [Type::TInt, clone(ptrByte)] };
+    if !optEqStr(pointerRegAggregateTextOf(&types, &index, &fl, &tupAB, 2), "{ ptr, i64 }")
+        || !optEqStr(pointerRegAggregateTextOf(&types, &index, &fl, &tupBA, 2), "{ i64, ptr }") {
+        return String::fromStr("tuple pointer reg aggregate text mismatch");
+    };
+
+    // Perturb PtrInt offsets to [8, 0]: { Addr<Byte>, Int } must become "{ i64, ptr }", NOT "{ ptr, i64 }".
+    d0 = setDeclAt(&mut fl.decls, 0, DeclLayout { tag: clone(untagged), variantOffsets: [[8, 0]] });
+    if !optEqStr(pointerRegAggregateTextOf(&types, &index, &fl, &ptrIntStruct, 2), "{ i64, ptr }") {
+        return String::fromStr("perturbed PtrInt [8, 0] must flatten to { i64, ptr }");
+    };
+    // Perturb Three offsets to [16, 0, 8]: { Addr<Byte>, Int, Addr<Int> } -> "{ i64, ptr, ptr }".
+    d1 = setDeclAt(&mut fl.decls, 1, DeclLayout { tag: clone(untagged), variantOffsets: [[16, 0, 8]] });
+    if !optEqStr(pointerRegAggregateTextOf(&types, &index, &fl, &threeStruct, 3), "{ i64, ptr, ptr }") {
+        return String::fromStr("perturbed Three [16, 0, 8] must flatten to { i64, ptr, ptr }");
+    };
+    // Perturb Outer offsets to [8, 0] with PtrInt still [8, 0]: n@0 (i64), inner.b@8 (i64), inner.a@16 (ptr).
+    d2 = setDeclAt(&mut fl.decls, 2, DeclLayout { tag: clone(untagged), variantOffsets: [[8, 0]] });
+    if !optEqStr(pointerRegAggregateTextOf(&types, &index, &fl, &outerStruct, 3), "{ i64, i64, ptr }") {
+        return String::fromStr("nested perturbed Outer/PtrInt must flatten to { i64, i64, ptr }");
+    };
+    // Perturb WithZst offsets to [0, 8, 0]: ZST at 0 skipped, Int@0, Addr<Byte>@8 -> "{ i64, ptr }".
+    d3 = setDeclAt(&mut fl.decls, 4, DeclLayout { tag: clone(untagged), variantOffsets: [[0, 8, 0]] });
+    if !optEqStr(pointerRegAggregateTextOf(&types, &index, &fl, &withZstStruct, 2), "{ i64, ptr }") {
+        return String::fromStr("perturbed WithZst [0, 8, 0] must flatten to { i64, ptr }");
+    };
+    // Malformed overlapping or gapped offsets must fail closed (None).
+    d4 = setDeclAt(&mut fl.decls, 0, DeclLayout { tag: clone(untagged), variantOffsets: [[0, 0]] });
+    if !(pointerRegAggregateTextOf(&types, &index, &fl, &ptrIntStruct, 2) is Option::None) {
+        return String::fromStr("overlapping offsets [0, 0] must fail closed in pointerRegAggregateTextOf");
+    };
+    d5 = setDeclAt(&mut fl.decls, 0, DeclLayout { tag: clone(untagged), variantOffsets: [[0, 16]] });
+    if !(pointerRegAggregateTextOf(&types, &index, &fl, &ptrIntStruct, 2) is Option::None) {
+        return String::fromStr("gapped offsets [0, 16] must fail closed in pointerRegAggregateTextOf");
+    };
+    return String::new();
+};
 fn testNativeLayoutSafety() -> String ~ {
     maxBytes = 9223372036854775807;
     almostMaxWords = Type::TArray { elem: Box::new(Type::TInt), size: Size::SConst { n: 1152921504606846975 } };
@@ -1443,6 +1551,8 @@ fn testAll() -> Int ~ {
     if size(&abiGraphErr.bytes) > 0 { return fail(&abiGraphErr); };
     frameTableErr = testFrameLayouts();
     if size(&frameTableErr.bytes) > 0 { return fail(&frameTableErr); };
+    regOrderErr = testPointerRegAggregateOffsetOrder();
+    if size(&regOrderErr.bytes) > 0 { return fail(&regOrderErr); };
     abiKeyErr = testNativeDeepKey();
     if size(&abiKeyErr.bytes) > 0 { return fail(&abiKeyErr); };
     abiLifetimeErr = testNativeLifetimeArg();

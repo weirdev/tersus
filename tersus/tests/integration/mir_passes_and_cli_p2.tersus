@@ -69,9 +69,13 @@ import data::ast::ast {
 };
 import data::codec::codec {
     ClosureMode,
+    FloatKind,
+    ParamKind,
     Region,
     Size,
     Token,
+    Type,
+    WordKind,
     renderTypeForName,
     sizeAt,
     tokenize,
@@ -128,6 +132,14 @@ import data::meta::meta {
     stripLocalPrefix
 };
 import data::reader::reader { tokenizeMir };
+import mir::abi::layout {
+    boundedLayoutGraph,
+    boundedLayoutOf,
+    checkNativeLayout,
+    frameLayoutOf,
+    frameLayouts,
+    layoutGraph
+};
 import mir::analysis::fninfo { isSliceCloneFn, noStorage, protocolStorageOf };
 import mir::analysis::types { boxedLoanRef, emptyTypeTable, holdsMutRef, holdsRefStored };
 import mir::copies::calls {
@@ -157,11 +169,12 @@ import mir::copies::worklist {
 };
 import mir::encode::calls { fnValueSignature, mentionsParameter, permissionFree };
 import mir::encode::program { validAnnotation };
-import mir::erase::erase { plainName };
+import mir::erase::erase { castLayoutAt, plainName };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord };
 import mir::full::read { noFull };
 import mir::full::tokens { tokenLine };
 import mir::mono::tokens { monoNamedName };
+import mir::reader::reader { Field, TypeDecl, Variant };
 
 fn fail(msg: &String) -> Int ~ {
     d1 = "FAIL mir_passes_and_cli_p2: ".printError();
@@ -2321,7 +2334,214 @@ fn testValidatorExitGate(tmpBase: &String) -> String ~ {
     };
     return String::new();
 };
+struct LayoutAgreementCase { pub ty: Type, pub size: Int, pub align: Int };
+impl Clone for LayoutAgreementCase { };
+fn layoutAgreeOk(ty: Type, size: Int, align: Int) -> LayoutAgreementCase ~ {
+    return LayoutAgreementCase { ty: ty, size: size, align: align };
+};
+fn layoutNamed(defId: Int, name: Str<'static>) -> Type ~ {
+    return Type::TNamed { defId: defId, base: String::fromStr(name), args: [] };
+};
+fn layoutField(name: Str<'static>, ty: Type) -> Field ~ {
+    return Field { name: String::fromStr(name), ty: ty };
+};
+
+fn testSharedLayoutCalculators() -> String ~ {
+    maxBytes = 9223372036854775807;
+    wideTy = Type::TWord { kind: WordKind::I128 };
+    emptyTy = layoutNamed(0, "Empty");
+    pairTy = layoutNamed(1, "Pair");
+    wideStructTy = layoutNamed(2, "WideStruct");
+    zstCarrierTy = layoutNamed(3, "ZstCarrier");
+    nestedStructTy = layoutNamed(4, "NestedStruct");
+    smallEnumTy = layoutNamed(5, "SmallEnum");
+    wideEnumTy = layoutNamed(6, "WideEnum");
+    nestedEnumTy = layoutNamed(7, "NestedEnum");
+    nodeTy = layoutNamed(8, "Node");
+    loopTy = layoutNamed(9, "Loop");
+    outerTy = layoutNamed(10, "Outer");
+    lostTy = layoutNamed(11, "Lost");
+    pastTy = layoutNamed(12, "Past");
+    types = [
+        TypeDecl::DStruct { defId: 0, name: String::fromStr("Empty"), fields: [] },
+        TypeDecl::DStruct { defId: 1, name: String::fromStr("Pair"), fields: [layoutField("a", Type::TByte), layoutField("b", Type::TInt)] },
+        TypeDecl::DStruct { defId: 2, name: String::fromStr("WideStruct"), fields: [layoutField("a", Type::TByte), layoutField("w", clone(wideTy)), layoutField("z", Type::TBool)] },
+        TypeDecl::DStruct { defId: 3, name: String::fromStr("ZstCarrier"), fields: [
+            layoutField("z0", clone(emptyTy)),
+            layoutField("b", Type::TByte),
+            layoutField("z1", Type::TTuple { elems: [] }),
+            layoutField("n", Type::TInt),
+            layoutField("z2", Type::TBlock { inner: Box::new(Type::TInt), region: Region::RSystem })
+        ] },
+        TypeDecl::DStruct { defId: 4, name: String::fromStr("NestedStruct"), fields: [
+            layoutField("p", clone(pairTy)),
+            layoutField("w", clone(wideStructTy)),
+            layoutField("t", Type::TTuple { elems: [Type::TByte, clone(pairTy)] })
+        ] },
+        TypeDecl::DEnum { defId: 5, name: String::fromStr("SmallEnum"), variants: [
+            Variant { name: String::fromStr("SA"), fields: [layoutField("x", Type::TByte), layoutField("y", Type::TBool)] },
+            Variant { name: String::fromStr("SB"), fields: [] }
+        ] },
+        TypeDecl::DEnum { defId: 6, name: String::fromStr("WideEnum"), variants: [
+            Variant { name: String::fromStr("WA"), fields: [] },
+            Variant { name: String::fromStr("WB"), fields: [layoutField("b", Type::TByte), layoutField("w", clone(wideTy))] },
+            Variant { name: String::fromStr("WC"), fields: [layoutField("n", Type::TInt)] }
+        ] },
+        TypeDecl::DEnum { defId: 7, name: String::fromStr("NestedEnum"), variants: [
+            Variant { name: String::fromStr("NA"), fields: [layoutField("p", clone(pairTy))] },
+            Variant { name: String::fromStr("NB"), fields: [layoutField("we", clone(wideEnumTy)), layoutField("b", Type::TByte)] }
+        ] },
+        TypeDecl::DStruct { defId: 8, name: String::fromStr("Node"), fields: [
+            layoutField("next", Type::TAddr { inner: Box::new(clone(nodeTy)) }),
+            layoutField("v", Type::TInt)
+        ] },
+        TypeDecl::DStruct { defId: 9, name: String::fromStr("Loop"), fields: [layoutField("next", clone(loopTy))] },
+        TypeDecl::DStruct { defId: 10, name: String::fromStr("Outer"), fields: [layoutField("l", clone(loopTy))] },
+        TypeDecl::DStruct { defId: 11, name: String::fromStr("Lost"), fields: [layoutField("x", layoutNamed(99, "Missing"))] },
+        TypeDecl::DStruct { defId: 12, name: String::fromStr("Past"), fields: [
+            layoutField("a", Type::TArray { elem: Box::new(Type::TByte), size: Size::SConst { n: maxBytes } }),
+            layoutField("b", Type::TInt)
+        ] }
+    ];
+    let index: HashMap<String, Int> = HashMap::new();
+    names = [
+        String::fromStr("Empty"),
+        String::fromStr("Pair"),
+        String::fromStr("WideStruct"),
+        String::fromStr("ZstCarrier"),
+        String::fromStr("NestedStruct"),
+        String::fromStr("SmallEnum"),
+        String::fromStr("WideEnum"),
+        String::fromStr("NestedEnum"),
+        String::fromStr("Node"),
+        String::fromStr("Loop"),
+        String::fromStr("Outer"),
+        String::fromStr("Lost"),
+        String::fromStr("Past"),
+    ];
+    for i in 0..size(&names) { index.insertIfAbsent(clone(get(&names, i)), i); };
+    fl = frameLayouts(&types, &index);
+    bg = boundedLayoutGraph(&types);
+    ng = layoutGraph(&types);
+    let noPath: List<String> = [];
+
+    // All three calculators (FrameLayouts, walkLayout/boundedLayoutOf, castLayoutAt) plus native checkNativeLayout
+    // must agree on every erased valid type (I128, ZSTs, nested structs/tuples/enums, arrays, pointer cycles).
+    erasedCases = [
+        layoutAgreeOk(Type::TInt, 8, 8),
+        layoutAgreeOk(Type::TByte, 1, 1),
+        layoutAgreeOk(Type::TBool, 1, 1),
+        layoutAgreeOk(Type::TFloat { kind: FloatKind::F64 }, 8, 8),
+        layoutAgreeOk(clone(wideTy), 16, 16),
+        layoutAgreeOk(Type::TAddr { inner: Box::new(Type::TByte) }, 8, 8),
+        layoutAgreeOk(clone(emptyTy), 0, 1),
+        layoutAgreeOk(Type::TTuple { elems: [] }, 0, 1),
+        layoutAgreeOk(Type::TArray { elem: Box::new(clone(emptyTy)), size: Size::SConst { n: 4 } }, 0, 1),
+        layoutAgreeOk(Type::TArray { elem: Box::new(Type::TInt), size: Size::SConst { n: 0 } }, 0, 8),
+        layoutAgreeOk(clone(pairTy), 16, 8),
+        layoutAgreeOk(clone(wideStructTy), 48, 16),
+        layoutAgreeOk(clone(nestedStructTy), 96, 16),
+        layoutAgreeOk(clone(smallEnumTy), 8, 4),
+        layoutAgreeOk(clone(wideEnumTy), 48, 16),
+        layoutAgreeOk(clone(nestedEnumTy), 80, 16),
+        layoutAgreeOk(clone(nodeTy), 16, 8),
+        layoutAgreeOk(Type::TTuple { elems: [Type::TByte, clone(wideTy), clone(emptyTy), Type::TBool] }, 48, 16),
+        layoutAgreeOk(Type::TTuple { elems: [clone(smallEnumTy), clone(nestedEnumTy)] }, 96, 16),
+        layoutAgreeOk(Type::TArray { elem: Box::new(clone(wideStructTy)), size: Size::SConst { n: 3 } }, 144, 16)
+    ];
+    for c in &erasedCases {
+        fr = frameLayoutOf(&index, &fl, &c.ty);
+        br = boundedLayoutOf(&types, &c.ty, &mut bg);
+        nr = checkNativeLayout(&types, &c.ty, &mut ng);
+        cr = castLayoutAt(&types, &c.ty, &noPath, 0);
+        if fr is Result::Err || br is Result::Err || nr is Result::Err || !cr.ok {
+            return "shared calculators failed on valid type ".concatString(renderTypeForName(&c.ty));
+        };
+        fl0 = (fr as Result::Ok).value;
+        bl0 = (br as Result::Ok).value;
+        nl0 = (nr as Result::Ok).value.layout;
+        cl0 = cr.layout;
+        if fl0.size != c.size || fl0.align != c.align
+            || bl0.size != fl0.size || bl0.align != fl0.align
+            || nl0.size != fl0.size || nl0.align != fl0.align
+            || cl0.size != fl0.size || cl0.align != fl0.align {
+            return "shared calculators disagreed on ".concatString(renderTypeForName(&c.ty));
+        };
+    };
+
+    // Pre-erasure types with TBlock / TUninit: FrameLayouts, boundedLayoutOf, and castLayoutAt must agree.
+    ghostCases = [
+        layoutAgreeOk(Type::TBlock { inner: Box::new(clone(wideStructTy)), region: Region::RSystem }, 0, 1),
+        layoutAgreeOk(Type::TUninit { inner: Box::new(clone(wideStructTy)) }, 48, 16),
+        layoutAgreeOk(clone(zstCarrierTy), 16, 8),
+        layoutAgreeOk(Type::TTuple { elems: [Type::TBlock { inner: Box::new(Type::TInt), region: Region::RSystem }, Type::TUninit { inner: Box::new(clone(pairTy)) }] }, 16, 8)
+    ];
+    for c in &ghostCases {
+        fr = frameLayoutOf(&index, &fl, &c.ty);
+        br = boundedLayoutOf(&types, &c.ty, &mut bg);
+        cr = castLayoutAt(&types, &c.ty, &noPath, 0);
+        if fr is Result::Err || br is Result::Err || !cr.ok {
+            return "ghost-aware calculators failed on ".concatString(renderTypeForName(&c.ty));
+        };
+        fl0 = (fr as Result::Ok).value;
+        bl0 = (br as Result::Ok).value;
+        cl0 = cr.layout;
+        if fl0.size != c.size || fl0.align != c.align
+            || bl0.size != fl0.size || bl0.align != fl0.align
+            || cl0.size != fl0.size || cl0.align != fl0.align {
+            return "ghost-aware calculators disagreed on ".concatString(renderTypeForName(&c.ty));
+        };
+    };
+
+    // Cycles and Int overflows must be refused by all calculators.
+    refusedAll = [
+        clone(loopTy),
+        clone(outerTy),
+        clone(pastTy),
+        Type::TArray { elem: Box::new(Type::TInt), size: Size::SConst { n: 1152921504606846976 } },
+        Type::TTuple { elems: [Type::TArray { elem: Box::new(Type::TByte), size: Size::SConst { n: maxBytes } }, Type::TInt] }
+    ];
+    for ty in &refusedAll {
+        if !(frameLayoutOf(&index, &fl, ty) is Result::Err)
+            || !(boundedLayoutOf(&types, ty, &mut bg) is Result::Err)
+            || !(checkNativeLayout(&types, ty, &mut ng) is Result::Err)
+            || castLayoutAt(&types, ty, &noPath, 0).ok {
+            return "cycle or overflow was not refused by all calculators for ".concatString(renderTypeForName(ty));
+        };
+    };
+
+    // Missing declarations must fail closed in FrameLayouts, native ABI, and Block::cast.
+    missingTys = [clone(lostTy), layoutNamed(99, "Missing")];
+    for ty in &missingTys {
+        if !(frameLayoutOf(&index, &fl, ty) is Result::Err)
+            || !(checkNativeLayout(&types, ty, &mut ng) is Result::Err)
+            || castLayoutAt(&types, ty, &noPath, 0).ok {
+            return "missing declaration was not refused for ".concatString(renderTypeForName(ty));
+        };
+    };
+
+    // Block::cast stricter refusals: TVar, TParam, TVariant, unsized array, and nesting past depth cap.
+    deep = Type::TInt;
+    for i in 0..18 { deep = Type::TArray { elem: Box::new(deep), size: Size::SConst { n: 1 } }; };
+    castStrictRefused = [
+        Type::TVar { n: 0 },
+        Type::TParam { name: String::fromStr("T"), kind: ParamKind::TypeParam },
+        Type::TVariant { name: String::fromStr("SA") },
+        Type::TArray { elem: Box::new(Type::TInt), size: Size::SParam { name: String::fromStr("N") } },
+        deep
+    ];
+    for ty in &castStrictRefused {
+        if castLayoutAt(&types, ty, &noPath, 0).ok {
+            return "castLayoutAt failed to refuse strict-only type ".concatString(renderTypeForName(ty));
+        };
+    };
+    return String::new();
+};
+
 fn testAll() -> Int ~ {
+    sharedLayoutErr = testSharedLayoutCalculators();
+    if size(&sharedLayoutErr.bytes) > 0 { return fail(&sharedLayoutErr); };
+
     p15bErr = testPhase15b();
     if size(&p15bErr.bytes) > 0 { return fail(&p15bErr); };
 
