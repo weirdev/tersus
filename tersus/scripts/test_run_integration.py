@@ -119,8 +119,7 @@ class ManifestTest(unittest.TestCase):
             ['flat-patterns-b1', 'profile_build', 'profile_entry'], ['mir_passes_and_cli_p2:checked'],
         ])
         self.assertEqual([s.name for s in heavy_b1.lanes[0].suites],
-                         ['worker_pack_origins:checked', 'check_pack_origins', 'raw-task-source', 'native_declarations'])
-        self.assertEqual(heavy_b1.lanes[0].suites[-2].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
+                         ['native_declarations'])
         self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
                          ['protected_payloads', 'protected_payload_units:checked', 'selected_imports:fast'])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_b2.lanes], [
@@ -139,7 +138,7 @@ class ManifestTest(unittest.TestCase):
             'parallel_passes_regression:checked', 'property_models:checked',
             'inproc_workers:checked', 'inproc_workers:fast',
             'os_linux_freestanding:checked', 'os_linux_freestanding:fast',
-            'cache_and_seed_refusal:checked', 'failure_workers:checked',
+            'failure_workers:checked',
         ])
         patterns_a = buckets['integration-patterns-a']
         self.assertEqual([s.name for s in patterns_a.lanes[0].suites], [
@@ -150,11 +149,13 @@ class ManifestTest(unittest.TestCase):
             ['flat-patterns-b2b'], ['check_max_flow_certificate', 'source_fixtures'],
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
-            ['test_supervisor', 'differential_backends', 'differential_codec'],
-            ['failure_stages', 'unit', 'test_reports', 'test_schedule:checked',
+            ['worker_pack_origins:checked', 'check_pack_origins', 'raw-task-source',
+             'test_supervisor', 'differential_backends', 'differential_codec'],
+            ['cache_and_seed_refusal:checked', 'failure_stages', 'unit', 'test_reports', 'test_schedule:checked',
              'test_weights', 'test_integration_worker', 'test_ir_coverage', 'test_mutations',
              'mutation_baselines'],
         ])
+        self.assertEqual(runtime_a.lanes[0].suites[2].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
         self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-1:]], ['native_interfaces:fast'])
         self.assertEqual(runtime_b.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])
         self.assertEqual([s.name for s in runtime_b.lanes[1].suites[-3:]],
