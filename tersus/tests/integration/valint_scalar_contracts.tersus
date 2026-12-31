@@ -1,0 +1,117 @@
+import compiler::os { execMemfd, getEnv, splitLines };
+import data::validator::validator {
+    BigInt, DifferenceFact, ExecutionBlock, ExecutionEnd, ExecutionStep,
+    LocalBindingPair, ValInt, ValidatorRelation, ValueRef,
+    emptyValidatorContext, encodeWireFunctionWithBindings,
+    viFromMag, viNegOne, viOne, viSmall, viSmall128, viZero, wireMaxScopeDepth
+};
+
+fn runWireVerdict(wireText: &String, validator: &String) -> String ~ {
+    batch = "1\n".concatString(wireText);
+    args = [];
+    verdict = execMemfd(validator, &args, &batch, true);
+    if !verdict.ok || verdict.code != 0 { return String::fromStr("ERR_EXEC"); };
+    verdictLines = splitLines(&verdict.stdout);
+    if size(&verdictLines) = 0 { return String::fromStr("ERR_EMPTY"); };
+    return clone(get(&verdictLines, 0));
+};
+
+// Check a 2-edge chain (1 - 0 <= d, 2 - 1 <= w) against goal 2 <= 0 (B = 0) or 2 < 0 (B = -1).
+fn checkTwoEdgeDifference(d: ValInt, w: ValInt, strict: Bool, expectValid: Bool, validator: &String) -> Int ~ {
+    ctx = emptyValidatorContext();
+    ctx.differences.push(DifferenceFact { left: 1, right: 0, bound: d });
+    ctx.differences.push(DifferenceFact { left: 2, right: 1, bound: w });
+    rel = if strict { ValidatorRelation::Less } else { ValidatorRelation::AtMost };
+    blk = ExecutionBlock {
+        id: 0,
+        steps: [
+            ExecutionStep::Check {
+                relation: rel,
+                left: ValueRef::Term { term: 2 },
+                right: ValueRef::Term { term: 0 },
+                quiet: false,
+            },
+        ],
+        end: ExecutionEnd::Done,
+    };
+    let bindings: List<LocalBindingPair> = [];
+    blocks = [blk];
+    wire = encodeWireFunctionWithBindings(0, &ctx, &bindings, 4, 1, &blocks, wireMaxScopeDepth());
+    verdict = runWireVerdict(&wire, validator);
+    if expectValid {
+        if verdict.eqStr("0 0 -1 -1 -1") { return 0; };
+        dE = verdict.printError();
+        return 1;
+    };
+    if verdict.startsWith("1 ") { return 0; };
+    dE = verdict.printError();
+    return 2;
+};
+
+fn checkThreeEdgeBigSum(validator: &String) -> Int ~ {
+    // 9223372036854775800 + 10 = 9223372036854775810 (exceeds i64, canonicalized via viFromMag)
+    // Subtracting 9223372036854775810 via 3rd edge yields 0 <= 0 -> Valid.
+    // Base 2^30 = 1073741824; 2^63 = 8 * 2^60 = [0, 0, 8].
+    // 9223372036854775810 = 2^63 + 2 = [2, 0, 8].
+    negBig = viFromMag(true, [2, 0, 8]);
+    ctx = emptyValidatorContext();
+    ctx.differences.push(DifferenceFact { left: 1, right: 0, bound: viSmall(9223372036854775800) });
+    ctx.differences.push(DifferenceFact { left: 2, right: 1, bound: viSmall(10) });
+    ctx.differences.push(DifferenceFact { left: 3, right: 2, bound: negBig });
+    blk = ExecutionBlock {
+        id: 0,
+        steps: [
+            ExecutionStep::Check {
+                relation: ValidatorRelation::AtMost,
+                left: ValueRef::Term { term: 3 },
+                right: ValueRef::Term { term: 0 },
+                quiet: false,
+            },
+        ],
+        end: ExecutionEnd::Done,
+    };
+    let bindings: List<LocalBindingPair> = [];
+    blocks = [blk];
+    wire = encodeWireFunctionWithBindings(0, &ctx, &bindings, 5, 1, &blocks, wireMaxScopeDepth());
+    verdict = runWireVerdict(&wire, validator);
+    if verdict.eqStr("0 0 -1 -1 -1") { return 0; };
+    dE = verdict.printError();
+    return 1;
+};
+
+// Verify data::validator::validator constructor contracts directly.
+z = viZero();
+o = viOne();
+no = viNegOne();
+s = viSmall(-7);
+affirm z is ValInt::Small;
+affirm (z as ValInt::Small).v = 0;
+affirm o is ValInt::Small;
+affirm (o as ValInt::Small).v = 1;
+affirm no is ValInt::Small;
+affirm (no as ValInt::Small).v = -1;
+affirm s is ValInt::Small;
+affirm (s as ValInt::Small).v = -7;
+
+validator = getEnv(String::fromStr("TERSUS_VALIDATOR_BIN"));
+if !validator.ok { return 12; };
+
+// 1. Reachable legal early winning return: d = 3, w = -3, B = 0 -> d + w = 0 <= 0 (Valid).
+if checkTwoEdgeDifference(viSmall(3), viSmall(-3), false, true, &validator.value) != 0 { return 20; };
+
+// 2. Off-by-one non-winning comparison: d = 3, w = -3, B = -1 -> d + w = 0 > -1 (Unproved).
+if checkTwoEdgeDifference(viSmall(3), viSmall(-3), true, false, &validator.value) != 0 { return 21; };
+
+// 3. Strict early winning return: d = 3, w = -4, B = -1 -> d + w = -1 <= -1 (Valid).
+if checkTwoEdgeDifference(viSmall(3), viSmall(-4), true, true, &validator.value) != 0 { return 22; };
+
+// 4. Signed 64-bit exact boundary: d = -9223372036854775800, w = -8 -> d + w = i64::MIN <= -1 (Valid).
+if checkTwoEdgeDifference(viSmall(-9223372036854775800), viSmall(-8), true, true, &validator.value) != 0 { return 23; };
+
+// 5. Overflow-to-Big non-wrapping: d = 9223372036854775800, w = 10 -> positive Big, MUST NOT win against B = 0.
+if checkTwoEdgeDifference(viSmall(9223372036854775800), viSmall(10), false, false, &validator.value) != 0 { return 24; };
+
+// 6. Overflow-to-Big exact cancellation back to 0 <= 0 (Valid).
+if checkThreeEdgeBigSum(&validator.value) != 0 { return 25; };
+
+return 0;

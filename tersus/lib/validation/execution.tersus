@@ -110,11 +110,14 @@ import validation::state {
     bindLocal,
     booleanCheck,
     emptyMergePairs,
+    freezeTemplate,
     localsUndone,
     stateLocalsBefore,
     noTemplates,
     resolveArguments,
     resolveValue,
+    sameTemplate,
+    templateFrozen,
     termInUse
 };
 import validation::validation { entailsGoal };
@@ -1576,62 +1579,71 @@ fn contextWithVariant(context: ValidatorContext, fact: VariantFact) -> Validator
     return ValidatorContext { equalities: equalities, applications: applications, constants: constants, orders: orders, different: different, variants: p4t0, fieldFunctions: fieldFunctions, constructorFunctions: constructorFunctions, constructorFields: constructorFields, differences: differences };
 };
 
-fn sameValueRef(a: &ValueRef, b: &ValueRef) -> Bool {
-    if a is ValueRef::Term && b is ValueRef::Term {
-        return (a as ValueRef::Term).term = (b as ValueRef::Term).term;
-    };
-    if a is ValueRef::Local && b is ValueRef::Local {
-        return (a as ValueRef::Local).local = (b as ValueRef::Local).local;
-    };
-    return false;
-};
-
-fn sameIntList(a: &List<Int>, b: &List<Int>) -> Bool {
-    if size(a) != size(b) { return false; };
-    for i in 0..size(a) {
-        if get(a, i) != get(b, i) { return false; };
-    };
-    return true;
-};
-
-fn sameTemplateNode(a: &TemplateNode, b: &TemplateNode) -> Bool {
-    if sameTemplateNodeKind(a.kind, b.kind) = false || sameValidatorFn(a.function, b.function) = false { return false; };
-    if sameValueRef(a.value, b.value) = false { return false; };
-    return sameIntList(a.arguments, b.arguments);
-};
-
-fn sameTemplateRelation(a: &TemplateRelation, b: &TemplateRelation) -> Bool {
-    return sameRelation(a.relation, b.relation) && a.left = b.left && a.right = b.right;
-};
-
-fn sameTemplate(a: &ForallTemplate, b: &ForallTemplate) -> Bool {
-    if sameTemplateRelation(a.body, b.body) = false { return false; };
-    if size(a.nodes) != size(b.nodes) || size(a.guards) != size(b.guards) { return false; };
-    for i in 0..size(a.nodes) {
-        if sameTemplateNode(get(a.nodes, i), get(b.nodes, i)) = false { return false; };
-    };
-    for j in 0..size(a.guards) {
-        if sameTemplateRelation(get(a.guards, j), get(b.guards, j)) = false { return false; };
-    };
-    return true;
-};
-
-fn stepAssumeForall(initial: ExecutionState, step: &ExecutionStep, i: Int) -> ExecutionResult {
-    state = initial;
-    if step is ExecutionStep::AssumeForall {
-        assumed = step as ExecutionStep::AssumeForall;
-        newTemplate = clone(assumed.template);
-        kept = noTemplates();
-        for t in state.templates {
-            if t.id != newTemplate.id && sameTemplate(t, newTemplate) = false {
-                kept.push(clone(t));
+fn appendReplacedTemplate(prev: &List<ForallTemplate>, newTemplate: ForallTemplate) -> List<ForallTemplate>
+    [{ affirm templateFrozen(newTemplate) === true; }]
+    [{
+        affirm size(return) >= 1;
+        affirm get(return, size(return) - 1) === newTemplate;
+        affirm templateFrozen(get(return, size(return) - 1)) === true;
+        affirm forall k where k >= 0, k < size(return): templateFrozen(get(return, k)) === true;
+    }]
+{
+    kept = noTemplates();
+    nPrev = size(prev);
+    for ti in 0..nPrev
+        [{
+            affirm ti >= 0;
+            affirm ti <= nPrev;
+            affirm nPrev = size(prev);
+            affirm forall k where k >= 0, k < size(kept): templateFrozen(get(kept, k)) === true;
+        }]
+    {
+        t = get(prev, ti);
+        if templateFrozen(t) {
+            if t.id != newTemplate.id {
+                if sameTemplate(t, &newTemplate) = false {
+                    kept.push(clone(t));
+                };
             };
         };
-        kept.push(newTemplate);
-        state.templates = kept;
-        return ExecutionResult { outcome: StepOutcome::Ok, state: state };
     };
-    return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: state };
+    kept.push(newTemplate);
+    return kept;
+};
+
+fn stepAssumeForall(initial: ExecutionState, step: &ExecutionStep, i: Int) -> ExecutionResult
+    [{}]
+    [{
+        affirm return.state.locals === initial.locals;
+        affirm (step is ExecutionStep::AssumeForall)
+            => (return.outcome is StepOutcome::Ok)
+            => size(return.state.templates) >= 1;
+        affirm (step is ExecutionStep::AssumeForall)
+            => (return.outcome is StepOutcome::Ok)
+            => templateFrozen(get(return.state.templates, size(return.state.templates) - 1)) === true;
+        affirm (step is ExecutionStep::AssumeForall)
+            => (return.outcome is StepOutcome::Ok)
+            => size(get(return.state.templates, size(return.state.templates) - 1).nodes)
+                = size((step as ExecutionStep::AssumeForall).template.nodes);
+        affirm (step is ExecutionStep::AssumeForall)
+            => (return.outcome is StepOutcome::Ok)
+            => get(return.state.templates, size(return.state.templates) - 1).body === (step as ExecutionStep::AssumeForall).template.body;
+        affirm forall k where step is ExecutionStep::AssumeForall, return.outcome is StepOutcome::Ok, k
+            >= 0, k
+            < size(return.state.templates): templateFrozen(get(return.state.templates, k)) === true;
+    }]
+{
+    ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } = initial;
+    if step is ExecutionStep::AssumeForall {
+        assumed = step as ExecutionStep::AssumeForall;
+        frozen = freezeTemplate(&locals, &assumed.template);
+        if frozen.ok { } else {
+            return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } };
+        };
+        kept = appendReplacedTemplate(&templates, frozen.template);
+        return ExecutionResult { outcome: StepOutcome::Ok, state: ExecutionState { context: context, locals: locals, templates: kept, alloc: alloc, localLimit: localLimit } };
+    };
+    return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } };
 };
 
 fn stepAssume(initial: ExecutionState, step: &ExecutionStep, i: Int, facts: FactIndex) -> Stepped {

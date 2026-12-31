@@ -70,6 +70,16 @@ import mir::pack::proofs { PackTerm };
 // Typed step and block wrappers carrying optional obligation notes for refusal
 // diagnostics (`pass validation-note`). Wire serialization strips notes and
 // encodes the shared `data::validator::validator` types directly.
+ghost struct EffectQuery { pub local: Int, };
+ghost struct StepIdxQuery { pub idx: Int, };
+
+ghost fn ghostStepIdxAt(xs: &List<EncStep>, delta: Int) -> StepIdxQuery
+    [{ affirm delta >= 0; affirm delta <= 1000000; }]
+    [{ affirm return.idx = size(xs) + delta; }]
+{
+    return StepIdxQuery { idx: size(xs) + delta };
+};
+
 struct EncStep {
     pub step: ExecutionStep,
     pub note: String,
@@ -89,10 +99,41 @@ impl Clone for EncBlock { };
 fn encStep(s: ExecutionStep) -> EncStep [{}] [{ affirm return.step === s; }] {
     return EncStep { step: s, note: String::new() };
 };
-fn stripEncSteps(steps: &List<EncStep>) -> List<ExecutionStep> ~ {
-    out = [];
-    for s in steps { out.push(clone(s.step)); };
+fn stripEncStepsFor(steps: &List<EncStep>, ghost query: &StepIdxQuery) -> List<ExecutionStep>
+    [{}]
+    [{
+        affirm size(return) = size(steps);
+        affirm query.idx >= 0
+            => query.idx < size(steps)
+            => get(return, query.idx) === get(steps, query.idx).step;
+    }]
+{
+    n = size(steps);
+    let out: List<ExecutionStep> = [];
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(steps);
+            affirm size(out) = i;
+            affirm query.idx >= 0
+                => query.idx < i
+                => get(out, query.idx) === get(steps, query.idx).step;
+        }]
+        shrinks n - i
+    {
+        out.push(clone(get(steps, i).step));
+        i = i + 1;
+    };
     return out;
+};
+fn stripEncSteps(steps: &List<EncStep>) -> List<ExecutionStep>
+    [{}]
+    [{ affirm size(return) = size(steps); }]
+{
+    ghost q = StepIdxQuery { idx: 0 };
+    return stripEncStepsFor(steps, &q);
 };
 fn encBlockToWire(b: &EncBlock) -> ExecutionBlock ~ {
     return ExecutionBlock { id: b.id, steps: stripEncSteps(&b.steps), end: clone(b.end) };
@@ -145,9 +186,14 @@ fn assumeStep(relation: Int, left: ValueRef, right: ValueRef) -> EncStep [{}] [{
 }] {
     return assumeStepRel(relOfInt(relation), left, right);
 };
-fn assignStep(local: Int, value: ValueRef) -> EncStep [{}] [{
-    affirm return.step === ExecutionStep::Assign { local: local, value: value };
-}] {
+fn assignStep(local: Int, value: ValueRef) -> EncStep
+    [{}]
+    [{
+        affirm return.step === ExecutionStep::Assign { local: local, value: value };
+        affirm return.step is ExecutionStep::Assign;
+        affirm (return.step as ExecutionStep::Assign).local = local;
+    }]
+{
     return encStep(ExecutionStep::Assign { local: local, value: value });
 };
 
@@ -1211,7 +1257,10 @@ fn applyBuiltinStep(local: Int, b: ValidatorBuiltin, args: List<ValueRef>) -> En
 fn applySymStep(local: Int, symId: Int, args: List<ValueRef>) -> EncStep ~ {
     return applyFreshStep(local, fnSymbol(symId), args);
 };
-fn havocStep(local: Int) -> EncStep ~ {
+fn havocStep(local: Int) -> EncStep
+    [{}]
+    [{ affirm return.step === ExecutionStep::Havoc { local: local }; }]
+{
     return encStep(ExecutionStep::Havoc { local: local });
 };
 fn pushStr(out: List<Byte>, s: &String) -> List<Byte> ~ {
@@ -1889,32 +1938,30 @@ struct BuildState {
     pub keepNotes: Bool,
     pub currentLine: Int
 };
-fn copyProofValueMeta(state: BuildState, src: &ValueRef, dst: Int) -> BuildState ~ {
-    if !(*src is ValueRef::Local) { return state; };
-    sloc = ((*src) as ValueRef::Local).local;
-    if state.symbols.storedLocals.contains(&sloc) {
-        isNew = state.symbols.storedLocals.insert(dst);
+fn copyProofSymbolsMeta(symbols: &mut SymbolTable, src: &ValueRef, sloc: Int, dst: Int) -> Int writes(symbols) ~ {
+    if symbols.storedLocals.contains(&sloc) {
+        isNew = symbols.storedLocals.insert(dst);
     };
-    seIdx = state.symbols.seqElemTypes.lookupIndex(&sloc);
+    seIdx = symbols.seqElemTypes.lookupIndex(&sloc);
     if seIdx >= 0 {
-        ety = clone(*state.symbols.seqElemTypes.valueRefAt(seIdx));
-        state.symbols.seqElemTypes.insert(dst, ety);
+        ety = clone(*symbols.seqElemTypes.valueRefAt(seIdx));
+        symbols.seqElemTypes.insert(dst, ety);
     };
-    stIdx = state.symbols.structLocalTypes.lookupIndex(&sloc);
+    stIdx = symbols.structLocalTypes.lookupIndex(&sloc);
     if stIdx >= 0 {
-        sty = clone(*state.symbols.structLocalTypes.valueRefAt(stIdx));
-        state.symbols.structLocalTypes.insert(dst, sty);
+        sty = clone(*symbols.structLocalTypes.valueRefAt(stIdx));
+        symbols.structLocalTypes.insert(dst, sty);
     };
     hasSeq = false;
     isExt = false;
-    for ent in &state.symbols.proofSeqs {
+    for ent in &symbols.proofSeqs {
         if ent.local = sloc {
             hasSeq = true;
             if ent.extracted { isExt = true; };
         };
     };
     if hasSeq {
-        state.symbols.proofSeqs.push(ProofSeqEntry {
+        symbols.proofSeqs.push(ProofSeqEntry {
             local: dst,
             hasElem: false,
             elem: termRef(0),
@@ -1923,6 +1970,16 @@ fn copyProofValueMeta(state: BuildState, src: &ValueRef, dst: Int) -> BuildState
             extracted: isExt
         });
     };
+    return 0;
+};
+
+fn copyProofValueMeta(state: BuildState, src: &ValueRef, dst: Int) -> BuildState
+    [{}]
+    [{ affirm return.nextTempLocal = state.nextTempLocal; }]
+~ {
+    if !(*src is ValueRef::Local) { return state; };
+    sloc = ((*src) as ValueRef::Local).local;
+    d = copyProofSymbolsMeta(&mut state.symbols, src, sloc, dst);
     return state;
 };
 fn emptyBuildWithLocals(programLocalLimit: Int) -> BuildState ~ {
@@ -1972,9 +2029,19 @@ fn fresh(b: BuildState) -> IdResult ~ {
     dNt = mem::replace(&mut b.nextTerm, i +| 1);
     return IdResult { id: i, state: b, ok: true };
 };
-fn freshLocal(b: BuildState) -> IdResult ~ {
+fn freshLocal(b: BuildState) -> IdResult
+    [{}]
+    [{
+        affirm return.ok === true;
+        affirm return.id = b.nextTempLocal;
+        affirm b.nextTempLocal < 9223372036854775807
+            => return.state.nextTempLocal = b.nextTempLocal + 1;
+        affirm return.state.programLocalLimit = b.programLocalLimit;
+    }]
+{
     i = b.nextTempLocal;
-    dNt = mem::replace(&mut b.nextTempLocal, i +| 1);
+    nextI = if i < 9223372036854775807 { i + 1 } else { i };
+    dNt = mem::replace(&mut b.nextTempLocal, nextI);
     return IdResult { id: i, state: b, ok: true };
 };
 fn canonicalCtorKey<'a>(name: Str<'a>) -> CowStr<'a> ~ {

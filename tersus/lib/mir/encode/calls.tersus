@@ -1910,12 +1910,23 @@ fn fnValueSignature(base: &List<AstNode>, storage: &StorageInfo, table: &TypeTab
 };
 
 struct CallSnapshots { pub ok: Bool, pub state: BuildState, pub steps: List<EncStep>, pub locals: List<Int>, pub refs: List<ValueRef> };
-fn snapshotOperand(arg: &List<Token>, narrowed: Option<String>, snap: CallSnapshots) -> CallSnapshots ~ {
+fn snapshotOperand(arg: &List<Token>, narrowed: Option<String>, snap: CallSnapshots) -> CallSnapshots
+    [{}]
+    [{
+        affirm return.ok === true => size(return.locals) = size(snap.locals) + 1;
+        affirm return.ok === true => size(return.refs) = size(snap.refs) + 1;
+        affirm return.ok === true => size(return.steps) >= size(snap.steps) + 1;
+        affirm return.ok === true => get(return.refs, size(snap.refs)) === ValueRef::Local { local: get(return.locals, size(snap.locals)) };
+        affirm return.ok === true => get(return.steps, size(snap.steps)).step is ExecutionStep::Assign;
+        affirm return.ok === true => (get(return.steps, size(snap.steps)).step as ExecutionStep::Assign).local = get(return.locals, size(snap.locals));
+    }]
+~ {
     if !snap.ok { return snap; };
     snapState = snap.state;
     steps = snap.steps;
     locals = snap.locals;
     refs = snap.refs;
+    nSteps0 = size(&steps);
     if !validOperand(arg, 0, size(arg)) {
         return CallSnapshots { ok: false, state: snapState, steps: steps, locals: locals, refs: refs };
     };
@@ -1925,7 +1936,9 @@ fn snapshotOperand(arg: &List<Token>, narrowed: Option<String>, snap: CallSnapsh
     };
     alloc = freshLocal(val.state);
     local = alloc.id;
-    steps.push(assignStep(local, val.refVal));
+    valRef = val.refVal;
+    steps.push(assignStep(local, valRef));
+    affirm get(steps, nSteps0).step === ExecutionStep::Assign { local: local, value: valRef };
     locals.push(local);
     refs.push(localRef(local));
     state = alloc.state;
@@ -1934,6 +1947,8 @@ fn snapshotOperand(arg: &List<Token>, narrowed: Option<String>, snap: CallSnapsh
         req = argumentVariantRequirement(&constructor, localRef(local), state);
         state = req.state;
         steps.push(req.value);
+        affirm get(steps, nSteps0).step === ExecutionStep::Assign { local: local, value: valRef };
+        return CallSnapshots { ok: true, state: state, steps: steps, locals: locals, refs: refs };
     };
     return CallSnapshots { ok: true, state: state, steps: steps, locals: locals, refs: refs };
 };
@@ -3223,25 +3238,51 @@ fn remapCalleeEnv(penv: &ProgramEnv, callee: &FnInfo, saved: &List<Int>) -> Spli
 };
 
 struct MutPostAcc { pub state: BuildState, pub steps: List<EncStep>, pub entries: List<PostLocalEntry> };
-fn addMutPost(penv: &ProgramEnv, callee: &FnInfo, snapLocals: &List<Int>, idx: Int, acc: MutPostAcc) -> MutPostAcc ~ {
+fn pushMutPostEntry(acc: MutPostAcc, name: String, snapLocal: Int) -> MutPostAcc
+    [{}]
+    [{
+        affirm size(return.steps) = size(acc.steps) + 1;
+        affirm size(return.entries) = size(acc.entries) + 1;
+        affirm get(return.steps, size(acc.steps)).step === ExecutionStep::Havoc { local: acc.state.nextTempLocal };
+        affirm get(return.entries, size(acc.entries)).postLocal = acc.state.nextTempLocal;
+        affirm get(return.entries, size(acc.entries)).snapLocal = snapLocal;
+        affirm acc.state.nextTempLocal < 9223372036854775807 => return.state.nextTempLocal = acc.state.nextTempLocal + 1;
+    }]
+{
+    MutPostAcc { state: st, steps: steps, entries: entries } = acc;
+    alloc = freshLocal(st);
+    postLocal = alloc.id;
+    steps.push(havocStep(postLocal));
+    entries.push(PostLocalEntry { name: name, postLocal: postLocal, snapLocal: snapLocal });
+    return MutPostAcc {
+        state: alloc.state,
+        steps: steps,
+        entries: entries
+    };
+};
+fn addMutPost(penv: &ProgramEnv, callee: &FnInfo, snapLocals: &List<Int>, idx: Int, acc: MutPostAcc) -> MutPostAcc
+    [{}]
+    [{
+        affirm size(return.entries) >= size(acc.entries);
+        affirm size(return.entries) <= size(acc.entries) + 1;
+    }]
+~ {
     if idx < 0 || idx >= size(&callee.params) { return acc; };
     p = get(&callee.params, idx);
     lIdx = callee.locals.lookupIndex(&p);
     if lIdx < 0 { return acc; };
     d = callee.locals.valueRefAt(lIdx);
     if !(*d).hasName || !listHasString(&callee.specMutParams, &(*d).name) { return acc; };
-    alloc = freshLocal(acc.state);
-    postLocal = alloc.id;
     snapLocal = p;
     if idx < size(snapLocals) { snapLocal = get(snapLocals, idx); };
-    acc.steps.push(havocStep(postLocal)); p4t7 = mem::replace(&mut acc.steps, []);
-    pb = assumeTypeIntAndFieldBounds(penv, &(*d).ty, postLocal, p4t7, markStored(alloc.state, postLocal));
+    pushed = pushMutPostEntry(acc, clone((*d).name), snapLocal);
+    postLocal = get(&pushed.entries, size(&pushed.entries) - 1).postLocal;
+    pb = assumeTypeIntAndFieldBounds(penv, &(*d).ty, postLocal, pushed.steps, markStored(pushed.state, postLocal));
     postSteps2 = if pb.ok { pb.steps } else { [] };
-    acc.entries.push(PostLocalEntry { name: clone((*d).name), postLocal: postLocal, snapLocal: snapLocal }); p4t8 = mem::replace(&mut acc.entries, []);
     return MutPostAcc {
         state: pb.state,
         steps: postSteps2,
-        entries: p4t8
+        entries: pushed.entries
     };
 };
 

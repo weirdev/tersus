@@ -1,12 +1,15 @@
 import std::core::types { Option };
+import std::map::map { HashMap };
+import std::set::set { HashSet };
 
 import compiler::os { execMemfd, getEnv, splitLines };
-import data::codec::codec { Token };
+import data::codec::codec { Token, parseInt };
 import data::reader::reader { tokenizeMir };
 import data::validator::validator {
     ApplicationTerm, ConstantKind, ConstantTerm, EqualityFact, ExecutionBlock, ExecutionEnd, ExecutionStep, ForallTemplate,
     LocalBindingPair, LoopVariantMode, TemplateNode, TemplateNodeKind, TemplateRelation,
-    ValidatorBuiltin, ValidatorContext, ValidatorRelation, ValueRef, emptyValidatorContext,
+    ValidatorBuiltin, ValidatorContext, ValidatorRelation, ValueRef, WireFunction,
+    decodeWireFunctionStr, emptyValidatorContext,
     encodeWireFunctionWithBindings, fnBuiltin, fnSymbol, isBuiltinFn, viSmall, wireMaxScopeDepth
 };
 import mir::encode::literalfacts { placeBlockLiterals };
@@ -17,7 +20,7 @@ import mir::full::full { fullAt };
 
 fn runWireVerdict(wireText: &String, validator: &String) -> String ~ {
     batch = "1\n".concatString(wireText);
-    args = [];
+    let args: List<String> = [];
     verdict = execMemfd(validator, &args, &batch, true);
     if !verdict.ok || verdict.code != 0 { return String::fromStr("ERR_EXEC"); };
     verdictLines = splitLines(&verdict.stdout);
@@ -25,36 +28,512 @@ fn runWireVerdict(wireText: &String, validator: &String) -> String ~ {
     return clone(get(&verdictLines, 0));
 };
 
-fn verifyMirFn<'a>(lines: &List<String>, sought: Str<'a>, expectCode: Int, validator: &String) -> Int ~ {
+fn encodeMirFn<'a>(lines: &List<String>, sought: Str<'a>) -> String ~ {
     let rows: List<List<Token>> = [];
     for line in lines {
         tokens = tokenizeMir(line);
-        if tokens.out is Option::None { return 1; };
+        if tokens.out is Option::None { return String::new(); };
         rows.push((tokens.out as Option::Some).value);
     };
     parsed = fullAt(&rows);
-    if parsed.out is Option::None { return 2; };
+    if parsed.out is Option::None { return String::new(); };
     prog = (parsed.out as Option::Some).value;
     encoded = encodeProgram(&prog, false);
-    if !encoded.ok { d = encoded.error.printError(); return 3; };
+    if !encoded.ok { d = encoded.error.printError(); return String::new(); };
     for entry in &encoded.entries {
-        if entry.name.eqStr(sought) {
-            text = runWireVerdict(&entry.text, validator);
-            if expectCode = 0 && text.eqStr("0 0 -1 -1 -1") { return 0; };
-            if expectCode = 1 && text.startsWith("1 ") { return 0; };
-            d = text.printError();
-            return 4;
-        };
+        if entry.name.eqStr(sought) { return clone(entry.text); };
     };
-    return 5;
+    return String::new();
 };
 
-// Mutate block 1 / block 2 in `direct` and `general`:
-//   mode 0 = baseline (body decrements n)
-//   mode 1 = canceling update (header increments n 0->1, body decrements 1->0)
-//   mode 2 = condition-supplied decrease (header tests n > 0 then decrements n, body empty)
+fn verifyMirFnExact<'a, 'b>(lines: &List<String>, sought: Str<'a>, expectExact: Str<'b>, validator: &String) -> Int ~ {
+    wire = encodeMirFn(lines, sought);
+    if size(&wire.bytes) = 0 { return 1; };
+    text = runWireVerdict(&wire, validator);
+    if text.eqStr(expectExact) { return 0; };
+    d = text.printError();
+    return 4;
+};
+
+fn listHasInt(xs: &List<Int>, target: Int) -> Bool ~ {
+    for x in xs { if x = target { return true; }; };
+    return false;
+};
+
+fn pushUniq(xs: List<Int>, v: Int) -> List<Int> ~ {
+    if listHasInt(&xs, v) { return xs; };
+    xs.push(v);
+    return xs;
+};
+
+fn tokWord<'a>(ts: &List<Token>, i: Int, w: Str<'a>) -> Bool ~ {
+    return i >= 0 && i < size(ts) && !get(ts, i).quoted && get(ts, i).text.eqStr(w);
+};
+
+fn tokInt(ts: &List<Token>, i: Int) -> Option<Int> ~ {
+    if i < 0 || i >= size(ts) || get(ts, i).quoted { return Option::None; };
+    return parseInt(&get(ts, i).text).out;
+};
+
+fn skipOperand(ts: &List<Token>, at: Int) -> Int ~ {
+    if tokWord(ts, at, "copy") || tokWord(ts, at, "move") { return at +| 2; };
+    if tokWord(ts, at, "const") {
+        if tokWord(ts, at +| 1, "fn") || tokWord(ts, at +| 1, "int") || tokWord(ts, at +| 1, "bool") { return at +| 3; };
+        return at +| 2;
+    };
+    return at +| 1;
+};
+
+struct CallRootExpect { pub blockId: Int, pub root: Int };
+impl Clone for CallRootExpect { };
+
+struct IndepLoopExpect {
+    pub ok: Bool,
+    pub header: Int,
+    pub body: Int,
+    pub affected: List<Int>,
+    pub unaffected: List<Int>,
+    pub reboundViews: List<Int>,
+    pub condUpdates: List<Int>,
+    pub directCallRoots: List<CallRootExpect>,
+};
+
+fn pushIntMap(m: &mut HashMap<Int, List<Int>>, k: Int, v: Int) -> Int ~ {
+    idx = m.lookupIndex(&k);
+    if idx >= 0 { (*m.valueMutAt(idx)).push(v); }
+    else { m.insert(k, [v]); };
+    return 0;
+};
+
+fn pushTokRowMap(m: &mut HashMap<Int, List<List<Token>>>, k: Int, row: List<Token>) -> Int ~ {
+    idx = m.lookupIndex(&k);
+    if idx >= 0 { (*m.valueMutAt(idx)).push(row); }
+    else { m.insert(k, [row]); };
+    return 0;
+};
+
+fn resolveBorrowRoot(borrows: &HashMap<Int, Int>, start: Int) -> Int ~ {
+    cur = start;
+    steps = 0;
+    while steps < 16 ~ {
+        idx = borrows.lookupIndex(&cur);
+        if idx < 0 { return cur; };
+        nxt = *borrows.valueRefAt(idx);
+        if nxt = cur { return cur; };
+        cur = nxt;
+        steps = steps +| 1;
+    };
+    return cur;
+};
+
+// Derive loop effect expectations directly from fixed raw MIR lines, completely independent
+// of mir::encode's loop.havoc, regionSorted, and alias.callChanges.
+fn deriveIndepLoopExpect<'a>(lines: &List<String>, fnName: Str<'a>) -> IndepLoopExpect ~ {
+    bad = IndepLoopExpect {
+        ok: false, header: -1, body: -1, affected: [], unaffected: [],
+        reboundViews: [], condUpdates: [], directCallRoots: [],
+    };
+    // Pass 1: collect callee mutparams indices from raw MIR headers/specs/locals.
+    let calleeMutIdxs: HashMap<String, List<Int>> = HashMap::new();
+    curFn = String::new();
+    inAnyFn = false;
+    let curParams: List<Int> = [];
+    let curMutNames: List<String> = [];
+    let curLocalNames: HashMap<Int, String> = HashMap::new();
+    for line in lines {
+        toksOpt = tokenizeMir(line).out;
+        if toksOpt is Option::Some {
+            ts = (toksOpt as Option::Some).value;
+            if tokWord(&ts, 0, "function") && size(&ts) >= 4 {
+                curFn = clone(get(&ts, 1).text);
+                inAnyFn = true;
+                curParams = [];
+                curMutNames = [];
+                curLocalNames = HashMap::new();
+                pcOpt = tokInt(&ts, 3);
+                if pcOpt is Option::Some {
+                    pc = (pcOpt as Option::Some).value;
+                    if pc > 0 {
+                        for pi in 0..pc {
+                            pv = tokInt(&ts, 4 +| pi);
+                            if pv is Option::Some { curParams.push((pv as Option::Some).value); };
+                        };
+                    };
+                };
+            } else if inAnyFn && tokWord(&ts, 0, "spec") {
+                for ti in 0..size(&ts) {
+                    if tokWord(&ts, ti, "mutparams") {
+                        mcOpt = tokInt(&ts, ti +| 1);
+                        if mcOpt is Option::Some {
+                            mc = (mcOpt as Option::Some).value;
+                            if mc > 0 {
+                                for mi in 0..mc {
+                                    tIdx = ti +| 2 +| mi;
+                                    if tIdx >= 0 && tIdx < size(&ts) { curMutNames.push(clone(get(&ts, tIdx).text)); };
+                                };
+                            };
+                        };
+                    };
+                };
+            } else if inAnyFn && tokWord(&ts, 0, "local") && size(&ts) >= 5 && tokWord(&ts, 3, "some") {
+                lidOpt = tokInt(&ts, 1);
+                if lidOpt is Option::Some {
+                    curLocalNames.insert((lidOpt as Option::Some).value, clone(get(&ts, 4).text));
+                };
+            } else if inAnyFn && tokWord(&ts, 0, "end") {
+                let idxs: List<Int> = [];
+                for pi in 0..size(&curParams) {
+                    pl = get(&curParams, pi);
+                    ni = curLocalNames.lookupIndex(&pl);
+                    if ni >= 0 {
+                        nm = curLocalNames.valueRefAt(ni);
+                        for mn in &curMutNames {
+                            if *nm = mn { idxs = pushUniq(idxs, pi); };
+                        };
+                    };
+                };
+                calleeMutIdxs.insert(clone(curFn), idxs);
+                inAnyFn = false;
+            };
+        };
+    };
+
+    // Pass 2: parse target function blocks, borrows, loop header/body, CFG edges, and user locals.
+    inTarget = false;
+    header = -1;
+    body = -1;
+    curBlk = -1;
+    let blkLines: HashMap<Int, List<List<Token>>> = HashMap::new();
+    let predMap: HashMap<Int, List<Int>> = HashMap::new();
+    let backSources: List<Int> = [];
+    let borrows: HashMap<Int, Int> = HashMap::new();
+    let preLoopUserLocals: List<Int> = [];
+    let preLoopViews: List<Int> = [];
+    let userLocals: HashSet<Int> = HashSet::new();
+    for line in lines {
+        toksOpt = tokenizeMir(line).out;
+        if toksOpt is Option::Some {
+            ts = (toksOpt as Option::Some).value;
+            if tokWord(&ts, 0, "function") && size(&ts) >= 2 && get(&ts, 1).text.eqStr(fnName) {
+                inTarget = true;
+                curBlk = -1;
+            } else if inTarget && tokWord(&ts, 0, "end") {
+                inTarget = false;
+                curBlk = -1;
+            } else if inTarget && tokWord(&ts, 0, "local") && size(&ts) >= 3 && tokWord(&ts, 2, "user") {
+                lidOpt = tokInt(&ts, 1);
+                if lidOpt is Option::Some { userLocals.insert((lidOpt as Option::Some).value); };
+            } else if inTarget && tokWord(&ts, 0, "loop") && size(&ts) >= 4 {
+                hOpt = tokInt(&ts, 1);
+                bOpt = tokInt(&ts, 3);
+                if hOpt is Option::Some && bOpt is Option::Some {
+                    header = (hOpt as Option::Some).value;
+                    body = (bOpt as Option::Some).value;
+                };
+            } else if inTarget && tokWord(&ts, 0, "block") && size(&ts) >= 2 {
+                bOpt = tokInt(&ts, 1);
+                if bOpt is Option::Some {
+                    curBlk = (bOpt as Option::Some).value;
+                    blkLines.insert(curBlk, []);
+                };
+            } else if inTarget && curBlk >= 0 {
+                dRow = pushTokRowMap(&mut blkLines, curBlk, clone(ts));
+                if tokWord(&ts, 0, "assign") && (tokWord(&ts, 2, "borrow") || tokWord(&ts, 2, "borrowmut")) {
+                    dOpt = tokInt(&ts, 1);
+                    rOpt = tokInt(&ts, 3);
+                    if dOpt is Option::Some && rOpt is Option::Some {
+                        dv = (dOpt as Option::Some).value;
+                        rv = (rOpt as Option::Some).value;
+                        borrows.insert(dv, rv);
+                        if curBlk = 0 { preLoopViews = pushUniq(preLoopViews, dv); };
+                    };
+                } else if curBlk = 0 && tokWord(&ts, 0, "assign") {
+                    dOpt = tokInt(&ts, 1);
+                    if dOpt is Option::Some {
+                        dv = (dOpt as Option::Some).value;
+                        if userLocals.contains(&dv) { preLoopUserLocals = pushUniq(preLoopUserLocals, dv); };
+                    };
+                };
+                // Collect raw CFG edges for independent back-edge region walk.
+                let succs: List<Int> = [];
+                if tokWord(&ts, 0, "goto") {
+                    tOpt = tokInt(&ts, 1);
+                    if tOpt is Option::Some { succs.push((tOpt as Option::Some).value); };
+                } else if tokWord(&ts, 0, "switch") {
+                    at = skipOperand(&ts, 1);
+                    yOpt = tokInt(&ts, at);
+                    nOpt = tokInt(&ts, at +| 1);
+                    if yOpt is Option::Some { succs.push((yOpt as Option::Some).value); };
+                    if nOpt is Option::Some { succs.push((nOpt as Option::Some).value); };
+                } else if tokWord(&ts, 0, "call") {
+                    ce = skipOperand(&ts, 1);
+                    acOpt = tokInt(&ts, ce);
+                    if acOpt is Option::Some {
+                        ac = (acOpt as Option::Some).value;
+                        p = ce +| 1;
+                        if ac > 0 {
+                            for ai in 0..ac { p = skipOperand(&ts, p); };
+                        };
+                        nxOpt = tokInt(&ts, p +| 1);
+                        if nxOpt is Option::Some { succs.push((nxOpt as Option::Some).value); };
+                    };
+                };
+                for s in &succs {
+                    dPm = pushIntMap(&mut predMap, s, curBlk);
+                    if header >= 0 && s = header && curBlk != 0 { backSources = pushUniq(backSources, curBlk); };
+                };
+            };
+        };
+    };
+    if header < 0 || body < 0 { return bad; };
+
+    // Pass 3: independent reverse-BFS from backSources to header to find loop region.
+    let region: List<Int> = [header];
+    work = clone(backSources);
+    while size(&work) > 0 ~ {
+        b = get(&work, size(&work) - 1);
+        work.pop();
+        if !listHasInt(&region, b) {
+            region.push(b);
+            pIdx = predMap.lookupIndex(&b);
+            if pIdx >= 0 {
+                ps = predMap.valueRefAt(pIdx);
+                for pi in 0..size(ps) { work.push(get(*ps, pi)); };
+            };
+        };
+    };
+
+    // Pass 4: scan region blocks for direct stores, assignref roots, direct-call roots, and condition updates.
+    let affected: List<Int> = [];
+    let condUpdates: List<Int> = [];
+    let callRoots: List<CallRootExpect> = [];
+    for bId in &region {
+        bi = blkLines.lookupIndex(&bId);
+        if bi >= 0 {
+            rows = blkLines.valueRefAt(bi);
+            for ri in 0..size(rows) {
+                row = get(*rows, ri);
+                if tokWord(&row, 0, "assign") {
+                    dOpt = tokInt(&row, 1);
+                    if dOpt is Option::Some {
+                        dv = (dOpt as Option::Some).value;
+                        affected = pushUniq(affected, dv);
+                        if bId = header && userLocals.contains(&dv) { condUpdates = pushUniq(condUpdates, dv); };
+                    };
+                } else if tokWord(&row, 0, "peek") {
+                    dOpt = tokInt(&row, 1);
+                    if dOpt is Option::Some { affected = pushUniq(affected, (dOpt as Option::Some).value); };
+                } else if tokWord(&row, 0, "assignref") {
+                    rOpt = tokInt(&row, 1);
+                    if rOpt is Option::Some {
+                        root = resolveBorrowRoot(&borrows, (rOpt as Option::Some).value);
+                        affected = pushUniq(affected, root);
+                        if bId = header { condUpdates = pushUniq(condUpdates, root); };
+                    };
+                } else if tokWord(&row, 0, "call") {
+                    ce = skipOperand(&row, 1);
+                    acOpt = tokInt(&row, ce);
+                    if acOpt is Option::Some {
+                        ac = (acOpt as Option::Some).value;
+                        let argLocals: List<Option<Int>> = [];
+                        p = ce +| 1;
+                        if ac > 0 {
+                            for ai in 0..ac {
+                                if tokWord(&row, p, "copy") || tokWord(&row, p, "move") {
+                                    argLocals.push(tokInt(&row, p +| 1));
+                                } else {
+                                    argLocals.push(Option::None);
+                                };
+                                p = skipOperand(&row, p);
+                            };
+                        };
+                        destOpt = tokInt(&row, p);
+                        if destOpt is Option::Some { affected = pushUniq(affected, (destOpt as Option::Some).value); };
+                        if tokWord(&row, 1, "const") && tokWord(&row, 2, "fn") && size(&row) > 3 {
+                            cname = clone(get(&row, 3).text);
+                            mi = calleeMutIdxs.lookupIndex(&cname);
+                            if mi >= 0 {
+                                mIdxs = calleeMutIdxs.valueRefAt(mi);
+                                for k in 0..size(mIdxs) {
+                                    pi = get(*mIdxs, k);
+                                    if pi >= 0 && pi < size(&argLocals) {
+                                        aOpt = get(&argLocals, pi);
+                                        if aOpt is Option::Some {
+                                            root = resolveBorrowRoot(&borrows, (aOpt as Option::Some).value);
+                                            affected = pushUniq(affected, root);
+                                            callRoots.push(CallRootExpect { blockId: bId, root: root });
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    let unaffected: List<Int> = [];
+    for u in &preLoopUserLocals {
+        if !listHasInt(&affected, u) { unaffected = pushUniq(unaffected, u); };
+    };
+    let reboundViews: List<Int> = [];
+    for v in &preLoopViews {
+        root = resolveBorrowRoot(&borrows, v);
+        if listHasInt(&affected, root) { reboundViews = pushUniq(reboundViews, v); };
+    };
+    return IndepLoopExpect {
+        ok: true, header: header, body: body, affected: affected, unaffected: unaffected,
+        reboundViews: reboundViews, condUpdates: condUpdates, directCallRoots: callRoots,
+    };
+};
+
+fn stepWritesLocal(step: &ExecutionStep, local: Int) -> Bool ~ {
+    if step is ExecutionStep::Assign { return (step as ExecutionStep::Assign).local = local; };
+    if step is ExecutionStep::Apply { return (step as ExecutionStep::Apply).local = local; };
+    if step is ExecutionStep::ApplyFresh { return (step as ExecutionStep::ApplyFresh).local = local; };
+    if step is ExecutionStep::Havoc { return (step as ExecutionStep::Havoc).local = local; };
+    if step is ExecutionStep::Set { return (step as ExecutionStep::Set).local = local; };
+    if step is ExecutionStep::Push { return (step as ExecutionStep::Push).local = local; };
+    if step is ExecutionStep::Pop { return (step as ExecutionStep::Pop).local = local; };
+    return false;
+};
+
+fn stepsHaveHavoc(steps: &List<ExecutionStep>, local: Int) -> Bool ~ {
+    for s in steps {
+        if s is ExecutionStep::Havoc && (s as ExecutionStep::Havoc).local = local { return true; };
+    };
+    return false;
+};
+
+fn stepsHaveAssign(steps: &List<ExecutionStep>, local: Int) -> Bool ~ {
+    for s in steps {
+        if s is ExecutionStep::Assign && (s as ExecutionStep::Assign).local = local { return true; };
+    };
+    return false;
+};
+
+fn blockWritesLocal(blocks: &List<ExecutionBlock>, blkId: Int, local: Int) -> Bool ~ {
+    for b in blocks {
+        if b.id = blkId {
+            for s in &b.steps { if stepWritesLocal(s, local) { return true; }; };
+        };
+    };
+    return false;
+};
+
+// Independent check of a decoded WireFunction against MIR-derived expectations.
+// Returns 0 on match, or non-zero specific fault code:
+//   1 = missing affected local havoc, 2 = unaffected sibling spuriously havocked,
+//   3 = dependent view rebinding missing, 4 = LoopCfg condition update missing,
+//   5 = direct-call root update missing in calling block, 9 = header block not found.
+fn checkWireIndep(wf: &WireFunction, exp: &IndepLoopExpect) -> Int ~ {
+    if !exp.ok { return 8; };
+    foundHdr = false;
+    let havocList: List<Int> = [];
+    let assumptions: List<ExecutionStep> = [];
+    isCfg = false;
+    testEntry = -1;
+    for b in &wf.blocks {
+        if b.id = exp.header {
+            if b.end is ExecutionEnd::Loop {
+                lp = b.end as ExecutionEnd::Loop;
+                havocList = clone(lp.havoc);
+                assumptions = clone(lp.assumptions);
+                foundHdr = true;
+            } else if b.end is ExecutionEnd::LoopCfg {
+                lpc = b.end as ExecutionEnd::LoopCfg;
+                havocList = clone(lpc.havoc);
+                assumptions = clone(lpc.assumptions);
+                isCfg = true;
+                testEntry = lpc.testEntry;
+                foundHdr = true;
+            };
+        };
+    };
+    if !foundHdr { return 9; };
+    for loc in &exp.affected {
+        if !listHasInt(&havocList, loc) && !stepsHaveHavoc(&assumptions, loc) { return 1; };
+    };
+    for loc in &exp.unaffected {
+        if listHasInt(&havocList, loc) || stepsHaveHavoc(&assumptions, loc) { return 2; };
+    };
+    for v in &exp.reboundViews {
+        if !stepsHaveAssign(&assumptions, v) { return 3; };
+    };
+    if size(&exp.condUpdates) > 0 {
+        if !isCfg { return 4; };
+        for cLoc in &exp.condUpdates {
+            if !blockWritesLocal(&wf.blocks, testEntry, cLoc) { return 4; };
+        };
+    };
+    for cr in &exp.directCallRoots {
+        if !listHasInt(&havocList, cr.root) && !stepsHaveHavoc(&assumptions, cr.root) { return 1; };
+        if !blockWritesLocal(&wf.blocks, cr.blockId, cr.root) { return 5; };
+    };
+    return 0;
+};
+
+// Frame mutator (a): omit `dropLocal` from ExecutionEnd::Loop.havoc at `headerId`.
+fn omitFastLoopHavoc(wf: &WireFunction, headerId: Int, dropLocal: Int) -> WireFunction ~ {
+    let outBlks: List<ExecutionBlock> = [];
+    for b in &wf.blocks {
+        if b.id = headerId && b.end is ExecutionEnd::Loop {
+            lp = b.end as ExecutionEnd::Loop;
+            let newHav: List<Int> = [];
+            for h in &lp.havoc { if h != dropLocal { newHav.push(h); }; };
+            outBlks.push(ExecutionBlock {
+                id: b.id,
+                steps: clone(b.steps),
+                end: ExecutionEnd::Loop {
+                    exit: lp.exit, body: lp.body, region: clone(lp.region),
+                    checks: clone(lp.checks), assumptions: clone(lp.assumptions),
+                    measureSteps: clone(lp.measureSteps), havoc: newHav,
+                    relation: lp.relation, left: lp.left, right: lp.right,
+                    variant: lp.variant, variantMode: lp.variantMode,
+                    variantOther: lp.variantOther, zero: lp.zero,
+                    variantTest: clone(lp.variantTest), orTests: clone(lp.orTests),
+                },
+            });
+        } else {
+            outBlks.push(clone(b));
+        };
+    };
+    return WireFunction {
+        entry: wf.entry, initial: clone(wf.initial), blocks: outBlks,
+    };
+};
+
+// Frame mutator (b) & (c1): strip steps writing `dropLocal` from block `targetBlk` while keeping loop.havoc intact.
+fn omitBlockWrites(wf: &WireFunction, targetBlk: Int, dropLocal: Int) -> WireFunction ~ {
+    let outBlks: List<ExecutionBlock> = [];
+    for b in &wf.blocks {
+        if b.id = targetBlk {
+            let kept: List<ExecutionStep> = [];
+            for s in &b.steps { if !stepWritesLocal(s, dropLocal) { kept.push(clone(s)); }; };
+            outBlks.push(ExecutionBlock { id: b.id, steps: kept, end: clone(b.end) });
+        } else {
+            outBlks.push(clone(b));
+        };
+    };
+    return WireFunction {
+        entry: wf.entry, initial: clone(wf.initial), blocks: outBlks,
+    };
+};
+
+fn findLoopCfgTestEntry(wf: &WireFunction, headerId: Int) -> Int ~ {
+    for b in &wf.blocks {
+        if b.id = headerId && b.end is ExecutionEnd::LoopCfg {
+            return (b.end as ExecutionEnd::LoopCfg).testEntry;
+        };
+    };
+    return -1;
+};
+
+// Mutate block 1 / block 2 in `direct` and `general` (counter local 2, payload local 3, cond local 5):
+//   mode 1 = canceling decrease (header increments n 0->1, body decrements n 1->0 while updating payload p)
+//   mode 2 = condition-supplied genuine decrease (header tests n > 0 then decrements n, body updates p only)
 fn mutateLoopMir(lines: &List<String>, mode: Int) -> List<String> ~ {
-    if mode = 0 { return clone(lines); };
     out = [];
     inTargetFn = false;
     inBlk1 = false;
@@ -70,14 +549,16 @@ fn mutateLoopMir(lines: &List<String>, mode: Int) -> List<String> ~ {
         if inTargetFn && line.eqStr("block 2") { inBlk1 = false; inBlk2 = true; };
         if inTargetFn && line.eqStr("block 3") { inBlk1 = false; inBlk2 = false; };
 
-        if inTargetFn && inBlk1 && mode = 1 && line.eqStr("assign 3 binary gt copy 2 const int 0") {
-            out.push(String::fromStr("assign 2 binary add copy 2 const int 1"));
+        if inTargetFn && inBlk1 && mode = 1 && line.eqStr("switch copy 5 2 3") {
+            out.push(String::fromStr("assign 2 binary sub copy 2 const int 1"));
             out.push(clone(line));
-        } else if inTargetFn && inBlk1 && mode = 2 && line.eqStr("switch copy 3 2 3") {
+        } else if inTargetFn && inBlk2 && mode = 1 && line.eqStr("assign 2 binary sub copy 2 const int 1") {
+            out.push(String::fromStr("assign 2 binary add copy 2 const int 1"));
+        } else if inTargetFn && inBlk1 && mode = 2 && line.eqStr("switch copy 5 2 3") {
             out.push(String::fromStr("assign 2 binary sub copy 2 const int 1"));
             out.push(clone(line));
         } else if inTargetFn && inBlk2 && mode = 2 && line.eqStr("assign 2 binary sub copy 2 const int 1") {
-            // Body does not undo or repeat the condition's decrease.
+            // Body updates payload p (local 3) only; does not undo or repeat condition's decrease of n.
         } else {
             out.push(clone(line));
         };
@@ -85,8 +566,23 @@ fn mutateLoopMir(lines: &List<String>, mode: Int) -> List<String> ~ {
     return out;
 };
 
-// Direct wire probes for ExecutionEnd::LoopCfg graph validation & ExecutionEnd::Loop fast-path cutpoint.
-// Terms: 1 = const int 0, 2 = const int 1, 3 = const bool true, 4 = const bool false, 5 = param n.
+// Mutate exit return line in a named function to assert the havocked local against the preserved sibling's contract.
+fn mutateExitReturn<'a, 'b, 'c>(lines: &List<String>, fnName: Str<'a>, fromLine: Str<'b>, toLine: Str<'c>) -> List<String> ~ {
+    out = [];
+    inFn = false;
+    headerPrefix = "function \"".concat(fnName).concatStr("\"");
+    for line in lines {
+        if line.startsWith(headerPrefix.asStr()) { inFn = true; };
+        if line.eqStr("end") { inFn = false; };
+        if inFn && line.eqStr(fromLine) { out.push(toLine.toString()); }
+        else { out.push(clone(line)); };
+    };
+    return out;
+};
+
+// Direct wire probes for ExecutionEnd::LoopCfg graph validation, zero-body capture/restore,
+// and ExecutionEnd::Loop fast-path cutpoint & affected-binding tracking.
+// Terms: 1 = const int 0, 2 = const int 1, 3 = const bool true, 4 = const bool false.
 fn wireProbeContext() -> ValidatorContext ~ {
     ctx0 = emptyValidatorContext();
     return ValidatorContext {
@@ -101,15 +597,15 @@ fn wireProbeContext() -> ValidatorContext ~ {
 };
 
 // mode:
-//   0 = valid minimal LoopCfg (exit immediately via false) -> Valid (0)
-//   1 = testEntry omitted from region -> InvalidGraph (3)
-//   2 = testEntry == header -> InvalidGraph (3)
-//   3 = condition block jumps back to header (bypassing body) -> InvalidGraph (3)
-//   4 = body block jumps directly to testEntry (bypassing cutpoint) -> InvalidGraph (3)
-//   5 = non-region exit-cleanup block jumps back into body -> InvalidGraph (3)
-//   6 = effectful non-Literal step in LoopCfg header block -> InvalidGraph (3)
-//   7 = testEntry == body -> InvalidGraph (3)
-//   8 = testEntry == exit -> InvalidGraph (3)
+//   0 = valid minimal LoopCfg (exit immediately via false) -> Valid (0 0 -1 -1 -1)
+//   1 = testEntry omitted from region (outer sweep start=0) -> InvalidGraph (3 0 0 -1 0)
+//   2 = testEntry == header (outer sweep start=0) -> InvalidGraph (3 0 0 -1 0)
+//   3 = condition block jumps back to header (cond sweep start=4) -> InvalidGraph (3 0 4 -1 0)
+//   4 = body block jumps directly to testEntry (body sweep start=2) -> InvalidGraph (3 0 2 -1 0)
+//   5 = non-region exit-cleanup block jumps back into body (cond sweep start=4) -> InvalidGraph (3 0 4 -1 0)
+//   6 = effectful non-Literal step in LoopCfg header block (outer sweep start=0) -> InvalidGraph (3 0 0 -1 0)
+//   7 = testEntry == body (outer sweep start=0) -> InvalidGraph (3 0 0 -1 0)
+//   8 = testEntry == exit (outer sweep start=0) -> InvalidGraph (3 0 0 -1 0)
 fn verifyLoopCfgWire(mode: Int, validator: &String) -> Int ~ {
     ctx = wireProbeContext();
     binds = [LocalBindingPair { local: 1, term: 1 }];
@@ -169,14 +665,15 @@ fn verifyLoopCfgWire(mode: Int, validator: &String) -> Int ~ {
         d = verdict.printError();
         return 1;
     };
-    if verdict.startsWith("3 ") { return 0; };
+    expect = if mode = 3 || mode = 5 { "3 0 4 -1 0" }
+        else if mode = 4 { "3 0 2 -1 0" }
+        else { "3 0 0 -1 0" };
+    if verdict.eqStr(expect) { return 0; };
     d = verdict.printError();
     return 2;
 };
 
-// Direct wire fast-path ExecutionEnd::Loop canceling-update probe:
-// Invariant n = 0, shrinks n, header steps increment n (0 -> 1), body decrements n (1 -> 0).
-// Must be rejected as Unproved (1 ...) even on the fast path because prior is snapshotted BEFORE header steps.
+// Direct wire fast-path ExecutionEnd::Loop canceling-update probe (exact failure at header block 1 step -1):
 fn verifyFastLoopCancelingWire(validator: &String) -> Int ~ {
     ctx = wireProbeContext();
     binds = [LocalBindingPair { local: 1, term: 1 }];
@@ -212,16 +709,12 @@ fn verifyFastLoopCancelingWire(validator: &String) -> Int ~ {
                 orTests: [],
             },
         },
-        ExecutionBlock {
-            id: 2,
-            steps: bodySteps,
-            end: ExecutionEnd::Jump { target: 1 },
-        },
+        ExecutionBlock { id: 2, steps: bodySteps, end: ExecutionEnd::Jump { target: 1 } },
         ExecutionBlock { id: 3, steps: [], end: ExecutionEnd::Done },
     ];
     wire = encodeWireFunctionWithBindings(0, &ctx, &binds, 10, 5, &blks, wireMaxScopeDepth());
     verdict = runWireVerdict(&wire, validator);
-    if verdict.startsWith("1 ") { return 0; };
+    if verdict.eqStr("1 0 1 -1 0") { return 0; };
     d = verdict.printError();
     return 1;
 };
@@ -421,8 +914,10 @@ fn expectHintBit(verdict: &String, bit: Int, set: Bool) -> Int ~ {
     return 0;
 };
 
-// `forall i: i < 0 && i < 0 -> bound <= get(list, i)`: every instance's guards fail, so no
-// instance is accepted, none blocks a guard, and one saturation round sees them all.
+// `forall i: i < bound && i < bound -> bound <= get(list, i)` over list 8 (no reads):
+// enters `withInstances` without contributing instances, while 8 `ForallEqRange` facts over
+// list 7 with unconstrained `[lo, hi)` produce 8 x `reads` unaccepted range instances in
+// round 0 (exact 240-instance cap at 30 reads; 31st read sets hint bit 2).
 fn unusableReadTemplate(id: Int, list: Int, bound: Int) -> ForallTemplate ~ {
     return ForallTemplate {
         id: id,
@@ -440,9 +935,18 @@ fn unusableReadTemplate(id: Int, list: Int, bound: Int) -> ForallTemplate ~ {
     };
 };
 
-// Up to 31 reads get(7, 10 + i) of list term 7.
+// Up to 31 reads get(7, 10 + i) of list term 7 plus 4 ForallEqRange facts on (8, 7)
+// with unconstrained bounds [60 + t, 70 + t) and base = 0 (term 1): round 1 creates reads
+// on list 8 too, so proveBySaturation sees 4 x 2 x 30 = 240 (clear) vs 4 x 2 x 31 = 248 (bit 2 set).
 fn readsContext(reads: Int) -> ValidatorContext ~ {
     ctx = wireProbeContext();
+    for t in 0..4 {
+        ctx.applications.push(ApplicationTerm {
+            id: 400 + t,
+            function: fnBuiltin(ValidatorBuiltin::ForallEqRange),
+            arguments: [8, 7, 60 + t, 70 + t, 1],
+        });
+    };
     for i in 0..31 {
         if i < reads {
             ctx.applications.push(ApplicationTerm { id: 300 + i, function: fnBuiltin(ValidatorBuiltin::Get), arguments: [7, 10 + i] });
@@ -451,12 +955,10 @@ fn readsContext(reads: Int) -> ValidatorContext ~ {
     return ctx;
 };
 
-// Eight distinct read templates over list 7: one instance each per read of list 7.
+// Dummy template over list 99 (no reads) so `withInstances` runs saturation without adding instances.
 fn withReadTemplates(steps: List<ExecutionStep>) -> List<ExecutionStep> ~ {
     out = steps;
-    for t in 0..8 {
-        out.push(ExecutionStep::AssumeForall { template: unusableReadTemplate(1 + t, 7, 60 + t) });
-    };
+    out.push(ExecutionStep::AssumeForall { template: unusableReadTemplate(9, 99, 1) });
     return out;
 };
 
@@ -466,7 +968,7 @@ fn withReadTemplates(steps: List<ExecutionStep>) -> List<ExecutionStep> ~ {
 fn verifyInstanceCapHintWire(reads: Int, validator: &String) -> Int ~ {
     ctx = readsContext(reads);
     binds = [LocalBindingPair { local: 1, term: 5 }];
-    steps = withReadTemplates([ExecutionStep::AssumeForall { template: unusableReadTemplate(9, 8, 1) }]);
+    steps = withReadTemplates([]);
     steps.push(ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 1 }, right: ValueRef::Term { term: 300 }, quiet: false });
     blks = [ExecutionBlock { id: 0, steps: steps, end: ExecutionEnd::Done }];
     wire = encodeWireFunctionWithBindings(0, &ctx, &binds, 600, 5, &blks, wireMaxScopeDepth());
@@ -544,304 +1046,320 @@ fn verifyCfgArrivalHintWire(validator: &String) -> Int ~ {
     return expectHintBit(&verdict, 2, true);
 };
 
-fn baseMirLines() -> List<String> ~ {
-    return [
-        String::fromStr("tersus-mir 4"),
-        String::fromStr("defs 3"),
-        String::fromStr("def 0 fn \"direct\" \"direct\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0"),
-        String::fromStr("def 1 fn \"general\" \"general\" \"\" \"\" \"\" 8 1 -1 -1 -1 \"\" 0 0 0 0"),
-        String::fromStr("def 2 entry \"main\" \"main\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 0 0 0"),
-        String::fromStr("ownership 0"),
-        String::fromStr("shared 2 \"direct\" const fn \"direct\" \"general\" const fn \"general\""),
-        String::fromStr("function \"direct\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
-        String::fromStr("fnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 0"),
-        String::fromStr("spec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0"),
-        String::fromStr("env 0 1 \"start\" copy 1"),
-        String::fromStr("local 0 return none int"),
-        String::fromStr("local 1 user some \"start\" int"),
-        String::fromStr("local 2 user some \"n\" int"),
-        String::fromStr("local 3 temp none bool"),
-        String::fromStr("loop 1 body 2 invariant 2 termination 3 exit 3 env 0 2 \"n\" copy 2 \"start\" copy 1"),
-        String::fromStr("block 0"),
-        String::fromStr("assign 2 use copy 1"),
-        String::fromStr("goto 1"),
-        String::fromStr("block 1"),
-        String::fromStr("assign 3 binary gt copy 2 const int 0"),
-        String::fromStr("switch copy 3 2 3"),
-        String::fromStr("block 2"),
-        String::fromStr("assign 2 binary sub copy 2 const int 1"),
-        String::fromStr("goto 1"),
-        String::fromStr("block 3"),
-        String::fromStr("assign 0 use copy 2"),
-        String::fromStr("return"),
-        String::fromStr("end"),
-        String::fromStr("function \"general\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
-        String::fromStr("fnmeta kind fn span 8 1 extern none flags 0 0 attrs 0 def 1"),
-        String::fromStr("spec requires 4 ensures 5 termination none writes 0 mutparams 0 from 0"),
-        String::fromStr("env 0 1 \"start\" copy 1"),
-        String::fromStr("local 0 return none int"),
-        String::fromStr("local 1 user some \"start\" int"),
-        String::fromStr("local 2 user some \"n\" int"),
-        String::fromStr("local 3 temp none bool"),
-        String::fromStr("loop 1 body 2 invariant 6 termination 7 exit 3 env 0 2 \"n\" copy 2 \"start\" copy 1"),
-        String::fromStr("block 0"),
-        String::fromStr("assign 2 use copy 1"),
-        String::fromStr("goto 1"),
-        String::fromStr("block 1"),
-        String::fromStr("assign 3 binary gt copy 2 const int 0"),
-        String::fromStr("switch copy 3 2 3"),
-        String::fromStr("block 2"),
-        String::fromStr("assign 2 binary sub copy 2 const int 1"),
-        String::fromStr("goto 1"),
-        String::fromStr("block 3"),
-        String::fromStr("assign 0 use copy 2"),
-        String::fromStr("return"),
-        String::fromStr("end"),
-        String::fromStr("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
-        String::fromStr("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0 def 2"),
-        String::fromStr("spec requires 8 ensures 9 termination none writes 0 mutparams 0 from 0"),
-        String::fromStr("env none 0"),
-        String::fromStr("local 0 return none int"),
-        String::fromStr("local 1 temp none int"),
-        String::fromStr("local 2 temp none int"),
-        String::fromStr("block 0"),
-        String::fromStr("ghost function 0 0 \"direct\" \"direct\" true"),
-        String::fromStr("ghost function 0 0 \"general\" \"general\" true"),
-        String::fromStr("call const fn \"direct\" 1 const int 0 1 1"),
-        String::fromStr("block 1"),
-        String::fromStr("call const fn \"general\" 1 const int 0 2 2"),
-        String::fromStr("block 2"),
-        String::fromStr("assign 0 binary add copy 1 copy 2"),
-        String::fromStr("return"),
-        String::fromStr("end"),
-        String::fromStr("copies 0"),
-        String::fromStr("linear 0"),
-        String::fromStr("drops 0"),
-        String::fromStr("stubs 0"),
-        String::fromStr("declared 2 \"direct\" \"general\""),
-        String::fromStr("nested 0"),
-        String::fromStr("assumes 0"),
-        String::fromStr("data 183"),
-        String::fromStr("tersus-ast 2 mir"),
-        String::fromStr("StatementsEnd"),
-        String::fromStr("StatementsEnd"),
-        String::fromStr("Block 1"),
-        String::fromStr("StatementsCons 2 0"),
-        String::fromStr("StatementsEnd"),
-        String::fromStr("Block 4"),
-        String::fromStr("StatementsCons 5 3"),
-        String::fromStr("VBool true"),
-        String::fromStr("Val 7"),
-        String::fromStr("ValidationsEnd"),
-        String::fromStr("NamesEnd"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"b\" 11"),
-        String::fromStr("NamesCons 12 10"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"a\" 14"),
-        String::fromStr("NamesCons 15 13"),
-        String::fromStr("ValidationsEnd"),
-        String::fromStr("ValidationsEnd"),
-        String::fromStr("Primitive \"Plus\""),
-        String::fromStr("BuiltinFunct 19"),
-        String::fromStr("ProofsEnd"),
-        String::fromStr("VFunct 16 17 18 20 21"),
-        String::fromStr("Val 22"),
-        String::fromStr("ExpressionsEnd"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"1\" 25"),
-        String::fromStr("VInt 26"),
-        String::fromStr("Val 27"),
-        String::fromStr("ExpressionsCons 28 24"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"n\" 30"),
-        String::fromStr("Var 31"),
-        String::fromStr("ExpressionsCons 32 29"),
-        String::fromStr("F 23 33"),
-        String::fromStr("Counting 34"),
-        String::fromStr("SomeTermination 35"),
-        String::fromStr("StatementsEnd"),
-        String::fromStr("While 8 9 36 37"),
-        String::fromStr("StatementsCons 38 6"),
-        String::fromStr("StatementsEnd"),
-        String::fromStr("NamesEnd"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"b\" 42"),
-        String::fromStr("NamesCons 43 41"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"a\" 45"),
-        String::fromStr("NamesCons 46 44"),
-        String::fromStr("ValidationsEnd"),
-        String::fromStr("ValidationsEnd"),
-        String::fromStr("Rel GtEq"),
-        String::fromStr("BuiltinFunct 50"),
-        String::fromStr("ProofsEnd"),
-        String::fromStr("VFunct 47 48 49 51 52"),
-        String::fromStr("CTerm 53"),
-        String::fromStr("ProofsEnd"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"0\" 56"),
-        String::fromStr("VInt 57"),
-        String::fromStr("CTerm 58"),
-        String::fromStr("ProofsCons 59 55"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"n\" 61"),
-        String::fromStr("ATerm 62"),
-        String::fromStr("ProofsCons 63 60"),
-        String::fromStr("FApp 54 64"),
-        String::fromStr("ProofAssert 65"),
-        String::fromStr("ValidationStatement 66"),
-        String::fromStr("StatementsCons 67 40"),
-        String::fromStr("Block 68"),
-        String::fromStr("StatementsCons 69 39"),
-        String::fromStr("StatementsEnd"),
-        String::fromStr("Block 71"),
-        String::fromStr("StatementsCons 72 70"),
-        String::fromStr("StatementsEnd"),
-        String::fromStr("NamesEnd"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"b\" 76"),
-        String::fromStr("NamesCons 77 75"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"a\" 79"),
-        String::fromStr("NamesCons 80 78"),
-        String::fromStr("ValidationsEnd"),
-        String::fromStr("ValidationsEnd"),
-        String::fromStr("Rel GtEq"),
-        String::fromStr("BuiltinFunct 84"),
-        String::fromStr("ProofsEnd"),
-        String::fromStr("VFunct 81 82 83 85 86"),
-        String::fromStr("CTerm 87"),
-        String::fromStr("ProofsEnd"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"0\" 90"),
-        String::fromStr("VInt 91"),
-        String::fromStr("CTerm 92"),
-        String::fromStr("ProofsCons 93 89"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"start\" 95"),
-        String::fromStr("ATerm 96"),
-        String::fromStr("ProofsCons 97 94"),
-        String::fromStr("FApp 88 98"),
-        String::fromStr("ProofAssert 99"),
-        String::fromStr("ValidationStatement 100"),
-        String::fromStr("StatementsCons 101 74"),
-        String::fromStr("Block 102"),
-        String::fromStr("StatementsCons 103 73"),
-        String::fromStr("VBool true"),
-        String::fromStr("Val 105"),
-        String::fromStr("ValidationsEnd"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"n\" 108"),
-        String::fromStr("Var 109"),
-        String::fromStr("Counting 110"),
-        String::fromStr("SomeTermination 111"),
-        String::fromStr("StatementsEnd"),
-        String::fromStr("While 106 107 112 113"),
-        String::fromStr("StatementsCons 114 104"),
-        String::fromStr("StatementsEnd"),
-        String::fromStr("NamesEnd"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"b\" 118"),
-        String::fromStr("NamesCons 119 117"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"a\" 121"),
-        String::fromStr("NamesCons 122 120"),
-        String::fromStr("ValidationsEnd"),
-        String::fromStr("ValidationsEnd"),
-        String::fromStr("Rel GtEq"),
-        String::fromStr("BuiltinFunct 126"),
-        String::fromStr("ProofsEnd"),
-        String::fromStr("VFunct 123 124 125 127 128"),
-        String::fromStr("CTerm 129"),
-        String::fromStr("ProofsEnd"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"0\" 132"),
-        String::fromStr("VInt 133"),
-        String::fromStr("CTerm 134"),
-        String::fromStr("ProofsCons 135 131"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"n\" 137"),
-        String::fromStr("ATerm 138"),
-        String::fromStr("ProofsCons 139 136"),
-        String::fromStr("FApp 130 140"),
-        String::fromStr("ProofAssert 141"),
-        String::fromStr("ValidationStatement 142"),
-        String::fromStr("StatementsCons 143 116"),
-        String::fromStr("Block 144"),
-        String::fromStr("StatementsCons 145 115"),
-        String::fromStr("StatementsEnd"),
-        String::fromStr("Block 147"),
-        String::fromStr("StatementsCons 148 146"),
-        String::fromStr("StatementsEnd"),
-        String::fromStr("NamesEnd"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"b\" 152"),
-        String::fromStr("NamesCons 153 151"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"a\" 155"),
-        String::fromStr("NamesCons 156 154"),
-        String::fromStr("ValidationsEnd"),
-        String::fromStr("ValidationsEnd"),
-        String::fromStr("Rel GtEq"),
-        String::fromStr("BuiltinFunct 160"),
-        String::fromStr("ProofsEnd"),
-        String::fromStr("VFunct 157 158 159 161 162"),
-        String::fromStr("CTerm 163"),
-        String::fromStr("ProofsEnd"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"0\" 166"),
-        String::fromStr("VInt 167"),
-        String::fromStr("CTerm 168"),
-        String::fromStr("ProofsCons 169 165"),
-        String::fromStr("NameEnd"),
-        String::fromStr("NamePart \"start\" 171"),
-        String::fromStr("ATerm 172"),
-        String::fromStr("ProofsCons 173 170"),
-        String::fromStr("FApp 164 174"),
-        String::fromStr("ProofAssert 175"),
-        String::fromStr("ValidationStatement 176"),
-        String::fromStr("StatementsCons 177 150"),
-        String::fromStr("Block 178"),
-        String::fromStr("StatementsCons 179 149"),
-        String::fromStr("root 180"),
+// Direct wire capture/restore probe for one affected binding (payload local 2) & unaffected sibling (local 3)
+// across ExecutionEnd::Loop (body entry & guard-false exit, including zero iterations when counter local 1 = 0):
+//   mode 0 = valid: body checks payload >= 1 & sibling = 0; exit checks payload >= 1 & sibling = 0 -> 0 0 -1 -1 -1
+//   mode 1 = stale pre-loop payload = 1 claimed at body entry (block 2, step 0) -> 1 0 2 0 0
+//   mode 2 = stale pre-loop payload = 1 claimed at guard-false exit (block 3, step 0) -> 1 0 3 0 0
+fn verifyCaptureRestoreFastLoop(mode: Int, validator: &String) -> Int ~ {
+    ctx = wireProbeContext();
+    // On entry: symbolic counter (1) >= 0 (0 iterations feasible, >=1 iterations feasible); payload (2) = 1; sibling (3) = 0.
+    binds = [
+        LocalBindingPair { local: 1, term: 5 },
+        LocalBindingPair { local: 2, term: 2 },
+        LocalBindingPair { local: 3, term: 1 },
     ];
+    let entrySteps: List<ExecutionStep> = [
+        ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 1 }, right: ValueRef::Local { local: 1 } },
+    ];
+    let checks: List<ExecutionStep> = [
+        ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 1 }, right: ValueRef::Local { local: 1 }, quiet: false },
+        ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 2 }, right: ValueRef::Local { local: 2 }, quiet: false },
+    ];
+    let assumes: List<ExecutionStep> = [
+        ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 1 }, right: ValueRef::Local { local: 1 } },
+        ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 2 }, right: ValueRef::Local { local: 2 } },
+    ];
+    let bodySteps: List<ExecutionStep> = [];
+    if mode = 1 {
+        bodySteps.push(ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 2 }, right: ValueRef::Term { term: 2 }, quiet: false });
+    } else {
+        bodySteps.push(ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 2 }, right: ValueRef::Local { local: 2 }, quiet: false });
+    };
+    bodySteps.push(ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 3 }, right: ValueRef::Term { term: 1 }, quiet: false });
+    bodySteps.push(ExecutionStep::ApplyFresh { local: 2, function: fnBuiltin(ValidatorBuiltin::Add), arguments: [ValueRef::Local { local: 2 }, ValueRef::Term { term: 2 }] });
+    bodySteps.push(ExecutionStep::ApplyFresh { local: 1, function: fnBuiltin(ValidatorBuiltin::Sub), arguments: [ValueRef::Local { local: 1 }, ValueRef::Term { term: 2 }] });
+
+    let exitSteps: List<ExecutionStep> = [];
+    if mode = 2 {
+        exitSteps.push(ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 2 }, right: ValueRef::Term { term: 2 }, quiet: false });
+    } else {
+        exitSteps.push(ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 2 }, right: ValueRef::Local { local: 2 }, quiet: false });
+    };
+    exitSteps.push(ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 3 }, right: ValueRef::Term { term: 1 }, quiet: false });
+
+    blks = [
+        ExecutionBlock { id: 0, steps: entrySteps, end: ExecutionEnd::Jump { target: 1 } },
+        ExecutionBlock {
+            id: 1,
+            steps: [],
+            end: ExecutionEnd::Loop {
+                exit: 3, body: 2, region: [1, 2], checks: checks, assumptions: assumes,
+                measureSteps: [], havoc: [1, 2],
+                relation: ValidatorRelation::Less, left: ValueRef::Term { term: 1 }, right: ValueRef::Local { local: 1 },
+                variant: ValueRef::Local { local: 1 }, variantMode: LoopVariantMode::CountingDown,
+                variantOther: ValueRef::Term { term: 1 }, zero: ValueRef::Term { term: 1 },
+                variantTest: Option::None, orTests: [],
+            },
+        },
+        ExecutionBlock { id: 2, steps: bodySteps, end: ExecutionEnd::Jump { target: 1 } },
+        ExecutionBlock { id: 3, steps: exitSteps, end: ExecutionEnd::Done },
+    ];
+    wire = encodeWireFunctionWithBindings(0, &ctx, &binds, 10, 6, &blks, wireMaxScopeDepth());
+    verdict = runWireVerdict(&wire, validator);
+    if mode = 0 {
+        if verdict.eqStr("0 0 -1 -1 -1") { return 0; };
+        d = verdict.printError();
+        return 1;
+    };
+    if mode = 1 {
+        if verdict.eqStr("1 0 2 0 0") { return 0; };
+        d = verdict.printError();
+        return 2;
+    };
+    if verdict.eqStr("1 0 3 0 0") { return 0; };
+    d = verdict.printError();
+    return 3;
+};
+
+// Direct wire feasible zero-body LoopCfg capture/restore probe:
+// Counter (1) = 0 on entry (zero iterations, body 2 unreachable); condition block 4 updates payload (2) = 1
+// before exiting directly to exit block 3.
+//   mode 0 = exit checks updated payload (2) = 1 & sibling (3) = 0 -> 0 0 -1 -1 -1
+//   mode 1 = exit falsely checks stale pre-loop payload (2) = 0 -> exact failure 1 3 0
+fn verifyZeroBodyLoopCfgCaptureRestore(mode: Int, validator: &String) -> Int ~ {
+    ctx = wireProbeContext();
+    binds = [
+        LocalBindingPair { local: 1, term: 1 },
+        LocalBindingPair { local: 2, term: 1 },
+        LocalBindingPair { local: 3, term: 1 },
+    ];
+    let cfgChecks: List<ExecutionStep> = [
+        ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 1 }, right: ValueRef::Local { local: 1 }, quiet: false },
+    ];
+    let cfgAssumes: List<ExecutionStep> = [
+        ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 1 }, right: ValueRef::Local { local: 1 } },
+    ];
+    let testSteps: List<ExecutionStep> = [
+        ExecutionStep::Assign { local: 2, value: ValueRef::Term { term: 2 } },
+    ];
+    let exitSteps: List<ExecutionStep> = [];
+    if mode = 0 {
+        exitSteps.push(ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 2 }, right: ValueRef::Term { term: 2 }, quiet: false });
+    } else {
+        exitSteps.push(ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 2 }, right: ValueRef::Term { term: 1 }, quiet: false });
+    };
+    exitSteps.push(ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 3 }, right: ValueRef::Term { term: 1 }, quiet: false });
+    blks = [
+        ExecutionBlock { id: 0, steps: [], end: ExecutionEnd::Jump { target: 1 } },
+        ExecutionBlock {
+            id: 1,
+            steps: [],
+            end: ExecutionEnd::LoopCfg {
+                testEntry: 4, exit: 3, body: 2, region: [1, 2, 4],
+                checks: cfgChecks, assumptions: cfgAssumes, measureSteps: [], havoc: [1, 2],
+                variant: ValueRef::Local { local: 1 }, variantMode: LoopVariantMode::CountingDown,
+                variantOther: ValueRef::Term { term: 1 }, zero: ValueRef::Term { term: 1 },
+            },
+        },
+        ExecutionBlock { id: 2, steps: [], end: ExecutionEnd::Jump { target: 1 } },
+        ExecutionBlock { id: 3, steps: exitSteps, end: ExecutionEnd::Done },
+        ExecutionBlock { id: 4, steps: testSteps, end: ExecutionEnd::Jump { target: 3 } },
+    ];
+    wire = encodeWireFunctionWithBindings(0, &ctx, &binds, 10, 6, &blks, wireMaxScopeDepth());
+    verdict = runWireVerdict(&wire, validator);
+    if mode = 0 {
+        if verdict.eqStr("0 0 -1 -1 -1") { return 0; };
+        d = verdict.printError();
+        return 1;
+    };
+    if verdict.eqStr("1 0 3 0 0") { return 0; };
+    d = verdict.printError();
+    return 2;
+};
+
+fn baseMirLines() -> List<String> ~ {
+    s = String::new();
+    d = s.pushStrView("tersus-mir 4\ndefs 9\ndef 0 struct \"Pair\" \"Pair\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 0 0 0\ndef 1 fn \"bump\" \"bump\" \"\" \"\" \"\" 3 1 -1 -1 -1 \"\" 0 0 0 0\ndef 2 fn \"condUpdateCfg\" \"condUpdateCfg\" \"\" \"\" \"\" 66 1 -1 -1 -1 \"\" 0 0 0 0\ndef 3 fn \"condUpdateCfgWeak\" \"condUpdateCfgWeak\" \"\" \"\" \"\" 78 1 -1 -1 -1 \"\" 0 0 0 0\ndef 4 fn \"direct\" \"direct\" \"\" \"\" \"\" 11 1 -1 -1 -1 \"\" 0 0 0 0\ndef 5 fn \"directCallLoop\" \"directCallLoop\" \"\" \"\" \"\" 37 1 -1 -1 -1 \"\" 0 0 0 0\ndef 6 fn \"general\" \"general\" \"\" \"\" \"\" 24 1 -1 -1 -1 \"\" 0 0 0 0\ndef 7 fn \"heldRefTwins\" \"heldRefTwins\" \"\" \"\" \"\" 50 1 -1 -1 -1 \"\" 0 0 0 0\ndef 8 entry \"main\" \"main\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 0 0 0\nstruct \"Pair\" 2 \"a\" int \"b\" int\nownership 1\nowned \"Pair\" \"\" \"\" \"\" \"\" \"\" \"\" \"\"\nshared 7 \"bump\" const fn \"bump\" \"condUpdateCfg\" const fn \"condUpdateCfg\" \"condUpdateCfgWeak\" const fn \"condUpdateCfgWeak\" \"direct\" const fn \"direct\" \"directCallLoop\" const fn \"directCallLoop\" \"general\" const fn \"general\" \"heldRefTwins\" const fn \"heldRefTwins\"\nfunction \"bump\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 1 1 mutborrowed 1 1 from 0\nfnmeta kind fn span 3 1 extern none flags 0 0 attrs 0 def 1\nspec requires 0 ensures 1 termination none writes 1 \"x\" mutparams 1 \"x\" from 0\nenv 0 1 \"x\" copy 1\nlocal 0 return none int\nlocal 1 user some \"x\" int\nlocal 2 temp none int\nlocal 3 temp none int\nblock 0\nassign 2 deref copy 1\nassign 3 binary add copy 2 const int 1\nassignref 1 0 use copy 3\nassign 0 use const int 0\nreturn\nend\nfunction \"condUpdateCfg\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 66 1 extern none flags 0 0 attrs 0 def 2\nspec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0\nenv 0 1 \"start\" copy 1\nlocal 0 return none int\nlocal 1 user some \"start\" int\nlocal 2 user some \"n\" int\nlocal 3 user some \"p\" int\nlocal 4 user some \"s\" int\nlocal 5 temp none bool\n");
+    d = s.pushStrView("loop 1 body 2 invariant 4 termination 5 exit 3 env 0 4 \"n\" copy 2 \"p\" copy 3 \"s\" copy 4 \"start\" copy 1\nblock 0\nassign 2 use copy 1\nassign 3 use const int 0\nassign 4 use const int 42\ngoto 1\nblock 1\nassign 3 use const int 1\nassign 5 binary gt copy 2 const int 0\nswitch copy 5 2 3\nblock 2\nassign 2 binary sub copy 2 const int 1\ngoto 1\nblock 3\nghost validation 0 4 \"n\" copy 2 \"p\" copy 3 \"s\" copy 4 \"start\" copy 1 6\nassign 0 use copy 3\nreturn\nend\nfunction \"condUpdateCfgWeak\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 78 1 extern none flags 0 0 attrs 0 def 3\nspec requires 7 ensures 8 termination none writes 0 mutparams 0 from 0\nenv 0 1 \"start\" copy 1\nlocal 0 return none int\nlocal 1 user some \"start\" int\nlocal 2 user some \"n\" int\nlocal 3 user some \"p\" int\nlocal 4 user some \"s\" int\nlocal 5 temp none bool\nloop 1 body 2 invariant 9 termination 10 exit 3 env 0 4 \"n\" copy 2 \"p\" copy 3 \"s\" copy 4 \"start\" copy 1\nblock 0\nassign 2 use copy 1\nassign 3 use const int 0\nassign 4 use const int 42\ngoto 1\nblock 1\nassign 3 use const int 1\nassign 5 binary gt copy 2 const int 0\nswitch copy 5 2 3\nblock 2\nassign 2 binary sub copy 2 const int 1\n");
+    d = s.pushStrView("goto 1\nblock 3\nghost validation 0 4 \"n\" copy 2 \"p\" copy 3 \"s\" copy 4 \"start\" copy 1 11\nassign 0 use copy 3\nreturn\nend\nfunction \"direct\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 11 1 extern none flags 0 0 attrs 0 def 4\nspec requires 12 ensures 13 termination none writes 0 mutparams 0 from 0\nenv 0 1 \"start\" copy 1\nlocal 0 return none int\nlocal 1 user some \"start\" int\nlocal 2 user some \"n\" int\nlocal 3 user some \"p\" int\nlocal 4 user some \"s\" int\nlocal 5 temp none bool\nloop 1 body 2 invariant 14 termination 15 exit 3 env 0 4 \"n\" copy 2 \"p\" copy 3 \"s\" copy 4 \"start\" copy 1\nblock 0\nassign 2 use copy 1\nassign 3 use const int 0\nassign 4 use const int 42\ngoto 1\nblock 1\nassign 5 binary gt copy 2 const int 0\nswitch copy 5 2 3\nblock 2\nassign 3 listop satAdd 2 copy 3 const int 1\nassign 2 binary sub copy 2 const int 1\ngoto 1\nblock 3\nghost validation 0 4 \"n\" copy 2 \"p\" copy 3 \"s\" copy 4 \"start\" copy 1 16\nassign 0 use copy 4\nreturn\nend\nfunction \"directCallLoop\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 37 1 extern none flags 0 0 attrs 0 def 5\nspec requires 17 ensures 18 termination none writes 0 mutparams 0 from 0\nenv 0 1 \"start\" copy 1\nlocal 0 return none int\nlocal 1 user some \"start\" int\n");
+    d = s.pushStrView("local 2 user some \"n\" int\nlocal 3 user some \"p\" int\nlocal 4 user some \"s\" int\nlocal 5 temp none bool\nlocal 6 temp none mutref int\nlocal 7 user some \"d\" int\nloop 1 body 2 invariant 19 termination 20 exit 4 env 0 4 \"n\" copy 2 \"p\" copy 3 \"s\" copy 4 \"start\" copy 1\nblock 0\nassign 2 use copy 1\nassign 3 use const int 0\nassign 4 use const int 42\ngoto 1\nblock 1\nassign 5 binary gt copy 2 const int 0\nswitch copy 5 2 4\nblock 2\nassign 6 borrowmut 3 0\ncall const fn \"bump\" 1 copy 6 7 3\nblock 3\nassign 2 binary sub copy 2 const int 1\ngoto 1\nblock 4\nghost validation 0 4 \"n\" copy 2 \"p\" copy 3 \"s\" copy 4 \"start\" copy 1 21\nassign 0 use copy 4\nreturn\nend\nfunction \"general\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 24 1 extern none flags 0 0 attrs 0 def 6\nspec requires 22 ensures 23 termination none writes 0 mutparams 0 from 0\nenv 0 1 \"start\" copy 1\nlocal 0 return none int\nlocal 1 user some \"start\" int\nlocal 2 user some \"n\" int\nlocal 3 user some \"p\" int\nlocal 4 user some \"s\" int\nlocal 5 temp none bool\nloop 1 body 2 invariant 24 termination 25 exit 3 env 0 4 \"n\" copy 2 \"p\" copy 3 \"s\" copy 4 \"start\" copy 1\nblock 0\nassign 2 use copy 1\nassign 3 use const int 0\n");
+    d = s.pushStrView("assign 4 use const int 42\ngoto 1\nblock 1\nassign 5 binary gt copy 2 const int 0\nswitch copy 5 2 3\nblock 2\nassign 3 listop satAdd 2 copy 3 const int 1\nassign 2 binary sub copy 2 const int 1\ngoto 1\nblock 3\nghost validation 0 4 \"n\" copy 2 \"p\" copy 3 \"s\" copy 4 \"start\" copy 1 26\nassign 0 use copy 4\nreturn\nend\nfunction \"heldRefTwins\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind fn span 50 1 extern none flags 0 0 attrs 0 def 7\nspec requires 27 ensures 28 termination none writes 0 mutparams 0 from 0\nenv 0 1 \"start\" copy 1\nlocal 0 return none int\nlocal 1 user some \"start\" int\nlocal 2 user some \"n\" int\nlocal 3 user some \"twinA\" named \"Pair\" 0\nlocal 4 user some \"twinB\" named \"Pair\" 0\nlocal 5 user some \"rA\" mutref int\nlocal 6 user some \"rB\" ref int\nlocal 7 temp none bool\nlocal 8 temp none int\nlocal 9 temp none int\nloop 1 body 2 invariant 29 termination 30 exit 3 env 0 6 \"n\" copy 2 \"rA\" copy 5 \"rB\" copy 6 \"start\" copy 1 \"twinA\" copy 3 \"twinB\" copy 4\nblock 0\nassign 2 use copy 1\nassign 3 makedata \"Pair\" 2 \"a\" const int 10 \"b\" const int 20\nassign 4 makedata \"Pair\" 2 \"a\" const int 10 \"b\" const int 20\nassign 5 borrowmut 3 1 field \"Pair\" \"a\"\nassign 6 borrow 4 1 field \"Pair\" \"a\"\ngoto 1\nblock 1\nassign 7 binary gt copy 2 const int 0\nswitch copy 7 2 3\nblock 2\n");
+    d = s.pushStrView("assign 8 deref copy 5\nassign 9 listop satAdd 2 copy 8 const int 1\nassignref 5 0 use copy 9\nassign 2 binary sub copy 2 const int 1\ngoto 1\nblock 3\nghost validation 0 6 \"n\" copy 2 \"rA\" copy 5 \"rB\" copy 6 \"start\" copy 1 \"twinA\" copy 3 \"twinB\" copy 4 31\nghost validation 0 6 \"n\" copy 2 \"rA\" copy 5 \"rB\" copy 6 \"start\" copy 1 \"twinA\" copy 3 \"twinB\" copy 4 32\nassign 0 deref copy 6\nreturn\nend\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 0 0 extern none flags 0 0 attrs 0 def 8\nspec requires 33 ensures 34 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 temp none int\nlocal 2 temp none int\nlocal 3 temp none int\nlocal 4 temp none int\nlocal 5 temp none int\nlocal 6 temp none int\nlocal 7 temp none int\nlocal 8 temp none int\nlocal 9 temp none int\nlocal 10 temp none int\nblock 0\nghost function 0 0 \"bump\" \"bump\" true\nghost function 0 0 \"direct\" \"direct\" true\nghost function 0 0 \"general\" \"general\" true\nghost function 0 0 \"directCallLoop\" \"directCallLoop\" true\nghost function 0 0 \"heldRefTwins\" \"heldRefTwins\" true\nghost function 0 0 \"condUpdateCfg\" \"condUpdateCfg\" true\nghost function 0 0 \"condUpdateCfgWeak\" \"condUpdateCfgWeak\" true\ncall const fn \"direct\" 1 const int 0 1 1\nblock 1\ncall const fn \"general\" 1 const int 0 2 2\nblock 2\nassign 3 listop satAdd 2 copy 1 copy 2\ncall const fn \"directCallLoop\" 1 const int 0 4 3\n");
+    d = s.pushStrView("block 3\nassign 5 binary add copy 3 copy 4\ncall const fn \"heldRefTwins\" 1 const int 0 6 4\nblock 4\nassign 7 binary add copy 5 copy 6\ncall const fn \"condUpdateCfg\" 1 const int 0 8 5\nblock 5\nassign 9 binary add copy 7 copy 8\ncall const fn \"condUpdateCfgWeak\" 1 const int 0 10 6\nblock 6\nassign 0 binary add copy 9 copy 10\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 8 \"Pair\" \"bump\" \"condUpdateCfg\" \"condUpdateCfgWeak\" \"direct\" \"directCallLoop\" \"general\" \"heldRefTwins\"\nnested 0\nassumes 0\ndata 1009\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nNamesEnd\nNameEnd\nNamePart \"b\" 8\nNamesCons 9 7\nNameEnd\nNamePart \"a\" 11\nNamesCons 12 10\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 16\n");
+    d = s.pushStrView("ProofsEnd\nVFunct 13 14 15 17 18\nCTerm 19\nProofsEnd\nNameEnd\nNamePart \"10\" 22\nVInt 23\nCTerm 24\nProofsCons 25 21\nNamesEnd\nNameEnd\nNamePart \"struct\" 28\nNamesCons 29 27\nValidationsEnd\nValidationsEnd\nNameEnd\nNamePart \"Pair\" 33\nSomeName 34\nNameEnd\nNamePart \"a\" 36\nFieldBuiltin 35 37\nBuiltinFunct 38\nProofsEnd\nVFunct 30 31 32 39 40\nCTerm 41\nProofsEnd\nNameEnd\nNamePart \"twinB\" 44\nATerm 45\nProofsCons 46 43\nFApp 42 47\nProofsCons 48 26\nFApp 20 49\nProofAssert 50\nValidationStatement 51\nStatementsCons 52 6\nNamesEnd\nNameEnd\nNamePart \"b\" 55\nNamesCons 56 54\n");
+    d = s.pushStrView("NameEnd\nNamePart \"a\" 58\nNamesCons 59 57\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 63\nProofsEnd\nVFunct 60 61 62 64 65\nCTerm 66\nProofsEnd\nNameEnd\nNamePart \"10\" 69\nVInt 70\nCTerm 71\nProofsCons 72 68\nNamesEnd\nNameEnd\nNamePart \"reference\" 75\nNamesCons 76 74\nValidationsEnd\nValidationsEnd\nPrimitive \"DerefOf\"\nBuiltinFunct 80\nProofsEnd\nVFunct 77 78 79 81 82\nCTerm 83\nProofsEnd\nNameEnd\nNamePart \"rB\" 86\nATerm 87\nProofsCons 88 85\nFApp 84 89\nProofsCons 90 73\nFApp 67 91\nProofAssert 92\nValidationStatement 93\nStatementsCons 94 53\nVBool true\nVal 96\n");
+    d = s.pushStrView("ValidationsEnd\nNameEnd\nNamePart \"n\" 99\nVar 100\nCounting 101\nSomeTermination 102\nStatementsEnd\nWhile 97 98 103 104\nStatementsCons 105 95\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 109\nNamesCons 110 108\nNameEnd\nNamePart \"a\" 112\nNamesCons 113 111\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 117\nProofsEnd\nVFunct 114 115 116 118 119\nCTerm 120\nProofsEnd\nNameEnd\nNamePart \"0\" 123\nVInt 124\nCTerm 125\nProofsCons 126 122\nNameEnd\nNamePart \"n\" 128\nATerm 129\nProofsCons 130 127\nFApp 121 131\nProofAssert 132\nValidationStatement 133\nStatementsCons 134 107\nBlock 135\nStatementsCons 136 106\n");
+    d = s.pushStrView("StatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 140\nNamesCons 141 139\nNameEnd\nNamePart \"a\" 143\nNamesCons 144 142\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 148\nProofsEnd\nVFunct 145 146 147 149 150\nCTerm 151\nProofsEnd\nNameEnd\nNamePart \"10\" 154\nVInt 155\nCTerm 156\nProofsCons 157 153\nNameEnd\nNamePart \"return\" 159\nATerm 160\nProofsCons 161 158\nFApp 152 162\nProofAssert 163\nValidationStatement 164\nStatementsCons 165 138\nBlock 166\nStatementsCons 167 137\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 171\nNamesCons 172 170\nNameEnd\nNamePart \"a\" 174\nNamesCons 175 173\nValidationsEnd\n");
+    d = s.pushStrView("ValidationsEnd\nRel GtEq\nBuiltinFunct 179\nProofsEnd\nVFunct 176 177 178 180 181\nCTerm 182\nProofsEnd\nNameEnd\nNamePart \"0\" 185\nVInt 186\nCTerm 187\nProofsCons 188 184\nNameEnd\nNamePart \"start\" 190\nATerm 191\nProofsCons 192 189\nFApp 183 193\nProofAssert 194\nValidationStatement 195\nStatementsCons 196 169\nBlock 197\nStatementsCons 198 168\nNamesEnd\nNameEnd\nNamePart \"b\" 201\nNamesCons 202 200\nNameEnd\nNamePart \"a\" 204\nNamesCons 205 203\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 209\nProofsEnd\nVFunct 206 207 208 210 211\nCTerm 212\nProofsEnd\nNameEnd\nNamePart \"42\" 215\nVInt 216\n");
+    d = s.pushStrView("CTerm 217\nProofsCons 218 214\nNameEnd\nNamePart \"s\" 220\nATerm 221\nProofsCons 222 219\nFApp 213 223\nProofAssert 224\nValidationStatement 225\nStatementsCons 226 199\nVBool true\nVal 228\nValidationsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 232\nNamesCons 233 231\nNameEnd\nNamePart \"a\" 235\nNamesCons 236 234\nValidationsEnd\nValidationsEnd\nPrimitive \"Plus\"\nBuiltinFunct 240\nProofsEnd\nVFunct 237 238 239 241 242\nVal 243\nExpressionsEnd\nNameEnd\nNamePart \"1\" 246\nVInt 247\nVal 248\nExpressionsCons 249 245\nNameEnd\nNamePart \"n\" 251\nVar 252\nExpressionsCons 253 250\nF 244 254\nCounting 255\nSomeTermination 256\n");
+    d = s.pushStrView("StatementsEnd\nWhile 229 230 257 258\nStatementsCons 259 227\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 263\nNamesCons 264 262\nNameEnd\nNamePart \"a\" 266\nNamesCons 267 265\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 271\nProofsEnd\nVFunct 268 269 270 272 273\nCTerm 274\nProofsEnd\nNameEnd\nNamePart \"0\" 277\nVInt 278\nCTerm 279\nProofsCons 280 276\nNameEnd\nNamePart \"n\" 282\nATerm 283\nProofsCons 284 281\nFApp 275 285\nProofAssert 286\nValidationStatement 287\nStatementsCons 288 261\nBlock 289\nStatementsCons 290 260\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 294\nNamesCons 295 293\nNameEnd\n");
+    d = s.pushStrView("NamePart \"a\" 297\nNamesCons 298 296\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 302\nProofsEnd\nVFunct 299 300 301 303 304\nCTerm 305\nProofsEnd\nNameEnd\nNamePart \"42\" 308\nVInt 309\nCTerm 310\nProofsCons 311 307\nNameEnd\nNamePart \"return\" 313\nATerm 314\nProofsCons 315 312\nFApp 306 316\nProofAssert 317\nValidationStatement 318\nStatementsCons 319 292\nBlock 320\nStatementsCons 321 291\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 325\nNamesCons 326 324\nNameEnd\nNamePart \"a\" 328\nNamesCons 329 327\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 333\nProofsEnd\nVFunct 330 331 332 334 335\nCTerm 336\n");
+    d = s.pushStrView("ProofsEnd\nNameEnd\nNamePart \"0\" 339\nVInt 340\nCTerm 341\nProofsCons 342 338\nNameEnd\nNamePart \"start\" 344\nATerm 345\nProofsCons 346 343\nFApp 337 347\nProofAssert 348\nValidationStatement 349\nStatementsCons 350 323\nBlock 351\nStatementsCons 352 322\nNamesEnd\nNameEnd\nNamePart \"b\" 355\nNamesCons 356 354\nNameEnd\nNamePart \"a\" 358\nNamesCons 359 357\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 363\nProofsEnd\nVFunct 360 361 362 364 365\nCTerm 366\nProofsEnd\nNameEnd\nNamePart \"42\" 369\nVInt 370\nCTerm 371\nProofsCons 372 368\nNameEnd\nNamePart \"s\" 374\nATerm 375\nProofsCons 376 373\n");
+    d = s.pushStrView("FApp 367 377\nProofAssert 378\nValidationStatement 379\nStatementsCons 380 353\nVBool true\nVal 382\nValidationsEnd\nNameEnd\nNamePart \"n\" 385\nVar 386\nCounting 387\nSomeTermination 388\nStatementsEnd\nWhile 383 384 389 390\nStatementsCons 391 381\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 395\nNamesCons 396 394\nNameEnd\nNamePart \"a\" 398\nNamesCons 399 397\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 403\nProofsEnd\nVFunct 400 401 402 404 405\nCTerm 406\nProofsEnd\nNameEnd\nNamePart \"0\" 409\nVInt 410\nCTerm 411\nProofsCons 412 408\nNameEnd\nNamePart \"n\" 414\nATerm 415\nProofsCons 416 413\n");
+    d = s.pushStrView("FApp 407 417\nProofAssert 418\nValidationStatement 419\nStatementsCons 420 393\nBlock 421\nStatementsCons 422 392\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 426\nNamesCons 427 425\nNameEnd\nNamePart \"a\" 429\nNamesCons 430 428\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 434\nProofsEnd\nVFunct 431 432 433 435 436\nCTerm 437\nProofsEnd\nNameEnd\nNamePart \"42\" 440\nVInt 441\nCTerm 442\nProofsCons 443 439\nNameEnd\nNamePart \"return\" 445\nATerm 446\nProofsCons 447 444\nFApp 438 448\nProofAssert 449\nValidationStatement 450\nStatementsCons 451 424\nBlock 452\nStatementsCons 453 423\nStatementsEnd\nNamesEnd\nNameEnd\n");
+    d = s.pushStrView("NamePart \"b\" 457\nNamesCons 458 456\nNameEnd\nNamePart \"a\" 460\nNamesCons 461 459\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 465\nProofsEnd\nVFunct 462 463 464 466 467\nCTerm 468\nProofsEnd\nNameEnd\nNamePart \"0\" 471\nVInt 472\nCTerm 473\nProofsCons 474 470\nNameEnd\nNamePart \"start\" 476\nATerm 477\nProofsCons 478 475\nFApp 469 479\nProofAssert 480\nValidationStatement 481\nStatementsCons 482 455\nBlock 483\nStatementsCons 484 454\nNamesEnd\nNameEnd\nNamePart \"b\" 487\nNamesCons 488 486\nNameEnd\nNamePart \"a\" 490\nNamesCons 491 489\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 495\nProofsEnd\n");
+    d = s.pushStrView("VFunct 492 493 494 496 497\nCTerm 498\nProofsEnd\nNameEnd\nNamePart \"42\" 501\nVInt 502\nCTerm 503\nProofsCons 504 500\nNameEnd\nNamePart \"s\" 506\nATerm 507\nProofsCons 508 505\nFApp 499 509\nProofAssert 510\nValidationStatement 511\nStatementsCons 512 485\nVBool true\nVal 514\nValidationsEnd\nNameEnd\nNamePart \"n\" 517\nVar 518\nCounting 519\nSomeTermination 520\nStatementsEnd\nWhile 515 516 521 522\nStatementsCons 523 513\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 527\nNamesCons 528 526\nNameEnd\nNamePart \"a\" 530\nNamesCons 531 529\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 535\nProofsEnd\n");
+    d = s.pushStrView("VFunct 532 533 534 536 537\nCTerm 538\nProofsEnd\nNameEnd\nNamePart \"0\" 541\nVInt 542\nCTerm 543\nProofsCons 544 540\nNameEnd\nNamePart \"n\" 546\nATerm 547\nProofsCons 548 545\nFApp 539 549\nProofAssert 550\nValidationStatement 551\nStatementsCons 552 525\nBlock 553\nStatementsCons 554 524\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 558\nNamesCons 559 557\nNameEnd\nNamePart \"a\" 561\nNamesCons 562 560\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 566\nProofsEnd\nVFunct 563 564 565 567 568\nCTerm 569\nProofsEnd\nNameEnd\nNamePart \"42\" 572\nVInt 573\nCTerm 574\nProofsCons 575 571\nNameEnd\n");
+    d = s.pushStrView("NamePart \"return\" 577\nATerm 578\nProofsCons 579 576\nFApp 570 580\nProofAssert 581\nValidationStatement 582\nStatementsCons 583 556\nBlock 584\nStatementsCons 585 555\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 589\nNamesCons 590 588\nNameEnd\nNamePart \"a\" 592\nNamesCons 593 591\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 597\nProofsEnd\nVFunct 594 595 596 598 599\nCTerm 600\nProofsEnd\nNameEnd\nNamePart \"0\" 603\nVInt 604\nCTerm 605\nProofsCons 606 602\nNameEnd\nNamePart \"start\" 608\nATerm 609\nProofsCons 610 607\nFApp 601 611\nProofAssert 612\nValidationStatement 613\nStatementsCons 614 587\nBlock 615\nStatementsCons 616 586\n");
+    d = s.pushStrView("NamesEnd\nNameEnd\nNamePart \"b\" 619\nNamesCons 620 618\nNameEnd\nNamePart \"a\" 622\nNamesCons 623 621\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 627\nProofsEnd\nVFunct 624 625 626 628 629\nCTerm 630\nProofsEnd\nNameEnd\nNamePart \"42\" 633\nVInt 634\nCTerm 635\nProofsCons 636 632\nNameEnd\nNamePart \"s\" 638\nATerm 639\nProofsCons 640 637\nFApp 631 641\nProofAssert 642\nValidationStatement 643\nStatementsCons 644 617\nVBool true\nVal 646\nValidationsEnd\nNameEnd\nNamePart \"n\" 649\nVar 650\nCounting 651\nSomeTermination 652\nStatementsEnd\nWhile 647 648 653 654\nStatementsCons 655 645\nStatementsEnd\n");
+    d = s.pushStrView("NamesEnd\nNameEnd\nNamePart \"b\" 659\nNamesCons 660 658\nNameEnd\nNamePart \"a\" 662\nNamesCons 663 661\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 667\nProofsEnd\nVFunct 664 665 666 668 669\nCTerm 670\nProofsEnd\nNameEnd\nNamePart \"0\" 673\nVInt 674\nCTerm 675\nProofsCons 676 672\nNameEnd\nNamePart \"p\" 678\nATerm 679\nProofsCons 680 677\nFApp 671 681\nProofAssert 682\nValidationStatement 683\nStatementsCons 684 657\nNamesEnd\nNameEnd\nNamePart \"b\" 687\nNamesCons 688 686\nNameEnd\nNamePart \"a\" 690\nNamesCons 691 689\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 695\nProofsEnd\n");
+    d = s.pushStrView("VFunct 692 693 694 696 697\nCTerm 698\nProofsEnd\nNameEnd\nNamePart \"0\" 701\nVInt 702\nCTerm 703\nProofsCons 704 700\nNameEnd\nNamePart \"n\" 706\nATerm 707\nProofsCons 708 705\nFApp 699 709\nProofAssert 710\nValidationStatement 711\nStatementsCons 712 685\nBlock 713\nStatementsCons 714 656\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 718\nNamesCons 719 717\nNameEnd\nNamePart \"a\" 721\nNamesCons 722 720\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 726\nProofsEnd\nVFunct 723 724 725 727 728\nCTerm 729\nProofsEnd\nNameEnd\nNamePart \"0\" 732\nVInt 733\nCTerm 734\nProofsCons 735 731\nNameEnd\n");
+    d = s.pushStrView("NamePart \"return\" 737\nATerm 738\nProofsCons 739 736\nFApp 730 740\nProofAssert 741\nValidationStatement 742\nStatementsCons 743 716\nBlock 744\nStatementsCons 745 715\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 749\nNamesCons 750 748\nNameEnd\nNamePart \"a\" 752\nNamesCons 753 751\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 757\nProofsEnd\nVFunct 754 755 756 758 759\nCTerm 760\nProofsEnd\nNameEnd\nNamePart \"0\" 763\nVInt 764\nCTerm 765\nProofsCons 766 762\nNameEnd\nNamePart \"start\" 768\nATerm 769\nProofsCons 770 767\nFApp 761 771\nProofAssert 772\nValidationStatement 773\nStatementsCons 774 747\nBlock 775\nStatementsCons 776 746\n");
+    d = s.pushStrView("NamesEnd\nNameEnd\nNamePart \"b\" 779\nNamesCons 780 778\nNameEnd\nNamePart \"a\" 782\nNamesCons 783 781\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 787\nProofsEnd\nVFunct 784 785 786 788 789\nCTerm 790\nProofsEnd\nNameEnd\nNamePart \"42\" 793\nVInt 794\nCTerm 795\nProofsCons 796 792\nNameEnd\nNamePart \"s\" 798\nATerm 799\nProofsCons 800 797\nFApp 791 801\nProofAssert 802\nValidationStatement 803\nStatementsCons 804 777\nVBool true\nVal 806\nValidationsEnd\nNameEnd\nNamePart \"n\" 809\nVar 810\nCounting 811\nSomeTermination 812\nStatementsEnd\nWhile 807 808 813 814\nStatementsCons 815 805\nStatementsEnd\n");
+    d = s.pushStrView("NamesEnd\nNameEnd\nNamePart \"b\" 819\nNamesCons 820 818\nNameEnd\nNamePart \"a\" 822\nNamesCons 823 821\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 827\nProofsEnd\nVFunct 824 825 826 828 829\nCTerm 830\nProofsEnd\nNameEnd\nNamePart \"0\" 833\nVInt 834\nCTerm 835\nProofsCons 836 832\nNameEnd\nNamePart \"p\" 838\nATerm 839\nProofsCons 840 837\nFApp 831 841\nProofAssert 842\nValidationStatement 843\nStatementsCons 844 817\nNamesEnd\nNameEnd\nNamePart \"b\" 847\nNamesCons 848 846\nNameEnd\nNamePart \"a\" 850\nNamesCons 851 849\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 855\nProofsEnd\n");
+    d = s.pushStrView("VFunct 852 853 854 856 857\nCTerm 858\nProofsEnd\nNameEnd\nNamePart \"0\" 861\nVInt 862\nCTerm 863\nProofsCons 864 860\nNameEnd\nNamePart \"n\" 866\nATerm 867\nProofsCons 868 865\nFApp 859 869\nProofAssert 870\nValidationStatement 871\nStatementsCons 872 845\nBlock 873\nStatementsCons 874 816\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 878\nNamesCons 879 877\nNameEnd\nNamePart \"a\" 881\nNamesCons 882 880\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 886\nProofsEnd\nVFunct 883 884 885 887 888\nCTerm 889\nProofsEnd\nNameEnd\nNamePart \"1\" 892\nVInt 893\nCTerm 894\nProofsCons 895 891\nNameEnd\n");
+    d = s.pushStrView("NamePart \"return\" 897\nATerm 898\nProofsCons 899 896\nFApp 890 900\nProofAssert 901\nValidationStatement 902\nStatementsCons 903 876\nBlock 904\nStatementsCons 905 875\nStatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 909\nNamesCons 910 908\nNameEnd\nNamePart \"a\" 912\nNamesCons 913 911\nValidationsEnd\nValidationsEnd\nRel GtEq\nBuiltinFunct 917\nProofsEnd\nVFunct 914 915 916 918 919\nCTerm 920\nProofsEnd\nNameEnd\nNamePart \"0\" 923\nVInt 924\nCTerm 925\nProofsCons 926 922\nNameEnd\nNamePart \"start\" 928\nATerm 929\nProofsCons 930 927\nFApp 921 931\nProofAssert 932\nValidationStatement 933\nStatementsCons 934 907\nBlock 935\nStatementsCons 936 906\n");
+    d = s.pushStrView("StatementsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 940\nNamesCons 941 939\nNameEnd\nNamePart \"a\" 943\nNamesCons 944 942\nValidationsEnd\nValidationsEnd\nRel Eq\nBuiltinFunct 948\nProofsEnd\nVFunct 945 946 947 949 950\nCTerm 951\nProofsEnd\nNamesEnd\nNameEnd\nNamePart \"b\" 955\nNamesCons 956 954\nNameEnd\nNamePart \"a\" 958\nNamesCons 959 957\nValidationsEnd\nValidationsEnd\nPrimitive \"Plus\"\nBuiltinFunct 963\nProofsEnd\nVFunct 960 961 962 964 965\nCTerm 966\nProofsEnd\nNameEnd\nNamePart \"1\" 969\nVInt 970\nCTerm 971\nProofsCons 972 968\nNameEnd\nNamePart \"x\" 974\nOldTerm 975\nProofsCons 976 973\n");
+    d = s.pushStrView("FApp 967 977\nProofsCons 978 953\nNamesEnd\nNameEnd\nNamePart \"reference\" 981\nNamesCons 982 980\nValidationsEnd\nValidationsEnd\nPrimitive \"DerefOf\"\nBuiltinFunct 986\nProofsEnd\nVFunct 983 984 985 987 988\nCTerm 989\nProofsEnd\nNameEnd\nNamePart \"x\" 992\nATerm 993\nProofsCons 994 991\nFApp 990 995\nProofsCons 996 979\nFApp 952 997\nProofAssert 998\nValidationStatement 999\nStatementsCons 1000 938\nBlock 1001\nStatementsCons 1002 937\nStatementsEnd\nBlock 1004\nStatementsCons 1005 1003\nroot 1006");
+    return splitLines(&s);
 };
 
 validator = getEnv(String::fromStr("TERSUS_VALIDATOR_BIN"));
 if !validator.ok { return 12; };
 base = baseMirLines();
 
-// 1. Baseline MIR passes for both direct (`shrinks n`) and general (`shrinks n + 1`) measures.
-r0a = verifyMirFn(&base, "direct", 0, &validator.value);
-if r0a != 0 { return 10 +| r0a; };
-r0b = verifyMirFn(&base, "general", 0, &validator.value);
-if r0b != 0 { return 20 +| r0b; };
-
-// 2. Canceling-update MIR (header increments n, body decrements n) MUST fail for both direct & general measures.
-canceling = mutateLoopMir(&base, 1);
-r1a = verifyMirFn(&canceling, "direct", 1, &validator.value);
-if r1a != 0 { return 30 +| r1a; };
-r1b = verifyMirFn(&canceling, "general", 1, &validator.value);
-if r1b != 0 { return 40 +| r1b; };
-
-// 3. Condition-supplied genuine decrease MIR passes for both direct & general measures.
-condDec = mutateLoopMir(&base, 2);
-r2a = verifyMirFn(&condDec, "direct", 0, &validator.value);
-if r2a != 0 { return 50 +| r2a; };
-r2b = verifyMirFn(&condDec, "general", 0, &validator.value);
-if r2b != 0 { return 60 +| r2b; };
-
-// 4. Direct wire LoopCfg valid & malformed-graph probes (never trust tags).
-for mode in 0..9 {
-    rc = verifyLoopCfgWire(mode, &validator.value);
-    if rc != 0 { return 70 +| (mode * 5) +| rc; };
+// 1. Hold original MIR fixed; independently derive expectations and verify all 6 functions
+//    (separate counter/payload/sibling, direct-call root, held-reference twins, LoopCfg zero-body update).
+baselineFns = [
+    String::fromStr("direct"),
+    String::fromStr("general"),
+    String::fromStr("directCallLoop"),
+    String::fromStr("heldRefTwins"),
+    String::fromStr("condUpdateCfg"),
+    String::fromStr("condUpdateCfgWeak"),
+];
+for fi in 0..size(&baselineFns) {
+    fnName = get(&baselineFns, fi);
+    exp = deriveIndepLoopExpect(&base, fnName.asStr());
+    if !exp.ok { return 10 + fi; };
+    wire = encodeMirFn(&base, fnName.asStr());
+    if size(&wire.bytes) = 0 { return 20 + fi; };
+    dec = decodeWireFunctionStr(&wire, wireMaxScopeDepth());
+    if !dec.ok { return 30 + fi; };
+    ic = checkWireIndep(&dec.value, &exp);
+    if ic != 0 { return 40 +| fi *| 10 +| ic; };
+    verdict = runWireVerdict(&wire, &validator.value);
+    if !verdict.eqStr("0 0 -1 -1 -1") { d = verdict.printError(); return 100 + fi; };
 };
 
+fn encodeWireFunction(wf: &WireFunction, maxDepth: Int) -> String [{ affirm maxDepth >= 0; }] [{}] {
+    let binds: List<LocalBindingPair> = [];
+    for ei in 0..wf.initial.locals.size() {
+        ent = wf.initial.locals.entryRef(ei);
+        binds.push(LocalBindingPair { local: (*ent).key, term: (*ent).value });
+    };
+    return encodeWireFunctionWithBindings(
+        wf.entry,
+        &wf.initial.context,
+        &binds,
+        wf.initial.alloc.nextTerm,
+        wf.initial.localLimit,
+        &wf.blocks,
+        maxDepth
+    );
+};
+
+// 2a. Mutate/omit fast-loop body havoc (payload local 3 in `direct`):
+//     MUST be caught by independent checker EVEN THOUGH the mutated frame still validates!
+expDirect = deriveIndepLoopExpect(&base, "direct");
+wireDirect = encodeMirFn(&base, "direct");
+decDirect = decodeWireFunctionStr(&wireDirect, wireMaxScopeDepth());
+if !decDirect.ok { return 110; };
+mutFast = omitFastLoopHavoc(&decDirect.value, expDirect.header, 3);
+mutFastWire = encodeWireFunction(&mutFast, wireMaxScopeDepth());
+mutFastVerdict = runWireVerdict(&mutFastWire, &validator.value);
+if !mutFastVerdict.eqStr("0 0 -1 -1 -1") { d = mutFastVerdict.printError(); return 111; };
+if checkWireIndep(&mutFast, &expDirect) != 1 { return 112; };
+
+// 2b. Mutate/omit LoopCfg condition update with havoc intact (payload local 3 in `condUpdateCfgWeak` & `condUpdateCfg`):
+//     On `condUpdateCfgWeak`: mutated frame STILL validates, AND independent checker MUST catch it (fault 4)!
+expCfgWeak = deriveIndepLoopExpect(&base, "condUpdateCfgWeak");
+wireCfgWeak = encodeMirFn(&base, "condUpdateCfgWeak");
+decCfgWeak = decodeWireFunctionStr(&wireCfgWeak, wireMaxScopeDepth());
+if !decCfgWeak.ok { return 113; };
+testBlkWeak = findLoopCfgTestEntry(&decCfgWeak.value, expCfgWeak.header);
+if testBlkWeak < 0 { return 114; };
+mutCfgWeak = omitBlockWrites(&decCfgWeak.value, testBlkWeak, 3);
+mutCfgWeakWire = encodeWireFunction(&mutCfgWeak, wireMaxScopeDepth());
+mutCfgWeakVerdict = runWireVerdict(&mutCfgWeakWire, &validator.value);
+if !mutCfgWeakVerdict.eqStr("0 0 -1 -1 -1") { d = mutCfgWeakVerdict.printError(); return 115; };
+if checkWireIndep(&mutCfgWeak, &expCfgWeak) != 4 { return 116; };
+
+// On `condUpdateCfg` (strict postcondition return >= 1): independent checker catches fault 4 AND validator rejects at exit block 3!
+expCfgStrict = deriveIndepLoopExpect(&base, "condUpdateCfg");
+wireCfgStrict = encodeMirFn(&base, "condUpdateCfg");
+decCfgStrict = decodeWireFunctionStr(&wireCfgStrict, wireMaxScopeDepth());
+if !decCfgStrict.ok { return 117; };
+testBlkStrict = findLoopCfgTestEntry(&decCfgStrict.value, expCfgStrict.header);
+if testBlkStrict < 0 { return 118; };
+mutCfgStrict = omitBlockWrites(&decCfgStrict.value, testBlkStrict, 3);
+if checkWireIndep(&mutCfgStrict, &expCfgStrict) != 4 { return 125; };
+mutCfgStrictWire = encodeWireFunction(&mutCfgStrict, wireMaxScopeDepth());
+mutCfgStrictVerdict = runWireVerdict(&mutCfgStrictWire, &validator.value);
+if !mutCfgStrictVerdict.eqStr("1 0 3 5 0") { d = mutCfgStrictVerdict.printError(); return 119; };
+
+// 2c. Mutate/omit direct-call root update (root local 3 in `directCallLoop`):
+//     Both (c1) stripping calling-block root update (havoc intact) and (c2) omitting root from loop.havoc
+//     STILL validate in the validator, AND independent checker MUST catch both (fault 5 and fault 1)!
+expCall = deriveIndepLoopExpect(&base, "directCallLoop");
+wireCall = encodeMirFn(&base, "directCallLoop");
+decCall = decodeWireFunctionStr(&wireCall, wireMaxScopeDepth());
+if !decCall.ok { return 120; };
+mutCallBody = omitBlockWrites(&decCall.value, 2, 3);
+mutCallBodyWire = encodeWireFunction(&mutCallBody, wireMaxScopeDepth());
+mutCallBodyVerdict = runWireVerdict(&mutCallBodyWire, &validator.value);
+if !mutCallBodyVerdict.eqStr("0 0 -1 -1 -1") { d = mutCallBodyVerdict.printError(); return 121; };
+if checkWireIndep(&mutCallBody, &expCall) != 5 { return 122; };
+
+mutCallHavoc = omitFastLoopHavoc(&decCall.value, expCall.header, 3);
+mutCallHavocWire = encodeWireFunction(&mutCallHavoc, wireMaxScopeDepth());
+mutCallHavocVerdict = runWireVerdict(&mutCallHavocWire, &validator.value);
+if !mutCallHavocVerdict.eqStr("0 0 -1 -1 -1") { d = mutCallHavocVerdict.printError(); return 123; };
+if checkWireIndep(&mutCallHavoc, &expCall) != 1 { return 124; };
+
+// 3. Genuine vs canceling decrease (separate counter n=2 and payload p=3) with exact header failure location (`1 0 1 -1 0`):
+canceling = mutateLoopMir(&base, 1);
+if verifyMirFnExact(&canceling, "direct", "1 0 1 -1 0", &validator.value) != 0 { return 130; };
+if verifyMirFnExact(&canceling, "general", "1 0 1 -1 0", &validator.value) != 0 { return 131; };
+
+condDec = mutateLoopMir(&base, 2);
+if verifyMirFnExact(&condDec, "direct", "0 0 -1 -1 -1", &validator.value) != 0 { return 132; };
+if verifyMirFnExact(&condDec, "general", "0 0 -1 -1 -1", &validator.value) != 0 { return 133; };
+
+// 4. Exact exit failure locations for dropped candidate, held-reference twin, and direct-call root:
+//    - Dropped candidate (payload p=3 mutated in loop, returning p instead of unaffected sibling s=4 -> exact exit block 3 step 5)
+badDirect = mutateExitReturn(&base, "direct", "assign 0 use copy 4", "assign 0 use copy 3");
+if verifyMirFnExact(&badDirect, "direct", "1 0 3 5 0", &validator.value) != 0 { return 140; };
+//    - Held-reference twins (returning mutated *rA=5 instead of untouched twin *rB=6 -> exact exit block 3 step 7)
+badTwin = mutateExitReturn(&base, "heldRefTwins", "assign 0 deref copy 6", "assign 0 deref copy 5");
+if verifyMirFnExact(&badTwin, "heldRefTwins", "1 0 3 7 0", &validator.value) != 0 { return 141; };
+//    - Direct-call root (returning bump-mutated p=3 instead of unaffected sibling s=4 -> exact exit block 4 step 5)
+badCall = mutateExitReturn(&base, "directCallLoop", "assign 0 use copy 4", "assign 0 use copy 3");
+if verifyMirFnExact(&badCall, "directCallLoop", "1 0 4 5 0", &validator.value) != 0 { return 142; };
+
+// 5. Capture/restore tracking of one affected binding & unaffected sibling to body entry and guard-false exit (incl. zero iterations):
+for cmode in 0..3 {
+    rc = verifyCaptureRestoreFastLoop(cmode, &validator.value);
+    if rc != 0 { return 150 +| cmode *| 5 +| rc; };
+};
+for zmode in 0..2 {
+    rc = verifyZeroBodyLoopCfgCaptureRestore(zmode, &validator.value);
+    if rc != 0 { return 170 +| zmode *| 5 +| rc; };
+};
+
+// 6. Direct wire LoopCfg valid & malformed-graph probes (modes 0..8) + fast-path canceling probe:
+for mode in 0..9 {
+    rc = verifyLoopCfgWire(mode, &validator.value);
+    if rc != 0 { return 190 +| mode *| 5 +| rc; };
+};
+if verifyFastLoopCancelingWire(&validator.value) != 0 { return 240; };
+
+// 7. Fast-loop literal staging, template-bound, and cap-hint controls (from master):
 fn countLiteralStepsPrefix(steps: &List<ExecutionStep>) -> Int ~ {
     c = 0;
     n = size(steps);
-    while c < n [{ affirm c >= 0; affirm c <= n; }] shrinks n - c {
+    while c < n [{ affirm c >= 0; affirm c <= n; affirm n = size(steps); }] shrinks n - c {
         if get(steps, c) is ExecutionStep::Literal { c = c + 1; } else { return c; };
     };
     return c;
@@ -962,10 +1480,7 @@ fn verifyFastLoopLiteralPlacement() -> Int ~ {
 };
 
 // 5. Direct wire fast-path ExecutionEnd::Loop canceling-update probe.
-rFast = verifyFastLoopCancelingWire(&validator.value);
-if rFast != 0 { return 110 +| rFast; };
 
-// 6. Fast-loop literal placement unit checks (variant/variantOther/zero, scalar zero, note alignment, LoopCfg).
 rLit = verifyFastLoopLiteralPlacement();
 if rLit != 0 { return 130 +| rLit; };
 

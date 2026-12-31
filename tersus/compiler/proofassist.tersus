@@ -11,14 +11,20 @@ import compiler::clioutput { eprintLine };
 import compiler::os { StatusOut, Worker, countNewlines, execMemfd, statusErr, statusOk, trimAscii };
 import compiler::pipeline { LinkOut, captureFullMir, runE0 };
 import compiler::proof {
+    CheckedCounterparts,
     EncodedFrameSpan,
+    ProofViewKind,
+    collectCheckedSpanCounterparts,
+    emptyCounterparts,
+    enableCheckedCounterparts,
     extractModelStorage,
     packFrameViewsBatch,
     parseEncodedFrames,
-    prepareProofView
+    prepareProofView,
+    selectFrameIndicesForView
 };
 import compiler::proofbatch { parseRawValidatorVerdict };
-import compiler::validate { collectPhysicalBridges, filterBridgeFrameIndices };
+import compiler::validate { collectPhysicalBridges, orderUserBeforeStdIndices };
 
 struct ProofInput {
     pub error: String,
@@ -64,7 +70,7 @@ fn proofEncodeRequest<'a>(header: String, mir: &String, e0: &Worker, label: Str<
     return runE0(e0, &text, label);
 };
 
-fn proofFrames(e0: &Worker, prog: &FullProgram, mono: Bool, physical: Bool, filtered: &HashSet<String>) -> ProofInput ~ {
+fn proofFrames(e0: &Worker, prog: &FullProgram, mono: Bool, physical: Bool, counterparts: &CheckedCounterparts) -> ProofInput ~ {
     mir = captureFullMir(prog);
     if !mir.ok { return proofInputError(mir.error); };
     header = String::fromStr(if mono { "pass validation-mono-encode" } else { "pass validation-encode" });
@@ -73,7 +79,9 @@ fn proofFrames(e0: &Worker, prog: &FullProgram, mono: Bool, physical: Bool, filt
     if !got.ok { return proofInputError(got.error); };
     frames = parseEncodedFrames(got.value.asStr());
     if !frames.ok { return proofInputError(frames.error); };
-    kept = filterBridgeFrameIndices(got.value.asStr(), &frames.spans, filtered);
+    view = if physical { ProofViewKind::Physical } else { ProofViewKind::Logical };
+    (sel, bound, sm) = selectFrameIndicesForView(got.value.asStr(), &frames.spans, view, counterparts);
+    kept = if physical { sel } else { orderUserBeforeStdIndices(got.value.asStr(), &frames.spans, &sel) };
     return ProofInput { error: String::new(), mono: mono, physical: physical, mir: mir.value, encoded: got.value, spans: frames.spans, kept: kept };
 };
 
@@ -415,24 +423,26 @@ fn explainFirstRefusal(e0: &Worker, valPath: &String, query: &ProofQuery, snap: 
 };
 
 fn runProofCommand(e0: &Worker, valPath: &String, query: &ProofQuery, snap: &String, linked: &LinkOut) -> Int ~ {
-    let bridges: HashSet<String> = HashSet::new();
+    checkedPhys = emptyCounterparts();
     if linked.hasCore {
         physical = extractModelStorage(clone(linked.coreProg));
         if !physical.ok { d0 = eprintLine(&physical.error); return 1; };
         bridges = collectPhysicalBridges(&physical.view.functions);
         if query.line = 0 && size(&query.frame.bytes) = 0 {
-            let none: HashSet<String> = HashSet::new();
-            core = proofFrames(e0, &physical.view, true, true, &none);
+            noCounterparts = emptyCounterparts();
+            core = proofFrames(e0, &physical.view, true, true, &noCounterparts);
             if size(&core.error.bytes) > 0 { return proofPrint(query, snap, "unsupported", String::new(), &core.error); };
             first = firstProofRefusal(valPath, &core, String::new());
             if !(first.outcome is ValidationOutcome::Valid) || size(&first.error.bytes) > 0 {
                 return explainFirstRefusal(e0, valPath, query, snap, &core, &first);
             };
+            cand = collectCheckedSpanCounterparts(core.encoded.asStr(), &core.spans, &core.kept, &bridges);
+            checkedPhys = enableCheckedCounterparts(cand, true);
         };
     };
     prep = prepareProofView(clone(linked.linkedProg));
     if !prep.ok { d1 = eprintLine(&prep.error); return 1; };
-    input = proofFrames(e0, &prep.view, prep.mono, false, &bridges);
+    input = proofFrames(e0, &prep.view, prep.mono, false, &checkedPhys);
     if size(&input.error.bytes) > 0 { return proofPrint(query, snap, "unsupported", String::new(), &input.error); };
     if query.line > 0 { return explainProofAt(e0, valPath, query, snap, &input, &prep.view); };
     first = firstProofRefusal(valPath, &input, &query.frame);

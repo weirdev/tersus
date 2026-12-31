@@ -103,8 +103,10 @@ def manifest(compiler):
         Bucket('integration-proof-cache', [
             Lane(4, [
                 python('proof_program_cache'),
+                python('d2b_submission_controls'),
                 python('ghost_validation_modes'),
                 python('validation_state_local_laws'),
+                python('validation_d4c_captures_joins'),
             ]),
         ]),
         Bucket('integration-patterns-a', [Lane(4, [

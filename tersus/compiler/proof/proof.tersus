@@ -1,4 +1,5 @@
-import std::core::storage { listPopValue, sliceGetByte };
+import std::core::storage { listPopValue, listReplace, sliceGetByte };
+import std::map { Entry, hashMapEntries };
 import std::string::string { snapBytes, ghostByteLen, ghostIntAdd };
 
 import data::arena::arena { nodeChildren };
@@ -49,6 +50,7 @@ import mir::full::tokens {
 };
 import mir::full::write { sortFunctions };
 
+import compiler::os { sha256Str, sha256String };
 import compiler::proofbatch { DecPos };
 
 struct PrepResult { pub ok: Bool, pub error: String, pub mono: Bool, pub view: FullProgram };
@@ -432,14 +434,108 @@ fn clampSpanRange(lo: Int, hi: Int, n: Int) -> (Int, Int)
     return (lo, hi);
 };
 
+ghost fn spanNameLo(sp: EncodedFrameSpan, n: Int) -> Int
+    [{ affirm n >= 0; }]
+    [{
+        affirm return >= 0;
+        affirm return <= n;
+        affirm return = clampSpanRange(sp.nameStart, sp.nameEnd, n).0;
+        affirm sp.nameStart >= 0 && sp.nameStart <= sp.nameEnd && sp.nameEnd <= n
+            => return = sp.nameStart;
+    }]
+{
+    return clampSpanRange(sp.nameStart, sp.nameEnd, n).0;
+};
+
+ghost fn spanNameHi(sp: EncodedFrameSpan, n: Int) -> Int
+    [{ affirm n >= 0; }]
+    [{
+        affirm return >= 0;
+        affirm return <= n;
+        affirm return = clampSpanRange(sp.nameStart, sp.nameEnd, n).1;
+        affirm return >= spanNameLo(sp, n);
+        affirm sp.nameStart >= 0 && sp.nameStart <= sp.nameEnd && sp.nameEnd <= n
+            => return = sp.nameEnd;
+    }]
+{
+    return clampSpanRange(sp.nameStart, sp.nameEnd, n).1;
+};
+
+ghost fn spanNameLen(sp: EncodedFrameSpan, n: Int) -> Int
+    [{ affirm n >= 0; }]
+    [{
+        affirm return >= 0;
+        affirm return <= n;
+        affirm return = spanNameHi(sp, n) - spanNameLo(sp, n);
+    }]
+{
+    return spanNameHi(sp, n) - spanNameLo(sp, n);
+};
+
+ghost fn spanPayLo(sp: EncodedFrameSpan, n: Int) -> Int
+    [{ affirm n >= 0; }]
+    [{
+        affirm return >= 0;
+        affirm return <= n;
+        affirm return = clampSpanRange(sp.payStart, sp.payEnd, n).0;
+        affirm sp.payStart >= 0 && sp.payStart <= sp.payEnd && sp.payEnd <= n
+            => return = sp.payStart;
+    }]
+{
+    return clampSpanRange(sp.payStart, sp.payEnd, n).0;
+};
+
+ghost fn spanPayHi(sp: EncodedFrameSpan, n: Int) -> Int
+    [{ affirm n >= 0; }]
+    [{
+        affirm return >= 0;
+        affirm return <= n;
+        affirm return = clampSpanRange(sp.payStart, sp.payEnd, n).1;
+        affirm return >= spanPayLo(sp, n);
+        affirm sp.payStart >= 0 && sp.payStart <= sp.payEnd && sp.payEnd <= n => return = sp.payEnd;
+    }]
+{
+    return clampSpanRange(sp.payStart, sp.payEnd, n).1;
+};
+
+ghost struct SpanPayBounds {
+    pub lo: Int,
+    pub hi: Int,
+    pub len: Int
+};
+
+ghost fn spanPayBounds(sp: EncodedFrameSpan, n: Int) -> SpanPayBounds
+    [{ affirm n >= 0; }]
+    [{
+        affirm return.lo = spanPayLo(sp, n);
+        affirm return.hi = spanPayHi(sp, n);
+        affirm return.len = return.hi - return.lo;
+        affirm return.lo >= 0;
+        affirm return.lo <= return.hi;
+        affirm return.hi <= n;
+    }]
+{
+    lo = spanPayLo(sp, n);
+    hi = spanPayHi(sp, n);
+    return SpanPayBounds { lo: lo, hi: hi, len: hi - lo };
+};
+
 impl EncodedFrameSpan {
     fn view<'a>(self: &Self, encoded: Str<'a>) -> EncodedFrameView<'a> from encoded
         [{}]
         [{
             affirm return.name.bytes.len >= 0;
             affirm return.name.bytes.len <= encoded.bytes.len;
+            affirm return.name.bytes.len
+                = spanNameHi(*self, encoded.bytes.len) - spanNameLo(*self, encoded.bytes.len);
+            affirm forall j in 0..return.name.bytes.len: sliceGetByte(return.name.bytes, j)
+                = sliceGetByte(encoded.bytes, spanNameLo(*self, encoded.bytes.len) + j);
             affirm return.payload.bytes.len >= 0;
             affirm return.payload.bytes.len <= encoded.bytes.len;
+            affirm return.payload.bytes.len
+                = spanPayHi(*self, encoded.bytes.len) - spanPayLo(*self, encoded.bytes.len);
+            affirm forall j in 0..return.payload.bytes.len: sliceGetByte(return.payload.bytes, j)
+                = sliceGetByte(encoded.bytes, spanPayLo(*self, encoded.bytes.len) + j);
             affirm self.nameStart >= 0 && self.nameStart <= self.nameEnd && self.nameEnd
                 <= encoded.bytes.len
                 => return.name.bytes.len = self.nameEnd - self.nameStart;
@@ -630,54 +726,3676 @@ fn pushBatchHeaderAndView<'a>(out: &mut String, count: Int, view: Str<'a>) -> In
     ghost eq = lemmaDecValEqForCount(&headerSnap, &(*out).bytes, start, digitsEnd, count);
     return 0;
 };
-fn packFrameViewsBatch<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, indices: &List<Int>, start: Int, end: Int) -> String ~ {
-    nIdx = size(indices);
-    hi = if end < 0 { 0 } else if end > nIdx { nIdx } else { end };
-    lo = if start < 0 { 0 } else if start > hi { hi } else { start };
+ghost struct ByteSnap {
+    pub bytes: List<Byte>
+};
+
+ghost fn mkByteSnap(bs: &List<Byte>) -> ByteSnap [{}] [{ affirm return.bytes === *bs; }] {
+    return ByteSnap { bytes: clone(bs) };
+};
+
+ghost struct FrameProbe {
+    pub idx: Int,
+    pub byteIdx: Int
+};
+
+ghost fn framePackedLen(bs: &List<Byte>) -> Int
+    [{}]
+    [{
+        affirm return >= size(bs);
+        affirm return <= size(bs) + 1;
+        affirm return >= 1;
+        affirm size(bs) = 0 => return = 1;
+        affirm size(bs) > 0 && get(bs, size(bs) - 1) != toByte(10) => return = size(bs) + 1;
+        affirm size(bs) > 0 && get(bs, size(bs) - 1) = toByte(10) => return = size(bs);
+    }]
+{
+    n = size(bs);
+    if n = 0 { return 1; };
+    if get(bs, n - 1) != toByte(10) { return n + 1; };
+    return n;
+};
+
+ghost fn framesOffsetAt(frames: &List<EncodedFrame>, k: Int) -> Int
+    [{ affirm k >= 0; affirm k <= size(frames); }]
+    [{
+        affirm return >= 2;
+        affirm return >= decIntLen(size(frames)) + 1;
+        affirm k = 0 => return = decIntLen(size(frames)) + 1;
+        affirm k > 0 && framesOffsetAt(frames, k - 1) <= 4611686018427387903
+            => return = framesOffsetAt(frames, k - 1)
+                + framePackedLen(get(frames, k - 1).payload.bytes);
+        affirm k > 0 => return >= framesOffsetAt(frames, k - 1);
+    }]
+    shrinks k
+{
+    if k <= 0 { return decIntLen(size(frames)) + 1; };
+    prev = framesOffsetAt(frames, k - 1);
+    step = framePackedLen(&get(frames, k - 1).payload.bytes);
+    if prev <= 4611686018427387903 { return prev + step; };
+    return prev;
+};
+
+ghost fn lemmaFramesOffsetMono(frames: &List<EncodedFrame>, a: Int, b: Int) -> Int
+    [{
+        affirm a >= 0;
+        affirm a <= b;
+        affirm b <= size(frames);
+    }]
+    [{ affirm framesOffsetAt(frames, a) <= framesOffsetAt(frames, b); }]
+    shrinks b - a
+{
+    if a = b { return 0; };
+    d = lemmaFramesOffsetMono(frames, a, b - 1);
+    affirm framesOffsetAt(frames, b) >= framesOffsetAt(frames, b - 1);
+    return 0;
+};
+
+ghost fn lemmaFramesOffsetStep(frames: &List<EncodedFrame>, k: Int) -> Int
+    [{
+        affirm k >= 0;
+        affirm k < size(frames);
+        affirm framesOffsetAt(frames, k) <= 4611686018427387903;
+    }]
+    [{
+        affirm framesOffsetAt(frames, k + 1) = framesOffsetAt(frames, k)
+            + framePackedLen(get(frames, k).payload.bytes);
+        affirm framesOffsetAt(frames, k) + size(get(frames, k).payload.bytes)
+            <= framesOffsetAt(frames, k + 1);
+    }]
+{
+    s0 = framesOffsetAt(frames, k);
+    s1 = framesOffsetAt(frames, k + 1);
+    st = framePackedLen(&get(frames, k).payload.bytes);
+    affirm (k + 1) - 1 = k;
+    affirm s1 = s0 + st;
+    return 0;
+};
+
+fn clampBatchHi(end: Int, nIdx: Int) -> Int
+    [{ affirm nIdx >= 0; }]
+    [{
+        affirm return >= 0;
+        affirm return <= nIdx;
+        affirm end < 0 => return = 0;
+        affirm end >= 0 && end <= nIdx => return = end;
+        affirm end > nIdx => return = nIdx;
+    }]
+{
+    if end < 0 { return 0; };
+    if end > nIdx { return nIdx; };
+    return end;
+};
+
+fn clampBatchLo(start: Int, hi: Int) -> Int
+    [{ affirm hi >= 0; }]
+    [{
+        affirm return >= 0;
+        affirm return <= hi;
+        affirm start < 0 => return = 0;
+        affirm start >= 0 && start <= hi => return = start;
+        affirm start > hi => return = hi;
+    }]
+{
+    if start < 0 { return 0; };
+    if start > hi { return hi; };
+    return start;
+};
+
+ghost fn validSpanCount(spans: &List<EncodedFrameSpan>, indices: &List<Int>, lo: Int, pos: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= pos;
+        affirm pos <= size(indices);
+    }]
+    [{
+        affirm return >= 0;
+        affirm return <= pos - lo;
+        affirm pos = lo => return = 0;
+        affirm pos > lo && get(indices, pos - 1) >= 0 && get(indices, pos - 1) < size(spans)
+            => return = validSpanCount(spans, indices, lo, pos - 1) + 1;
+        affirm pos > lo && get(indices, pos - 1) < 0
+            => return = validSpanCount(spans, indices, lo, pos - 1);
+        affirm pos > lo && get(indices, pos - 1) >= size(spans)
+            => return = validSpanCount(spans, indices, lo, pos - 1);
+    }]
+    shrinks pos - lo
+{
+    if pos <= lo { return 0; };
+    prev = validSpanCount(spans, indices, lo, pos - 1);
+    idx = get(indices, pos - 1);
+    if idx >= 0 && idx < size(spans) { return prev + 1; };
+    return prev;
+};
+
+ghost fn lemmaAllValidSpanCount(spans: &List<EncodedFrameSpan>, indices: &List<Int>, lo: Int, pos: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= pos;
+        affirm pos <= size(indices);
+        affirm forall p in lo..pos: get(indices, p) >= 0;
+        affirm forall p in lo..pos: get(indices, p) < size(spans);
+    }]
+    [{ affirm validSpanCount(spans, indices, lo, pos) = pos - lo; }]
+    shrinks pos - lo
+{
+    if pos <= lo { return 0; };
+    d = lemmaAllValidSpanCount(spans, indices, lo, pos - 1);
+    return 0;
+};
+
+ghost fn spanPayPackedLen<'a>(encoded: Str<'a>, sp: EncodedFrameSpan) -> Int
+    [{}]
+    [{
+        affirm return >= spanPayHi(sp, encoded.bytes.len) - spanPayLo(sp, encoded.bytes.len);
+        affirm return <= encoded.bytes.len + 1;
+        affirm return >= 1;
+        affirm spanPayHi(sp, encoded.bytes.len) = spanPayLo(sp, encoded.bytes.len) => return = 1;
+        affirm spanPayHi(sp, encoded.bytes.len) > spanPayLo(sp, encoded.bytes.len)
+            && sliceGetByte(encoded.bytes, spanPayHi(sp, encoded.bytes.len) - 1) != toByte(10)
+            => return = (spanPayHi(sp, encoded.bytes.len) - spanPayLo(sp, encoded.bytes.len)) + 1;
+        affirm spanPayHi(sp, encoded.bytes.len) > spanPayLo(sp, encoded.bytes.len)
+            && sliceGetByte(encoded.bytes, spanPayHi(sp, encoded.bytes.len) - 1) = toByte(10)
+            => return = spanPayHi(sp, encoded.bytes.len) - spanPayLo(sp, encoded.bytes.len);
+    }]
+{
+    lo = spanPayLo(sp, encoded.bytes.len);
+    hi = spanPayHi(sp, encoded.bytes.len);
+    if hi = lo { return 1; };
+    if sliceGetByte(&encoded.bytes, hi - 1) != toByte(10) { return (hi - lo) + 1; };
+    return hi - lo;
+};
+
+ghost fn viewBatchOffsetAt<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    lo: Int,
+    hi: Int,
+    pos: Int
+) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= pos;
+        affirm pos <= hi;
+        affirm hi <= size(indices);
+    }]
+    [{
+        affirm return >= 2;
+        affirm return >= decIntLen(validSpanCount(spans, indices, lo, hi)) + 1;
+        affirm pos = lo => return = decIntLen(validSpanCount(spans, indices, lo, hi)) + 1;
+        affirm pos > lo && get(indices, pos - 1) >= 0 && get(indices, pos - 1) < size(spans)
+            && viewBatchOffsetAt(encoded, spans, indices, lo, hi, pos - 1) <= 4611686018427387903
+            => return = viewBatchOffsetAt(encoded, spans, indices, lo, hi, pos - 1)
+                + spanPayPackedLen(encoded, get(spans, get(indices, pos - 1)));
+        affirm pos > lo => return >= viewBatchOffsetAt(encoded, spans, indices, lo, hi, pos - 1);
+        affirm pos > lo && get(indices, pos - 1) < 0
+            => return = viewBatchOffsetAt(encoded, spans, indices, lo, hi, pos - 1);
+        affirm pos > lo && get(indices, pos - 1) >= size(spans)
+            => return = viewBatchOffsetAt(encoded, spans, indices, lo, hi, pos - 1);
+    }]
+    shrinks pos - lo
+{
+    if pos <= lo {
+        return decIntLen(validSpanCount(spans, indices, lo, hi)) + 1;
+    };
+    prev = viewBatchOffsetAt(encoded, spans, indices, lo, hi, pos - 1);
+    idx = get(indices, pos - 1);
+    if idx >= 0 && idx < size(spans) {
+        step = spanPayPackedLen(encoded, get(spans, idx));
+        if prev <= 4611686018427387903 { return prev + step; };
+        return prev;
+    };
+    return prev;
+};
+
+ghost fn lemmaViewBatchOffsetMono<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    lo: Int,
+    hi: Int,
+    a: Int,
+    b: Int
+) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= a;
+        affirm a <= b;
+        affirm b <= hi;
+        affirm hi <= size(indices);
+    }]
+    [{
+        affirm viewBatchOffsetAt(encoded, spans, indices, lo, hi, a)
+            <= viewBatchOffsetAt(encoded, spans, indices, lo, hi, b);
+    }]
+    shrinks b - a
+{
+    if a = b { return 0; };
+    d = lemmaViewBatchOffsetMono(encoded, spans, indices, lo, hi, a, b - 1);
+    affirm viewBatchOffsetAt(encoded, spans, indices, lo, hi, b) >= viewBatchOffsetAt(encoded, spans, indices, lo, hi, b - 1);
+    return 0;
+};
+
+ghost fn lemmaViewBatchOffsetStep<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    lo: Int,
+    hi: Int,
+    p: Int
+) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= p;
+        affirm p < hi;
+        affirm hi <= size(indices);
+        affirm get(indices, p) >= 0;
+        affirm get(indices, p) < size(spans);
+        affirm viewBatchOffsetAt(encoded, spans, indices, lo, hi, p) <= 4611686018427387903;
+    }]
+    [{
+        affirm viewBatchOffsetAt(encoded, spans, indices, lo, hi, p + 1)
+            = viewBatchOffsetAt(encoded, spans, indices, lo, hi, p)
+            + spanPayPackedLen(encoded, get(spans, get(indices, p)));
+        affirm viewBatchOffsetAt(encoded, spans, indices, lo, hi, p)
+            + (spanPayHi(get(spans, get(indices, p)), encoded.bytes.len) - spanPayLo(get(spans, get(indices, p)), encoded.bytes.len))
+            <= viewBatchOffsetAt(encoded, spans, indices, lo, hi, p + 1);
+    }]
+{
+    s0 = viewBatchOffsetAt(encoded, spans, indices, lo, hi, p);
+    s1 = viewBatchOffsetAt(encoded, spans, indices, lo, hi, p + 1);
+    st = spanPayPackedLen(encoded, get(spans, get(indices, p)));
+    affirm (p + 1) - 1 = p;
+    affirm s1 = s0 + st;
+    return 0;
+};
+
+ghost fn lemmaViewBatchOffsetSkip<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    lo: Int,
+    hi: Int,
+    p: Int
+) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= p;
+        affirm p < hi;
+        affirm hi <= size(indices);
+    }]
+    [{
+        affirm get(indices, p) < 0
+            => viewBatchOffsetAt(encoded, spans, indices, lo, hi, p + 1)
+                = viewBatchOffsetAt(encoded, spans, indices, lo, hi, p);
+        affirm get(indices, p) >= size(spans)
+            => viewBatchOffsetAt(encoded, spans, indices, lo, hi, p + 1)
+                = viewBatchOffsetAt(encoded, spans, indices, lo, hi, p);
+    }]
+{
+    s0 = viewBatchOffsetAt(encoded, spans, indices, lo, hi, p);
+    s1 = viewBatchOffsetAt(encoded, spans, indices, lo, hi, p + 1);
+    affirm (p + 1) - 1 = p;
+    if get(indices, p) < 0 {
+        affirm s1 = s0;
+        return 0;
+    };
+    if get(indices, p) >= size(spans) {
+        affirm s1 = s0;
+        return 0;
+    };
+    return 0;
+};
+
+fn materializeFrameView<'a>(encoded: Str<'a>, sp: &EncodedFrameSpan) -> EncodedFrame
+    [{}]
+    [{
+        affirm size(return.payload.bytes)
+            = spanPayHi(*sp, encoded.bytes.len) - spanPayLo(*sp, encoded.bytes.len);
+        affirm forall j in 0..size(return.payload.bytes): get(return.payload.bytes, j)
+            = sliceGetByte(encoded.bytes, spanPayLo(*sp, encoded.bytes.len) + j);
+        affirm sp.nameStart >= 0 && sp.nameStart <= sp.nameEnd && sp.nameEnd <= encoded.bytes.len
+            => size(return.name.bytes) = sp.nameEnd - sp.nameStart;
+        affirm forall j in 0..size(return.name.bytes): sp.nameStart >= 0 && sp.nameStart
+            <= sp.nameEnd && sp.nameEnd <= encoded.bytes.len
+            => get(return.name.bytes, j) = sliceGetByte(encoded.bytes, sp.nameStart + j);
+        affirm sp.payStart >= 0 && sp.payStart <= sp.payEnd && sp.payEnd <= encoded.bytes.len
+            => size(return.payload.bytes) = sp.payEnd - sp.payStart;
+        affirm forall j in 0..size(return.payload.bytes): sp.payStart >= 0 && sp.payStart
+            <= sp.payEnd && sp.payEnd <= encoded.bytes.len
+            => get(return.payload.bytes, j) = sliceGetByte(encoded.bytes, sp.payStart + j);
+    }]
+{
+    fv = sp.view(encoded);
+    return EncodedFrame { name: fv.name.toString(), payload: fv.payload.toString() };
+};
+
+ghost struct ViewSnap<'a> {
+    pub view: Str<'a>
+};
+
+ghost fn mkViewSnap<'a>(encoded: Str<'a>, lo: Int, hi: Int) -> ViewSnap<'a> from encoded
+    [{
+        affirm lo >= 0;
+        affirm lo <= hi;
+        affirm hi <= encoded.bytes.len;
+    }]
+    [{
+        affirm return.view.bytes.len = hi - lo;
+        affirm forall j in 0..hi - lo: sliceGetByte(return.view.bytes, j)
+            = sliceGetByte(encoded.bytes, lo + j);
+    }]
+{
+    return ViewSnap { view: encoded.sub(lo, hi) };
+};
+
+ghost fn lemmaViewSnapPreservedByExt<'a>(
+    oldBs: &List<Byte>,
+    newBs: &List<Byte>,
+    src: &ViewSnap<'a>,
+    dstStart: Int
+) -> Int
+    [{
+        affirm dstStart >= 0;
+        affirm dstStart + src.view.bytes.len <= size(oldBs);
+        affirm size(oldBs) <= size(newBs);
+        affirm forall k in 0..size(oldBs): get(newBs, k) = get(oldBs, k);
+        affirm forall j in 0..src.view.bytes.len: get(oldBs, dstStart + j)
+            = sliceGetByte(src.view.bytes, j);
+    }]
+    [{
+        affirm forall j in 0..src.view.bytes.len: get(newBs, dstStart + j)
+            = sliceGetByte(src.view.bytes, j);
+    }]
+{
+    return 0;
+};
+
+ghost fn lemmaRangePreservedByExt(
+    oldBs: &List<Byte>,
+    newBs: &List<Byte>,
+    src: &List<Byte>,
+    start: Int
+) -> Int
+    [{
+        affirm start >= 0;
+        affirm start + size(src) <= size(oldBs);
+        affirm size(oldBs) <= size(newBs);
+        affirm forall k in 0..size(oldBs): get(newBs, k) = get(oldBs, k);
+        affirm forall j in 0..size(src): get(oldBs, start + j) = get(src, j);
+    }]
+    [{ affirm forall j in 0..size(src): get(newBs, start + j) = get(src, j); }]
+{
+    return 0;
+};
+
+ghost fn lemmaPrefixPreservedByExt(
+    baseBs: &List<Byte>,
+    midBs: &List<Byte>,
+    newBs: &List<Byte>,
+    n: Int
+) -> Int
+    [{
+        affirm n >= 0;
+        affirm n <= size(baseBs);
+        affirm n <= size(midBs);
+        affirm size(midBs) <= size(newBs);
+        affirm forall j in 0..n: get(midBs, j) = get(baseBs, j);
+        affirm forall k in 0..size(midBs): get(newBs, k) = get(midBs, k);
+    }]
+    [{ affirm forall j in 0..n: get(newBs, j) = get(baseBs, j); }]
+{
+    return 0;
+};
+
+fn appendSpanViewWithNl<'a>(out: &mut String, encoded: Str<'a>, sp: EncodedFrameSpan) -> (Int, ghost ViewSnap<'a>) writes(out) from encoded
+    [{}]
+    [{
+        affirm return.1.view.bytes.len
+            = spanPayHi(sp, encoded.bytes.len) - spanPayLo(sp, encoded.bytes.len);
+        affirm forall j in 0..return.1.view.bytes.len: sliceGetByte(return.1.view.bytes, j)
+            = sliceGetByte(encoded.bytes, spanPayLo(sp, encoded.bytes.len) + j);
+        affirm size((*out).bytes) = old(size((*out).bytes)) + spanPayPackedLen(encoded, sp);
+        affirm forall j in 0..old(size((*out).bytes)): get((*out).bytes, j)
+            = old(get((*out).bytes, j));
+        affirm forall j in 0..return.1.view.bytes.len: get((*out).bytes, old(size((*out).bytes)) + j)
+            = sliceGetByte(return.1.view.bytes, j);
+        affirm get((*out).bytes, size((*out).bytes) - 1) = toByte(10);
+    }]
+{
+    ghost start = ghostByteLen(&(*out).bytes);
+    fv = sp.view(encoded);
+    ghost fvSnap = ViewSnap { view: fv.payload };
+    pLen = fv.payload.bytes.len;
+    ghost sb = spanPayBounds(sp, encoded.bytes.len);
+    if pLen = 0 {
+        ghost spLen0 = spanPayPackedLen(encoded, sp);
+        affirm spLen0 = 1;
+        d3 = out.pushByte(toByte(10));
+        return (0, ghost fvSnap);
+    };
+    if sliceGetByte(&fv.payload.bytes, pLen - 1) != toByte(10) {
+        affirm sb.lo + (pLen - 1) = sb.hi - 1;
+        affirm sliceGetByte(fv.payload.bytes, pLen - 1) = sliceGetByte(encoded.bytes, sb.hi - 1);
+        ghost spLen1 = spanPayPackedLen(encoded, sp);
+        affirm spLen1 = pLen + 1;
+        ghost baseSnap = mkByteSnap(&(*out).bytes);
+        d2 = out.pushStrView(fv.payload);
+        ghost midSnap = mkByteSnap(&(*out).bytes);
+        d4 = out.pushByte(toByte(10));
+        ghost dPre = lemmaPrefixPreservedByExt(&baseSnap.bytes, &midSnap.bytes, &(*out).bytes, start);
+        ghost dPay = lemmaViewSnapPreservedByExt(&midSnap.bytes, &(*out).bytes, &fvSnap, start);
+        return (0, ghost fvSnap);
+    };
+    affirm sb.lo + (pLen - 1) = sb.hi - 1;
+    affirm sliceGetByte(fv.payload.bytes, pLen - 1) = sliceGetByte(encoded.bytes, sb.hi - 1);
+    ghost spLen2 = spanPayPackedLen(encoded, sp);
+    affirm spLen2 = pLen;
+    d5 = out.pushStrView(fv.payload);
+    affirm size((*out).bytes) - 1 = start + (pLen - 1);
+    affirm get((*out).bytes, start + (pLen - 1)) = sliceGetByte(fv.payload.bytes, pLen - 1);
+    affirm sliceGetByte(fv.payload.bytes, pLen - 1) = toByte(10);
+    return (0, ghost fvSnap);
+};
+
+fn appendPayloadWithNl(out: &mut String, payload: &String) -> Int writes(out)
+    [{}]
+    [{
+        affirm size((*out).bytes) = old(size((*out).bytes)) + framePackedLen(payload.bytes);
+        affirm forall j in 0..old(size((*out).bytes)): get((*out).bytes, j)
+            = old(get((*out).bytes, j));
+        affirm forall j in 0..size(payload.bytes): get((*out).bytes, old(size((*out).bytes)) + j)
+            = get(payload.bytes, j);
+        affirm get((*out).bytes, size((*out).bytes) - 1) = toByte(10);
+    }]
+{
+    ghost start = ghostByteLen(&(*out).bytes);
+    pLen = size(&payload.bytes);
+    if pLen = 0 {
+        ghost pLen0 = framePackedLen(&payload.bytes);
+        affirm pLen0 = 1;
+        d3 = out.pushByte(toByte(10));
+        return 0;
+    };
+    if get(&payload.bytes, pLen - 1) != toByte(10) {
+        ghost pLen1 = framePackedLen(&payload.bytes);
+        affirm pLen1 = pLen + 1;
+        ghost baseSnap = mkByteSnap(&(*out).bytes);
+        d2 = out.pushStr(payload);
+        ghost midSnap = mkByteSnap(&(*out).bytes);
+        d4 = out.pushByte(toByte(10));
+        ghost dPre = lemmaPrefixPreservedByExt(&baseSnap.bytes, &midSnap.bytes, &(*out).bytes, start);
+        ghost dPay = lemmaRangePreservedByExt(&midSnap.bytes, &(*out).bytes, &payload.bytes, start);
+        return 0;
+    };
+    ghost pLen2 = framePackedLen(&payload.bytes);
+    affirm pLen2 = pLen;
+    d5 = out.pushStr(payload);
+    affirm size((*out).bytes) - 1 = start + (pLen - 1);
+    affirm get((*out).bytes, start + (pLen - 1)) = get(payload.bytes, pLen - 1);
+    affirm get(payload.bytes, pLen - 1) = toByte(10);
+    return 0;
+};
+
+ghost fn safeProbePayLo(spans: &List<EncodedFrameSpan>, indices: &List<Int>, p: Int, encLen: Int) -> Int
+    [{ affirm encLen >= 0; }]
+    [{
+        affirm return >= 0;
+        affirm return <= encLen;
+        affirm p >= 0 && p < size(indices) && get(indices, p) >= 0 && get(indices, p) < size(spans)
+            => return = spanPayLo(get(spans, get(indices, p)), encLen);
+        affirm p < 0 => return = 0;
+        affirm p >= size(indices) => return = 0;
+        affirm p >= 0 && p < size(indices) && get(indices, p) < 0 => return = 0;
+        affirm p >= 0 && p < size(indices) && get(indices, p) >= size(spans) => return = 0;
+    }]
+{
+    if p < 0 { return 0; };
+    if p >= size(indices) { return 0; };
+    idx = get(indices, p);
+    if idx < 0 { return 0; };
+    if idx >= size(spans) { return 0; };
+    return spanPayLo(get(spans, idx), encLen);
+};
+
+ghost fn safeProbePayHi(spans: &List<EncodedFrameSpan>, indices: &List<Int>, p: Int, encLen: Int) -> Int
+    [{ affirm encLen >= 0; }]
+    [{
+        affirm return >= 0;
+        affirm return <= encLen;
+        affirm return >= safeProbePayLo(spans, indices, p, encLen);
+        affirm p >= 0 && p < size(indices) && get(indices, p) >= 0 && get(indices, p) < size(spans)
+            => return = spanPayHi(get(spans, get(indices, p)), encLen);
+    }]
+{
+    if p < 0 { return 0; };
+    if p >= size(indices) { return 0; };
+    idx = get(indices, p);
+    if idx < 0 { return 0; };
+    if idx >= size(spans) { return 0; };
+    lo = safeProbePayLo(spans, indices, p, encLen);
+    return spanPayHi(get(spans, idx), encLen);
+};
+
+ghost fn safeViewOff<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    lo: Int,
+    hi: Int,
+    p: Int
+) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= hi;
+        affirm hi <= size(indices);
+    }]
+    [{
+        affirm p >= lo && p <= hi => return = viewBatchOffsetAt(encoded, spans, indices, lo, hi, p);
+        affirm p >= lo && p <= hi => return >= 2;
+    }]
+{
+    if p < lo { return 0; };
+    if p > hi { return 0; };
+    return viewBatchOffsetAt(encoded, spans, indices, lo, hi, p);
+};
+
+ghost fn safeProbeFrameBytes(frames: &List<EncodedFrame>, p: Int) -> ByteSnap
+    [{}]
+    [{ affirm p >= 0 && p < size(frames) => return.bytes === get(frames, p).payload.bytes; }]
+{
+    if p < 0 {
+        let empty0: List<Byte> = [];
+        return ByteSnap { bytes: empty0 };
+    };
+    if p >= size(frames) {
+        let empty1: List<Byte> = [];
+        return ByteSnap { bytes: empty1 };
+    };
+    f = &get(*frames, p);
+    return mkByteSnap(&(*f).payload.bytes);
+};
+
+ghost fn safeFrameOff(frames: &List<EncodedFrame>, p: Int) -> Int
+    [{}]
+    [{
+        affirm p >= 0 && p <= size(frames) => return = framesOffsetAt(frames, p);
+        affirm p >= 0 && p <= size(frames) => return >= 2;
+    }]
+{
+    if p < 0 { return 0; };
+    if p > size(frames) { return 0; };
+    return framesOffsetAt(frames, p);
+};
+
+ghost fn lemmaProbeViewStep<'a>(
+    encoded: Str<'a>,
+    oldBs: &List<Byte>,
+    newBs: &List<Byte>,
+    oldLen: Int,
+    pos: Int,
+    probeIdx: Int,
+    probeValid: Bool,
+    curSub: &ViewSnap<'a>,
+    curLo: Int,
+    curLen: Int,
+    pSub: &ViewSnap<'a>,
+    pLo: Int,
+    pLen: Int,
+    pStart: Int,
+    pEnd: Int
+) -> Int
+    [{
+        affirm oldLen = size(oldBs);
+        affirm curLo >= 0;
+        affirm curLen >= 0;
+        affirm curLo + curLen <= encoded.bytes.len;
+        affirm curSub.view.bytes.len = curLen;
+        affirm forall j in 0..curLen: sliceGetByte(curSub.view.bytes, j)
+            = sliceGetByte(encoded.bytes, curLo + j);
+        affirm pLo >= 0;
+        affirm pLen >= 0;
+        affirm pLo + pLen <= encoded.bytes.len;
+        affirm pSub.view.bytes.len = pLen;
+        affirm forall j in 0..pLen: sliceGetByte(pSub.view.bytes, j)
+            = sliceGetByte(encoded.bytes, pLo + j);
+        affirm size(oldBs) <= size(newBs);
+        affirm oldLen + curLen <= size(newBs);
+        affirm forall k in 0..oldLen: get(newBs, k) = get(oldBs, k);
+        affirm forall j in 0..curLen: get(newBs, oldLen + j) = sliceGetByte(curSub.view.bytes, j);
+        affirm get(newBs, size(newBs) - 1) = toByte(10);
+        affirm probeValid = true && probeIdx = pos => pStart = oldLen;
+        affirm probeValid = true && probeIdx = pos => pEnd = size(newBs);
+        affirm probeValid = true && probeIdx = pos => pLo = curLo;
+        affirm probeValid = true && probeIdx = pos => pLen = curLen;
+        affirm probeValid = true && probeIdx < pos => pStart >= 0;
+        affirm probeValid = true && probeIdx < pos => pStart + pLen <= pEnd;
+        affirm probeValid = true && probeIdx < pos => pEnd <= oldLen;
+        affirm probeValid = true && probeIdx < pos => pEnd >= 1;
+        affirm forall j in 0..pSub.view.bytes.len:
+        probeValid = true && probeIdx < pos => get(oldBs, pStart + j) = sliceGetByte(pSub.view.bytes, j);
+        affirm probeValid = true && probeIdx < pos => get(oldBs, pEnd - 1) = toByte(10);
+    }]
+    [{
+        affirm probeValid = true && probeIdx < pos + 1 => pStart + pLen <= pEnd;
+        affirm forall j in 0..pSub.view.bytes.len:
+        probeValid = true && probeIdx < pos + 1 => get(newBs, pStart + j) = sliceGetByte(pSub.view.bytes, j);
+        affirm probeValid = true && probeIdx < pos + 1 => get(newBs, pEnd - 1) = toByte(10);
+    }]
+{
+    if probeValid {
+        if probeIdx = pos {
+            affirm pStart = oldLen;
+            affirm pEnd = size(newBs);
+            affirm pLo = curLo;
+            affirm pLen = curLen;
+            return 0;
+        };
+        if probeIdx < pos {
+            affirm pStart + pLen <= oldLen;
+            dPay = lemmaViewSnapPreservedByExt(oldBs, newBs, pSub, pStart);
+            affirm get(newBs, pEnd - 1) = get(oldBs, pEnd - 1);
+            return 0;
+        };
+        affirm probeIdx >= pos + 1;
+        return 0;
+    } else {
+        affirm probeValid = false;
+        return 0;
+    };
+};
+
+ghost fn lemmaProbeFrameStep(
+    oldBs: &List<Byte>,
+    newBs: &List<Byte>,
+    oldLen: Int,
+    pos: Int,
+    probeIdx: Int,
+    probeValid: Bool,
+    curPay: &List<Byte>,
+    pPay: &List<Byte>,
+    pStart: Int,
+    pEnd: Int
+) -> Int
+    [{
+        affirm oldLen = size(oldBs);
+        affirm size(oldBs) <= size(newBs);
+        affirm oldLen + size(curPay) <= size(newBs);
+        affirm forall k in 0..oldLen: get(newBs, k) = get(oldBs, k);
+        affirm forall j in 0..size(curPay): get(newBs, oldLen + j) = get(curPay, j);
+        affirm get(newBs, size(newBs) - 1) = toByte(10);
+        affirm probeValid = true && probeIdx = pos => pStart = oldLen;
+        affirm probeValid = true && probeIdx = pos => pEnd = size(newBs);
+        affirm probeValid = true && probeIdx = pos => *pPay === *curPay;
+        affirm probeValid = true && probeIdx < pos => pStart >= 0;
+        affirm probeValid = true && probeIdx < pos => pStart + size(pPay) <= pEnd;
+        affirm probeValid = true && probeIdx < pos => pEnd <= oldLen;
+        affirm probeValid = true && probeIdx < pos => pEnd >= 1;
+        affirm forall j in 0..size(pPay):
+        probeValid = true && probeIdx < pos => get(oldBs, pStart + j) = get(pPay, j);
+        affirm probeValid = true && probeIdx < pos => get(oldBs, pEnd - 1) = toByte(10);
+    }]
+    [{
+        affirm probeValid = true && probeIdx < pos + 1 => pStart + size(pPay) <= pEnd;
+        affirm forall j in 0..size(pPay):
+        probeValid = true && probeIdx < pos + 1 => get(newBs, pStart + j) = get(pPay, j);
+        affirm probeValid = true && probeIdx < pos + 1 => get(newBs, pEnd - 1) = toByte(10);
+    }]
+{
+    if probeValid {
+        if probeIdx = pos {
+            affirm pStart = oldLen;
+            affirm pEnd = size(newBs);
+            return 0;
+        };
+        if probeIdx < pos {
+            affirm pStart + size(pPay) <= oldLen;
+            dPay = lemmaRangePreservedByExt(oldBs, newBs, pPay, pStart);
+            affirm get(newBs, pEnd - 1) = get(oldBs, pEnd - 1);
+            return 0;
+        };
+        affirm probeIdx >= pos + 1;
+        return 0;
+    } else {
+        affirm probeValid = false;
+        return 0;
+    };
+};
+
+ghost fn lemmaProbeViewInit<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    lo: Int,
+    hi: Int,
+    probe: FrameProbe
+) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= hi;
+        affirm hi <= size(indices);
+        affirm probe.idx >= lo && probe.idx < hi
+            => viewBatchOffsetAt(encoded, spans, indices, lo, hi, probe.idx) <= 4611686018427387903;
+    }]
+    [{
+        affirm probe.idx >= lo && probe.idx < hi && get(indices, probe.idx) >= 0
+            && get(indices, probe.idx) < size(spans)
+            => viewBatchOffsetAt(encoded, spans, indices, lo, hi, probe.idx)
+                + (spanPayHi(get(spans, get(indices, probe.idx)), encoded.bytes.len) - spanPayLo(get(spans, get(indices, probe.idx)), encoded.bytes.len))
+                <= viewBatchOffsetAt(encoded, spans, indices, lo, hi, probe.idx + 1);
+    }]
+{
+    if probe.idx >= lo && probe.idx < hi {
+        pIdx = get(indices, probe.idx);
+        if pIdx >= 0 && pIdx < size(spans) {
+            dSt = lemmaViewBatchOffsetStep(encoded, spans, indices, lo, hi, probe.idx);
+        };
+    };
+    return 0;
+};
+
+ghost fn lemmaProbeFrameInit(
+    frames: &List<EncodedFrame>,
+    probe: FrameProbe
+) -> Int
+    [{
+        affirm probe.idx >= 0 && probe.idx < size(frames)
+            => framesOffsetAt(frames, probe.idx) <= 4611686018427387903;
+    }]
+    [{
+        affirm probe.idx >= 0 && probe.idx < size(frames)
+            => framesOffsetAt(frames, probe.idx) + size(get(frames, probe.idx).payload.bytes)
+                <= framesOffsetAt(frames, probe.idx + 1);
+    }]
+{
+    if probe.idx >= 0 && probe.idx < size(frames) {
+        dSt = lemmaFramesOffsetStep(frames, probe.idx);
+    };
+    return 0;
+};
+
+ghost fn lemmaProbeViewBounds<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    lo: Int,
+    hi: Int,
+    pos: Int,
+    probe: FrameProbe
+) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= pos;
+        affirm pos < hi;
+        affirm hi <= size(indices);
+    }]
+    [{
+        affirm probe.idx >= lo && probe.idx < pos && get(indices, probe.idx) >= 0
+            && get(indices, probe.idx) < size(spans)
+            => viewBatchOffsetAt(encoded, spans, indices, lo, hi, probe.idx + 1)
+                <= viewBatchOffsetAt(encoded, spans, indices, lo, hi, pos);
+    }]
+{
+    if probe.idx >= lo && probe.idx < pos {
+        pIdx = get(indices, probe.idx);
+        if pIdx >= 0 && pIdx < size(spans) {
+            dM = lemmaViewBatchOffsetMono(encoded, spans, indices, lo, hi, probe.idx + 1, pos);
+        };
+    };
+    return 0;
+};
+
+ghost fn lemmaProbeFrameBounds(
+    frames: &List<EncodedFrame>,
+    pos: Int,
+    probe: FrameProbe
+) -> Int
+    [{ affirm pos >= 0; affirm pos < size(frames); }]
+    [{
+        affirm probe.idx >= 0 && probe.idx < pos
+            => framesOffsetAt(frames, probe.idx + 1) <= framesOffsetAt(frames, pos);
+    }]
+{
+    if probe.idx >= 0 && probe.idx < pos {
+        dM = lemmaFramesOffsetMono(frames, probe.idx + 1, pos);
+    };
+    return 0;
+};
+
+ghost fn ghostProbeValidView(spans: &List<EncodedFrameSpan>, indices: &List<Int>, lo: Int, hi: Int, probe: FrameProbe) -> Bool
+    [{
+        affirm lo >= 0;
+        affirm lo <= hi;
+        affirm hi <= size(indices);
+    }]
+    [{
+        affirm return = true => probe.idx >= lo;
+        affirm return = true => probe.idx < hi;
+        affirm return = true => get(indices, probe.idx) >= 0;
+        affirm return = true => get(indices, probe.idx) < size(spans);
+        affirm probe.idx >= lo && probe.idx < hi && get(indices, probe.idx) >= 0
+            && get(indices, probe.idx) < size(spans)
+            => return = true;
+    }]
+{
+    if probe.idx >= lo && probe.idx < hi {
+        idx = get(indices, probe.idx);
+        if idx >= 0 && idx < size(spans) { return true; };
+    };
+    return false;
+};
+
+ghost fn ghostProbeValidFrame(frames: &List<EncodedFrame>, probe: FrameProbe) -> Bool
+    [{}]
+    [{
+        affirm return = true => probe.idx >= 0;
+        affirm return = true => probe.idx < size(frames);
+        affirm probe.idx >= 0 && probe.idx < size(frames) => return = true;
+    }]
+{
+    if probe.idx >= 0 && probe.idx < size(frames) { return true; };
+    return false;
+};
+
+ghost fn batchValidCount(spans: &List<EncodedFrameSpan>, indices: &List<Int>, start: Int, end: Int) -> Int
+    [{}]
+    [{
+        affirm return
+            = validSpanCount(spans, indices, clampBatchLo(start, clampBatchHi(end, size(indices))), clampBatchHi(end, size(indices)));
+        affirm return >= 0;
+    }]
+{
+    hi = clampBatchHi(end, size(indices));
+    lo = clampBatchLo(start, hi);
+    return validSpanCount(spans, indices, lo, hi);
+};
+
+ghost fn batchTotalLen<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, indices: &List<Int>, start: Int, end: Int) -> Int
+    [{}]
+    [{
+        affirm return
+            = viewBatchOffsetAt(encoded, spans, indices, clampBatchLo(start, clampBatchHi(end, size(indices))), clampBatchHi(end, size(indices)), clampBatchHi(end, size(indices)));
+        affirm return >= decIntLen(batchValidCount(spans, indices, start, end)) + 1;
+        affirm return >= 2;
+    }]
+{
+    hi = clampBatchHi(end, size(indices));
+    lo = clampBatchLo(start, hi);
+    vc = batchValidCount(spans, indices, start, end);
+    return viewBatchOffsetAt(encoded, spans, indices, lo, hi, hi);
+};
+
+ghost struct ViewProbeCtx<'a> {
+    pub valid: Bool,
+    pub sub: ViewSnap<'a>,
+    pub lo: Int,
+    pub hi: Int,
+    pub start: Int,
+    pub end: Int,
+    pub probeIdx: Int,
+    pub byteIdx: Int
+};
+
+ghost fn batchProbeValid(spans: &List<EncodedFrameSpan>, indices: &List<Int>, start: Int, end: Int, p: Int) -> Bool
+    [{}]
+    [{
+        affirm return = true => p >= clampBatchLo(start, clampBatchHi(end, size(indices)));
+        affirm return = true => p < clampBatchHi(end, size(indices));
+        affirm return = true => get(indices, p) >= 0;
+        affirm return = true => get(indices, p) < size(spans);
+        affirm p >= clampBatchLo(start, clampBatchHi(end, size(indices))) && p
+            < clampBatchHi(end, size(indices)) && get(indices, p) >= 0 && get(indices, p)
+            < size(spans)
+            => return = true;
+    }]
+{
+    hi = clampBatchHi(end, size(indices));
+    lo = clampBatchLo(start, hi);
+    if p >= lo && p < hi {
+        idx = get(indices, p);
+        if idx >= 0 && idx < size(spans) { return true; };
+    };
+    return false;
+};
+
+ghost fn batchProbeStart<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, indices: &List<Int>, start: Int, end: Int, p: Int) -> Int
+    [{}]
+    [{
+        affirm batchProbeValid(spans, indices, start, end, p) = true
+            => return
+                = viewBatchOffsetAt(encoded, spans, indices, clampBatchLo(start, clampBatchHi(end, size(indices))), clampBatchHi(end, size(indices)), p);
+        affirm batchProbeValid(spans, indices, start, end, p) = true => return >= 2;
+    }]
+{
+    bv = batchProbeValid(spans, indices, start, end, p);
+    if bv {
+        hi = clampBatchHi(end, size(indices));
+        lo = clampBatchLo(start, hi);
+        return viewBatchOffsetAt(encoded, spans, indices, lo, hi, p);
+    };
+    return 0;
+};
+
+ghost fn batchProbeEnd<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, indices: &List<Int>, start: Int, end: Int, p: Int) -> Int
+    [{}]
+    [{
+        affirm batchProbeValid(spans, indices, start, end, p) = true
+            => return
+                = viewBatchOffsetAt(encoded, spans, indices, clampBatchLo(start, clampBatchHi(end, size(indices))), clampBatchHi(end, size(indices)), p + 1);
+        affirm batchProbeValid(spans, indices, start, end, p) = true => return >= 2;
+    }]
+{
+    bv = batchProbeValid(spans, indices, start, end, p);
+    if bv {
+        hi = clampBatchHi(end, size(indices));
+        lo = clampBatchLo(start, hi);
+        return viewBatchOffsetAt(encoded, spans, indices, lo, hi, p + 1);
+    };
+    return 0;
+};
+
+ghost fn mkViewProbeCtx<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    start: Int,
+    end: Int,
+    lo: Int,
+    hi: Int,
+    probe: FrameProbe
+) -> ViewProbeCtx<'a> from encoded
+    [{ affirm hi = clampBatchHi(end, size(indices)); affirm lo = clampBatchLo(start, hi); }]
+    [{
+        affirm return.probeIdx = probe.idx;
+        affirm return.byteIdx = probe.byteIdx;
+        affirm return.valid = batchProbeValid(spans, indices, start, end, probe.idx);
+        affirm return.lo = safeProbePayLo(spans, indices, probe.idx, encoded.bytes.len);
+        affirm return.hi = safeProbePayHi(spans, indices, probe.idx, encoded.bytes.len);
+        affirm return.lo >= 0;
+        affirm return.lo <= return.hi;
+        affirm return.hi <= encoded.bytes.len;
+        affirm return.sub.view.bytes.len = return.hi - return.lo;
+        affirm forall j in 0..(return.hi - return.lo): sliceGetByte(return.sub.view.bytes, j)
+            = sliceGetByte(encoded.bytes, return.lo + j);
+        affirm return.valid = true => return.probeIdx >= lo;
+        affirm return.valid = true => return.probeIdx < hi;
+        affirm return.valid = true => get(indices, return.probeIdx) >= 0;
+        affirm return.valid = true => get(indices, return.probeIdx) < size(spans);
+        affirm return.valid = true
+            => return.start = viewBatchOffsetAt(encoded, spans, indices, lo, hi, return.probeIdx);
+        affirm return.valid = true
+            => return.end = viewBatchOffsetAt(encoded, spans, indices, lo, hi, return.probeIdx + 1);
+        affirm return.valid = true
+            => return.start = batchProbeStart(encoded, spans, indices, start, end, probe.idx);
+        affirm return.valid = true
+            => return.end = batchProbeEnd(encoded, spans, indices, start, end, probe.idx);
+        affirm return.valid = true => return.start >= 0;
+        affirm return.valid = true => return.end >= 1;
+        affirm return.valid = true
+            => return.end <= viewBatchOffsetAt(encoded, spans, indices, lo, hi, hi);
+        affirm return.valid = true
+            => return.lo = spanPayLo(get(spans, get(indices, return.probeIdx)), encoded.bytes.len);
+        affirm return.valid = true
+            => return.hi = spanPayHi(get(spans, get(indices, return.probeIdx)), encoded.bytes.len);
+    }]
+{
+    pValid = batchProbeValid(spans, indices, start, end, probe.idx);
+    pLo = safeProbePayLo(spans, indices, probe.idx, encoded.bytes.len);
+    pHi = safeProbePayHi(spans, indices, probe.idx, encoded.bytes.len);
+    pSub = mkViewSnap(encoded, pLo, pHi);
+    pStart = batchProbeStart(encoded, spans, indices, start, end, probe.idx);
+    pEnd = batchProbeEnd(encoded, spans, indices, start, end, probe.idx);
+    if pValid {
+        dEnd = lemmaViewBatchOffsetMono(encoded, spans, indices, lo, hi, probe.idx + 1, hi);
+    };
+    return ViewProbeCtx { valid: pValid, sub: pSub, lo: pLo, hi: pHi, start: pStart, end: pEnd, probeIdx: probe.idx, byteIdx: probe.byteIdx };
+};
+
+ghost fn lemmaHeaderBytesPreserved(hdr: &List<Byte>, out: &List<Byte>, vc: Int, dLen: Int) -> Int
+    [{
+        affirm vc >= 0;
+        affirm dLen = decIntLen(vc);
+        affirm size(hdr) = dLen + 1;
+        affirm size(out) >= dLen + 1;
+        affirm vc > 0 => toInt(get(hdr, 0)) >= 49;
+        affirm forall j in 0..dLen: toInt(get(hdr, j)) >= 48;
+        affirm forall j in 0..dLen: toInt(get(hdr, j)) <= 57;
+        affirm get(hdr, dLen) = toByte(10);
+        affirm forall j in 0..dLen + 1: get(out, j) = get(hdr, j);
+    }]
+    [{
+        affirm vc > 0 => toInt(get(out, 0)) >= 49;
+        affirm forall j in 0..dLen: toInt(get(out, j)) >= 48;
+        affirm forall j in 0..dLen: toInt(get(out, j)) <= 57;
+        affirm get(out, dLen) = toByte(10);
+    }]
+{
+    if vc > 0 {
+        affirm toInt(get(hdr, 0)) >= 49;
+        affirm get(out, 0) = get(hdr, 0);
+        affirm toInt(get(out, 0)) >= 49;
+    };
+    k = 0;
+    while k < dLen
+        [{
+            affirm k >= 0;
+            affirm k <= dLen;
+            affirm forall j in 0..k: toInt(get(out, j)) >= 48;
+            affirm forall j in 0..k: toInt(get(out, j)) <= 57;
+        }]
+        shrinks dLen - k
+    {
+        affirm get(out, k) = get(hdr, k);
+        k = k + 1;
+    };
+    affirm get(out, dLen) = get(hdr, dLen);
+    return 0;
+};
+
+fn packFrameViewsBatchLoop<'a>(
+    outIn: String,
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    lo: Int,
+    hi: Int,
+    validCount: Int,
+    ghost hdrSnap: &ByteSnap,
+    ghost pctx: &ViewProbeCtx<'a>
+) -> String
+    [{
+        affirm lo >= 0;
+        affirm lo <= hi;
+        affirm hi <= size(indices);
+        affirm validCount = validSpanCount(spans, indices, lo, hi);
+        affirm size(hdrSnap.bytes) = decIntLen(validCount) + 1;
+        affirm size(outIn.bytes) = decIntLen(validCount) + 1;
+        affirm forall j in 0..decIntLen(validCount) + 1: get(outIn.bytes, j)
+            = get(hdrSnap.bytes, j);
+        affirm pctx.lo >= 0;
+        affirm pctx.lo <= pctx.hi;
+        affirm pctx.hi <= encoded.bytes.len;
+        affirm pctx.sub.view.bytes.len = pctx.hi - pctx.lo;
+        affirm forall j in 0..(pctx.hi - pctx.lo): sliceGetByte(pctx.sub.view.bytes, j)
+            = sliceGetByte(encoded.bytes, pctx.lo + j);
+        affirm pctx.valid = true => pctx.probeIdx >= lo;
+        affirm pctx.valid = true => pctx.probeIdx < hi;
+        affirm pctx.valid = true => get(indices, pctx.probeIdx) >= 0;
+        affirm pctx.valid = true => get(indices, pctx.probeIdx) < size(spans);
+        affirm pctx.valid = true
+            => pctx.start = viewBatchOffsetAt(encoded, spans, indices, lo, hi, pctx.probeIdx);
+        affirm pctx.valid = true
+            => pctx.end = viewBatchOffsetAt(encoded, spans, indices, lo, hi, pctx.probeIdx + 1);
+        affirm pctx.valid = true => pctx.start >= 0;
+        affirm pctx.valid = true => pctx.end >= 1;
+        affirm pctx.valid = true
+            => pctx.end <= viewBatchOffsetAt(encoded, spans, indices, lo, hi, hi);
+        affirm pctx.valid = true
+            => pctx.lo = spanPayLo(get(spans, get(indices, pctx.probeIdx)), encoded.bytes.len);
+        affirm pctx.valid = true
+            => pctx.hi = spanPayHi(get(spans, get(indices, pctx.probeIdx)), encoded.bytes.len);
+    }]
+    [{
+        affirm size(return.bytes) = viewBatchOffsetAt(encoded, spans, indices, lo, hi, hi);
+        affirm size(return.bytes) >= decIntLen(validCount) + 1;
+        affirm forall j in 0..decIntLen(validCount) + 1: get(return.bytes, j)
+            = get(hdrSnap.bytes, j);
+        affirm pctx.valid = true && pctx.byteIdx >= 0 && pctx.byteIdx < pctx.hi - pctx.lo
+            => get(return.bytes, pctx.start + pctx.byteIdx)
+                = sliceGetByte(encoded.bytes, pctx.lo + pctx.byteIdx);
+        affirm pctx.valid = true => get(return.bytes, pctx.end - 1) = toByte(10);
+    }]
+{
+    out = outIn;
+    nf = size(spans);
+    ghost dLen = decIntLen(validCount);
+    ghost pLen = pctx.hi - pctx.lo;
+    ghost probe = FrameProbe { idx: pctx.probeIdx, byteIdx: 0 };
+    pos = lo;
+    while pos < hi
+        [{
+            affirm pos >= lo;
+            affirm pos <= hi;
+            affirm nf = size(spans);
+            affirm dLen = decIntLen(validCount);
+            affirm size(hdrSnap.bytes) = dLen + 1;
+            affirm size(out.bytes) = viewBatchOffsetAt(encoded, spans, indices, lo, hi, pos);
+            affirm size(out.bytes) >= dLen + 1;
+            affirm forall j in 0..dLen + 1: get(out.bytes, j) = get(hdrSnap.bytes, j);
+            affirm pLen = pctx.hi - pctx.lo;
+            affirm probe.idx = pctx.probeIdx;
+            affirm pctx.valid = true && pctx.probeIdx < pos => pctx.start + pLen <= pctx.end;
+            affirm forall j in 0..pctx.sub.view.bytes.len:
+            pctx.valid = true && pctx.probeIdx < pos
+            => get(out.bytes, pctx.start + j) = sliceGetByte(pctx.sub.view.bytes, j);
+            affirm pctx.valid = true && pctx.probeIdx < pos
+                => get(out.bytes, pctx.end - 1) = toByte(10);
+        }]
+        shrinks hi - pos
+    {
+        idx = get(indices, pos);
+        if idx < 0 {
+            ghost dSk0 = lemmaViewBatchOffsetSkip(encoded, spans, indices, lo, hi, pos);
+            affirm pctx.valid = true => pctx.probeIdx != pos;
+            affirm pctx.valid = true && pctx.probeIdx < pos + 1 => pctx.start + pLen <= pctx.end;
+            affirm pctx.valid = true && pctx.probeIdx < pos + 1 => get(out.bytes, pctx.end - 1) = toByte(10);
+        } else if idx >= nf {
+            ghost dSk1 = lemmaViewBatchOffsetSkip(encoded, spans, indices, lo, hi, pos);
+            affirm pctx.valid = true => pctx.probeIdx != pos;
+            affirm pctx.valid = true && pctx.probeIdx < pos + 1 => pctx.start + pLen <= pctx.end;
+            affirm pctx.valid = true && pctx.probeIdx < pos + 1 => get(out.bytes, pctx.end - 1) = toByte(10);
+        } else {
+            sp = get(spans, idx);
+            ghost curB = spanPayBounds(sp, encoded.bytes.len);
+            ghost beforeLen = ghostByteLen(&out.bytes);
+            ghost beforePay = mkByteSnap(&out.bytes);
+            (d2, curSub) = appendSpanViewWithNl(&mut out, encoded, sp);
+            ghost dHdrKeep = lemmaPrefixPreservedByExt(&hdrSnap.bytes, &beforePay.bytes, &out.bytes, dLen + 1);
+            ghost dSt = lemmaViewBatchOffsetStep(encoded, spans, indices, lo, hi, pos);
+            affirm size(out.bytes) = viewBatchOffsetAt(encoded, spans, indices, lo, hi, pos + 1);
+            ghost dB = lemmaProbeViewBounds(encoded, spans, indices, lo, hi, pos, probe);
+            ghost dPr = lemmaProbeViewStep(encoded, &beforePay.bytes, &out.bytes, beforeLen, pos, pctx.probeIdx, pctx.valid, &curSub, curB.lo, curB.len, &pctx.sub, pctx.lo, pLen, pctx.start, pctx.end);
+        };
+        pos = pos + 1;
+    };
+    ghost dByteAt = lemmaProbeByteAt(&out.bytes, encoded, &pctx.sub, pctx.valid, pctx.start, pctx.lo, pctx.hi, pctx.byteIdx);
+    return out;
+};
+
+fn initBatchHeaderBuf(cap: Int, count: Int) -> (String, ghost ByteSnap)
+    [{ affirm cap >= 0; affirm count >= 0; }]
+    [{
+        affirm size(return.0.bytes) = decIntLen(count) + 1;
+        affirm return.1.bytes === return.0.bytes;
+        affirm decSignedVal(return.1.bytes, 0, decIntLen(count)) = count;
+        affirm decDigitsVal(return.1.bytes, 0, decIntLen(count)) = count;
+        affirm count > 0 => toInt(get(return.1.bytes, 0)) >= 49;
+        affirm forall j in 0..decIntLen(count): toInt(get(return.1.bytes, j)) >= 48;
+        affirm forall j in 0..decIntLen(count): toInt(get(return.1.bytes, j)) <= 57;
+        affirm get(return.1.bytes, decIntLen(count)) = toByte(10);
+    }]
+{
+    out0 = String { bytes: List::withCapacity(cap) };
+    d0 = pushBatchHeader(&mut out0, count);
+    ghost hdrSnap = mkByteSnap(&out0.bytes);
+    return (out0, ghost hdrSnap);
+};
+
+ghost fn lemmaProbeByteAt<'a>(
+    out: &List<Byte>,
+    encoded: Str<'a>,
+    sub: &ViewSnap<'a>,
+    valid: Bool,
+    dstStart: Int,
+    srcLo: Int,
+    srcHi: Int,
+    byteIdx: Int
+) -> Int
+    [{
+        affirm srcLo >= 0;
+        affirm srcLo <= srcHi;
+        affirm srcHi <= encoded.bytes.len;
+        affirm sub.view.bytes.len = srcHi - srcLo;
+        affirm valid = true => dstStart >= 0;
+        affirm valid = true => dstStart + (srcHi - srcLo) <= size(out);
+        affirm forall j in 0..(srcHi - srcLo): sliceGetByte(sub.view.bytes, j)
+            = sliceGetByte(encoded.bytes, srcLo + j);
+        affirm forall j in 0..sub.view.bytes.len: valid = true
+            => get(out, dstStart + j) = sliceGetByte(sub.view.bytes, j);
+    }]
+    [{
+        affirm valid = true && byteIdx >= 0 && byteIdx < srcHi - srcLo
+            => get(out, dstStart + byteIdx) = sliceGetByte(encoded.bytes, srcLo + byteIdx);
+    }]
+{
+    if valid {
+        if byteIdx >= 0 && byteIdx < srcHi - srcLo {
+            affirm valid = true;
+            b1 = get(out, dstStart + byteIdx);
+            b2 = sliceGetByte(&sub.view.bytes, byteIdx);
+            b3 = sliceGetByte(&encoded.bytes, srcLo + byteIdx);
+            affirm b1 = b2;
+            affirm b2 = b3;
+            return 0;
+        };
+    };
+    return 0;
+};
+
+fn countSpanBatch(spans: &List<EncodedFrameSpan>, indices: &List<Int>, lo: Int, hi: Int) -> (Int, Int)
+    [{
+        affirm lo >= 0;
+        affirm lo <= hi;
+        affirm hi <= size(indices);
+    }]
+    [{
+        affirm return.0 = validSpanCount(spans, indices, lo, hi);
+        affirm return.0 >= 0;
+        affirm return.1 >= 0;
+    }]
+{
     validCount = 0;
     total = 24;
     nf = size(spans);
-    for pos in lo..hi {
-        idx = get(indices, pos);
+    pos0 = lo;
+    while pos0 < hi
+        [{
+            affirm pos0 >= lo;
+            affirm pos0 <= hi;
+            affirm nf = size(spans);
+            affirm validCount >= 0;
+            affirm validCount <= pos0 - lo;
+            affirm validCount = validSpanCount(spans, indices, lo, pos0);
+        }]
+        shrinks hi - pos0
+    {
+        idx = get(indices, pos0);
         if idx >= 0 && idx < nf {
-            validCount = validCount +| 1;
+            validCount = validCount + 1;
             sp = get(spans, idx);
             if sp.payEnd >= sp.payStart { total = total +| (sp.payEnd -| sp.payStart) +| 1; };
         };
+        pos0 = pos0 + 1;
     };
     if total < 0 { total = 0; };
-    out = String { bytes: List::withCapacity(total) };
-    d0 = pushBatchHeader(&mut out, validCount);
-    for pos in lo..hi {
-        idx = get(indices, pos);
-        if idx >= 0 && idx < nf {
-            fv = get(spans, idx).view(encoded);
-            d2 = out.pushStrView(fv.payload);
-            pLen = fv.payload.bytes.len;
-            if pLen = 0 || toInt(fv.payload.get(pLen - 1)) != 10 {
-                d3 = out.pushByte(toByte(10));
+    return (validCount, total);
+};
+
+fn packFrameViewsWithHeader<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    lo: Int,
+    hi: Int,
+    validCount: Int,
+    total: Int,
+    ghost pctx: &ViewProbeCtx<'a>
+) -> String
+    [{
+        affirm lo >= 0;
+        affirm lo <= hi;
+        affirm hi <= size(indices);
+        affirm validCount = validSpanCount(spans, indices, lo, hi);
+        affirm validCount >= 0;
+        affirm total >= 0;
+        affirm pctx.lo >= 0;
+        affirm pctx.lo <= pctx.hi;
+        affirm pctx.hi <= encoded.bytes.len;
+        affirm pctx.sub.view.bytes.len = pctx.hi - pctx.lo;
+        affirm forall j in 0..(pctx.hi - pctx.lo): sliceGetByte(pctx.sub.view.bytes, j)
+            = sliceGetByte(encoded.bytes, pctx.lo + j);
+        affirm pctx.valid = true => pctx.probeIdx >= lo;
+        affirm pctx.valid = true => pctx.probeIdx < hi;
+        affirm pctx.valid = true => get(indices, pctx.probeIdx) >= 0;
+        affirm pctx.valid = true => get(indices, pctx.probeIdx) < size(spans);
+        affirm pctx.valid = true
+            => pctx.start = viewBatchOffsetAt(encoded, spans, indices, lo, hi, pctx.probeIdx);
+        affirm pctx.valid = true
+            => pctx.end = viewBatchOffsetAt(encoded, spans, indices, lo, hi, pctx.probeIdx + 1);
+        affirm pctx.valid = true => pctx.start >= 0;
+        affirm pctx.valid = true => pctx.end >= 1;
+        affirm pctx.valid = true
+            => pctx.end <= viewBatchOffsetAt(encoded, spans, indices, lo, hi, hi);
+        affirm pctx.valid = true
+            => pctx.lo = spanPayLo(get(spans, get(indices, pctx.probeIdx)), encoded.bytes.len);
+        affirm pctx.valid = true
+            => pctx.hi = spanPayHi(get(spans, get(indices, pctx.probeIdx)), encoded.bytes.len);
+    }]
+    [{
+        affirm size(return.bytes) = viewBatchOffsetAt(encoded, spans, indices, lo, hi, hi);
+        affirm decSignedVal(return.bytes, 0, decIntLen(validCount)) = validCount;
+        affirm decDigitsVal(return.bytes, 0, decIntLen(validCount)) = validCount;
+        affirm validCount > 0 => toInt(get(return.bytes, 0)) >= 49;
+        affirm forall j in 0..decIntLen(validCount): toInt(get(return.bytes, j)) >= 48;
+        affirm forall j in 0..decIntLen(validCount): toInt(get(return.bytes, j)) <= 57;
+        affirm get(return.bytes, decIntLen(validCount)) = toByte(10);
+        affirm pctx.valid = true && pctx.byteIdx >= 0 && pctx.byteIdx < pctx.hi - pctx.lo
+            => get(return.bytes, pctx.start + pctx.byteIdx)
+                = sliceGetByte(encoded.bytes, pctx.lo + pctx.byteIdx);
+        affirm pctx.valid = true => get(return.bytes, pctx.end - 1) = toByte(10);
+    }]
+{
+    (out0, hdrSnap) = initBatchHeaderBuf(total, validCount);
+    ghost dLen = decIntLen(validCount);
+    out = packFrameViewsBatchLoop(out0, encoded, spans, indices, lo, hi, validCount, &hdrSnap, pctx);
+    ghost dHdrAll = lemmaHeaderBytesPreserved(&hdrSnap.bytes, &out.bytes, validCount, dLen);
+    ghost eqEnd = lemmaDecValEqForCount(&hdrSnap.bytes, &out.bytes, 0, dLen, validCount);
+    return out;
+};
+
+fn packFrameViewsBatchProved<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    start: Int,
+    end: Int,
+    ghost probe: FrameProbe
+) -> String
+    [{}]
+    [{
+        affirm size(return.bytes) = batchTotalLen(encoded, spans, indices, start, end);
+        affirm decSignedVal(return.bytes, 0, decIntLen(batchValidCount(spans, indices, start, end)))
+            = batchValidCount(spans, indices, start, end);
+        affirm decDigitsVal(return.bytes, 0, decIntLen(batchValidCount(spans, indices, start, end)))
+            = batchValidCount(spans, indices, start, end);
+        affirm batchValidCount(spans, indices, start, end) > 0 => toInt(get(return.bytes, 0)) >= 49;
+        affirm forall j in 0..decIntLen(batchValidCount(spans, indices, start, end)): toInt(get(return.bytes, j))
+            >= 48;
+        affirm forall j in 0..decIntLen(batchValidCount(spans, indices, start, end)): toInt(get(return.bytes, j))
+            <= 57;
+        affirm get(return.bytes, decIntLen(batchValidCount(spans, indices, start, end)))
+            = toByte(10);
+        affirm batchProbeValid(spans, indices, start, end, probe.idx) = true && probe.byteIdx >= 0
+            && probe.byteIdx
+            < (safeProbePayHi(spans, indices, probe.idx, encoded.bytes.len) - safeProbePayLo(spans, indices, probe.idx, encoded.bytes.len))
+            => get(return.bytes, batchProbeStart(encoded, spans, indices, start, end, probe.idx) + probe.byteIdx)
+                = sliceGetByte(encoded.bytes, safeProbePayLo(spans, indices, probe.idx, encoded.bytes.len) + probe.byteIdx);
+        affirm batchProbeValid(spans, indices, start, end, probe.idx) = true
+            => get(return.bytes, batchProbeEnd(encoded, spans, indices, start, end, probe.idx) - 1)
+                = toByte(10);
+    }]
+{
+    nIdx = size(indices);
+    hi = clampBatchHi(end, nIdx);
+    lo = clampBatchLo(start, hi);
+    (validCount, total) = countSpanBatch(spans, indices, lo, hi);
+    ghost vcG = batchValidCount(spans, indices, start, end);
+    affirm validCount = vcG;
+    ghost pctx = mkViewProbeCtx(encoded, spans, indices, start, end, lo, hi, probe);
+    out = packFrameViewsWithHeader(encoded, spans, indices, lo, hi, validCount, total, &pctx);
+    ghost tlG = batchTotalLen(encoded, spans, indices, start, end);
+    return out;
+};
+
+fn packFrameViewsBatch<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, indices: &List<Int>, start: Int, end: Int) -> String
+    [{}]
+    [{
+        affirm size(return.bytes) = batchTotalLen(encoded, spans, indices, start, end);
+        affirm decSignedVal(return.bytes, 0, decIntLen(batchValidCount(spans, indices, start, end)))
+            = batchValidCount(spans, indices, start, end);
+        affirm decDigitsVal(return.bytes, 0, decIntLen(batchValidCount(spans, indices, start, end)))
+            = batchValidCount(spans, indices, start, end);
+        affirm batchValidCount(spans, indices, start, end) > 0 => toInt(get(return.bytes, 0)) >= 49;
+        affirm forall j in 0..decIntLen(batchValidCount(spans, indices, start, end)): toInt(get(return.bytes, j))
+            >= 48;
+        affirm forall j in 0..decIntLen(batchValidCount(spans, indices, start, end)): toInt(get(return.bytes, j))
+            <= 57;
+        affirm get(return.bytes, decIntLen(batchValidCount(spans, indices, start, end)))
+            = toByte(10);
+    }]
+{
+    return packFrameViewsBatchProved(encoded, spans, indices, start, end, ghost FrameProbe { idx: 0, byteIdx: 0 });
+};
+
+ghost fn safeFrameEnd(frames: &List<EncodedFrame>, idx: Int) -> Int
+    [{}]
+    [{
+        affirm idx >= 0 && idx < size(frames) => return = framesOffsetAt(frames, idx + 1);
+        affirm idx >= 0 && idx < size(frames) => return >= 2;
+    }]
+{
+    if idx >= 0 && idx < size(frames) { return framesOffsetAt(frames, idx + 1); };
+    return 0;
+};
+
+fn countFramesBatchCap(frames: &List<EncodedFrame>) -> Int
+    [{}]
+    [{ affirm return >= 0; }]
+{
+    n = size(frames);
+    total = 24;
+    i0 = 0;
+    while i0 < n [{ affirm i0 >= 0; affirm i0 <= n; affirm n = size(frames); }] shrinks n - i0 {
+        f0 = &get(*frames, i0);
+        pLen0 = size(&(*f0).payload.bytes);
+        total = total +| pLen0 +| 1;
+        i0 = i0 + 1;
+    };
+    if total < 0 { total = 0; };
+    return total;
+};
+
+fn packFramesBatchProved(frames: &List<EncodedFrame>, ghost probe: FrameProbe) -> String
+    [{}]
+    [{
+        affirm size(return.bytes) = framesOffsetAt(frames, size(frames));
+        affirm decSignedVal(return.bytes, 0, decIntLen(size(frames))) = size(frames);
+        affirm decDigitsVal(return.bytes, 0, decIntLen(size(frames))) = size(frames);
+        affirm size(frames) > 0 => toInt(get(return.bytes, 0)) >= 49;
+        affirm forall j in 0..decIntLen(size(frames)): toInt(get(return.bytes, j)) >= 48;
+        affirm forall j in 0..decIntLen(size(frames)): toInt(get(return.bytes, j)) <= 57;
+        affirm get(return.bytes, decIntLen(size(frames))) = toByte(10);
+        affirm forall j in 0..size(safeProbeFrameBytes(frames, probe.idx).bytes):
+        probe.idx >= 0 && probe.idx < size(frames)
+        => get(return.bytes, framesOffsetAt(frames, probe.idx) + j) = get(safeProbeFrameBytes(frames, probe.idx).bytes, j);
+        affirm probe.idx >= 0 && probe.idx < size(frames)
+            => get(return.bytes, framesOffsetAt(frames, probe.idx + 1) - 1) = toByte(10);
+    }]
+{
+    n = size(frames);
+    total = countFramesBatchCap(frames);
+    (out, hdrSnap) = initBatchHeaderBuf(total, n);
+    ghost dLen = decIntLen(n);
+    ghost pValid = ghostProbeValidFrame(frames, probe);
+    ghost pPay = safeProbeFrameBytes(frames, probe.idx);
+    ghost pStart = safeFrameOff(frames, probe.idx);
+    ghost pEnd = safeFrameEnd(frames, probe.idx);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(frames);
+            affirm dLen = decIntLen(n);
+            affirm size(hdrSnap.bytes) = dLen + 1;
+            affirm size(out.bytes) = framesOffsetAt(frames, i);
+            affirm size(out.bytes) >= dLen + 1;
+            affirm forall j in 0..dLen + 1: get(out.bytes, j) = get(hdrSnap.bytes, j);
+            affirm pValid = true => probe.idx >= 0;
+            affirm pValid = true => probe.idx < n;
+            affirm pValid = true => pStart = framesOffsetAt(frames, probe.idx);
+            affirm pValid = true => pEnd = framesOffsetAt(frames, probe.idx + 1);
+            affirm pValid = true => pStart >= 0;
+            affirm pValid = true => pEnd >= 1;
+            affirm pValid = true && probe.idx < i => pStart + size(pPay.bytes) <= pEnd;
+            affirm pValid = true => pPay.bytes === get(frames, probe.idx).payload.bytes;
+            affirm forall j in 0..size(pPay.bytes):
+            pValid = true && probe.idx < i
+            => get(out.bytes, pStart + j) = get(pPay.bytes, j);
+            affirm pValid = true && probe.idx < i => get(out.bytes, pEnd - 1) = toByte(10);
+        }]
+        shrinks n - i
+    {
+        f = &get(*frames, i);
+        ghost beforeLen = ghostByteLen(&out.bytes);
+        ghost beforePay = mkByteSnap(&out.bytes);
+        d2 = appendPayloadWithNl(&mut out, &(*f).payload);
+        ghost dHdrKeep = lemmaPrefixPreservedByExt(&hdrSnap.bytes, &beforePay.bytes, &out.bytes, dLen + 1);
+        ghost dSt = lemmaFramesOffsetStep(frames, i);
+        ghost dB = lemmaProbeFrameBounds(frames, i, probe);
+        ghost dPr = lemmaProbeFrameStep(&beforePay.bytes, &out.bytes, beforeLen, i, probe.idx, pValid, &(*f).payload.bytes, &pPay.bytes, pStart, pEnd);
+        i = i + 1;
+    };
+    ghost dHdrAll = lemmaHeaderBytesPreserved(&hdrSnap.bytes, &out.bytes, n, dLen);
+    ghost eqEnd = lemmaDecValEqForCount(&hdrSnap.bytes, &out.bytes, 0, dLen, n);
+    return out;
+};
+
+fn packFramesBatch(frames: &List<EncodedFrame>) -> String
+    [{}]
+    [{
+        affirm size(return.bytes) = framesOffsetAt(frames, size(frames));
+        affirm decSignedVal(return.bytes, 0, decIntLen(size(frames))) = size(frames);
+        affirm decDigitsVal(return.bytes, 0, decIntLen(size(frames))) = size(frames);
+        affirm size(frames) > 0 => toInt(get(return.bytes, 0)) >= 49;
+        affirm forall j in 0..decIntLen(size(frames)): toInt(get(return.bytes, j)) >= 48;
+        affirm forall j in 0..decIntLen(size(frames)): toInt(get(return.bytes, j)) <= 57;
+        affirm get(return.bytes, decIntLen(size(frames))) = toByte(10);
+    }]
+{
+    return packFramesBatchProved(frames, ghost FrameProbe { idx: 0, byteIdx: 0 });
+};
+
+enum ProofViewKind {
+    Physical,
+    Logical
+};
+impl Clone for ProofViewKind { };
+impl Copy for ProofViewKind { };
+impl Eq for ProofViewKind { };
+
+struct CheckedCounterparts {
+    pub enabled: Bool,
+    pub payloadHashes: HashMap<String, String>
+};
+
+fn emptyCounterparts() -> CheckedCounterparts [{}] [{ affirm return.enabled = false; }] {
+    let m: HashMap<String, String> = HashMap::new();
+    return CheckedCounterparts { enabled: false, payloadHashes: m };
+};
+
+fn enableCheckedCounterparts(c: CheckedCounterparts, physOk: Bool) -> CheckedCounterparts
+    [{}]
+    [{
+        affirm return.enabled = physOk;
+        affirm physOk = false => return.enabled = false;
+        affirm return.enabled = true => physOk = true;
+        affirm return.payloadHashes === c.payloadHashes;
+    }]
+{
+    return CheckedCounterparts { enabled: physOk, payloadHashes: c.payloadHashes };
+};
+
+ghost fn firstByteDiffStr<'a>(a: &List<Byte>, k: Str<'a>) -> Int
+    [{}]
+    [{
+        affirm return >= 0;
+        affirm return <= size(a);
+        affirm return <= k.bytes.len;
+        affirm forall j in 0..return: get(a, j) = sliceGetByte(k.bytes, j);
+        affirm return < size(a) && return < k.bytes.len
+            => get(a, return) != sliceGetByte(k.bytes, return);
+    }]
+{
+    na = size(a);
+    nb = k.bytes.len;
+    if na < nb {
+        i = 0;
+        while i < na
+            [{
+                affirm i >= 0;
+                affirm i <= na;
+                affirm na = size(a);
+                affirm nb = k.bytes.len;
+                affirm na < nb;
+                affirm forall j in 0..i: get(a, j) = sliceGetByte(k.bytes, j);
+            }]
+            shrinks na - i
+        {
+            if get(a, i) != sliceGetByte(&k.bytes, i) { return i; };
+            i = i + 1;
+        };
+        return na;
+    };
+    i = 0;
+    while i < nb
+        [{
+            affirm i >= 0;
+            affirm i <= nb;
+            affirm na = size(a);
+            affirm nb = k.bytes.len;
+            affirm nb <= na;
+            affirm forall j in 0..i: get(a, j) = sliceGetByte(k.bytes, j);
+        }]
+        shrinks nb - i
+    {
+        if get(a, i) != sliceGetByte(&k.bytes, i) { return i; };
+        i = i + 1;
+    };
+    return nb;
+};
+
+ghost fn lemmaFirstByteDiffStrEq<'a>(bs: &List<Byte>, k: Str<'a>) -> Int
+    [{
+        affirm size(bs) = k.bytes.len;
+        affirm forall j in 0..k.bytes.len: get(bs, j) = sliceGetByte(k.bytes, j);
+    }]
+    [{ affirm firstByteDiffStr(bs, k) = k.bytes.len; }]
+{
+    n = size(bs);
+    d = firstByteDiffStr(bs, k);
+    if d < n {
+        b1 = get(bs, d);
+        b2 = sliceGetByte(&k.bytes, d);
+        affirm b1 = b2;
+    };
+    affirm d = n;
+    return 0;
+};
+
+fn checkBytesEqStr<'a>(bs: &List<Byte>, k: Str<'a>) -> Bool
+    [{}]
+    [{
+        affirm return = true => size(bs) = k.bytes.len;
+        affirm return = true => firstByteDiffStr(bs, k) = k.bytes.len;
+        affirm forall j in 0..k.bytes.len: return = true => get(bs, j) = sliceGetByte(k.bytes, j);
+    }]
+{
+    n = size(bs);
+    if n != k.bytes.len { return false; };
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(bs);
+            affirm n = k.bytes.len;
+            affirm forall j in 0..i: get(bs, j) = sliceGetByte(k.bytes, j);
+        }]
+        shrinks n - i
+    {
+        if get(bs, i) != sliceGetByte(&k.bytes, i) { return false; };
+        i = i + 1;
+    };
+    ghost dEq = lemmaFirstByteDiffStrEq(bs, k);
+    return true;
+};
+
+ghost fn firstByteDiff(a: &List<Byte>, b: &List<Byte>) -> Int
+    [{}]
+    [{
+        affirm return >= 0;
+        affirm return <= size(a);
+        affirm return <= size(b);
+        affirm forall j in 0..return: get(a, j) = get(b, j);
+        affirm return < size(a) && return < size(b) => get(a, return) != get(b, return);
+    }]
+{
+    na = size(a);
+    nb = size(b);
+    if na < nb {
+        i = 0;
+        while i < na
+            [{
+                affirm i >= 0;
+                affirm i <= na;
+                affirm na = size(a);
+                affirm nb = size(b);
+                affirm na < nb;
+                affirm forall j in 0..i: get(a, j) = get(b, j);
+            }]
+            shrinks na - i
+        {
+            if get(a, i) != get(b, i) { return i; };
+            i = i + 1;
+        };
+        return na;
+    };
+    i = 0;
+    while i < nb
+        [{
+            affirm i >= 0;
+            affirm i <= nb;
+            affirm na = size(a);
+            affirm nb = size(b);
+            affirm nb <= na;
+            affirm forall j in 0..i: get(a, j) = get(b, j);
+        }]
+        shrinks nb - i
+    {
+        if get(a, i) != get(b, i) { return i; };
+        i = i + 1;
+    };
+    return nb;
+};
+
+ghost fn firstByteDiffSub<'a>(a: &List<Byte>, src: Str<'a>, lo: Int, hi: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= hi;
+        affirm hi <= src.bytes.len;
+    }]
+    [{
+        affirm return >= 0;
+        affirm return <= size(a);
+        affirm return <= hi - lo;
+        affirm forall j in 0..return: get(a, j) = sliceGetByte(src.bytes, lo + j);
+        affirm return < size(a) && return < hi - lo
+            => get(a, return) != sliceGetByte(src.bytes, lo + return);
+    }]
+{
+    na = size(a);
+    nb = hi - lo;
+    if na < nb {
+        i = 0;
+        while i < na
+            [{
+                affirm i >= 0;
+                affirm i <= na;
+                affirm na = size(a);
+                affirm nb = hi - lo;
+                affirm na < nb;
+                affirm forall j in 0..i: get(a, j) = sliceGetByte(src.bytes, lo + j);
+            }]
+            shrinks na - i
+        {
+            if get(a, i) != sliceGetByte(&src.bytes, lo + i) { return i; };
+            i = i + 1;
+        };
+        return na;
+    };
+    i = 0;
+    while i < nb
+        [{
+            affirm i >= 0;
+            affirm i <= nb;
+            affirm na = size(a);
+            affirm nb = hi - lo;
+            affirm nb <= na;
+            affirm forall j in 0..i: get(a, j) = sliceGetByte(src.bytes, lo + j);
+        }]
+        shrinks nb - i
+    {
+        if get(a, i) != sliceGetByte(&src.bytes, lo + i) { return i; };
+        i = i + 1;
+    };
+    return nb;
+};
+
+ghost fn lemmaFirstByteDiffFromStr<'a>(a: &List<Byte>, b: &List<Byte>, bv: Str<'a>) -> Int
+    [{
+        affirm bv.bytes.len = size(b);
+        affirm forall j in 0..size(b): sliceGetByte(bv.bytes, j) = get(b, j);
+        affirm size(a) = bv.bytes.len;
+        affirm firstByteDiffStr(a, bv) = bv.bytes.len;
+    }]
+    [{ affirm size(a) = size(b); affirm firstByteDiff(a, b) = size(b); }]
+{
+    d = firstByteDiff(a, b);
+    if d < size(b) {
+        b1 = get(a, d);
+        b2 = sliceGetByte(&bv.bytes, d);
+        b3 = get(b, d);
+        affirm b1 = b2;
+        affirm b2 = b3;
+    };
+    affirm d = size(b);
+    return 0;
+};
+
+ghost fn firstByteDiffSpan<'a>(a: &List<Byte>, src: Str<'a>, sp: EncodedFrameSpan) -> Int
+    [{}]
+    [{
+        affirm return >= 0;
+        affirm return <= size(a);
+        affirm return <= spanNameLen(sp, src.bytes.len);
+        affirm forall j in 0..return: get(a, j)
+            = sliceGetByte(src.bytes, spanNameLo(sp, src.bytes.len) + j);
+        affirm return < size(a) && return < spanNameLen(sp, src.bytes.len)
+            => get(a, return) != sliceGetByte(src.bytes, spanNameLo(sp, src.bytes.len) + return);
+    }]
+{
+    lo = spanNameLo(sp, src.bytes.len);
+    hi = spanNameHi(sp, src.bytes.len);
+    return firstByteDiffSub(a, src, lo, hi);
+};
+
+ghost fn lemmaFirstByteDiffSpanFromStr<'a, 'b>(a: &List<Byte>, src: Str<'a>, sp: EncodedFrameSpan, sv: Str<'b>) -> Int
+    [{
+        affirm sv.bytes.len = spanNameLen(sp, src.bytes.len);
+        affirm forall j in 0..sv.bytes.len: sliceGetByte(sv.bytes, j)
+            = sliceGetByte(src.bytes, spanNameLo(sp, src.bytes.len) + j);
+        affirm size(a) = sv.bytes.len;
+        affirm firstByteDiffStr(a, sv) = sv.bytes.len;
+    }]
+    [{
+        affirm size(a) = spanNameLen(sp, src.bytes.len);
+        affirm firstByteDiffSpan(a, src, sp) = spanNameLen(sp, src.bytes.len);
+    }]
+{
+    lo = spanNameLo(sp, src.bytes.len);
+    hi = spanNameHi(sp, src.bytes.len);
+    d = firstByteDiffSpan(a, src, sp);
+    if d < hi - lo {
+        b1 = get(a, d);
+        b2 = sliceGetByte(&sv.bytes, d);
+        b3 = sliceGetByte(&src.bytes, lo + d);
+        affirm b1 = b2;
+        affirm b2 = b3;
+    };
+    affirm d = hi - lo;
+    return 0;
+};
+
+fn isLen64(bs: &List<Byte>) -> Bool [{}] [{ affirm return = true => size(bs) = 64; }] {
+    return size(bs) = 64;
+};
+
+ghost fn hashMapEntriesOf(m: &HashMap<String, String>) -> List<Entry<String, String>>
+    [{}]
+    [{ affirm return === *hashMapEntries(m); }]
+{
+    return clone(*hashMapEntries(m));
+};
+
+ghost struct CounterpartMatch {
+    pub idx: Int
+};
+
+// Exempt a logical bridge occurrence ONLY when:
+// 1. We are in Logical view (never Physical),
+// 2. Checked physical counterparts are enabled (from a validated physical pass),
+// 3. The exact frame name (never a `<...>` prefix!) matches an entry in `es` (`counterparts.payloadHashes.entryList()`),
+// 4. The stored counterpart digest has length 64, and
+// 5. The runtime `sha256Str(payload)` equals that stored 64-hex digest (`sha256Str` is `~`, so digest equality is runtime-checked).
+fn isExemptLogicalBridgeProved<'a, 'b>(
+    view: ProofViewKind,
+    counterparts: &CheckedCounterparts,
+    es: &List<Entry<String, String>>,
+    name: Str<'a>,
+    payload: Str<'b>
+) -> (Bool, ghost CounterpartMatch)
+    [{ affirm *es === hashMapEntriesOf(counterparts.payloadHashes); }]
+    [{
+        affirm view = ProofViewKind::Physical => return.0 = false;
+        affirm counterparts.enabled = false => return.0 = false;
+        affirm return.0 = true => view = ProofViewKind::Logical;
+        affirm return.0 = true => counterparts.enabled = true;
+        affirm return.0 = true => return.1.idx >= 0;
+        affirm return.0 = true => return.1.idx < size(es);
+        affirm return.0 = true => return.1.idx < size(hashMapEntriesOf(counterparts.payloadHashes));
+        affirm return.0 = true => size(get(es, return.1.idx).key.bytes) = name.bytes.len;
+        affirm return.0 = true
+            => firstByteDiffStr(get(es, return.1.idx).key.bytes, name) = name.bytes.len;
+        affirm return.0 = true => size(get(es, return.1.idx).value.bytes) = 64;
+    }] ~ {
+    ghost noMatch = CounterpartMatch { idx: 0 - 1 };
+    if view = ProofViewKind::Physical {
+        return (false, ghost noMatch);
+    };
+    if view != ProofViewKind::Logical {
+        return (false, ghost noMatch);
+    };
+    if !counterparts.enabled {
+        return (false, ghost noMatch);
+    };
+    idx = counterparts.payloadHashes.lookupIndex(&name);
+    if idx < 0 {
+        return (false, ghost noMatch);
+    };
+    if idx >= size(es) {
+        return (false, ghost noMatch);
+    };
+    if !checkBytesEqStr(&get(*es, idx).key.bytes, name) {
+        return (false, ghost noMatch);
+    };
+    if !isLen64(&get(*es, idx).value.bytes) {
+        return (false, ghost noMatch);
+    };
+    actualHash = sha256Str(payload);
+    if actualHash != get(*es, idx).value {
+        return (false, ghost noMatch);
+    };
+    return (true, ghost CounterpartMatch { idx: idx });
+};
+
+fn isExemptLogicalBridge<'a, 'b>(
+    view: ProofViewKind,
+    counterparts: &CheckedCounterparts,
+    name: Str<'a>,
+    payload: Str<'b>
+) -> Bool
+    [{}]
+    [{
+        affirm view = ProofViewKind::Physical => return = false;
+        affirm counterparts.enabled = false => return = false;
+        affirm return = true => view = ProofViewKind::Logical;
+        affirm return = true => counterparts.enabled = true;
+    }] ~ {
+    es = counterparts.payloadHashes.entryList();
+    ghost sn = hashMapEntriesOf(&counterparts.payloadHashes);
+    (ok, m) = isExemptLogicalBridgeProved(view, counterparts, es, name, payload);
+    return ok;
+};
+
+fn collectCheckedFrameCounterparts(frames: &List<EncodedFrame>, physBridges: &HashSet<String>) -> CheckedCounterparts
+    [{}]
+    [{ affirm return.enabled = false; }] ~ {
+    let out: HashMap<String, String> = HashMap::new();
+    if physBridges.size() = 0 {
+        return CheckedCounterparts { enabled: false, payloadHashes: out };
+    };
+    nf = size(frames);
+    for i in 0..nf {
+        f = &get(*frames, i);
+        if physBridges.contains(&(*f).name) {
+            out.insert((*f).name.clone(), sha256String(&(*f).payload));
+        };
+    };
+    return CheckedCounterparts { enabled: false, payloadHashes: out };
+};
+
+fn collectCheckedSpanCounterparts<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    physBridges: &HashSet<String>
+) -> CheckedCounterparts [{}] [{ affirm return.enabled = false; }] ~ {
+    let out: HashMap<String, String> = HashMap::new();
+    if physBridges.size() = 0 {
+        return CheckedCounterparts { enabled: false, payloadHashes: out };
+    };
+    nf = size(spans);
+    nk = size(indices);
+    for ki in 0..nk {
+        fi = get(indices, ki);
+        if fi >= 0 && fi < nf {
+            fv = get(spans, fi).view(encoded);
+            if physBridges.contains(&fv.name) {
+                out.insert(fv.name.toString(), sha256Str(fv.payload));
             };
         };
     };
+    return CheckedCounterparts { enabled: false, payloadHashes: out };
+};
+
+ghost struct BoundFrameOccurrence {
+    pub pos: Int,
+    pub view: ProofViewKind,
+    pub frame: EncodedFrame
+};
+
+ghost struct BoundFrameBatch {
+    pub view: ProofViewKind,
+    pub items: List<BoundFrameOccurrence>
+};
+
+ghost struct BoundSpanOccurrence {
+    pub pos: Int,
+    pub view: ProofViewKind,
+    pub span: EncodedFrameSpan,
+    pub nameSnap: ByteSnap
+};
+
+ghost struct BoundSpanBatch {
+    pub view: ProofViewKind,
+    pub items: List<BoundSpanOccurrence>
+};
+
+ghost struct SelectionMap {
+    pub view: ProofViewKind,
+    pub inputCount: Int,
+    pub cpEntries: List<Entry<String, String>>,
+    pub kept: List<Bool>,
+    pub retPosOf: List<Int>,
+    pub exempt: List<Bool>,
+    pub counterpartIdx: List<Int>,
+    pub srcPosOf: List<Int>
+};
+
+ghost fn bindFrameOccurrences(frames: &List<EncodedFrame>, view: ProofViewKind) -> BoundFrameBatch
+    [{}]
+    [{
+        affirm return.view = view;
+        affirm size(return.items) = size(frames);
+        affirm forall i in 0..size(frames): get(return.items, i).pos = i;
+        affirm forall i in 0..size(frames): get(return.items, i).view = view;
+        affirm forall i in 0..size(frames): get(return.items, i).frame === get(frames, i);
+    }]
+{
+    n = size(frames);
+    let out: List<BoundFrameOccurrence> = List::withCapacity(n);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(frames);
+            affirm size(out) = i;
+            affirm forall k in 0..i: get(out, k).pos = k;
+            affirm forall k in 0..i: get(out, k).view = view;
+            affirm forall k in 0..i: get(out, k).frame === get(frames, k);
+        }]
+        shrinks n - i
+    {
+        out.push(BoundFrameOccurrence { pos: i, view: view, frame: get(frames, i).clone() });
+        i = i + 1;
+    };
+    return BoundFrameBatch { view: view, items: out };
+};
+
+ghost fn ghostStrBytes<'a>(s: Str<'a>) -> List<Byte>
+    [{}]
+    [{
+        affirm size(return) = s.bytes.len;
+        affirm forall j in 0..s.bytes.len: get(return, j) = sliceGetByte(s.bytes, j);
+    }]
+{
+    n = s.bytes.len;
+    let out: List<Byte> = [];
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = s.bytes.len;
+            affirm size(out) = i;
+            affirm forall j in 0..i: get(out, j) = sliceGetByte(s.bytes, j);
+        }]
+        shrinks n - i
+    {
+        out.push(s.get(i));
+        i = i + 1;
+    };
     return out;
 };
-fn packFramesBatch(frames: &List<EncodedFrame>) -> String ~ {
-    total = 24;
-    for f in frames {
-        pLen = size(&f.payload.bytes);
-        total = total +| pLen +| 1;
+
+ghost fn bindSpanOccurrences<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, view: ProofViewKind) -> BoundSpanBatch
+    [{}]
+    [{
+        affirm return.view = view;
+        affirm size(return.items) = size(spans);
+        affirm forall i in 0..size(spans): get(return.items, i).pos = i;
+        affirm forall i in 0..size(spans): get(return.items, i).view = view;
+        affirm forall i in 0..size(spans): get(return.items, i).span === get(spans, i);
+        affirm forall i in 0..size(spans): size(get(return.items, i).nameSnap.bytes)
+            = spanNameLen(get(spans, i), encoded.bytes.len);
+        affirm forall i in 0..size(spans): firstByteDiffSpan(get(return.items, i).nameSnap.bytes, encoded, get(spans, i))
+            = size(get(return.items, i).nameSnap.bytes);
+    }]
+{
+    n = size(spans);
+    let out: List<BoundSpanOccurrence> = [];
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(spans);
+            affirm size(out) = i;
+            affirm forall k in 0..i: get(out, k).pos = k;
+            affirm forall k in 0..i: get(out, k).view = view;
+            affirm forall k in 0..i: get(out, k).span === get(spans, k);
+            affirm forall k in 0..i: size(get(out, k).nameSnap.bytes)
+                = spanNameLen(get(spans, k), encoded.bytes.len);
+            affirm forall k in 0..i: firstByteDiffSpan(get(out, k).nameSnap.bytes, encoded, get(spans, k))
+                = size(get(out, k).nameSnap.bytes);
+        }]
+        shrinks n - i
+    {
+        sp = get(spans, i);
+        fv = spanViewForSelect(&sp, encoded);
+        nsBytes = ghostStrBytes(fv.name);
+        ghost dEq = lemmaFirstByteDiffStrEq(&nsBytes, fv.name);
+        ghost dSp = lemmaFirstByteDiffSpanFromStr(&nsBytes, encoded, sp, fv.name);
+        out.push(BoundSpanOccurrence { pos: i, view: view, span: sp, nameSnap: ByteSnap { bytes: nsBytes } });
+        i = i + 1;
     };
-    if total < 0 { total = 0; };
-    out = String { bytes: List::withCapacity(total) };
-    d0 = pushBatchHeader(&mut out, size(frames));
-    for f in frames {
-        d2 = out.pushStr(&f.payload);
-        pLen = size(&f.payload.bytes);
-        if pLen = 0 || toInt(get(&f.payload.bytes, pLen - 1)) != 10 {
-            d3 = out.pushByte(toByte(10));
+    return BoundSpanBatch { view: view, items: out };
+};
+
+ghost fn emptySelectionMap(view: ProofViewKind, inputCount: Int, es: &List<Entry<String, String>>) -> SelectionMap
+    [{ affirm inputCount >= 0; }]
+    [{
+        affirm return.view = view;
+        affirm return.inputCount = inputCount;
+        affirm return.cpEntries === *es;
+        affirm size(return.kept) = 0;
+        affirm size(return.retPosOf) = 0;
+        affirm size(return.exempt) = 0;
+        affirm size(return.counterpartIdx) = 0;
+        affirm size(return.srcPosOf) = 0;
+    }]
+{
+    let k: List<Bool> = [];
+    let rp: List<Int> = [];
+    let ex: List<Bool> = [];
+    let cp: List<Int> = [];
+    let sp: List<Int> = [];
+    return SelectionMap { view: view, inputCount: inputCount, cpEntries: clone(*es), kept: k, retPosOf: rp, exempt: ex, counterpartIdx: cp, srcPosOf: sp };
+};
+
+ghost fn selectionPushKept(m: SelectionMap, srcPos: Int, retPos: Int) -> SelectionMap
+    [{
+        affirm srcPos = size(m.kept);
+        affirm size(m.kept) < 281474976710656;
+        affirm size(m.retPosOf) = size(m.kept);
+        affirm size(m.exempt) = size(m.kept);
+        affirm size(m.counterpartIdx) = size(m.kept);
+        affirm retPos = size(m.srcPosOf);
+        affirm size(m.srcPosOf) < 281474976710656;
+    }]
+    [{
+        affirm return.view = m.view;
+        affirm return.inputCount = m.inputCount;
+        affirm return.cpEntries === m.cpEntries;
+        affirm size(return.kept) = size(m.kept) + 1;
+        affirm size(return.retPosOf) = size(m.retPosOf) + 1;
+        affirm size(return.exempt) = size(m.exempt) + 1;
+        affirm size(return.counterpartIdx) = size(m.counterpartIdx) + 1;
+        affirm size(return.srcPosOf) = size(m.srcPosOf) + 1;
+        affirm get(return.kept, srcPos) = true;
+        affirm get(return.retPosOf, srcPos) = retPos;
+        affirm get(return.exempt, srcPos) = false;
+        affirm get(return.counterpartIdx, srcPos) = 0 - 1;
+        affirm get(return.srcPosOf, retPos) = srcPos;
+        affirm forall j in 0..size(m.kept): get(return.kept, j) = get(m.kept, j);
+        affirm forall j in 0..size(m.retPosOf): get(return.retPosOf, j) = get(m.retPosOf, j);
+        affirm forall j in 0..size(m.exempt): get(return.exempt, j) = get(m.exempt, j);
+        affirm forall j in 0..size(m.counterpartIdx): get(return.counterpartIdx, j)
+            = get(m.counterpartIdx, j);
+        affirm forall r in 0..size(m.srcPosOf): get(return.srcPosOf, r) = get(m.srcPosOf, r);
+    }]
+{
+    k = m.kept;
+    rp = m.retPosOf;
+    ex = m.exempt;
+    cp = m.counterpartIdx;
+    sp = m.srcPosOf;
+    k.push(true);
+    rp.push(retPos);
+    ex.push(false);
+    cp.push(0 - 1);
+    sp.push(srcPos);
+    return SelectionMap { view: m.view, inputCount: m.inputCount, cpEntries: m.cpEntries, kept: k, retPosOf: rp, exempt: ex, counterpartIdx: cp, srcPosOf: sp };
+};
+
+ghost fn selectionPushSkippedFrame(
+    m: SelectionMap,
+    srcPos: Int,
+    cpIdx: Int,
+    counterparts: &CheckedCounterparts,
+    fr: &EncodedFrame
+) -> SelectionMap
+    [{
+        affirm m.view = ProofViewKind::Logical;
+        affirm counterparts.enabled = true;
+        affirm srcPos = size(m.kept);
+        affirm size(m.kept) < 281474976710656;
+        affirm size(m.retPosOf) = size(m.kept);
+        affirm size(m.exempt) = size(m.kept);
+        affirm size(m.counterpartIdx) = size(m.kept);
+        affirm cpIdx >= 0;
+        affirm cpIdx < size(m.cpEntries);
+        affirm size(get(m.cpEntries, cpIdx).key.bytes) = size(fr.name.bytes);
+        affirm firstByteDiff(get(m.cpEntries, cpIdx).key.bytes, fr.name.bytes)
+            = size(fr.name.bytes);
+        affirm size(get(m.cpEntries, cpIdx).value.bytes) = 64;
+    }]
+    [{
+        affirm return.view = m.view;
+        affirm return.inputCount = m.inputCount;
+        affirm return.cpEntries === m.cpEntries;
+        affirm size(return.kept) = size(m.kept) + 1;
+        affirm size(return.retPosOf) = size(m.retPosOf) + 1;
+        affirm size(return.exempt) = size(m.exempt) + 1;
+        affirm size(return.counterpartIdx) = size(m.counterpartIdx) + 1;
+        affirm size(return.srcPosOf) = size(m.srcPosOf);
+        affirm get(return.kept, srcPos) = false;
+        affirm get(return.retPosOf, srcPos) = 0 - 1;
+        affirm get(return.exempt, srcPos) = true;
+        affirm get(return.counterpartIdx, srcPos) = cpIdx;
+        affirm forall j in 0..size(m.kept): get(return.kept, j) = get(m.kept, j);
+        affirm forall j in 0..size(m.retPosOf): get(return.retPosOf, j) = get(m.retPosOf, j);
+        affirm forall j in 0..size(m.exempt): get(return.exempt, j) = get(m.exempt, j);
+        affirm forall j in 0..size(m.counterpartIdx): get(return.counterpartIdx, j)
+            = get(m.counterpartIdx, j);
+        affirm forall r in 0..size(m.srcPosOf): get(return.srcPosOf, r) = get(m.srcPosOf, r);
+    }]
+{
+    k = m.kept;
+    rp = m.retPosOf;
+    ex = m.exempt;
+    cp = m.counterpartIdx;
+    k.push(false);
+    rp.push(0 - 1);
+    ex.push(true);
+    cp.push(cpIdx);
+    return SelectionMap { view: m.view, inputCount: m.inputCount, cpEntries: m.cpEntries, kept: k, retPosOf: rp, exempt: ex, counterpartIdx: cp, srcPosOf: m.srcPosOf };
+};
+
+ghost fn identitySelectionMap(view: ProofViewKind, nf: Int, es: &List<Entry<String, String>>) -> SelectionMap
+    [{ affirm nf >= 0; affirm nf <= 281474976710656; }]
+    [{
+        affirm return.view = view;
+        affirm return.inputCount = nf;
+        affirm return.cpEntries === *es;
+        affirm size(return.kept) = nf;
+        affirm size(return.retPosOf) = nf;
+        affirm size(return.exempt) = nf;
+        affirm size(return.counterpartIdx) = nf;
+        affirm size(return.srcPosOf) = nf;
+        affirm forall j in 0..nf: get(return.kept, j) = true;
+        affirm forall j in 0..nf: get(return.retPosOf, j) = j;
+        affirm forall j in 0..nf: get(return.exempt, j) = false;
+        affirm forall j in 0..nf: get(return.counterpartIdx, j) = 0 - 1;
+        affirm forall j in 0..nf: get(return.srcPosOf, j) = j;
+    }]
+{
+    sel = emptySelectionMap(view, nf, es);
+    k = 0;
+    while k < nf
+        [{
+            affirm k >= 0;
+            affirm k <= nf;
+            affirm sel.view = view;
+            affirm sel.inputCount = nf;
+            affirm sel.cpEntries === *es;
+            affirm size(sel.kept) = k;
+            affirm size(sel.retPosOf) = k;
+            affirm size(sel.exempt) = k;
+            affirm size(sel.counterpartIdx) = k;
+            affirm size(sel.srcPosOf) = k;
+            affirm forall j in 0..k: get(sel.kept, j) = true;
+            affirm forall j in 0..k: get(sel.retPosOf, j) = j;
+            affirm forall j in 0..k: get(sel.exempt, j) = false;
+            affirm forall j in 0..k: get(sel.counterpartIdx, j) = 0 - 1;
+            affirm forall j in 0..k: get(sel.srcPosOf, j) = j;
+        }]
+        shrinks nf - k
+    {
+        sel = selectionPushKept(sel, k, k);
+        k = k + 1;
+    };
+    return sel;
+};
+
+fn takeEncodedFrameAt(frames: &mut List<EncodedFrame>, idx: Int) -> EncodedFrame writes(frames)
+    [{ affirm idx >= 0; affirm idx < size(*frames); }]
+    [{
+        affirm size(*frames) = old(size(*frames));
+        affirm return === get(old(*frames), idx);
+        affirm forall j where j >= 0, j < old(size(*frames)), j
+            != idx: get(*frames, j) === get(old(*frames), j);
+    }]
+{
+    cur = mem::replace(frames, []);
+    (cur2, fr) = listReplace(cur, idx, EncodedFrame { name: String::new(), payload: String::new() });
+    d1 = mem::replace(frames, cur2);
+    return fr;
+};
+
+ghost fn lemmaEntryKeyFromStr<'a>(
+    es: &List<Entry<String, String>>,
+    cpMatch: CounterpartMatch,
+    b: &List<Byte>,
+    bv: Str<'a>
+) -> Int
+    [{
+        affirm cpMatch.idx >= 0;
+        affirm cpMatch.idx < size(es);
+        affirm bv.bytes.len = size(b);
+        affirm forall j in 0..size(b): sliceGetByte(bv.bytes, j) = get(b, j);
+        affirm size(get(es, cpMatch.idx).key.bytes) = bv.bytes.len;
+        affirm firstByteDiffStr(get(es, cpMatch.idx).key.bytes, bv) = bv.bytes.len;
+    }]
+    [{
+        affirm size(get(es, cpMatch.idx).key.bytes) = size(b);
+        affirm firstByteDiff(get(es, cpMatch.idx).key.bytes, b) = size(b);
+    }]
+{
+    return lemmaFirstByteDiffFromStr(&get(*es, cpMatch.idx).key.bytes, b, bv);
+};
+
+ghost fn lemmaEntryKeyFromSpan<'a, 'b>(
+    es: &List<Entry<String, String>>,
+    cpMatch: CounterpartMatch,
+    boundName: &ByteSnap,
+    encoded: Str<'a>,
+    sp: EncodedFrameSpan,
+    sv: Str<'b>
+) -> Int
+    [{
+        affirm cpMatch.idx >= 0;
+        affirm cpMatch.idx < size(es);
+        affirm sv.bytes.len = spanNameLen(sp, encoded.bytes.len);
+        affirm forall j in 0..sv.bytes.len: sliceGetByte(sv.bytes, j)
+            = sliceGetByte(encoded.bytes, spanNameLo(sp, encoded.bytes.len) + j);
+        affirm size(get(es, cpMatch.idx).key.bytes) = sv.bytes.len;
+        affirm firstByteDiffStr(get(es, cpMatch.idx).key.bytes, sv) = sv.bytes.len;
+        affirm size(boundName.bytes) = spanNameLen(sp, encoded.bytes.len);
+        affirm firstByteDiffSpan(boundName.bytes, encoded, sp) = size(boundName.bytes);
+    }]
+    [{
+        affirm size(get(es, cpMatch.idx).key.bytes) = size(boundName.bytes);
+        affirm firstByteDiff(get(es, cpMatch.idx).key.bytes, boundName.bytes)
+            = size(boundName.bytes);
+    }]
+{
+    dSp = lemmaFirstByteDiffSpanFromStr(&get(*es, cpMatch.idx).key.bytes, encoded, sp, sv);
+    return lemmaFirstByteDiffFromSpan(&get(*es, cpMatch.idx).key.bytes, &boundName.bytes, encoded, sp);
+};
+
+fn checkFrameExempt(
+    fr: &EncodedFrame,
+    view: ProofViewKind,
+    counterparts: &CheckedCounterparts,
+    es: &List<Entry<String, String>>
+) -> (Bool, ghost CounterpartMatch)
+    [{
+        affirm view = ProofViewKind::Logical;
+        affirm counterparts.enabled = true;
+        affirm *es === hashMapEntriesOf(counterparts.payloadHashes);
+    }]
+    [{
+        affirm return.0 = true => return.1.idx >= 0;
+        affirm return.0 = true => return.1.idx < size(es);
+        affirm return.0 = true => size(get(es, return.1.idx).value.bytes) = 64;
+        affirm return.0 = true => size(get(es, return.1.idx).key.bytes) = size(fr.name.bytes);
+        affirm return.0 = true
+            => firstByteDiff(get(es, return.1.idx).key.bytes, fr.name.bytes) = size(fr.name.bytes);
+    }] ~ {
+    nmStr = fr.name.asStr();
+    (skip, cpMatch) = isExemptLogicalBridgeProved(view, counterparts, es, nmStr, fr.payload.asStr());
+    if skip {
+        ghost dKey = lemmaEntryKeyFromStr(es, cpMatch, &fr.name.bytes, nmStr);
+        return (true, ghost cpMatch);
+    };
+    return (false, ghost cpMatch);
+};
+
+ghost fn skippedFrameValid(sel: &SelectionMap, bound: &BoundFrameBatch, j: Int) -> Bool
+    [{}]
+    [{
+        affirm return = true => j >= 0;
+        affirm return = true => j < size(sel.exempt);
+        affirm return = true => j < size(sel.counterpartIdx);
+        affirm return = true => j < size(bound.items);
+        affirm return = true => get(sel.exempt, j) = true;
+        affirm return = true => get(sel.counterpartIdx, j) >= 0;
+        affirm return = true => get(sel.counterpartIdx, j) < size(sel.cpEntries);
+        affirm return = true
+            => size(get(sel.cpEntries, get(sel.counterpartIdx, j)).value.bytes) = 64;
+        affirm return = true
+            => size(get(sel.cpEntries, get(sel.counterpartIdx, j)).key.bytes)
+                = size(get(bound.items, j).frame.name.bytes);
+        affirm return = true
+            => firstByteDiff(get(sel.cpEntries, get(sel.counterpartIdx, j)).key.bytes, get(bound.items, j).frame.name.bytes)
+                = size(get(bound.items, j).frame.name.bytes);
+        affirm j >= 0 && j < size(sel.exempt) && j < size(sel.counterpartIdx) && j
+            < size(bound.items) && get(sel.exempt, j) = true && get(sel.counterpartIdx, j) >= 0
+            && get(sel.counterpartIdx, j) < size(sel.cpEntries)
+            && size(get(sel.cpEntries, get(sel.counterpartIdx, j)).value.bytes) = 64
+            && size(get(sel.cpEntries, get(sel.counterpartIdx, j)).key.bytes)
+            = size(get(bound.items, j).frame.name.bytes)
+            && firstByteDiff(get(sel.cpEntries, get(sel.counterpartIdx, j)).key.bytes, get(bound.items, j).frame.name.bytes)
+            = size(get(bound.items, j).frame.name.bytes)
+            => return = true;
+    }]
+{
+    if j < 0 || j >= size(sel.exempt) || j >= size(sel.counterpartIdx) || j >= size(bound.items) { return false; };
+    if get(sel.exempt, j) != true { return false; };
+    ci = get(sel.counterpartIdx, j);
+    if ci < 0 || ci >= size(sel.cpEntries) { return false; };
+    ent = &get(sel.cpEntries, ci);
+    if size((*ent).value.bytes) != 64 { return false; };
+    fnBytes = &get(bound.items, j).frame.name.bytes;
+    if size((*ent).key.bytes) != size(*fnBytes) { return false; };
+    return firstByteDiff((*ent).key.bytes, *fnBytes) = size(*fnBytes);
+};
+
+ghost fn keptPosValid(sel: &SelectionMap, keptIdx: &List<Int>, limit: Int, r: Int, kv: Int) -> Bool
+    [{}]
+    [{
+        affirm return = true => r >= 0;
+        affirm return = true => r < size(keptIdx);
+        affirm return = true => r < size(sel.srcPosOf);
+        affirm return = true => get(keptIdx, r) = get(sel.srcPosOf, r);
+        affirm return = true => get(sel.srcPosOf, r) >= 0;
+        affirm return = true => get(sel.srcPosOf, r) < limit;
+        affirm return = true => get(sel.srcPosOf, r) < size(sel.kept);
+        affirm return = true => get(sel.srcPosOf, r) < size(sel.retPosOf);
+        affirm return = true => get(sel.kept, get(sel.srcPosOf, r)) = true;
+        affirm return = true => get(sel.retPosOf, get(sel.srcPosOf, r)) = r;
+        affirm return = true => r >= 1 => get(sel.srcPosOf, r - 1) < get(sel.srcPosOf, r);
+        affirm r = 0 && r < size(keptIdx) && r < size(sel.srcPosOf) && get(keptIdx, r)
+            = get(sel.srcPosOf, r) && get(sel.srcPosOf, r) >= 0 && get(sel.srcPosOf, r) < limit
+            && get(sel.srcPosOf, r) < size(sel.kept) && get(sel.srcPosOf, r) < size(sel.retPosOf)
+            && get(sel.kept, get(sel.srcPosOf, r)) = true && get(sel.retPosOf, get(sel.srcPosOf, r))
+            = r
+            => return = true;
+        affirm r >= 1 && r < size(keptIdx) && r < size(sel.srcPosOf) && get(keptIdx, r)
+            = get(sel.srcPosOf, r) && get(sel.srcPosOf, r) >= 0 && get(sel.srcPosOf, r) < limit
+            && get(sel.srcPosOf, r) < size(sel.kept) && get(sel.srcPosOf, r) < size(sel.retPosOf)
+            && get(sel.kept, get(sel.srcPosOf, r)) = true && get(sel.retPosOf, get(sel.srcPosOf, r))
+            = r && get(sel.srcPosOf, r - 1) < get(sel.srcPosOf, r)
+            => return = true;
+    }]
+{
+    if r < 0 || r >= size(keptIdx) || r >= size(sel.srcPosOf) { return false; };
+    sp = get(sel.srcPosOf, r);
+    if get(keptIdx, r) != sp { return false; };
+    if sp < 0 || sp >= limit || sp >= size(sel.kept) || sp >= size(sel.retPosOf) { return false; };
+    if get(sel.kept, sp) != true { return false; };
+    if get(sel.retPosOf, sp) != r { return false; };
+    if r >= 1 && get(sel.srcPosOf, r - 1) >= sp { return false; };
+    return true;
+};
+
+ghost fn frameEntryValid(sel: &SelectionMap, keptIdx: &List<Int>, bound: &BoundFrameBatch, j: Int, kf: Bool) -> Bool
+    [{}]
+    [{
+        affirm return = true => j >= 0;
+        affirm return = true => j < size(sel.kept);
+        affirm return = true => j < size(sel.retPosOf);
+        affirm return = true => get(sel.kept, j) = true => get(sel.retPosOf, j) >= 0;
+        affirm return = true => get(sel.kept, j) = true => get(sel.retPosOf, j) < size(keptIdx);
+        affirm return = true
+            => get(sel.kept, j) = true
+            => get(sel.retPosOf, j) < size(sel.srcPosOf);
+        affirm return = true
+            => get(sel.kept, j) = true
+            => get(sel.srcPosOf, get(sel.retPosOf, j)) = j;
+        affirm return = true => get(sel.kept, j) = false => skippedFrameValid(sel, bound, j) = true;
+        affirm j >= 0 && j < size(sel.kept) && j < size(sel.retPosOf) && get(sel.kept, j) = true
+            && get(sel.retPosOf, j) >= 0 && get(sel.retPosOf, j) < size(keptIdx)
+            && get(sel.retPosOf, j) < size(sel.srcPosOf) && get(sel.srcPosOf, get(sel.retPosOf, j))
+            = j
+            => return = true;
+        affirm j >= 0 && j < size(sel.kept) && j < size(sel.retPosOf) && get(sel.kept, j) = false
+            && skippedFrameValid(sel, bound, j) = true
+            => return = true;
+    }]
+{
+    if j < 0 || j >= size(sel.kept) || j >= size(sel.retPosOf) { return false; };
+    if get(sel.kept, j) {
+        rp = get(sel.retPosOf, j);
+        if rp < 0 || rp >= size(keptIdx) || rp >= size(sel.srcPosOf) { return false; };
+        return get(sel.srcPosOf, rp) = j;
+    };
+    return skippedFrameValid(sel, bound, j);
+};
+
+ghost fn lemmaPreserveKeptPos(
+    oldSel: &SelectionMap,
+    newSel: &SelectionMap,
+    oldKept: &List<Int>,
+    newKept: &List<Int>,
+    oldLimit: Int,
+    newLimit: Int
+) -> Int
+    [{
+        affirm oldLimit >= 0;
+        affirm newLimit >= oldLimit;
+        affirm size(oldKept) <= size(newKept);
+        affirm size(oldSel.srcPosOf) = size(oldKept);
+        affirm size(newSel.srcPosOf) = size(newKept);
+        affirm oldLimit <= size(oldSel.kept);
+        affirm oldLimit <= size(newSel.kept);
+        affirm oldLimit <= size(oldSel.retPosOf);
+        affirm oldLimit <= size(newSel.retPosOf);
+        affirm forall r in 0..size(oldKept): get(newKept, r) = get(oldKept, r);
+        affirm forall r in 0..size(oldKept): get(newSel.srcPosOf, r) = get(oldSel.srcPosOf, r);
+        affirm forall j in 0..oldLimit: get(newSel.kept, j) = get(oldSel.kept, j);
+        affirm forall j in 0..oldLimit: get(newSel.retPosOf, j) = get(oldSel.retPosOf, j);
+        affirm forall r in 0..size(oldKept): keptPosValid(oldSel, oldKept, oldLimit, r, get(oldKept, r))
+            = true;
+    }]
+    [{
+        affirm forall r in 0..size(oldKept): keptPosValid(newSel, newKept, newLimit, r, get(newKept, r))
+            = true;
+    }]
+{
+    k = 0;
+    n = size(oldKept);
+    while k < n
+        [{
+            affirm k >= 0;
+            affirm k <= n;
+            affirm n = size(oldKept);
+            affirm forall r in 0..k: keptPosValid(newSel, newKept, newLimit, r, get(newKept, r))
+                = true;
+        }]
+        shrinks n - k
+    {
+        d0 = keptPosValid(oldSel, oldKept, oldLimit, k, get(oldKept, k));
+        d1 = keptPosValid(newSel, newKept, newLimit, k, get(newKept, k));
+        k = k + 1;
+    };
+    return 0;
+};
+
+ghost fn lemmaPreserveFrameEntry(
+    oldSel: &SelectionMap,
+    newSel: &SelectionMap,
+    oldKept: &List<Int>,
+    newKept: &List<Int>,
+    bound: &BoundFrameBatch,
+    limit: Int
+) -> Int
+    [{
+        affirm limit >= 0;
+        affirm limit <= size(oldSel.kept);
+        affirm limit <= size(newSel.kept);
+        affirm limit <= size(oldSel.retPosOf);
+        affirm limit <= size(newSel.retPosOf);
+        affirm limit <= size(oldSel.exempt);
+        affirm limit <= size(newSel.exempt);
+        affirm limit <= size(oldSel.counterpartIdx);
+        affirm limit <= size(newSel.counterpartIdx);
+        affirm limit <= size(bound.items);
+        affirm size(oldKept) <= size(newKept);
+        affirm size(oldSel.srcPosOf) = size(oldKept);
+        affirm size(newSel.srcPosOf) = size(newKept);
+        affirm newSel.cpEntries === oldSel.cpEntries;
+        affirm forall r in 0..size(oldKept): get(newSel.srcPosOf, r) = get(oldSel.srcPosOf, r);
+        affirm forall j in 0..limit: get(newSel.kept, j) = get(oldSel.kept, j);
+        affirm forall j in 0..limit: get(newSel.retPosOf, j) = get(oldSel.retPosOf, j);
+        affirm forall j in 0..limit: get(newSel.exempt, j) = get(oldSel.exempt, j);
+        affirm forall j in 0..limit: get(newSel.counterpartIdx, j) = get(oldSel.counterpartIdx, j);
+        affirm forall j in 0..limit: frameEntryValid(oldSel, oldKept, bound, j, get(oldSel.kept, j))
+            = true;
+    }]
+    [{
+        affirm forall j in 0..limit: frameEntryValid(newSel, newKept, bound, j, get(newSel.kept, j))
+            = true;
+    }]
+{
+    k = 0;
+    while k < limit
+        [{
+            affirm k >= 0;
+            affirm k <= limit;
+            affirm forall j in 0..k: frameEntryValid(newSel, newKept, bound, j, get(newSel.kept, j))
+                = true;
+        }]
+        shrinks limit - k
+    {
+        d0 = frameEntryValid(oldSel, oldKept, bound, k, get(oldSel.kept, k));
+        if get(newSel.kept, k) {
+            affirm get(oldSel.kept, k) = true;
+            rp = get(oldSel.retPosOf, k);
+            affirm rp >= 0;
+            affirm rp < size(oldKept);
+            affirm get(newSel.retPosOf, k) = rp;
+            affirm get(newSel.srcPosOf, rp) = get(oldSel.srcPosOf, rp);
+            d1t = frameEntryValid(newSel, newKept, bound, k, get(newSel.kept, k));
+            affirm d1t = true;
+        } else {
+            affirm get(oldSel.kept, k) = false;
+            affirm get(newSel.exempt, k) = get(oldSel.exempt, k);
+            affirm get(newSel.counterpartIdx, k) = get(oldSel.counterpartIdx, k);
+            ds0 = skippedFrameValid(oldSel, bound, k);
+            affirm ds0 = true;
+            ds1 = skippedFrameValid(newSel, bound, k);
+            affirm ds1 = true;
+            d1f = frameEntryValid(newSel, newKept, bound, k, get(newSel.kept, k));
+            affirm d1f = true;
         };
+        k = k + 1;
+    };
+    return 0;
+};
+
+ghost fn lemmaUnpackSelectionMap(
+    sel: &SelectionMap,
+    keptIdx: &List<Int>,
+    bound: &BoundFrameBatch,
+    nf: Int
+) -> Int
+    [{
+        affirm nf >= 0;
+        affirm size(sel.kept) = nf;
+        affirm size(sel.retPosOf) = nf;
+        affirm size(sel.exempt) = nf;
+        affirm size(sel.counterpartIdx) = nf;
+        affirm size(sel.srcPosOf) = size(keptIdx);
+        affirm size(bound.items) = nf;
+        affirm forall r in 0..size(keptIdx): keptPosValid(sel, keptIdx, nf, r, get(keptIdx, r))
+            = true;
+        affirm forall j in 0..nf: frameEntryValid(sel, keptIdx, bound, j, get(sel.kept, j)) = true;
+    }]
+    [{
+        affirm forall r in 0..size(keptIdx): get(keptIdx, r) = get(sel.srcPosOf, r);
+        affirm forall r in 0..size(keptIdx): get(sel.srcPosOf, r) >= 0;
+        affirm forall r in 0..size(keptIdx): get(sel.srcPosOf, r) < nf;
+        affirm forall r in 0..size(keptIdx): get(sel.kept, get(sel.srcPosOf, r)) = true;
+        affirm forall r in 0..size(keptIdx): get(sel.retPosOf, get(sel.srcPosOf, r)) = r;
+        affirm forall r in 1..size(keptIdx): get(sel.srcPosOf, r - 1) < get(sel.srcPosOf, r);
+        affirm forall i in 0..nf: get(sel.kept, i) = true => get(sel.retPosOf, i) >= 0;
+        affirm forall i in 0..nf: get(sel.kept, i) = true => get(sel.retPosOf, i) < size(keptIdx);
+        affirm forall i in 0..nf: get(sel.kept, i) = true
+            => get(sel.srcPosOf, get(sel.retPosOf, i)) = i;
+        affirm forall i in 0..nf: get(sel.kept, i) = false => get(sel.exempt, i) = true;
+        affirm forall i in 0..nf: get(sel.kept, i) = false => get(sel.counterpartIdx, i) >= 0;
+        affirm forall i in 0..nf: get(sel.kept, i) = false
+            => get(sel.counterpartIdx, i) < size(sel.cpEntries);
+        affirm forall i in 0..nf: get(sel.kept, i) = false
+            => size(get(sel.cpEntries, get(sel.counterpartIdx, i)).value.bytes) = 64;
+        affirm forall i in 0..nf: get(sel.kept, i) = false
+            => size(get(sel.cpEntries, get(sel.counterpartIdx, i)).key.bytes)
+                = size(get(bound.items, i).frame.name.bytes);
+        affirm forall i in 0..nf: get(sel.kept, i) = false
+            => firstByteDiff(get(sel.cpEntries, get(sel.counterpartIdx, i)).key.bytes, get(bound.items, i).frame.name.bytes)
+                = size(get(bound.items, i).frame.name.bytes);
+    }]
+{
+    nk = size(keptIdx);
+    rk = 0;
+    while rk < nk
+        [{
+            affirm rk >= 0;
+            affirm rk <= nk;
+            affirm nk = size(keptIdx);
+            affirm forall r in 0..rk: get(keptIdx, r) = get(sel.srcPosOf, r);
+            affirm forall r in 0..rk: get(sel.srcPosOf, r) >= 0;
+            affirm forall r in 0..rk: get(sel.srcPosOf, r) < nf;
+            affirm forall r in 0..rk: get(sel.kept, get(sel.srcPosOf, r)) = true;
+            affirm forall r in 0..rk: get(sel.retPosOf, get(sel.srcPosOf, r)) = r;
+            affirm forall r in 1..rk: get(sel.srcPosOf, r - 1) < get(sel.srcPosOf, r);
+        }]
+        shrinks nk - rk
+    {
+        dp = keptPosValid(sel, keptIdx, nf, rk, get(keptIdx, rk));
+        rk = rk + 1;
+    };
+    k = 0;
+    while k < nf
+        [{
+            affirm k >= 0;
+            affirm k <= nf;
+            affirm forall i in 0..k: get(sel.kept, i) = true => get(sel.retPosOf, i) >= 0;
+            affirm forall i in 0..k: get(sel.kept, i) = true
+                => get(sel.retPosOf, i) < size(keptIdx);
+            affirm forall i in 0..k: get(sel.kept, i) = true
+                => get(sel.srcPosOf, get(sel.retPosOf, i)) = i;
+            affirm forall i in 0..k: get(sel.kept, i) = false => get(sel.exempt, i) = true;
+            affirm forall i in 0..k: get(sel.kept, i) = false => get(sel.counterpartIdx, i) >= 0;
+            affirm forall i in 0..k: get(sel.kept, i) = false
+                => get(sel.counterpartIdx, i) < size(sel.cpEntries);
+            affirm forall i in 0..k: get(sel.kept, i) = false
+                => size(get(sel.cpEntries, get(sel.counterpartIdx, i)).value.bytes) = 64;
+            affirm forall i in 0..k: get(sel.kept, i) = false
+                => size(get(sel.cpEntries, get(sel.counterpartIdx, i)).key.bytes)
+                    = size(get(bound.items, i).frame.name.bytes);
+            affirm forall i in 0..k: get(sel.kept, i) = false
+                => firstByteDiff(get(sel.cpEntries, get(sel.counterpartIdx, i)).key.bytes, get(bound.items, i).frame.name.bytes)
+                    = size(get(bound.items, i).frame.name.bytes);
+        }]
+        shrinks nf - k
+    {
+        de = frameEntryValid(sel, keptIdx, bound, k, get(sel.kept, k));
+        if get(sel.kept, k) = false {
+            ds = skippedFrameValid(sel, bound, k);
+        };
+        k = k + 1;
+    };
+    return 0;
+};
+
+ghost struct KeptSnap { pub items: List<Int> };
+
+ghost fn snapKeptWithProof(
+    sel: &SelectionMap,
+    xs: &List<Int>,
+    bound: &BoundFrameBatch,
+    limit: Int
+) -> KeptSnap
+    [{
+        affirm limit >= 0;
+        affirm forall r in 0..size(xs): keptPosValid(sel, xs, limit, r, get(xs, r)) = true;
+        affirm forall j in 0..limit: frameEntryValid(sel, xs, bound, j, get(sel.kept, j)) = true;
+    }]
+    [{
+        affirm return.items === *xs;
+        affirm size(return.items) = size(xs);
+        affirm forall r in 0..size(return.items): keptPosValid(sel, return.items, limit, r, get(return.items, r))
+            = true;
+        affirm forall j in 0..limit: frameEntryValid(sel, return.items, bound, j, get(sel.kept, j))
+            = true;
+    }]
+{
+    return KeptSnap { items: *xs };
+};
+
+ghost fn lemmaExtendKeptPos(
+    newSel: &SelectionMap,
+    newKept: &List<Int>,
+    oldLen: Int,
+    newLimit: Int
+) -> Int
+    [{
+        affirm oldLen >= 0;
+        affirm size(newKept) = oldLen + 1;
+        affirm forall r in 0..oldLen: keptPosValid(newSel, newKept, newLimit, r, get(newKept, r))
+            = true;
+        affirm keptPosValid(newSel, newKept, newLimit, oldLen, get(newKept, oldLen)) = true;
+    }]
+    [{
+        affirm forall r in 0..oldLen
+            + 1: keptPosValid(newSel, newKept, newLimit, r, get(newKept, r)) = true;
+    }]
+{
+    k = 0;
+    while k < oldLen + 1
+        [{
+            affirm k >= 0;
+            affirm k <= oldLen + 1;
+            affirm forall r in 0..k: keptPosValid(newSel, newKept, newLimit, r, get(newKept, r))
+                = true;
+        }]
+        shrinks oldLen + 1 - k
+    {
+        if k < oldLen {
+            d0 = keptPosValid(newSel, newKept, newLimit, k, get(newKept, k));
+        };
+        k = k + 1;
+    };
+    return 0;
+};
+
+ghost fn lemmaExtendFrameEntry(
+    newSel: &SelectionMap,
+    newKept: &List<Int>,
+    bound: &BoundFrameBatch,
+    limit: Int
+) -> Int
+    [{
+        affirm limit >= 0;
+        affirm size(newSel.kept) = limit + 1;
+        affirm forall j in 0..limit: frameEntryValid(newSel, newKept, bound, j, get(newSel.kept, j))
+            = true;
+        affirm frameEntryValid(newSel, newKept, bound, limit, get(newSel.kept, limit)) = true;
+    }]
+    [{
+        affirm forall j in 0..limit
+            + 1: frameEntryValid(newSel, newKept, bound, j, get(newSel.kept, j)) = true;
+    }]
+{
+    k = 0;
+    while k < limit + 1
+        [{
+            affirm k >= 0;
+            affirm k <= limit + 1;
+            affirm forall j in 0..k: frameEntryValid(newSel, newKept, bound, j, get(newSel.kept, j))
+                = true;
+        }]
+        shrinks limit + 1 - k
+    {
+        if k < limit {
+            d0 = frameEntryValid(newSel, newKept, bound, k, get(newSel.kept, k));
+        };
+        k = k + 1;
+    };
+    return 0;
+};
+
+ghost fn lemmaStepSkippedFrameEntry(
+    oldSel: &SelectionMap,
+    newSel: &SelectionMap,
+    keptIdx: &List<Int>,
+    bound: &BoundFrameBatch,
+    i: Int,
+    cpIdx: Int
+) -> Int
+    [{
+        affirm i >= 0;
+        affirm i < size(bound.items);
+        affirm size(oldSel.kept) = i;
+        affirm size(newSel.kept) = i + 1;
+        affirm size(oldSel.retPosOf) = i;
+        affirm size(newSel.retPosOf) = i + 1;
+        affirm size(oldSel.exempt) = i;
+        affirm size(newSel.exempt) = i + 1;
+        affirm size(oldSel.counterpartIdx) = i;
+        affirm size(newSel.counterpartIdx) = i + 1;
+        affirm size(oldSel.srcPosOf) = size(keptIdx);
+        affirm size(newSel.srcPosOf) = size(keptIdx);
+        affirm newSel.cpEntries === oldSel.cpEntries;
+        affirm get(newSel.kept, i) = false;
+        affirm get(newSel.exempt, i) = true;
+        affirm get(newSel.counterpartIdx, i) = cpIdx;
+        affirm cpIdx >= 0;
+        affirm cpIdx < size(oldSel.cpEntries);
+        affirm size(get(oldSel.cpEntries, cpIdx).value.bytes) = 64;
+        affirm size(get(oldSel.cpEntries, cpIdx).key.bytes)
+            = size(get(bound.items, i).frame.name.bytes);
+        affirm firstByteDiff(get(oldSel.cpEntries, cpIdx).key.bytes, get(bound.items, i).frame.name.bytes)
+            = size(get(bound.items, i).frame.name.bytes);
+        affirm forall r in 0..size(keptIdx): get(newSel.srcPosOf, r) = get(oldSel.srcPosOf, r);
+        affirm forall j in 0..i: get(newSel.kept, j) = get(oldSel.kept, j);
+        affirm forall j in 0..i: get(newSel.retPosOf, j) = get(oldSel.retPosOf, j);
+        affirm forall j in 0..i: get(newSel.exempt, j) = get(oldSel.exempt, j);
+        affirm forall j in 0..i: get(newSel.counterpartIdx, j) = get(oldSel.counterpartIdx, j);
+        affirm forall j in 0..i: frameEntryValid(oldSel, keptIdx, bound, j, get(oldSel.kept, j))
+            = true;
+    }]
+    [{
+        affirm forall j in 0..i + 1: frameEntryValid(newSel, keptIdx, bound, j, get(newSel.kept, j))
+            = true;
+    }]
+{
+    dFe = lemmaPreserveFrameEntry(oldSel, newSel, keptIdx, keptIdx, bound, i);
+    dSk = skippedFrameValid(newSel, bound, i);
+    affirm dSk = true;
+    dCur = frameEntryValid(newSel, keptIdx, bound, i, get(newSel.kept, i));
+    affirm dCur = true;
+    return lemmaExtendFrameEntry(newSel, keptIdx, bound, i);
+};
+
+ghost fn selectionPushSkippedProof(
+    sel: SelectionMap,
+    keptIdx: &List<Int>,
+    bound: &BoundFrameBatch,
+    i: Int,
+    nextI: Int,
+    cpIdx: Int,
+    counterparts: &CheckedCounterparts,
+    frRef: &EncodedFrame
+) -> SelectionMap
+    [{
+        affirm i >= 0;
+        affirm i < 281474976710656;
+        affirm nextI = i + 1;
+        affirm i < size(bound.items);
+        affirm sel.view = ProofViewKind::Logical;
+        affirm counterparts.enabled = true;
+        affirm sel.cpEntries === hashMapEntriesOf(counterparts.payloadHashes);
+        affirm cpIdx >= 0;
+        affirm cpIdx < size(sel.cpEntries);
+        affirm size(get(sel.cpEntries, cpIdx).value.bytes) = 64;
+        affirm size(get(sel.cpEntries, cpIdx).key.bytes) = size(frRef.name.bytes);
+        affirm firstByteDiff(get(sel.cpEntries, cpIdx).key.bytes, frRef.name.bytes)
+            = size(frRef.name.bytes);
+        affirm get(bound.items, i).frame === *frRef;
+        affirm size(sel.kept) = i;
+        affirm size(sel.retPosOf) = i;
+        affirm size(sel.exempt) = i;
+        affirm size(sel.counterpartIdx) = i;
+        affirm size(sel.srcPosOf) = size(keptIdx);
+        affirm forall r in 0..size(keptIdx): keptPosValid(sel, keptIdx, i, r, get(keptIdx, r))
+            = true;
+        affirm forall j in 0..i: frameEntryValid(sel, keptIdx, bound, j, get(sel.kept, j)) = true;
+    }]
+    [{
+        affirm return.view = sel.view;
+        affirm return.inputCount = sel.inputCount;
+        affirm return.cpEntries === sel.cpEntries;
+        affirm size(return.kept) = nextI;
+        affirm size(return.retPosOf) = nextI;
+        affirm size(return.exempt) = nextI;
+        affirm size(return.counterpartIdx) = nextI;
+        affirm size(return.srcPosOf) = size(keptIdx);
+        affirm forall r in 0..size(keptIdx): keptPosValid(return, keptIdx, nextI, r, get(keptIdx, r))
+            = true;
+        affirm forall j in 0..nextI: frameEntryValid(return, keptIdx, bound, j, get(return.kept, j))
+            = true;
+    }]
+{
+    nextSel = selectionPushSkippedFrame(sel, i, cpIdx, counterparts, frRef);
+    dKp = lemmaPreserveKeptPos(&sel, &nextSel, keptIdx, keptIdx, i, nextI);
+    dFe = lemmaStepSkippedFrameEntry(&sel, &nextSel, keptIdx, bound, i, cpIdx);
+    return nextSel;
+};
+
+ghost fn lemmaCheckNewKeptPos(
+    oldSel: &SelectionMap,
+    newSel: &SelectionMap,
+    oldKept: &List<Int>,
+    newKept: &List<Int>,
+    i: Int,
+    retPos: Int
+) -> Int
+    [{
+        affirm i >= 0;
+        affirm retPos >= 0;
+        affirm retPos = size(oldKept);
+        affirm size(newKept) = retPos + 1;
+        affirm size(oldSel.srcPosOf) = retPos;
+        affirm size(newSel.srcPosOf) = retPos + 1;
+        affirm size(newSel.kept) = i + 1;
+        affirm size(newSel.retPosOf) = i + 1;
+        affirm get(newKept, retPos) = i;
+        affirm get(newSel.srcPosOf, retPos) = i;
+        affirm get(newSel.kept, i) = true;
+        affirm get(newSel.retPosOf, i) = retPos;
+        affirm forall r in 0..retPos: get(newSel.srcPosOf, r) = get(oldSel.srcPosOf, r);
+        affirm forall r in 0..retPos: keptPosValid(oldSel, oldKept, i, r, get(oldKept, r)) = true;
+    }]
+    [{ affirm keptPosValid(newSel, newKept, i + 1, retPos, get(newKept, retPos)) = true; }]
+{
+    if retPos = 0 {
+        dNew0 = keptPosValid(newSel, newKept, i + 1, 0, get(newKept, 0));
+        affirm dNew0 = true;
+        return 0;
+    };
+    affirm retPos >= 1;
+    dPrev = keptPosValid(oldSel, oldKept, i, retPos - 1, get(oldKept, retPos - 1));
+    affirm get(oldSel.srcPosOf, retPos - 1) < i;
+    affirm get(newSel.srcPosOf, retPos - 1) < i;
+    dNew = keptPosValid(newSel, newKept, i + 1, retPos, get(newKept, retPos));
+    affirm dNew = true;
+    return 0;
+};
+
+ghost fn lemmaStepKeptPos(
+    oldSel: &SelectionMap,
+    newSel: &SelectionMap,
+    oldKept: &List<Int>,
+    newKept: &List<Int>,
+    i: Int,
+    retPos: Int
+) -> Int
+    [{
+        affirm i >= 0;
+        affirm retPos >= 0;
+        affirm retPos = size(oldKept);
+        affirm size(newKept) = retPos + 1;
+        affirm size(oldSel.srcPosOf) = retPos;
+        affirm size(newSel.srcPosOf) = retPos + 1;
+        affirm size(oldSel.kept) = i;
+        affirm size(newSel.kept) = i + 1;
+        affirm size(oldSel.retPosOf) = i;
+        affirm size(newSel.retPosOf) = i + 1;
+        affirm get(newKept, retPos) = i;
+        affirm get(newSel.srcPosOf, retPos) = i;
+        affirm get(newSel.kept, i) = true;
+        affirm get(newSel.retPosOf, i) = retPos;
+        affirm forall r in 0..retPos: get(newKept, r) = get(oldKept, r);
+        affirm forall r in 0..retPos: get(newSel.srcPosOf, r) = get(oldSel.srcPosOf, r);
+        affirm forall j in 0..i: get(newSel.kept, j) = get(oldSel.kept, j);
+        affirm forall j in 0..i: get(newSel.retPosOf, j) = get(oldSel.retPosOf, j);
+        affirm forall r in 0..retPos: keptPosValid(oldSel, oldKept, i, r, get(oldKept, r)) = true;
+    }]
+    [{
+        affirm forall r in 0..retPos + 1: keptPosValid(newSel, newKept, i + 1, r, get(newKept, r))
+            = true;
+    }]
+{
+    dKp = lemmaPreserveKeptPos(oldSel, newSel, oldKept, newKept, i, i + 1);
+    dNew = lemmaCheckNewKeptPos(oldSel, newSel, oldKept, newKept, i, retPos);
+    return lemmaExtendKeptPos(newSel, newKept, retPos, i + 1);
+};
+
+ghost fn lemmaStepKeptFrameEntry(
+    oldSel: &SelectionMap,
+    newSel: &SelectionMap,
+    oldKept: &List<Int>,
+    newKept: &List<Int>,
+    bound: &BoundFrameBatch,
+    i: Int,
+    retPos: Int
+) -> Int
+    [{
+        affirm i >= 0;
+        affirm retPos >= 0;
+        affirm retPos = size(oldKept);
+        affirm size(newKept) = retPos + 1;
+        affirm size(oldSel.srcPosOf) = retPos;
+        affirm size(newSel.srcPosOf) = retPos + 1;
+        affirm size(oldSel.kept) = i;
+        affirm size(newSel.kept) = i + 1;
+        affirm size(oldSel.retPosOf) = i;
+        affirm size(newSel.retPosOf) = i + 1;
+        affirm size(oldSel.exempt) = i;
+        affirm size(newSel.exempt) = i + 1;
+        affirm size(oldSel.counterpartIdx) = i;
+        affirm size(newSel.counterpartIdx) = i + 1;
+        affirm i < size(bound.items);
+        affirm newSel.cpEntries === oldSel.cpEntries;
+        affirm get(newSel.kept, i) = true;
+        affirm get(newSel.retPosOf, i) = retPos;
+        affirm get(newSel.srcPosOf, retPos) = i;
+        affirm forall r in 0..retPos: get(newSel.srcPosOf, r) = get(oldSel.srcPosOf, r);
+        affirm forall j in 0..i: get(newSel.kept, j) = get(oldSel.kept, j);
+        affirm forall j in 0..i: get(newSel.retPosOf, j) = get(oldSel.retPosOf, j);
+        affirm forall j in 0..i: get(newSel.exempt, j) = get(oldSel.exempt, j);
+        affirm forall j in 0..i: get(newSel.counterpartIdx, j) = get(oldSel.counterpartIdx, j);
+        affirm forall j in 0..i: frameEntryValid(oldSel, oldKept, bound, j, get(oldSel.kept, j))
+            = true;
+    }]
+    [{
+        affirm forall j in 0..i + 1: frameEntryValid(newSel, newKept, bound, j, get(newSel.kept, j))
+            = true;
+    }]
+{
+    dFe = lemmaPreserveFrameEntry(oldSel, newSel, oldKept, newKept, bound, i);
+    dCur = frameEntryValid(newSel, newKept, bound, i, get(newSel.kept, i));
+    return lemmaExtendFrameEntry(newSel, newKept, bound, i);
+};
+
+ghost fn selectionPushKeptProof(
+    sel: SelectionMap,
+    oldKept: &List<Int>,
+    newKept: &List<Int>,
+    bound: &BoundFrameBatch,
+    i: Int,
+    nextI: Int,
+    retPos: Int
+) -> SelectionMap
+    [{
+        affirm i >= 0;
+        affirm i < 281474976710656;
+        affirm nextI = i + 1;
+        affirm i < size(bound.items);
+        affirm retPos >= 0;
+        affirm retPos < 281474976710656;
+        affirm retPos = size(oldKept);
+        affirm size(newKept) = retPos + 1;
+        affirm get(newKept, retPos) = i;
+        affirm forall r in 0..retPos: get(newKept, r) = get(oldKept, r);
+        affirm size(sel.kept) = i;
+        affirm size(sel.retPosOf) = i;
+        affirm size(sel.exempt) = i;
+        affirm size(sel.counterpartIdx) = i;
+        affirm size(sel.srcPosOf) = retPos;
+        affirm forall r in 0..retPos: keptPosValid(sel, oldKept, i, r, get(oldKept, r)) = true;
+        affirm forall j in 0..i: frameEntryValid(sel, oldKept, bound, j, get(sel.kept, j)) = true;
+    }]
+    [{
+        affirm return.view = sel.view;
+        affirm return.inputCount = sel.inputCount;
+        affirm return.cpEntries === sel.cpEntries;
+        affirm size(return.kept) = nextI;
+        affirm size(return.retPosOf) = nextI;
+        affirm size(return.exempt) = nextI;
+        affirm size(return.counterpartIdx) = nextI;
+        affirm size(return.srcPosOf) = size(newKept);
+        affirm forall r in 0..size(newKept): keptPosValid(return, newKept, nextI, r, get(newKept, r))
+            = true;
+        affirm forall j in 0..nextI: frameEntryValid(return, newKept, bound, j, get(return.kept, j))
+            = true;
+    }]
+{
+    nextSel = selectionPushKept(sel, i, retPos);
+    dKp = lemmaStepKeptPos(&sel, &nextSel, oldKept, newKept, i, retPos);
+    dFe = lemmaStepKeptFrameEntry(&sel, &nextSel, oldKept, newKept, bound, i, retPos);
+    return nextSel;
+};
+
+fn selectFramePositionsLoop(
+    frames: &List<EncodedFrame>,
+    view: ProofViewKind,
+    counterparts: &CheckedCounterparts,
+    es: &List<Entry<String, String>>,
+    ghost bound: &BoundFrameBatch
+) -> (List<Int>, ghost SelectionMap)
+    [{
+        affirm view = ProofViewKind::Logical;
+        affirm counterparts.enabled = true;
+        affirm *es === hashMapEntriesOf(counterparts.payloadHashes);
+        affirm bound.view = view;
+        affirm size(bound.items) = size(frames);
+        affirm forall i in 0..size(frames): get(bound.items, i).frame === get(frames, i);
+    }]
+    [{
+        affirm return.1.view = view;
+        affirm return.1.inputCount = size(frames);
+        affirm return.1.cpEntries === *es;
+        affirm size(return.1.kept) = size(frames);
+        affirm size(return.1.retPosOf) = size(frames);
+        affirm size(return.1.exempt) = size(frames);
+        affirm size(return.1.counterpartIdx) = size(frames);
+        affirm size(return.1.srcPosOf) = size(return.0);
+        affirm size(return.0) <= size(frames);
+        affirm forall r in 0..size(return.0): get(return.0, r) = get(return.1.srcPosOf, r);
+        affirm forall r in 0..size(return.0): get(return.1.srcPosOf, r) >= 0;
+        affirm forall r in 0..size(return.0): get(return.1.srcPosOf, r) < size(frames);
+        affirm forall r in 0..size(return.0): get(return.1.kept, get(return.1.srcPosOf, r)) = true;
+        affirm forall r in 0..size(return.0): get(return.1.retPosOf, get(return.1.srcPosOf, r)) = r;
+        affirm forall r in 1..size(return.0): get(return.1.srcPosOf, r - 1)
+            < get(return.1.srcPosOf, r);
+        affirm forall i in 0..size(frames): get(return.1.kept, i) = true
+            => get(return.1.retPosOf, i) >= 0;
+        affirm forall i in 0..size(frames): get(return.1.kept, i) = true
+            => get(return.1.retPosOf, i) < size(return.0);
+        affirm forall i in 0..size(frames): get(return.1.kept, i) = true
+            => get(return.1.srcPosOf, get(return.1.retPosOf, i)) = i;
+        affirm forall i in 0..size(frames): get(return.1.kept, i) = false
+            => get(return.1.exempt, i) = true;
+        affirm forall i in 0..size(frames): get(return.1.kept, i) = false
+            => get(return.1.counterpartIdx, i) >= 0;
+        affirm forall i in 0..size(frames): get(return.1.kept, i) = false
+            => get(return.1.counterpartIdx, i) < size(return.1.cpEntries);
+        affirm forall i in 0..size(frames): get(return.1.kept, i) = false
+            => size(get(return.1.cpEntries, get(return.1.counterpartIdx, i)).value.bytes) = 64;
+        affirm forall i in 0..size(frames): get(return.1.kept, i) = false
+            => size(get(return.1.cpEntries, get(return.1.counterpartIdx, i)).key.bytes)
+                = size(get(bound.items, i).frame.name.bytes);
+        affirm forall i in 0..size(frames): get(return.1.kept, i) = false
+            => firstByteDiff(get(return.1.cpEntries, get(return.1.counterpartIdx, i)).key.bytes, get(bound.items, i).frame.name.bytes)
+                = size(get(bound.items, i).frame.name.bytes);
+    }] ~ {
+    nf = size(frames);
+    ghost sel = emptySelectionMap(view, nf, es);
+    let keptIdx: List<Int> = List::withCapacity(nf);
+    i = 0;
+    while i < nf
+        [{
+            affirm i >= 0;
+            affirm i <= nf;
+            affirm nf = size(frames);
+            affirm size(bound.items) = nf;
+            affirm sel.view = view;
+            affirm sel.inputCount = nf;
+            affirm sel.cpEntries === *es;
+            affirm size(sel.kept) = i;
+            affirm size(sel.retPosOf) = i;
+            affirm size(sel.exempt) = i;
+            affirm size(sel.counterpartIdx) = i;
+            affirm size(sel.srcPosOf) = size(keptIdx);
+            affirm size(keptIdx) <= i;
+            affirm forall r in 0..size(keptIdx): keptPosValid(sel, keptIdx, i, r, get(keptIdx, r))
+                = true;
+            affirm forall j in 0..i: frameEntryValid(sel, keptIdx, bound, j, get(sel.kept, j))
+                = true;
+        }]
+        shrinks nf - i
+    {
+        frRef = &get(*frames, i);
+        (skip, cpMatch) = checkFrameExempt(frRef, view, counterparts, es);
+        if skip {
+            ghost sel = selectionPushSkippedProof(sel, &keptIdx, bound, i, i + 1, cpMatch.idx, counterparts, frRef);
+        } else {
+            retPos = size(&keptIdx);
+            ghost oldKept = snapKeptWithProof(&sel, &keptIdx, bound, i);
+            keptIdx.push(i);
+            ghost sel = selectionPushKeptProof(sel, &oldKept.items, &keptIdx, bound, i, i + 1, retPos);
+        };
+        i = i + 1;
+    };
+    ghost dUnp = lemmaUnpackSelectionMap(&sel, &keptIdx, bound, nf);
+    return (keptIdx, ghost sel);
+};
+
+ghost fn prevKeptIdx(keptIdx: &List<Int>, r: Int) -> Int
+    [{ affirm r >= 0; affirm r <= size(keptIdx); }]
+    [{ affirm r = 0 => return = 0 - 1; affirm r > 0 => return = get(keptIdx, r - 1); }]
+{
+    if r <= 0 { return 0 - 1; };
+    return get(keptIdx, r - 1);
+};
+
+fn gatherKeptFrames(
+    framesIn: List<EncodedFrame>,
+    keptIdx: &List<Int>,
+    ghost bound: &BoundFrameBatch
+) -> List<EncodedFrame>
+    [{
+        affirm size(bound.items) = size(framesIn);
+        affirm forall i in 0..size(framesIn): get(bound.items, i).frame === get(framesIn, i);
+        affirm forall r in 0..size(keptIdx): get(keptIdx, r) >= 0;
+        affirm forall r in 0..size(keptIdx): get(keptIdx, r) < size(framesIn);
+        affirm forall r in 1..size(keptIdx): get(keptIdx, r - 1) < get(keptIdx, r);
+    }]
+    [{
+        affirm size(return) = size(keptIdx);
+        affirm forall r in 0..size(keptIdx): get(return, r) === get(bound.items, get(keptIdx, r)).frame;
+    }]
+{
+    nf = size(&framesIn);
+    nk = size(keptIdx);
+    frames = framesIn;
+    let out: List<EncodedFrame> = List::withCapacity(nk);
+    lastSrc = 0 - 1;
+    r = 0;
+    while r < nk
+        [{
+            affirm r >= 0;
+            affirm r <= nk;
+            affirm nf = size(frames);
+            affirm nk = size(keptIdx);
+            affirm size(bound.items) = nf;
+            affirm size(out) = r;
+            affirm lastSrc >= 0 - 1;
+            affirm lastSrc < nf;
+            affirm lastSrc = prevKeptIdx(keptIdx, r);
+            affirm forall k in 0..r: get(out, k) === get(bound.items, get(keptIdx, k)).frame;
+            affirm forall rem in (lastSrc + 1)..nf: get(frames, rem) === get(bound.items, rem).frame;
+        }]
+        shrinks nk - r
+    {
+        srcPos = get(keptIdx, r);
+        if r > 0 {
+            affirm lastSrc = get(keptIdx, r - 1);
+            affirm lastSrc < srcPos;
+        };
+        affirm srcPos >= lastSrc + 1;
+        taken = takeEncodedFrameAt(&mut frames, srcPos);
+        out.push(taken);
+        lastSrc = srcPos;
+        r = r + 1;
+        ghost pk = prevKeptIdx(keptIdx, r);
     };
     return out;
+};
+
+fn selectFramesLoop(
+    framesIn: List<EncodedFrame>,
+    view: ProofViewKind,
+    counterparts: &CheckedCounterparts,
+    es: &List<Entry<String, String>>,
+    ghost bound: BoundFrameBatch
+) -> (List<EncodedFrame>, ghost BoundFrameBatch, ghost SelectionMap)
+    [{
+        affirm view = ProofViewKind::Logical;
+        affirm counterparts.enabled = true;
+        affirm *es === hashMapEntriesOf(counterparts.payloadHashes);
+        affirm bound.view = view;
+        affirm size(bound.items) = size(framesIn);
+        affirm forall i in 0..size(framesIn): get(bound.items, i).frame === get(framesIn, i);
+    }]
+    [{
+        affirm return.1 === bound;
+        affirm return.2.view = view;
+        affirm return.2.inputCount = size(framesIn);
+        affirm return.2.cpEntries === *es;
+        affirm size(return.2.kept) = size(framesIn);
+        affirm size(return.2.retPosOf) = size(framesIn);
+        affirm size(return.2.exempt) = size(framesIn);
+        affirm size(return.2.counterpartIdx) = size(framesIn);
+        affirm size(return.2.srcPosOf) = size(return.0);
+        affirm size(return.0) <= size(framesIn);
+        affirm forall r in 0..size(return.0): get(return.2.srcPosOf, r) >= 0;
+        affirm forall r in 0..size(return.0): get(return.2.srcPosOf, r) < size(framesIn);
+        affirm forall r in 0..size(return.0): get(return.2.kept, get(return.2.srcPosOf, r)) = true;
+        affirm forall r in 0..size(return.0): get(return.2.retPosOf, get(return.2.srcPosOf, r)) = r;
+        affirm forall r in 0..size(return.0): get(return.0, r) === get(return.1.items, get(return.2.srcPosOf, r)).frame;
+        affirm forall r in 1..size(return.0): get(return.2.srcPosOf, r - 1)
+            < get(return.2.srcPosOf, r);
+        affirm forall i in 0..size(framesIn): get(return.2.kept, i) = true
+            => get(return.2.retPosOf, i) >= 0;
+        affirm forall i in 0..size(framesIn): get(return.2.kept, i) = true
+            => get(return.2.retPosOf, i) < size(return.0);
+        affirm forall i in 0..size(framesIn): get(return.2.kept, i) = true
+            => get(return.2.srcPosOf, get(return.2.retPosOf, i)) = i;
+        affirm forall i in 0..size(framesIn): get(return.2.kept, i) = false
+            => get(return.2.exempt, i) = true;
+        affirm forall i in 0..size(framesIn): get(return.2.kept, i) = false
+            => get(return.2.counterpartIdx, i) >= 0;
+        affirm forall i in 0..size(framesIn): get(return.2.kept, i) = false
+            => get(return.2.counterpartIdx, i) < size(return.2.cpEntries);
+        affirm forall i in 0..size(framesIn): get(return.2.kept, i) = false
+            => size(get(return.2.cpEntries, get(return.2.counterpartIdx, i)).value.bytes) = 64;
+        affirm forall i in 0..size(framesIn): get(return.2.kept, i) = false
+            => size(get(return.2.cpEntries, get(return.2.counterpartIdx, i)).key.bytes)
+                = size(get(return.1.items, i).frame.name.bytes);
+        affirm forall i in 0..size(framesIn): get(return.2.kept, i) = false
+            => firstByteDiff(get(return.2.cpEntries, get(return.2.counterpartIdx, i)).key.bytes, get(return.1.items, i).frame.name.bytes)
+                = size(get(return.1.items, i).frame.name.bytes);
+    }] ~ {
+    (keptIdx, sel) = selectFramePositionsLoop(&framesIn, view, counterparts, es, &bound);
+    out = gatherKeptFrames(framesIn, &keptIdx, &bound);
+    return (out, ghost bound, ghost sel);
+};
+
+fn selectFramesForView(
+    framesIn: List<EncodedFrame>,
+    view: ProofViewKind,
+    counterparts: &CheckedCounterparts
+) -> (List<EncodedFrame>, ghost BoundFrameBatch, ghost SelectionMap)
+    [{}]
+    [{
+        affirm return.1.view = view;
+        affirm size(return.1.items) = size(framesIn);
+        affirm forall i in 0..size(return.1.items): get(return.1.items, i).pos = i;
+        affirm forall i in 0..size(return.1.items): get(return.1.items, i).view = view;
+        affirm forall i in 0..size(return.1.items): get(return.1.items, i).frame === get(framesIn, i);
+        affirm return.2.view = view;
+        affirm return.2.inputCount = size(return.1.items);
+        affirm return.2.cpEntries === hashMapEntriesOf(counterparts.payloadHashes);
+        affirm size(return.2.kept) = size(return.1.items);
+        affirm size(return.2.retPosOf) = size(return.1.items);
+        affirm size(return.2.exempt) = size(return.1.items);
+        affirm size(return.2.counterpartIdx) = size(return.1.items);
+        affirm size(return.2.srcPosOf) = size(return.0);
+        affirm size(return.0) <= size(return.1.items);
+        affirm forall r in 0..size(return.0): get(return.2.srcPosOf, r) >= 0;
+        affirm forall r in 0..size(return.0): get(return.2.srcPosOf, r) < size(return.1.items);
+        affirm forall r in 0..size(return.0): get(return.2.kept, get(return.2.srcPosOf, r)) = true;
+        affirm forall r in 0..size(return.0): get(return.2.retPosOf, get(return.2.srcPosOf, r)) = r;
+        affirm forall r in 0..size(return.0): get(return.0, r) === get(return.1.items, get(return.2.srcPosOf, r)).frame;
+        affirm forall r in 1..size(return.0): get(return.2.srcPosOf, r - 1)
+            < get(return.2.srcPosOf, r);
+        affirm forall i in 0..size(return.1.items): get(return.2.kept, i) = true
+            => get(return.2.retPosOf, i) >= 0;
+        affirm forall i in 0..size(return.1.items): get(return.2.kept, i) = true
+            => get(return.2.retPosOf, i) < size(return.0);
+        affirm forall i in 0..size(return.1.items): get(return.2.kept, i) = true
+            => get(return.2.srcPosOf, get(return.2.retPosOf, i)) = i;
+        affirm forall i in 0..size(return.1.items): get(return.2.kept, i) = false
+            => get(return.2.exempt, i) = true;
+        affirm forall i in 0..size(return.1.items): get(return.2.kept, i) = false
+            => get(return.2.counterpartIdx, i) >= 0;
+        affirm forall i in 0..size(return.1.items): get(return.2.kept, i) = false
+            => get(return.2.counterpartIdx, i) < size(return.2.cpEntries);
+        affirm forall i in 0..size(return.1.items): get(return.2.kept, i) = false
+            => size(get(return.2.cpEntries, get(return.2.counterpartIdx, i)).value.bytes) = 64;
+        affirm forall i in 0..size(return.1.items): get(return.2.kept, i) = false
+            => size(get(return.2.cpEntries, get(return.2.counterpartIdx, i)).key.bytes)
+                = size(get(return.1.items, i).frame.name.bytes);
+        affirm forall i in 0..size(return.1.items): get(return.2.kept, i) = false
+            => firstByteDiff(get(return.2.cpEntries, get(return.2.counterpartIdx, i)).key.bytes, get(return.1.items, i).frame.name.bytes)
+                = size(get(return.1.items, i).frame.name.bytes);
+        affirm forall i in 0..size(return.1.items): view = ProofViewKind::Physical
+            => get(return.2.exempt, i) = false;
+        affirm forall i in 0..size(return.1.items): counterparts.enabled = false
+            => get(return.2.exempt, i) = false;
+        affirm view = ProofViewKind::Physical => size(return.0) = size(return.1.items);
+        affirm counterparts.enabled = false => size(return.0) = size(return.1.items);
+        affirm forall i in 0..size(return.1.items): view = ProofViewKind::Physical
+            => get(return.2.kept, i) = true;
+        affirm forall i in 0..size(return.1.items): view = ProofViewKind::Physical
+            => get(return.2.retPosOf, i) = i;
+        affirm forall r in 0..size(return.0): view = ProofViewKind::Physical
+            => get(return.2.srcPosOf, r) = r;
+        affirm forall i in 0..size(return.1.items): counterparts.enabled = false
+            => get(return.2.kept, i) = true;
+        affirm forall i in 0..size(return.1.items): counterparts.enabled = false
+            => get(return.2.retPosOf, i) = i;
+        affirm forall r in 0..size(return.0): counterparts.enabled = false
+            => get(return.2.srcPosOf, r) = r;
+    }] ~ {
+    nf = size(&framesIn);
+    es = counterparts.payloadHashes.entryList();
+    ghost sn = hashMapEntriesOf(&counterparts.payloadHashes);
+    ghost bound = bindFrameOccurrences(&framesIn, view);
+    if view = ProofViewKind::Physical {
+        ghost idSel0 = identitySelectionMap(view, nf, es);
+        return (framesIn, ghost bound, ghost idSel0);
+    };
+    if view != ProofViewKind::Logical {
+        ghost idSelV = identitySelectionMap(view, nf, es);
+        return (framesIn, ghost bound, ghost idSelV);
+    };
+    if !counterparts.enabled {
+        ghost idSel1 = identitySelectionMap(view, nf, es);
+        return (framesIn, ghost bound, ghost idSel1);
+    };
+    return selectFramesLoop(framesIn, view, counterparts, es, ghost bound);
+};
+
+fn buildIdentityIndices(nf: Int) -> List<Int>
+    [{ affirm nf >= 0; }]
+    [{ affirm size(return) = nf; affirm forall j in 0..nf: get(return, j) = j; }]
+{
+    let out: List<Int> = List::withCapacity(nf);
+    k = 0;
+    while k < nf
+        [{
+            affirm k >= 0;
+            affirm k <= nf;
+            affirm size(out) = k;
+            affirm forall j in 0..k: get(out, j) = j;
+        }]
+        shrinks nf - k
+    {
+        out.push(k);
+        k = k + 1;
+    };
+    return out;
+};
+
+fn spanViewForSelect<'a>(sp: &EncodedFrameSpan, encoded: Str<'a>) -> EncodedFrameView<'a> from encoded
+    [{}]
+    [{
+        affirm return.name.bytes.len = spanNameLen(*sp, encoded.bytes.len);
+        affirm forall j in 0..return.name.bytes.len: sliceGetByte(return.name.bytes, j)
+            = sliceGetByte(encoded.bytes, spanNameLo(*sp, encoded.bytes.len) + j);
+    }]
+{
+    return sp.view(encoded);
+};
+
+fn checkSpanExempt<'a>(
+    encoded: Str<'a>,
+    sp: EncodedFrameSpan,
+    view: ProofViewKind,
+    counterparts: &CheckedCounterparts,
+    es: &List<Entry<String, String>>,
+    ghost boundName: &ByteSnap
+) -> (Bool, ghost CounterpartMatch)
+    [{
+        affirm view = ProofViewKind::Logical;
+        affirm counterparts.enabled = true;
+        affirm *es === hashMapEntriesOf(counterparts.payloadHashes);
+        affirm size(boundName.bytes) = spanNameLen(sp, encoded.bytes.len);
+        affirm firstByteDiffSpan(boundName.bytes, encoded, sp) = size(boundName.bytes);
+    }]
+    [{
+        affirm return.0 = true => return.1.idx >= 0;
+        affirm return.0 = true => return.1.idx < size(es);
+        affirm return.0 = true => size(get(es, return.1.idx).value.bytes) = 64;
+        affirm return.0 = true => size(get(es, return.1.idx).key.bytes) = size(boundName.bytes);
+        affirm return.0 = true
+            => firstByteDiff(get(es, return.1.idx).key.bytes, boundName.bytes)
+                = size(boundName.bytes);
+    }] ~ {
+    fv = spanViewForSelect(&sp, encoded);
+    (skip, cpMatch) = isExemptLogicalBridgeProved(view, counterparts, es, fv.name, fv.payload);
+    if skip {
+        ghost dEq = lemmaEntryKeyFromSpan(es, cpMatch, boundName, encoded, sp, fv.name);
+        return (true, ghost cpMatch);
+    };
+    return (false, ghost cpMatch);
+};
+
+ghost fn selectionPushSkippedBytes(
+    m: SelectionMap,
+    srcPos: Int,
+    cpIdx: Int,
+    counterparts: &CheckedCounterparts,
+    nameSnap: &ByteSnap
+) -> SelectionMap
+    [{
+        affirm m.view = ProofViewKind::Logical;
+        affirm counterparts.enabled = true;
+        affirm srcPos = size(m.kept);
+        affirm size(m.kept) < 281474976710656;
+        affirm size(m.retPosOf) = size(m.kept);
+        affirm size(m.exempt) = size(m.kept);
+        affirm size(m.counterpartIdx) = size(m.kept);
+        affirm cpIdx >= 0;
+        affirm cpIdx < size(m.cpEntries);
+        affirm size(get(m.cpEntries, cpIdx).key.bytes) = size(nameSnap.bytes);
+        affirm firstByteDiff(get(m.cpEntries, cpIdx).key.bytes, nameSnap.bytes)
+            = size(nameSnap.bytes);
+        affirm size(get(m.cpEntries, cpIdx).value.bytes) = 64;
+    }]
+    [{
+        affirm return.view = m.view;
+        affirm return.inputCount = m.inputCount;
+        affirm return.cpEntries === m.cpEntries;
+        affirm size(return.kept) = size(m.kept) + 1;
+        affirm size(return.retPosOf) = size(m.retPosOf) + 1;
+        affirm size(return.exempt) = size(m.exempt) + 1;
+        affirm size(return.counterpartIdx) = size(m.counterpartIdx) + 1;
+        affirm size(return.srcPosOf) = size(m.srcPosOf);
+        affirm get(return.kept, srcPos) = false;
+        affirm get(return.retPosOf, srcPos) = 0 - 1;
+        affirm get(return.exempt, srcPos) = true;
+        affirm get(return.counterpartIdx, srcPos) = cpIdx;
+        affirm forall j in 0..size(m.kept): get(return.kept, j) = get(m.kept, j);
+        affirm forall j in 0..size(m.retPosOf): get(return.retPosOf, j) = get(m.retPosOf, j);
+        affirm forall j in 0..size(m.exempt): get(return.exempt, j) = get(m.exempt, j);
+        affirm forall j in 0..size(m.counterpartIdx): get(return.counterpartIdx, j)
+            = get(m.counterpartIdx, j);
+        affirm forall r in 0..size(m.srcPosOf): get(return.srcPosOf, r) = get(m.srcPosOf, r);
+    }]
+{
+    k = m.kept;
+    rp = m.retPosOf;
+    ex = m.exempt;
+    cp = m.counterpartIdx;
+    k.push(false);
+    rp.push(0 - 1);
+    ex.push(true);
+    cp.push(cpIdx);
+    return SelectionMap { view: m.view, inputCount: m.inputCount, cpEntries: m.cpEntries, kept: k, retPosOf: rp, exempt: ex, counterpartIdx: cp, srcPosOf: m.srcPosOf };
+};
+
+ghost fn lemmaFirstByteDiffFromSpan<'a>(a: &List<Byte>, b: &List<Byte>, encoded: Str<'a>, sp: EncodedFrameSpan) -> Int
+    [{
+        affirm size(a) = spanNameLen(sp, encoded.bytes.len);
+        affirm size(b) = spanNameLen(sp, encoded.bytes.len);
+        affirm firstByteDiffSpan(a, encoded, sp) = size(a);
+        affirm firstByteDiffSpan(b, encoded, sp) = size(b);
+    }]
+    [{ affirm size(a) = size(b); affirm firstByteDiff(a, b) = size(b); }]
+{
+    lo = spanNameLo(sp, encoded.bytes.len);
+    d = firstByteDiff(a, b);
+    if d < size(b) {
+        b1 = get(a, d);
+        b2 = sliceGetByte(&encoded.bytes, lo + d);
+        b3 = get(b, d);
+        affirm b1 = b2;
+        affirm b2 = b3;
+    };
+    affirm d = size(b);
+    return 0;
+};
+
+fn selectFrameIndicesLoop<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    view: ProofViewKind,
+    counterparts: &CheckedCounterparts,
+    es: &List<Entry<String, String>>,
+    ghost bound: BoundSpanBatch
+) -> (List<Int>, ghost BoundSpanBatch, ghost SelectionMap)
+    [{
+        affirm view = ProofViewKind::Logical;
+        affirm counterparts.enabled = true;
+        affirm *es === hashMapEntriesOf(counterparts.payloadHashes);
+        affirm bound.view = view;
+        affirm size(bound.items) = size(spans);
+        affirm forall i in 0..size(spans): size(get(bound.items, i).nameSnap.bytes)
+            = spanNameLen(get(spans, i), encoded.bytes.len);
+        affirm forall i in 0..size(spans): firstByteDiffSpan(get(bound.items, i).nameSnap.bytes, encoded, get(spans, i))
+            = size(get(bound.items, i).nameSnap.bytes);
+    }]
+    [{
+        affirm return.1 === bound;
+        affirm return.2.view = view;
+        affirm return.2.inputCount = size(spans);
+        affirm return.2.cpEntries === *es;
+        affirm size(return.2.kept) = size(spans);
+        affirm size(return.2.retPosOf) = size(spans);
+        affirm size(return.2.exempt) = size(spans);
+        affirm size(return.2.counterpartIdx) = size(spans);
+        affirm size(return.2.srcPosOf) = size(return.0);
+        affirm size(return.0) <= size(spans);
+        affirm forall r in 0..size(return.0): get(return.0, r) = get(return.2.srcPosOf, r);
+        affirm forall r in 0..size(return.0): get(return.2.srcPosOf, r) >= 0;
+        affirm forall r in 0..size(return.0): get(return.2.srcPosOf, r) < size(spans);
+        affirm forall r in 0..size(return.0): get(return.2.kept, get(return.2.srcPosOf, r)) = true;
+        affirm forall r in 0..size(return.0): get(return.2.retPosOf, get(return.2.srcPosOf, r)) = r;
+        affirm forall r in 1..size(return.0): get(return.2.srcPosOf, r - 1)
+            < get(return.2.srcPosOf, r);
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = true
+            => get(return.2.retPosOf, i) >= 0;
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = true
+            => get(return.2.retPosOf, i) < size(return.0);
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = true
+            => get(return.2.srcPosOf, get(return.2.retPosOf, i)) = i;
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = false
+            => get(return.2.exempt, i) = true;
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = false
+            => get(return.2.counterpartIdx, i) >= 0;
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = false
+            => get(return.2.counterpartIdx, i) < size(return.2.cpEntries);
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = false
+            => size(get(return.2.cpEntries, get(return.2.counterpartIdx, i)).value.bytes) = 64;
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = false
+            => size(get(return.2.cpEntries, get(return.2.counterpartIdx, i)).key.bytes)
+                = size(get(return.1.items, i).nameSnap.bytes);
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = false
+            => firstByteDiff(get(return.2.cpEntries, get(return.2.counterpartIdx, i)).key.bytes, get(return.1.items, i).nameSnap.bytes)
+                = size(get(return.1.items, i).nameSnap.bytes);
+    }] ~ {
+    nf = size(spans);
+    ghost sel = emptySelectionMap(view, nf, es);
+    let out: List<Int> = List::withCapacity(nf);
+    i = 0;
+    while i < nf
+        [{
+            affirm i >= 0;
+            affirm i <= nf;
+            affirm nf = size(spans);
+            affirm size(bound.items) = nf;
+            affirm sel.view = view;
+            affirm sel.inputCount = nf;
+            affirm sel.cpEntries === *es;
+            affirm size(sel.kept) = i;
+            affirm size(sel.retPosOf) = i;
+            affirm size(sel.exempt) = i;
+            affirm size(sel.counterpartIdx) = i;
+            affirm size(sel.srcPosOf) = size(out);
+            affirm size(out) <= i;
+            affirm forall r in 0..size(out): get(out, r) = get(sel.srcPosOf, r);
+            affirm forall r in 0..size(out): get(sel.srcPosOf, r) >= 0;
+            affirm forall r in 0..size(out): get(sel.srcPosOf, r) < i;
+            affirm forall r in 0..size(out): get(sel.kept, get(sel.srcPosOf, r)) = true;
+            affirm forall r in 0..size(out): get(sel.retPosOf, get(sel.srcPosOf, r)) = r;
+            affirm forall r in 1..size(out): get(sel.srcPosOf, r - 1) < get(sel.srcPosOf, r);
+            affirm forall j in 0..i: get(sel.kept, j) = true => get(sel.retPosOf, j) >= 0;
+            affirm forall j in 0..i: get(sel.kept, j) = true => get(sel.retPosOf, j) < size(out);
+            affirm forall j in 0..i: get(sel.kept, j) = true
+                => get(sel.srcPosOf, get(sel.retPosOf, j)) = j;
+            affirm forall j in 0..i: get(sel.kept, j) = false => get(sel.exempt, j) = true;
+            affirm forall j in 0..i: get(sel.kept, j) = false => get(sel.counterpartIdx, j) >= 0;
+            affirm forall j in 0..i: get(sel.kept, j) = false
+                => get(sel.counterpartIdx, j) < size(sel.cpEntries);
+            affirm forall j in 0..i: get(sel.kept, j) = false
+                => size(get(sel.cpEntries, get(sel.counterpartIdx, j)).value.bytes) = 64;
+            affirm forall j in 0..i: get(sel.kept, j) = false
+                => size(get(sel.cpEntries, get(sel.counterpartIdx, j)).key.bytes)
+                    = size(get(bound.items, j).nameSnap.bytes);
+            affirm forall j in 0..i: get(sel.kept, j) = false
+                => firstByteDiff(get(sel.cpEntries, get(sel.counterpartIdx, j)).key.bytes, get(bound.items, j).nameSnap.bytes)
+                    = size(get(bound.items, j).nameSnap.bytes);
+        }]
+        shrinks nf - i
+    {
+        sp = get(spans, i);
+        (skip, cpMatch) = checkSpanExempt(encoded, sp, view, counterparts, es, &get(bound.items, i).nameSnap);
+        if skip {
+            ghost sel = selectionPushSkippedBytes(sel, i, cpMatch.idx, counterparts, &get(bound.items, i).nameSnap);
+        } else {
+            retPos = size(&out);
+            out.push(i);
+            ghost sel = selectionPushKept(sel, i, retPos);
+        };
+        i = i + 1;
+    };
+    return (out, ghost bound, ghost sel);
+};
+
+fn selectFrameIndicesForView<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    view: ProofViewKind,
+    counterparts: &CheckedCounterparts
+) -> (List<Int>, ghost BoundSpanBatch, ghost SelectionMap)
+    [{}]
+    [{
+        affirm return.1.view = view;
+        affirm size(return.1.items) = size(spans);
+        affirm forall i in 0..size(spans): get(return.1.items, i).pos = i;
+        affirm forall i in 0..size(spans): get(return.1.items, i).view = view;
+        affirm forall i in 0..size(spans): get(return.1.items, i).span === get(spans, i);
+        affirm forall i in 0..size(spans): size(get(return.1.items, i).nameSnap.bytes)
+            = spanNameLen(get(spans, i), encoded.bytes.len);
+        affirm forall i in 0..size(spans): firstByteDiffSpan(get(return.1.items, i).nameSnap.bytes, encoded, get(spans, i))
+            = size(get(return.1.items, i).nameSnap.bytes);
+        affirm return.2.view = view;
+        affirm return.2.inputCount = size(spans);
+        affirm return.2.cpEntries === hashMapEntriesOf(counterparts.payloadHashes);
+        affirm size(return.2.kept) = size(spans);
+        affirm size(return.2.retPosOf) = size(spans);
+        affirm size(return.2.exempt) = size(spans);
+        affirm size(return.2.counterpartIdx) = size(spans);
+        affirm size(return.2.srcPosOf) = size(return.0);
+        affirm size(return.0) <= size(spans);
+        affirm forall r in 0..size(return.0): get(return.0, r) = get(return.2.srcPosOf, r);
+        affirm forall r in 0..size(return.0): get(return.0, r) >= 0;
+        affirm forall r in 0..size(return.0): get(return.0, r) < size(spans);
+        affirm forall r in 0..size(return.0): get(return.2.kept, get(return.0, r)) = true;
+        affirm forall r in 0..size(return.0): get(return.2.retPosOf, get(return.0, r)) = r;
+        affirm forall r in 1..size(return.0): get(return.0, r - 1) < get(return.0, r);
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = true
+            => get(return.2.retPosOf, i) >= 0;
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = true
+            => get(return.2.retPosOf, i) < size(return.0);
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = true
+            => get(return.0, get(return.2.retPosOf, i)) = i;
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = false
+            => get(return.2.exempt, i) = true;
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = false
+            => get(return.2.counterpartIdx, i) >= 0;
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = false
+            => get(return.2.counterpartIdx, i) < size(return.2.cpEntries);
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = false
+            => size(get(return.2.cpEntries, get(return.2.counterpartIdx, i)).value.bytes) = 64;
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = false
+            => size(get(return.2.cpEntries, get(return.2.counterpartIdx, i)).key.bytes)
+                = size(get(return.1.items, i).nameSnap.bytes);
+        affirm forall i in 0..size(spans): get(return.2.kept, i) = false
+            => firstByteDiff(get(return.2.cpEntries, get(return.2.counterpartIdx, i)).key.bytes, get(return.1.items, i).nameSnap.bytes)
+                = size(get(return.1.items, i).nameSnap.bytes);
+        affirm forall i in 0..size(spans): view = ProofViewKind::Physical
+            => get(return.2.exempt, i) = false;
+        affirm forall i in 0..size(spans): counterparts.enabled = false
+            => get(return.2.exempt, i) = false;
+        affirm view = ProofViewKind::Physical => size(return.0) = size(spans);
+        affirm counterparts.enabled = false => size(return.0) = size(spans);
+        affirm forall i in 0..size(spans): view = ProofViewKind::Physical => get(return.0, i) = i;
+        affirm forall i in 0..size(spans): counterparts.enabled = false => get(return.0, i) = i;
+    }] ~ {
+    nf = size(spans);
+    es = counterparts.payloadHashes.entryList();
+    ghost sn = hashMapEntriesOf(&counterparts.payloadHashes);
+    ghost bound = bindSpanOccurrences(encoded, spans, view);
+    if view = ProofViewKind::Logical {
+        if counterparts.enabled {
+            return selectFrameIndicesLoop(encoded, spans, view, counterparts, es, ghost bound);
+        };
+    };
+    idOut = buildIdentityIndices(nf);
+    ghost idSel = identitySelectionMap(view, nf, es);
+    return (idOut, ghost bound, ghost idSel);
 };
 fn extractDataRows(mirRows: &List<List<Token>>) -> List<List<Token>> ~ {
     let out: List<List<Token>> = [];

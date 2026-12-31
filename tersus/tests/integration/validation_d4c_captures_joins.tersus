@@ -1,0 +1,625 @@
+// Reachable legal controls, symbolic soundness proofs, and end-to-end regression checks
+// for D4c: quantified captures and joins (commonTemplates, stepAssumeForall, mergeArrivals,
+// mergeTaken, mergeBodyArrivals, joinLocal/mergeAlloc, hull-bound weakening).
+import data::validator::validator {
+    ConstantKind, ConstantTerm, DifferenceFact, ExecutionBlock, ExecutionEnd, ExecutionState,
+    ExecutionStep, ForallTemplate, LoopVariantMode, OrderFact, StepOutcome, TemplateNode,
+    TemplateNodeKind, TemplateRelation, TermAllocator, ValidationOutcome, ValidatorContext,
+    ValidatorRelation, ValueRef, emptyValidatorContext, fnSymbol
+};
+import validation::execution { executeSteps, stepAssumeForall };
+import validation::flow {
+    arrivalAtTop, makeTrunk, mergeBodyArrivals, mergeBodyOrderEligible, rewindTrunk, runOnTrunk,
+    trunkMark, validateExecution
+};
+import validation::hull {
+    HullBound, HullFacts, bothTrue, hullDifferenceFacts, hullWeaken, noLinks
+};
+import validation::joins {
+    LocalsJoin, emptyContext, generalizeTemplate,
+    joinLocal, mergeAlloc, mergeArrivalsChecked,
+    mergeTemplateTerm, pairMatchesTriple, hasMergePair, termMappedByJoin, valueNodeMapped
+};
+import validation::model { Arrival, MergePair, MergedArrival, Trunk, ValueLookup };
+import validation::relations { emptyIntMap, maxInt, minInt };
+import validation::slice { noFactIndex };
+import validation::state {
+    bindLocal, commonTemplates, freezeTemplate, freezeTemplateNode, lookupLocal, noTemplates,
+    resolveValue, templateFrozen, templateNodeFrozen, valueNodeCaptured
+};
+import validation::valint { viSmall };
+
+// -----------------------------------------------------------------------------
+// 1. Formal symbolic proofs consuming the exported production contracts
+// -----------------------------------------------------------------------------
+
+// Registration-time capture stability: once freezeTemplate freezes orig against
+// regLocals, resolving any ValueRef::Local node k in ANY later state returns the
+// exact term bound at registration time, immune to subsequent local rebinds.
+fn verifyFreezeTemplateCaptureStability(
+    regLocals: &HashMap<Int, Int>,
+    laterState: &ExecutionState,
+    orig: &ForallTemplate,
+    k: Int
+) -> Int
+    [{
+        affirm k >= 0;
+        affirm k < size(orig.nodes);
+        affirm get(orig.nodes, k).kind is TemplateNodeKind::Value;
+        affirm get(orig.nodes, k).value is ValueRef::Local;
+    }]
+    [{}]
+{
+    fr = freezeTemplate(regLocals, orig);
+    if fr.ok {
+        affirm templateFrozen(fr.template) === true;
+        affirm valueNodeCaptured(regLocals, get(orig.nodes, k), get(fr.template.nodes, k)) === true;
+        fnNode = get(&fr.template.nodes, k);
+        r = resolveValue(laterState, fnNode.value);
+        affirm r === lookupLocal(regLocals, (get(orig.nodes, k).value as ValueRef::Local).local);
+    };
+    return 0;
+};
+
+// Freshness and per-arm consistency invariant for MergePairs produced by joinLocal.
+ghost fn pairFreshOrSelf(p: &MergePair, hostLimit: Int, baseNext: Int, curNext: Int) -> Bool
+    [{}]
+    [{
+        affirm return === true => p.left = p.right => p.joined = p.left;
+        affirm return === true => p.left = p.right => p.left >= hostLimit;
+        affirm return === true => p.left = p.right => p.left < baseNext;
+        affirm return === true => p.left != p.right => p.joined >= baseNext;
+        affirm return === true => p.left != p.right => p.joined < curNext;
+        affirm return === true => baseNext <= curNext => p.joined < curNext;
+        affirm p.left = p.right
+            => p.joined = p.left
+            => p.left >= hostLimit
+            => p.left < baseNext
+            => return === true;
+        affirm p.left != p.right => p.joined >= baseNext => p.joined < curNext => return === true;
+    }]
+{
+    if p.left = p.right {
+        if p.joined != p.left { return false; };
+        if p.left < hostLimit { return false; };
+        if p.left >= baseNext { return false; };
+        return true;
+    } else {
+        if p.joined < baseNext { return false; };
+        if p.joined >= curNext { return false; };
+        return true;
+    };
+};
+
+ghost fn pairConsistentWith(p: &MergePair, q: &MergePair) -> Bool
+    [{}]
+    [{
+        affirm return === true => p.joined = q.joined => p.left = q.left;
+        affirm return === true => p.joined = q.joined => p.right = q.right;
+        affirm p.joined != q.joined => return === true;
+        affirm p.left = q.left => p.right = q.right => return === true;
+    }]
+{
+    if p.joined != q.joined { return true; };
+    if p.left != q.left { return false; };
+    return p.right = q.right;
+};
+
+// Fresh join IDs and consistent per-arm mappings across MergePairs in joinLocal.
+fn verifyJoinLocalFreshAndConsistent(
+    join: LocalsJoin,
+    local: Int,
+    leftTerm: Int,
+    rightTerm: Int,
+    baseNext: Int
+) -> Int
+    [{
+        affirm baseNext <= join.alloc.nextTerm;
+        affirm join.alloc.nextTerm < 9223372036854775807;
+        affirm leftTerm < baseNext;
+        affirm rightTerm < baseNext;
+        affirm leftTerm != rightTerm;
+        affirm forall k where k >= 0, k
+            < size(join.pairs): pairFreshOrSelf(get(join.pairs, k), join.alloc.hostLimit, baseNext, join.alloc.nextTerm) === true;
+    }]
+    [{}]
+{
+    oldNext = join.alloc.nextTerm;
+    oldLen = size(&join.pairs);
+    hl = join.alloc.hostLimit;
+    after = joinLocal(join, local, leftTerm, rightTerm);
+    affirm after.alloc.hostLimit = hl;
+    if after.alloc.nextTerm = oldNext + 1 {
+        affirm lookupLocal(after.locals, local) === ValueLookup::Found { term: oldNext };
+        affirm size(after.pairs) = oldLen + 1;
+        lastP = get(&after.pairs, oldLen);
+        affirm lastP === MergePair { left: leftTerm, right: rightTerm, joined: oldNext };
+        affirm hasMergePair(after.pairs, leftTerm, rightTerm, oldNext) === true;
+        for i in 0..oldLen
+            [{
+                affirm i >= 0;
+                affirm i <= oldLen;
+                affirm forall k where k >= 0, k < i: get(after.pairs, k).joined != oldNext;
+                affirm forall k where k >= 0, k
+                    < i: pairConsistentWith(lastP, get(after.pairs, k)) === true;
+            }]
+        {
+            pk = get(&after.pairs, i);
+            ghost d0 = pairFreshOrSelf(pk, hl, baseNext, oldNext);
+            ghost d1 = pairConsistentWith(lastP, pk);
+        };
+        affirm forall k where k >= 0, k < oldLen: get(after.pairs, k).joined != oldNext;
+        affirm forall k where k >= 0, k < oldLen: pairConsistentWith(lastP, get(after.pairs, k)) === true;
+    };
+    return 0;
+};
+
+// Hull-bound weakening soundness: weakened lower/upper endpoints hold for BOTH
+// incoming arms' values and survive ONLY when both arms supply that endpoint.
+ghost fn verifyHullWeakenSoundSymbolic(left: &HullBound, right: &HullBound, vL: Int, vR: Int) -> Int
+    [{
+        affirm left.hasLo === true => left.lo <= vL;
+        affirm left.hasHi === true => vL <= left.hi;
+        affirm right.hasLo === true => right.lo <= vR;
+        affirm right.hasHi === true => vR <= right.hi;
+    }]
+    [{}]
+{
+    w = hullWeaken(left, right);
+    if w.hasLo {
+        affirm left.hasLo === true;
+        affirm right.hasLo === true;
+        affirm w.lo <= vL;
+        affirm w.lo <= vR;
+    };
+    if w.hasHi {
+        affirm left.hasHi === true;
+        affirm right.hasHi === true;
+        affirm vL <= w.hi;
+        affirm vR <= w.hi;
+    };
+    return 0;
+};
+
+// Reachable legal control for hull weakening, mergeAlloc, and hullDifferenceFacts.
+fn verifyHullAndAllocControls() -> Int {
+    // mergeAlloc produces fresh nextTerm >= both sides' nextTerm and hostLimit.
+    aL = TermAllocator { hostLimit: 50, nextTerm: 70 };
+    aR = TermAllocator { hostLimit: 60, nextTerm: 65 };
+    aM = mergeAlloc(aL, aR);
+    affirm aM.hostLimit >= 50;
+    affirm aM.hostLimit >= 60;
+    affirm aM.nextTerm >= aM.hostLimit;
+    affirm aM.nextTerm >= 70;
+    affirm aM.nextTerm >= 65;
+    if aM.hostLimit != 60 || aM.nextTerm != 70 { return 1; };
+
+    // One-sided lower/upper bounds must drop the missing endpoint and emit zero facts.
+    bLeftOnlyLo = HullBound { hasLo: true, lo: 3, hasHi: false, hi: 0 };
+    bRightOnlyHi = HullBound { hasLo: false, lo: 0, hasHi: true, hi: 5 };
+    wCross = hullWeaken(&bLeftOnlyLo, &bRightOnlyHi);
+    affirm wCross.hasLo === false;
+    affirm wCross.hasHi === false;
+
+    f0 = HullFacts { orders: [], differences: [], constants: [], applications: [], equalities: [], constantOf: emptyIntMap(), next: 100, canMint: false };
+    fCross = hullDifferenceFacts(f0, &bLeftOnlyLo, &bRightOnlyHi, 4, 100);
+    affirm size(fCross.orders) = 0;
+    affirm size(fCross.differences) = 0;
+
+    // Both sides supply lower bound >= 1: emits weakened min-lower strict order m < joined.
+    bLoL = HullBound { hasLo: true, lo: 5, hasHi: false, hi: 0 };
+    bLoR = HullBound { hasLo: true, lo: 2, hasHi: false, hi: 0 };
+    wLo = hullWeaken(&bLoL, &bLoR);
+    affirm wLo.hasLo === true;
+    affirm wLo.lo = 2;
+    affirm wLo.hasHi === false;
+
+    f1 = HullFacts { orders: [], differences: [], constants: [], applications: [], equalities: [], constantOf: emptyIntMap(), next: 100, canMint: false };
+    fLo = hullDifferenceFacts(f1, &bLoL, &bLoR, 4, 100);
+    affirm size(fLo.orders) = 1;
+    affirm get(fLo.orders, 0) === OrderFact { smaller: 4, greater: 100, strict: true };
+
+    // Both sides supply upper bound >= 1: emits weakened max-upper difference bound.
+    bHiL = HullBound { hasLo: false, lo: 0, hasHi: true, hi: 3 };
+    bHiR = HullBound { hasLo: false, lo: 0, hasHi: true, hi: 7 };
+    wHi = hullWeaken(&bHiL, &bHiR);
+    affirm wHi.hasLo === false;
+    affirm wHi.hasHi === true;
+    affirm wHi.hi = 7;
+
+    f2 = HullFacts { orders: [], differences: [], constants: [], applications: [], equalities: [], constantOf: emptyIntMap(), next: 100, canMint: false };
+    fHi = hullDifferenceFacts(f2, &bHiL, &bHiR, 4, 100);
+    affirm size(fHi.differences) = 1;
+    affirm get(fHi.differences, 0) === DifferenceFact { left: 100, right: 4, bound: viSmall(7) };
+    return 0;
+};
+
+fn verifyBodyOrderControl() -> Int [{}] [{ affirm return = 0; }] {
+    // mergeBodyOrderEligible accepts prefix terms and refuses branch-created terms >= prefixLimit.
+    okOrd = OrderFact { smaller: 4, greater: 5, strict: true };
+    badOrd = OrderFact { smaller: 100, greater: 5, strict: true };
+    elOk = mergeBodyOrderEligible(okOrd, 100);
+    affirm elOk === true;
+    elBad = mergeBodyOrderEligible(badOrd, 100);
+    if elBad {
+        s = badOrd.smaller;
+        affirm s < 100;
+        affirm s = 100;
+        affirm elBad === false;
+    };
+    affirm elBad === false;
+    return 0;
+};
+
+// Reachable legal control for stepAssumeForall + freezeTemplate + generalizeTemplate.
+fn verifyTemplateCaptureAndJoinControls() -> Int {
+    locals = bindLocal(bindLocal(emptyIntMap(), 1, 4), 2, 5);
+    st = ExecutionState {
+        context: emptyValidatorContext(),
+        locals: locals,
+        templates: noTemplates(),
+        alloc: TermAllocator { hostLimit: 100, nextTerm: 100 },
+        localLimit: 100,
+    };
+    nodes = [
+        TemplateNode { kind: TemplateNodeKind::Index, function: fnSymbol(0), value: ValueRef::Term { term: 0 }, arguments: [] },
+        TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Local { local: 1 }, arguments: [] },
+        TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Local { local: 2 }, arguments: [] },
+    ];
+    tpl = ForallTemplate {
+        id: 1,
+        nodes: nodes,
+        guards: [],
+        body: TemplateRelation { relation: ValidatorRelation::Less, left: 2, right: 1 },
+    };
+    step = ExecutionStep::AssumeForall { template: tpl };
+    res = stepAssumeForall(st, &step, 0);
+    if res.outcome is StepOutcome::Ok {
+        affirm size(res.state.templates) >= 1;
+        affirm templateFrozen(get(res.state.templates, 0)) === true;
+    };
+
+    // Unbound local in freezeTemplateNode must fail with ok === false.
+    emptyL = emptyIntMap();
+    badNode = TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Local { local: 99 }, arguments: [] };
+    frBad = freezeTemplateNode(&emptyL, &badNode);
+    if lookupLocal(&emptyL, 99) is ValueLookup::Missing {
+        affirm frBad.ok === false;
+    };
+
+    // joinLocal mints fresh term 100 for distinct arm values (2, 6), and generalizeTemplate maps (2, 6) -> 100!
+    j0 = LocalsJoin { locals: emptyIntMap(), pairs: [], byLeft: noLinks(), alloc: TermAllocator { hostLimit: 100, nextTerm: 100 } };
+    j1 = joinLocal(j0, 2, 2, 6);
+    if j1.alloc.nextTerm = 101 {
+        affirm lookupLocal(j1.locals, 2) === ValueLookup::Found { term: 100 };
+        affirm hasMergePair(j1.pairs, 2, 6, 100) === true;
+    } else {
+        return 1;
+    };
+
+    tL = ForallTemplate {
+        id: 40,
+        nodes: [
+            TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Term { term: 4 }, arguments: [] },
+            TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Term { term: 2 }, arguments: [] },
+        ],
+        guards: [],
+        body: TemplateRelation { relation: ValidatorRelation::Less, left: 1, right: 0 },
+    };
+    tR = ForallTemplate {
+        id: 41,
+        nodes: [
+            TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Term { term: 4 }, arguments: [] },
+            TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Term { term: 6 }, arguments: [] },
+        ],
+        guards: [],
+        body: TemplateRelation { relation: ValidatorRelation::Less, left: 1, right: 0 },
+    };
+    gen = generalizeTemplate(&j1, 100, &tL, &tR, 40);
+    if gen.ok {
+        affirm templateFrozen(gen.template) === true;
+        affirm valueNodeMapped(j1.pairs, 100, get(tL.nodes, 1), get(tR.nodes, 1), get(gen.template.nodes, 1)) === true;
+    };
+    return 0;
+};
+
+// -----------------------------------------------------------------------------
+// 2. End-to-end runtime checks for all 9 red-baseline defects + legitimate cases
+// -----------------------------------------------------------------------------
+
+fn baseState() -> ExecutionState {
+    ctx = emptyValidatorContext();
+    ctx.constants.push(ConstantTerm { id: 1, kind: ConstantKind::IntConst, value: viSmall(0) });
+    ctx.constants.push(ConstantTerm { id: 2, kind: ConstantKind::IntConst, value: viSmall(5) });
+    ctx.constants.push(ConstantTerm { id: 3, kind: ConstantKind::IntConst, value: viSmall(10) });
+    ctx.orders.push(OrderFact { smaller: 1, greater: 3, strict: false });
+    ctx.orders.push(OrderFact { smaller: 1, greater: 4, strict: false });
+    ctx.orders.push(OrderFact { smaller: 1, greater: 5, strict: false });
+    ctx.orders.push(OrderFact { smaller: 1, greater: 6, strict: false });
+    locals = bindLocal(bindLocal(emptyIntMap(), 1, 4), 2, 5);
+    return ExecutionState {
+        context: ctx,
+        locals: locals,
+        templates: noTemplates(),
+        alloc: TermAllocator { hostLimit: 100, nextTerm: 100 },
+        localLimit: 100,
+    };
+};
+
+fn mkGuardLtTemplate(id: Int, aRef: ValueRef, bRef: ValueRef) -> ForallTemplate {
+    nodes = [
+        TemplateNode { kind: TemplateNodeKind::Index, function: fnSymbol(0), value: ValueRef::Term { term: 0 }, arguments: [] },
+        TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: ValueRef::Term { term: 1 }, arguments: [] },
+        TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: aRef, arguments: [] },
+        TemplateNode { kind: TemplateNodeKind::Value, function: fnSymbol(0), value: bRef, arguments: [] },
+    ];
+    guards = [TemplateRelation { relation: ValidatorRelation::AtMost, left: 1, right: 2 }];
+    body = TemplateRelation { relation: ValidatorRelation::Less, left: 3, right: 2 };
+    return ForallTemplate { id: id, nodes: nodes, guards: guards, body: body };
+};
+
+fn isValidOutcome(o: &ValidationOutcome) -> Int {
+    if (*o) is ValidationOutcome::Valid { return 1; };
+    return 0;
+};
+
+fn isOkStep(o: &StepOutcome) -> Int {
+    if (*o) is StepOutcome::Ok { return 1; };
+    return 0;
+};
+
+fn check1SeqRebind() -> Int {
+    st = baseState();
+    tpl = mkGuardLtTemplate(10, ValueRef::Local { local: 1 }, ValueRef::Local { local: 2 });
+    steps = [
+        ExecutionStep::AssumeForall { template: tpl },
+        ExecutionStep::Assign { local: 2, value: ValueRef::Term { term: 6 } },
+        ExecutionStep::Check { relation: ValidatorRelation::Less, left: ValueRef::Local { local: 2 }, right: ValueRef::Local { local: 1 }, quiet: false },
+    ];
+    res = executeSteps(st, &steps);
+    return isOkStep(&res.outcome);
+};
+
+fn check2MissingBinding() -> Int {
+    st = baseState();
+    tpl = mkGuardLtTemplate(11, ValueRef::Local { local: 1 }, ValueRef::Local { local: 99 });
+    steps = [
+        ExecutionStep::AssumeForall { template: tpl },
+        ExecutionStep::Assign { local: 99, value: ValueRef::Term { term: 6 } },
+        ExecutionStep::Check { relation: ValidatorRelation::Less, left: ValueRef::Local { local: 99 }, right: ValueRef::Local { local: 1 }, quiet: false },
+    ];
+    res = executeSteps(st, &steps);
+    return isOkStep(&res.outcome);
+};
+
+fn check3TrunkTemplateOneArmRebind() -> Int {
+    st = baseState();
+    tpl = mkGuardLtTemplate(12, ValueRef::Local { local: 1 }, ValueRef::Local { local: 2 });
+    blocks = [
+        ExecutionBlock {
+            id: 0,
+            steps: [ExecutionStep::AssumeForall { template: tpl }],
+            end: ExecutionEnd::Branch {
+                yes: 1,
+                yesSteps: [],
+                no: 2,
+                noSteps: [ExecutionStep::Assign { local: 2, value: ValueRef::Term { term: 6 } }],
+            },
+        },
+        ExecutionBlock { id: 1, steps: [], end: ExecutionEnd::Jump { target: 3 } },
+        ExecutionBlock { id: 2, steps: [], end: ExecutionEnd::Jump { target: 3 } },
+        ExecutionBlock {
+            id: 3,
+            steps: [ExecutionStep::Check { relation: ValidatorRelation::Less, left: ValueRef::Local { local: 2 }, right: ValueRef::Local { local: 1 }, quiet: false }],
+            end: ExecutionEnd::Jump { target: 4 },
+        },
+        ExecutionBlock { id: 4, steps: [], end: ExecutionEnd::Done },
+    ];
+    res = validateExecution(&blocks, 0, &st);
+    return isValidOutcome(&res.outcome);
+};
+
+fn check4SameIdDiffBody() -> Int {
+    st = baseState();
+    tLeft = mkGuardLtTemplate(7, ValueRef::Local { local: 1 }, ValueRef::Local { local: 2 });
+    tRight = mkGuardLtTemplate(7, ValueRef::Local { local: 2 }, ValueRef::Local { local: 1 });
+    ls = [clone(tLeft)];
+    rs = [clone(tRight)];
+    ct = commonTemplates(&ls, &rs);
+    if size(&ct) != 0 { return 1; };
+    blocks = [
+        ExecutionBlock {
+            id: 0,
+            steps: [],
+            end: ExecutionEnd::Branch {
+                yes: 1,
+                yesSteps: [ExecutionStep::AssumeForall { template: tLeft }],
+                no: 2,
+                noSteps: [ExecutionStep::AssumeForall { template: tRight }],
+            },
+        },
+        ExecutionBlock { id: 1, steps: [], end: ExecutionEnd::Jump { target: 3 } },
+        ExecutionBlock { id: 2, steps: [], end: ExecutionEnd::Jump { target: 3 } },
+        ExecutionBlock {
+            id: 3,
+            steps: [ExecutionStep::Check { relation: ValidatorRelation::Less, left: ValueRef::Local { local: 2 }, right: ValueRef::Local { local: 1 }, quiet: false }],
+            end: ExecutionEnd::Jump { target: 4 },
+        },
+        ExecutionBlock { id: 4, steps: [], end: ExecutionEnd::Done },
+    ];
+    res = validateExecution(&blocks, 0, &st);
+    return isValidOutcome(&res.outcome);
+};
+
+fn check5InheritedVsReplacement() -> Int {
+    st = baseState();
+    tTrunk = mkGuardLtTemplate(7, ValueRef::Local { local: 1 }, ValueRef::Local { local: 2 });
+    tRight = mkGuardLtTemplate(7, ValueRef::Local { local: 2 }, ValueRef::Local { local: 1 });
+    blocks = [
+        ExecutionBlock {
+            id: 0,
+            steps: [ExecutionStep::AssumeForall { template: tTrunk }],
+            end: ExecutionEnd::Branch {
+                yes: 1,
+                yesSteps: [],
+                no: 2,
+                noSteps: [ExecutionStep::AssumeForall { template: tRight }],
+            },
+        },
+        ExecutionBlock { id: 1, steps: [], end: ExecutionEnd::Jump { target: 3 } },
+        ExecutionBlock { id: 2, steps: [], end: ExecutionEnd::Jump { target: 3 } },
+        ExecutionBlock {
+            id: 3,
+            steps: [ExecutionStep::Check { relation: ValidatorRelation::Less, left: ValueRef::Local { local: 2 }, right: ValueRef::Local { local: 1 }, quiet: false }],
+            end: ExecutionEnd::Jump { target: 4 },
+        },
+        ExecutionBlock { id: 4, steps: [], end: ExecutionEnd::Done },
+    ];
+    res = validateExecution(&blocks, 0, &st);
+    return isValidOutcome(&res.outcome);
+};
+
+fn check6StaleTemplateRanking() -> Int {
+    st = baseState();
+    st.locals.insert(1, 2);
+    st.locals.insert(2, 3);
+    tpl = mkGuardLtTemplate(20, ValueRef::Local { local: 2 }, ValueRef::Local { local: 1 });
+    blocks = [
+        ExecutionBlock { id: 0, steps: [ExecutionStep::AssumeForall { template: tpl }], end: ExecutionEnd::Jump { target: 1 } },
+        ExecutionBlock {
+            id: 1,
+            steps: [],
+            end: ExecutionEnd::Loop {
+                havoc: [1, 2],
+                assumptions: [ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: ValueRef::Term { term: 1 }, right: ValueRef::Local { local: 1 } }],
+                checks: [],
+                measureSteps: [],
+                relation: ValidatorRelation::Less,
+                left: ValueRef::Term { term: 1 },
+                right: ValueRef::Local { local: 1 },
+                orTests: [],
+                variant: ValueRef::Local { local: 1 },
+                variantMode: LoopVariantMode::CountingDown,
+                variantOther: ValueRef::Term { term: 1 },
+                zero: ValueRef::Term { term: 1 },
+                variantTest: Option::None,
+                body: 2,
+                exit: 3,
+                region: [1, 2],
+            },
+        },
+        ExecutionBlock {
+            id: 2,
+            steps: [ExecutionStep::Assign { local: 2, value: ValueRef::Local { local: 1 } }],
+            end: ExecutionEnd::Jump { target: 1 },
+        },
+        ExecutionBlock { id: 3, steps: [], end: ExecutionEnd::Done },
+    ];
+    res = validateExecution(&blocks, 0, &st);
+    return isValidOutcome(&res.outcome);
+};
+
+fn check7MatchingPrefixLenNoHistory() -> Int {
+    st = baseState();
+    trunk0 = makeTrunk(st, noFactIndex());
+    m0 = trunkMark(&trunk0);
+    sA = [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: 4 }, right: ValueRef::Term { term: 2 } }];
+    tA = runOnTrunk(trunk0, &sA).trunk;
+    arrA = arrivalAtTop(&tA);
+    tRew = rewindTrunk(tA, &m0);
+    sB = [ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Term { term: 4 }, right: ValueRef::Term { term: 3 } }];
+    tB = runOnTrunk(tRew, &sB).trunk;
+    arrB = arrivalAtTop(&tB);
+    merged = mergeArrivalsChecked(&tB, arrA, arrB);
+    if merged.ok { return 1; };
+    return 0;
+};
+
+fn check8MergeBodyBranchOrder() -> Int {
+    st = baseState();
+    trunk0 = makeTrunk(st, noFactIndex());
+    m = trunkMark(&trunk0);
+    trunk = trunk0;
+    trunk.state.alloc = TermAllocator { hostLimit: 100, nextTerm: 102 };
+    c0 = emptyContext();
+    c0.orders.push(OrderFact { smaller: 100, greater: 2, strict: true });
+    o0 = bindLocal(emptyIntMap(), 1, 100);
+    a0 = Arrival { mark: clone(m), suffix: c0, overlay: o0, ownTemplates: false, templates: noTemplates(), alloc: TermAllocator { hostLimit: 100, nextTerm: 101 }, localLimit: 100 };
+    c1 = emptyContext();
+    c1.orders.push(OrderFact { smaller: 100, greater: 2, strict: true });
+    o1 = bindLocal(bindLocal(emptyIntMap(), 1, 101), 2, 100);
+    a1 = Arrival { mark: m, suffix: c1, overlay: o1, ownTemplates: false, templates: noTemplates(), alloc: TermAllocator { hostLimit: 100, nextTerm: 102 }, localLimit: 100 };
+    arrs = [a0, a1];
+    mb = mergeBodyArrivals(trunk, &arrs);
+    if mb.ok = false { return 2; };
+    for o in mb.arrival.suffix.orders {
+        if o.smaller = 100 && o.greater = 2 { return 1; };
+    };
+    return 0;
+};
+
+fn check9SameNumberDiffOriginTemplate() -> Int {
+    st = baseState();
+    trunk = makeTrunk(st, noFactIndex());
+    m = trunkMark(&trunk);
+    tL = mkGuardLtTemplate(30, ValueRef::Term { term: 4 }, ValueRef::Term { term: 100 });
+    o0 = bindLocal(emptyIntMap(), 1, 100);
+    a0 = Arrival { mark: clone(m), suffix: emptyContext(), overlay: o0, ownTemplates: true, templates: [tL], alloc: TermAllocator { hostLimit: 100, nextTerm: 101 }, localLimit: 100 };
+    tR = mkGuardLtTemplate(30, ValueRef::Term { term: 4 }, ValueRef::Term { term: 100 });
+    o1 = bindLocal(bindLocal(emptyIntMap(), 1, 101), 2, 100);
+    a1 = Arrival { mark: m, suffix: emptyContext(), overlay: o1, ownTemplates: true, templates: [tR], alloc: TermAllocator { hostLimit: 100, nextTerm: 102 }, localLimit: 100 };
+    merged = mergeArrivalsChecked(&trunk, a0, a1);
+    if merged.ok = false { return 2; };
+    if size(&merged.arrival.templates) > 0 { return 1; };
+    return 0;
+};
+
+fn check10LegitDistinctArmValues() -> Int {
+    st = baseState();
+    tLeft = mkGuardLtTemplate(40, ValueRef::Local { local: 1 }, ValueRef::Local { local: 2 });
+    tRight = mkGuardLtTemplate(41, ValueRef::Local { local: 1 }, ValueRef::Local { local: 2 });
+    blocks = [
+        ExecutionBlock {
+            id: 0,
+            steps: [],
+            end: ExecutionEnd::Branch {
+                yes: 1,
+                yesSteps: [
+                    ExecutionStep::Assign { local: 2, value: ValueRef::Term { term: 2 } },
+                    ExecutionStep::AssumeForall { template: tLeft },
+                ],
+                no: 2,
+                noSteps: [
+                    ExecutionStep::Assign { local: 2, value: ValueRef::Term { term: 6 } },
+                    ExecutionStep::AssumeForall { template: tRight },
+                ],
+            },
+        },
+        ExecutionBlock { id: 1, steps: [], end: ExecutionEnd::Jump { target: 3 } },
+        ExecutionBlock { id: 2, steps: [], end: ExecutionEnd::Jump { target: 3 } },
+        ExecutionBlock {
+            id: 3,
+            steps: [ExecutionStep::Check { relation: ValidatorRelation::Less, left: ValueRef::Local { local: 2 }, right: ValueRef::Local { local: 1 }, quiet: false }],
+            end: ExecutionEnd::Jump { target: 4 },
+        },
+        ExecutionBlock { id: 4, steps: [], end: ExecutionEnd::Done },
+    ];
+    res = validateExecution(&blocks, 0, &st);
+    if isValidOutcome(&res.outcome) = 1 { return 0; };
+    return 1;
+};
+
+r0 = verifyHullAndAllocControls();
+r1 = verifyTemplateCaptureAndJoinControls();
+r2 = verifyBodyOrderControl();
+c1 = check1SeqRebind();
+c2 = check2MissingBinding();
+c3 = check3TrunkTemplateOneArmRebind();
+c4 = check4SameIdDiffBody();
+c5 = check5InheritedVsReplacement();
+c6 = check6StaleTemplateRanking();
+c7 = check7MatchingPrefixLenNoHistory();
+c8 = check8MergeBodyBranchOrder();
+c9 = check9SameNumberDiffOriginTemplate();
+c10 = check10LegitDistinctArmValues();
+return r0 +| r1 +| r2 +| c1 *| 1000000000 +| c2 *| 100000000 +| c3 *| 10000000 +| c4 *| 1000000 +| c5 *| 100000 +| c6 *| 10000 +| c7 *| 1000 +| c8 *| 100 +| c9 *| 10 +| c10;

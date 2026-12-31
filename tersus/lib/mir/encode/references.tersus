@@ -61,7 +61,12 @@ import mir::encode::analysis {
 };
 import mir::encode::checks { localTypeOf };
 import mir::encode::composites { TypedSteps, typeFacts, typeSteps, validOperand };
-import mir::encode::contracts { appendSteps, applyEntryContractDefs };
+import mir::encode::contracts {
+    appendSteps,
+    appendStepsFor,
+    appendStepsFor2,
+    applyEntryContractDefs
+};
 import mir::encode::refstate {
     TypedPlaceResult,
     ViewBinding,
@@ -89,6 +94,9 @@ import mir::encode::types { ProgramEnv };
 import mir::encode::wire {
     BuildState,
     EncStep,
+    IdResult,
+    StepIdxQuery,
+    SymbolTable,
     StepsResult,
     ValidatorSymbol,
     applySymStep,
@@ -96,6 +104,7 @@ import mir::encode::wire {
     assumeStep,
     copyProofValueMeta,
     freshLocal,
+    ghostStepIdxAt,
     havocStep,
     internSymbol,
     localRef,
@@ -401,6 +410,32 @@ fn observedIgnoringExtractedMutLeaf(
     };
     return cur.contains(&local);
 };
+fn assembleHavocOneSteps(
+    accSteps: List<EncStep>,
+    oldLocal: Int,
+    local: Int,
+    skSteps: &List<EncStep>,
+    tfSteps: &List<EncStep>,
+    rebSteps: &List<EncStep>
+) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) = size(accSteps) + 2 + size(skSteps) + size(tfSteps) + size(rebSteps);
+        affirm get(return, size(accSteps)).step === ExecutionStep::Assign { local: oldLocal, value: ValueRef::Local { local: local } };
+        affirm get(return, size(accSteps)).step is ExecutionStep::Assign;
+        affirm get(return, size(accSteps) + 1).step === ExecutionStep::Havoc { local: local };
+    }]
+{
+    ghost qSave = ghostStepIdxAt(&accSteps, 0);
+    ghost qHavoc = ghostStepIdxAt(&accSteps, 1);
+    steps = accSteps;
+    steps.push(assignStep(oldLocal, localRef(local)));
+    steps.push(havocStep(local));
+    steps = appendStepsFor2(steps, skSteps, &qSave, &qHavoc);
+    steps = appendStepsFor2(steps, tfSteps, &qSave, &qHavoc);
+    steps = appendStepsFor2(steps, rebSteps, &qSave, &qHavoc);
+    return steps;
+};
 fn havocOneWithSkip(
     penv: &ProgramEnv,
     ctx: &RefContext,
@@ -418,7 +453,6 @@ fn havocOneWithSkip(
     obs = if skipObs { false } else { observed(ctx, &accState, local) };
     alloc = freshLocal(accState);
     oldLocal = alloc.id;
-    save = assignStep(oldLocal, localRef(local));
     sk = maybeShapeKept(penv, ctx, fnInfo, local, localRef(oldLocal), alloc.state);
     if !sk.ok { return badTypedSteps(accExtra, sk.state); };
     skSteps = sk.steps;
@@ -430,10 +464,7 @@ fn havocOneWithSkip(
     tfState = tf.state;
     reb = rebindThrough(&ctx.alias, hasDefined, defined, local, tfState);
     if !reb.ok { return badTypedSteps(tfExtra, reb.state); };
-    steps = accSteps; steps.push(save); steps.push(havocStep(local));
-    steps = appendSteps(steps, &skSteps);
-    steps = appendSteps(steps, &tfSteps);
-    steps = appendSteps(steps, &reb.steps);
+    steps = assembleHavocOneSteps(accSteps, oldLocal, local, &skSteps, &tfSteps, &reb.steps);
     return TypedStepsAcc { ok: true, extra: tfExtra, steps: steps, state: reb.state };
 };
 fn havocOne(
@@ -1249,34 +1280,134 @@ fn reassignedParamsWith(
     };
     return out;
 };
-fn entryOldAndReassignedSteps(penv: &ProgramEnv, fnInfo: &FnInfo, reassigned: &List<ReassignedParam>, b0: BuildState) -> ParamSnapshotMap ~ {
+fn insertStoredSymbol(symbols: &mut SymbolTable, localId: Int) -> Int writes(symbols) {
+    d = symbols.storedLocals.insert(localId);
+    return 0;
+};
+
+fn snapshotEntryLocalBounded(st: BuildState, srcLocal: Int) -> IdResult
+    [{ affirm st.nextTempLocal < 9223372036854775807; }]
+    [{
+        affirm return.state.nextTempLocal = st.nextTempLocal + 1;
+        affirm return.id = st.nextTempLocal;
+    }]
+~ {
+    alloc = freshLocal(st);
+    pRef = localRef(srcLocal);
+    st1 = copyProofValueMeta(alloc.state, &pRef, alloc.id);
+    d = insertStoredSymbol(&mut st1.symbols, alloc.id);
+    return IdResult { ok: true, id: alloc.id, state: st1 };
+};
+
+fn snapshotEntryLocal(st: BuildState, srcLocal: Int) -> IdResult ~ {
+    alloc = freshLocal(st);
+    pRef = localRef(srcLocal);
+    st1 = copyProofValueMeta(alloc.state, &pRef, alloc.id);
+    d = insertStoredSymbol(&mut st1.symbols, alloc.id);
+    return IdResult { ok: true, id: alloc.id, state: st1 };
+};
+
+fn shouldSnapshotParam(penv: &ProgramEnv, fnInfo: &FnInfo, p: Int) -> Bool ~ {
+    p5i71 = fnInfo.locals.lookupIndex(&p);
+    if p5i71 < 0 { return false; };
+    d = fnInfo.locals.valueRefAt(p5i71);
+    return (*d).hasName
+        && (listHasString(&fnInfo.specMutParams, &(*d).name)
+            || listHasString(&fnInfo.specWrites, &(*d).name)
+            || isDynMutHolderTy(&penv.storage, &penv.table, &(*d).ty));
+};
+
+fn paramsToSnapshot(penv: &ProgramEnv, fnInfo: &FnInfo) -> List<Int> ~ {
+    let out: List<Int> = [];
+    for pi in 0..size(&fnInfo.params) {
+        p = get(&fnInfo.params, pi);
+        if shouldSnapshotParam(penv, fnInfo, p) { out.push(p); };
+    };
+    return out;
+};
+
+fn entryOldAndReassignedStepsBounded(paramLocals: &List<Int>, reassigned: &List<ReassignedParam>, b0: BuildState) -> ParamSnapshotMap
+    [{ affirm b0.nextTempLocal <= 4611686018427387903; }]
+    [{ affirm return.state.nextTempLocal = b0.nextTempLocal + size(return.steps); }]
+~ {
+    initNext = b0.nextTempLocal;
     let oldLocals: HashMap<Int, Int> = HashMap::new();
     let reassignedLocals: HashMap<Int, Int> = HashMap::new();
-    out = [];
+    let out: List<EncStep> = [];
     st = b0;
-    for p in &fnInfo.params {
-        p5i71 = fnInfo.locals.lookupIndex(&p);
-        if p5i71 >= 0 {
-            d = clone(*fnInfo.locals.valueRefAt(p5i71));
-            if d.hasName && (listHasString(&fnInfo.specMutParams, &d.name) || listHasString(&fnInfo.specWrites, &d.name) || isDynMutHolderTy(&penv.storage, &penv.table, &d.ty)) {
-                alloc = freshLocal(st);
-                pRef = localRef(p);
-                st = copyProofValueMeta(alloc.state, &pRef, alloc.id);
-                st.symbols.storedLocals.insert(alloc.id);
-                oldLocals.insert(p, alloc.id);
-                out.push(assignStep(alloc.id, localRef(p)));
-            };
-        };
+    nParams = size(paramLocals);
+    pi = 0;
+    while pi < nParams
+        [{
+            affirm pi >= 0;
+            affirm pi <= nParams;
+            affirm nParams = size(paramLocals);
+            affirm st.nextTempLocal = initNext + size(out);
+        }] ~ {
+        p = get(paramLocals, pi);
+        affirm size(out) <= 281474976710656;
+        affirm st.nextTempLocal < 9223372036854775807;
+        alloc = snapshotEntryLocalBounded(st, p);
+        st = alloc.state;
+        oldLocals.insert(p, alloc.id);
+        out.push(assignStep(alloc.id, localRef(p)));
+        pi = pi + 1;
     };
-    for r in reassigned {
-        alloc = freshLocal(st);
-        rRef = localRef(r.local);
-        st = copyProofValueMeta(alloc.state, &rRef, alloc.id);
-        st.symbols.storedLocals.insert(alloc.id);
+    nReas = size(reassigned);
+    ri = 0;
+    while ri < nReas
+        [{
+            affirm ri >= 0;
+            affirm ri <= nReas;
+            affirm nReas = size(reassigned);
+            affirm st.nextTempLocal = initNext + size(out);
+        }] ~ {
+        r = get(reassigned, ri);
+        affirm size(out) <= 281474976710656;
+        affirm st.nextTempLocal < 9223372036854775807;
+        alloc = snapshotEntryLocalBounded(st, r.local);
+        st = alloc.state;
+        reassignedLocals.insert(r.local, alloc.id);
+        out.push(assignStep(alloc.id, localRef(r.local)));
+        ri = ri + 1;
+    };
+    return ParamSnapshotMap { oldLocals: oldLocals, reassignedLocals: reassignedLocals, steps: out, state: st };
+};
+
+fn entryOldAndReassignedStepsUnbounded(paramLocals: &List<Int>, reassigned: &List<ReassignedParam>, b0: BuildState) -> ParamSnapshotMap ~ {
+    let oldLocals: HashMap<Int, Int> = HashMap::new();
+    let reassignedLocals: HashMap<Int, Int> = HashMap::new();
+    let out: List<EncStep> = [];
+    st = b0;
+    for pi in 0..size(paramLocals) {
+        p = get(paramLocals, pi);
+        alloc = snapshotEntryLocal(st, p);
+        st = alloc.state;
+        oldLocals.insert(p, alloc.id);
+        out.push(assignStep(alloc.id, localRef(p)));
+    };
+    for ri in 0..size(reassigned) {
+        r = get(reassigned, ri);
+        alloc = snapshotEntryLocal(st, r.local);
+        st = alloc.state;
         reassignedLocals.insert(r.local, alloc.id);
         out.push(assignStep(alloc.id, localRef(r.local)));
     };
     return ParamSnapshotMap { oldLocals: oldLocals, reassignedLocals: reassignedLocals, steps: out, state: st };
+};
+
+fn entryOldAndReassignedSteps(penv: &ProgramEnv, fnInfo: &FnInfo, reassigned: &List<ReassignedParam>, b0: BuildState) -> ParamSnapshotMap
+    [{}]
+    [{
+        affirm b0.nextTempLocal <= 4611686018427387903
+            => return.state.nextTempLocal = b0.nextTempLocal + size(return.steps);
+    }]
+~ {
+    paramLocals = paramsToSnapshot(penv, fnInfo);
+    if b0.nextTempLocal <= 4611686018427387903 {
+        return entryOldAndReassignedStepsBounded(&paramLocals, reassigned, b0);
+    };
+    return entryOldAndReassignedStepsUnbounded(&paramLocals, reassigned, b0);
 };
 fn returnContractEnv(
     penv: &ProgramEnv,

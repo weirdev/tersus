@@ -1,0 +1,564 @@
+import std::core::storage { sliceGetByte };
+import std::sys::exit { rtEntryFinish };
+
+import compiler::os { ExecOut, MaybeString, WorkerImage, sha256Str, sha256String };
+import compiler::proof { hashMapEntriesOf,
+    BoundFrameBatch, BoundSpanBatch, CheckedCounterparts, EncodedFrame, EncodedFrameSpan,
+    FrameProbe, ProofViewKind, SelectionMap,
+    batchProbeEnd, batchProbeStart, batchProbeValid, batchTotalLen, batchValidCount,
+    clampBatchHi, clampBatchLo,
+    collectCheckedFrameCounterparts, collectCheckedSpanCounterparts,
+    emptyCounterparts, enableCheckedCounterparts, firstByteDiff, framesOffsetAt, isExemptLogicalBridge,
+    materializeFrameView, packFramesBatch, packFramesBatchProved,
+    packFrameViewsBatch, packFrameViewsBatchProved, safeProbeFrameBytes, safeProbePayHi, safeProbePayLo,
+    selectFrameIndicesForView, selectFramesForView, spanPayHi, spanPayLo
+};
+import compiler::proofbatch {
+    BatchKind, BatchOutcome, ReconcileResult, ScheduledBatch, SlotProbe,
+    canReusePreEncodeCache, canReuseVerdictCache, evaluateValidatorExec,
+    ghostTotalScheduledLen, probeSlotOrd, probeSlotValid,
+    reconcileBatchOutcomesProved, verifyBatchScheduleProved
+};
+import data::codec::codec { decDigitsVal, decIntLen, decSignedVal };
+import data::validator::validator {
+    ConstantKind, ConstantTerm, ExecutionBlock, ExecutionEnd, ExecutionStep,
+    LocalBindingPair, ValidatorContext, ValidatorRelation, ValueRef,
+    decodeWireFunctionStr, emptyValidatorContext, encodeWireFunctionWithBindings,
+    viSmall, wireMaxScopeDepth
+};
+
+fn fail(msg: &String) -> Int ~ {
+    d1 = "FAIL d2b_selection_packing: ".printError();
+    d2 = msg.printError();
+    d3 = "\n".printError();
+    return 1;
+};
+
+// Reachable legal proof controls: downstream callers consume exported postconditions of
+// packFramesBatchProved, packFrameViewsBatchProved, materializeFrameView, selectFramesForView,
+// selectFrameIndicesForView, verifyBatchScheduleProved, and reconcileBatchOutcomesProved.
+fn provedFramesPackControl(frames: &List<EncodedFrame>, k: Int) -> String
+    [{ affirm k >= 0; affirm k < size(frames); }]
+    [{
+        affirm size(return.bytes) = framesOffsetAt(frames, size(frames));
+        affirm decSignedVal(return.bytes, 0, decIntLen(size(frames))) = size(frames);
+        affirm decDigitsVal(return.bytes, 0, decIntLen(size(frames))) = size(frames);
+        affirm toInt(get(return.bytes, 0)) >= 49;
+        affirm get(return.bytes, decIntLen(size(frames))) = toByte(10);
+        affirm forall j in 0..size(safeProbeFrameBytes(frames, k).bytes):
+        get(return.bytes, framesOffsetAt(frames, k) + j) = get(safeProbeFrameBytes(frames, k).bytes, j);
+        affirm get(return.bytes, framesOffsetAt(frames, k + 1) - 1) = toByte(10);
+    }]
+{
+    ghost pr = FrameProbe { idx: k, byteIdx: 0 };
+    return packFramesBatchProved(frames, ghost pr);
+};
+
+fn provedViewPackControl<'a>(
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    indices: &List<Int>,
+    k: Int,
+    j: Int
+) -> String
+    [{
+        affirm k >= 0;
+        affirm k < size(indices);
+        affirm get(indices, k) >= 0;
+        affirm get(indices, k) < size(spans);
+        affirm get(spans, get(indices, k)).payStart >= 0;
+        affirm get(spans, get(indices, k)).payStart <= get(spans, get(indices, k)).payEnd;
+        affirm get(spans, get(indices, k)).payEnd <= encoded.bytes.len;
+        affirm j >= 0;
+        affirm j < get(spans, get(indices, k)).payEnd - get(spans, get(indices, k)).payStart;
+    }]
+    [{
+        affirm size(return.bytes) = batchTotalLen(encoded, spans, indices, 0, size(indices));
+        affirm decSignedVal(return.bytes, 0, decIntLen(batchValidCount(spans, indices, 0, size(indices))))
+            = batchValidCount(spans, indices, 0, size(indices));
+        affirm get(return.bytes, decIntLen(batchValidCount(spans, indices, 0, size(indices))))
+            = toByte(10);
+        affirm get(return.bytes, batchProbeStart(encoded, spans, indices, 0, size(indices), k) + j)
+            = sliceGetByte(encoded.bytes, get(spans, get(indices, k)).payStart + j);
+        affirm get(return.bytes, batchProbeEnd(encoded, spans, indices, 0, size(indices), k) - 1)
+            = toByte(10);
+    }]
+{
+    n = size(indices);
+    hi = clampBatchHi(n, n);
+    lo = clampBatchLo(0, hi);
+    ghost valid = batchProbeValid(spans, indices, 0, n, k);
+    affirm valid = true;
+    ghost sp = get(spans, get(indices, k));
+    ghost spLo = spanPayLo(sp, encoded.bytes.len);
+    ghost spHi = spanPayHi(sp, encoded.bytes.len);
+    ghost pLo = safeProbePayLo(spans, indices, k, encoded.bytes.len);
+    ghost pHi = safeProbePayHi(spans, indices, k, encoded.bytes.len);
+    affirm pLo = sp.payStart;
+    affirm pHi = sp.payEnd;
+    ghost pr = FrameProbe { idx: k, byteIdx: j };
+    return packFrameViewsBatchProved(encoded, spans, indices, 0, n, ghost pr);
+};
+
+fn provedPhysicalSelectionControl(frames: List<EncodedFrame>) -> List<EncodedFrame>
+    [{}]
+    [{ affirm size(return) = size(frames); }] ~ {
+    empty = emptyCounterparts();
+    (kept, bound, sel) = selectFramesForView(frames, ProofViewKind::Physical, &empty);
+    affirm size(kept) = size(bound.items);
+    return kept;
+};
+
+fn provedLogicalSelectionControl(frames: List<EncodedFrame>, counterparts: &CheckedCounterparts) -> List<EncodedFrame>
+    [{}]
+    [{ affirm size(return) <= size(frames); }] ~ {
+    (kept, bound, sel) = selectFramesForView(frames, ProofViewKind::Logical, counterparts);
+    affirm sel.cpEntries === hashMapEntriesOf(counterparts.payloadHashes);
+    affirm forall i in 0..size(bound.items): get(sel.kept, i) = false => get(sel.counterpartIdx, i) >= 0;
+    affirm forall i in 0..size(bound.items): get(sel.kept, i) = false => size(get(sel.cpEntries, get(sel.counterpartIdx, i)).value.bytes) = 64;
+    affirm forall i in 0..size(bound.items): get(sel.kept, i) = false => firstByteDiff(get(sel.cpEntries, get(sel.counterpartIdx, i)).key.bytes, get(bound.items, i).frame.name.bytes) = size(get(bound.items, i).frame.name.bytes);
+    return kept;
+};
+
+fn provedScheduleBijectionControl(total: Int, batches: &List<ScheduledBatch>, bi: Int, oi: Int) -> Bool
+    [{
+        affirm bi >= 0;
+        affirm bi < size(batches);
+        affirm oi >= 0;
+        affirm oi < size(get(batches, bi).ordinals);
+    }]
+    [{ affirm return = true => ghostTotalScheduledLen(batches, size(batches)) = total; }]
+{
+    ghost pr = SlotProbe { bi: bi, oi: oi };
+    ghost pOk = probeSlotValid(batches, pr);
+    affirm pOk = true;
+    (sc, w) = verifyBatchScheduleProved(total, batches, ghost pr);
+    if sc.ok {
+        ghost pOrd = probeSlotOrd(batches, pr);
+        affirm get(w.batchOf, pOrd) = bi;
+        affirm get(w.localPosOf, pOrd) = oi;
+    };
+    return sc.ok;
+};
+
+fn encodeSampleCheckFn(mode: Int) -> String ~ {
+    // mode 0 = required Check (local 0 == 0, satisfied by binding 0 -> term 1 = 0)
+    // mode 1 = required Check removed (empty steps, trivially validates)
+    // mode 2 = required Check turned into Assume (trivially validates even when false!)
+    // mode 3 = failing required Check (local 0 == 1 while bound to 0)
+    ctx = emptyValidatorContext();
+    ctx.constants = [
+        ConstantTerm { id: 1, kind: ConstantKind::IntConst, value: viSmall(0) },
+        ConstantTerm { id: 2, kind: ConstantKind::IntConst, value: viSmall(1) }
+    ];
+    binds = [LocalBindingPair { local: 0, term: 1 }];
+    let steps: List<ExecutionStep> = [];
+    if mode = 0 {
+        steps.push(ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 0 }, right: ValueRef::Term { term: 1 }, quiet: false });
+    } else if mode = 2 {
+        steps.push(ExecutionStep::Assume { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 0 }, right: ValueRef::Term { term: 2 } });
+    } else if mode = 3 {
+        steps.push(ExecutionStep::Check { relation: ValidatorRelation::Equal, left: ValueRef::Local { local: 0 }, right: ValueRef::Term { term: 2 }, quiet: false });
+    };
+    blks = [ExecutionBlock { id: 0, steps: steps, end: ExecutionEnd::Done }];
+    return encodeWireFunctionWithBindings(0, &ctx, &binds, 4, 2, &blks, wireMaxScopeDepth());
+};
+
+fn countCheckStepsInWire(wire: &String) -> Int ~ {
+    dec = decodeWireFunctionStr(wire, wireMaxScopeDepth());
+    if !dec.ok { return 0 - 1; };
+    checks = 0;
+    for blk in &dec.value.blocks {
+        for st in &blk.steps {
+            if st is ExecutionStep::Check { checks = checks +| 1; };
+        };
+    };
+    return checks;
+};
+
+fn countAssumeStepsInWire(wire: &String) -> Int ~ {
+    dec = decodeWireFunctionStr(wire, wireMaxScopeDepth());
+    if !dec.ok { return 0 - 1; };
+    assumes = 0;
+    for blk in &dec.value.blocks {
+        for st in &blk.steps {
+            if st is ExecutionStep::Assume { assumes = assumes +| 1; };
+        };
+    };
+    return assumes;
+};
+
+fn testPackingFidelity() -> String ~ {
+    // 1. Owned frame batch packing: mixed newline-terminated, non-newline-terminated, and empty payloads.
+    let frames: List<EncodedFrame> = [
+        EncodedFrame { name: String::fromStr("f0"), payload: String::fromStr("alpha") },
+        EncodedFrame { name: String::fromStr("f1"), payload: String::fromStr("beta\n") },
+        EncodedFrame { name: String::fromStr("f2"), payload: String::new() },
+        EncodedFrame { name: String::fromStr("f3"), payload: String::fromStr("gamma\ndelta") }
+    ];
+    packed = provedFramesPackControl(&frames, 3);
+    if !packed.eqStr("4\nalpha\nbeta\n\ngamma\ndelta\n") {
+        return "packFramesBatchProved mismatch: ".concatString(&packed);
+    };
+    packedWrap = packFramesBatch(&frames);
+    if packedWrap != packed {
+        return String::fromStr("packFramesBatch wrapper diverged from packFramesBatchProved");
+    };
+    let emptyF: List<EncodedFrame> = [];
+    if !packFramesBatch(&emptyF).eqStr("0\n") {
+        return String::fromStr("packFramesBatch empty batch mismatch");
+    };
+
+    // 2. View batch packing: valid spans, out-of-range indices filtered, sub-range clamping, exact bytes.
+    encStr = String::fromStr("f0|alpha|f1|beta\n|f2||f3|gamma\ndelta|");
+    enc = encStr.asStr();
+    let spans: List<EncodedFrameSpan> = [
+        EncodedFrameSpan { nameStart: 0, nameEnd: 2, payStart: 3, payEnd: 8 },
+        EncodedFrameSpan { nameStart: 9, nameEnd: 11, payStart: 12, payEnd: 17 },
+        EncodedFrameSpan { nameStart: 18, nameEnd: 20, payStart: 21, payEnd: 21 },
+        EncodedFrameSpan { nameStart: 22, nameEnd: 24, payStart: 25, payEnd: 36 }
+    ];
+    let allIdx: List<Int> = [0, 1, 2, 3];
+    vPacked = provedViewPackControl(enc, &spans, &allIdx, 1, 2);
+    if vPacked != packed {
+        return "packFrameViewsBatchProved mismatch vs packFramesBatch: ".concatString(&vPacked);
+    };
+    // Out-of-range indices (-1, 99) must not inflate declared count or corrupt payload offsets.
+    let mixedIdx: List<Int> = [0 - 1, 3, 99, 0];
+    vMixed = packFrameViewsBatch(enc, &spans, &mixedIdx, 0, size(&mixedIdx));
+    if !vMixed.eqStr("2\ngamma\ndelta\nalpha\n") {
+        return "packFrameViewsBatch mixed-index mismatch: ".concatString(&vMixed);
+    };
+    // Clamped sub-range [1, 3) selects only index 3 (ignoring 99).
+    vSub = packFrameViewsBatch(enc, &spans, &mixedIdx, 1, 3);
+    if !vSub.eqStr("1\ngamma\ndelta\n") {
+        return "packFrameViewsBatch clamped-range mismatch: ".concatString(&vSub);
+    };
+    // Out-of-bounds start/end clamp safely to 0 frames.
+    if !packFrameViewsBatch(enc, &spans, &mixedIdx, 10, 2).eqStr("0\n") {
+        return String::fromStr("packFrameViewsBatch inverted range did not clamp to 0\\n");
+    };
+
+    // 3. Framed-parallel owned materialization fidelity.
+    mat3 = materializeFrameView(enc, &get(spans, 3));
+    if !mat3.name.eqStr("f3") || !mat3.payload.eqStr("gamma\ndelta") {
+        return String::fromStr("materializeFrameView lost name or payload bytes");
+    };
+
+    return String::new();
+};
+
+fn testSelectionAndExemptionGate() -> String ~ {
+    wValidCheck = encodeSampleCheckFn(0);
+    wRemovedCheck = encodeSampleCheckFn(1);
+    wTurnedAssume = encodeSampleCheckFn(2);
+    wFailCheck = encodeSampleCheckFn(3);
+
+    if countCheckStepsInWire(&wValidCheck) != 1 || countAssumeStepsInWire(&wValidCheck) != 0 {
+        return String::fromStr("control wire wValidCheck did not decode to 1 Check, 0 Assume");
+    };
+    if countCheckStepsInWire(&wRemovedCheck) != 0 {
+        return String::fromStr("mutated wire wRemovedCheck did not decode to 0 Checks");
+    };
+    if countCheckStepsInWire(&wTurnedAssume) != 0 || countAssumeStepsInWire(&wTurnedAssume) != 1 {
+        return String::fromStr("mutated wire wTurnedAssume did not decode to 0 Checks, 1 Assume");
+    };
+
+    // Physical pass checked ONLY exact "std$core$storage$listSubSlice" with payload wValidCheck.
+    // "std$core$storage$listAsSlice" is declared as a bridge but MISSING from physical frames!
+    let physBridges: HashSet<String> = HashSet::new();
+    physBridges.insert(String::fromStr("std$core$storage$listSubSlice"));
+    physBridges.insert(String::fromStr("std$core$storage$listAsSlice"));
+
+    let physFrames: List<EncodedFrame> = [
+        EncodedFrame { name: String::fromStr("std$core$storage$listSubSlice"), payload: wValidCheck.clone() }
+    ];
+    // Physical selection must retain 100% of occurrences (never exempt in Physical view).
+    physSel = provedPhysicalSelectionControl(physFrames);
+    if size(&physSel) != 1 || !get(&physSel, 0).name.eqStr("std$core$storage$listSubSlice") {
+        return String::fromStr("Physical selection dropped a frame");
+    };
+    cand = collectCheckedFrameCounterparts(&physSel, &physBridges);
+    if cand.enabled {
+        return String::fromStr("collectCheckedFrameCounterparts enabled counterparts before physical pass succeeded");
+    };
+    // Failed physical pass must keep counterparts disabled.
+    candFail = enableCheckedCounterparts(collectCheckedFrameCounterparts(&physSel, &physBridges), false);
+    if candFail.enabled {
+        return String::fromStr("enableCheckedCounterparts(false) enabled counterparts");
+    };
+    // Verified physical pass enables exact (name, sha256(payload)) counterparts ONLY for frames present in physSel.
+    checkedPhys = enableCheckedCounterparts(cand, true);
+
+    // Logical batch contains:
+    //  0: exact counterpart (same name, identical payload)             -> MUST be exempt (skipped)
+    //  1: narrowed copy "std$core$storage$listSubSlice<E::A>"          -> MUST be RETAINED (never prefix-skipped!)
+    //  2: same-name payload with required Check REMOVED                -> MUST be RETAINED (hash mismatch!)
+    //  3: same-name payload with required Check TURNED INTO ASSUME     -> MUST be RETAINED (hash mismatch!)
+    //  4: bridge with MISSING physical counterpart ("listAsSlice")     -> MUST be RETAINED!
+    //  5: ordinary user function "user$check"                          -> MUST be RETAINED!
+    let logFrames: List<EncodedFrame> = [
+        EncodedFrame { name: String::fromStr("std$core$storage$listSubSlice"), payload: wValidCheck.clone() },
+        EncodedFrame { name: String::fromStr("std$core$storage$listSubSlice<E::A>"), payload: wValidCheck.clone() },
+        EncodedFrame { name: String::fromStr("std$core$storage$listSubSlice"), payload: wRemovedCheck.clone() },
+        EncodedFrame { name: String::fromStr("std$core$storage$listSubSlice"), payload: wTurnedAssume.clone() },
+        EncodedFrame { name: String::fromStr("std$core$storage$listAsSlice"), payload: wValidCheck.clone() },
+        EncodedFrame { name: String::fromStr("user$check"), payload: wFailCheck.clone() }
+    ];
+
+    // (a) Direct path: selectFramesForView
+    (keptF, bF, sF) = selectFramesForView(logFrames, ProofViewKind::Logical, &checkedPhys);
+    if size(&keptF) != 5 {
+        return String::fromStr("selectFramesForView did not retain exactly the 5 non-exempt logical frames");
+    };
+    if !get(&keptF, 0).name.eqStr("std$core$storage$listSubSlice<E::A>") {
+        return String::fromStr("selectFramesForView skipped narrowed copy by name prefix!");
+    };
+    if !get(&keptF, 1).name.eqStr("std$core$storage$listSubSlice") || get(&keptF, 1).payload != wRemovedCheck {
+        return String::fromStr("selectFramesForView skipped same-name payload with removed Check!");
+    };
+    if !get(&keptF, 2).name.eqStr("std$core$storage$listSubSlice") || get(&keptF, 2).payload != wTurnedAssume {
+        return String::fromStr("selectFramesForView skipped same-name payload with Check turned into Assume!");
+    };
+    if !get(&keptF, 3).name.eqStr("std$core$storage$listAsSlice") {
+        return String::fromStr("selectFramesForView skipped bridge with missing physical counterpart!");
+    };
+    if !get(&keptF, 4).name.eqStr("user$check") || get(&keptF, 4).payload != wFailCheck {
+        return String::fromStr("selectFramesForView lost or mutated ordinary user frame!");
+    };
+
+    // (b) Framed path: selectFrameIndicesForView on the exact same 6 occurrences packed into an encoded buffer.
+    buf = String::new();
+    let spans: List<EncodedFrameSpan> = [];
+    let names6: List<String> = [
+        String::fromStr("std$core$storage$listSubSlice"),
+        String::fromStr("std$core$storage$listSubSlice<E::A>"),
+        String::fromStr("std$core$storage$listSubSlice"),
+        String::fromStr("std$core$storage$listSubSlice"),
+        String::fromStr("std$core$storage$listAsSlice"),
+        String::fromStr("user$check")
+    ];
+    let pays6: List<String> = [
+        wValidCheck.clone(),
+        wValidCheck.clone(),
+        wRemovedCheck.clone(),
+        wTurnedAssume.clone(),
+        wValidCheck.clone(),
+        wFailCheck.clone()
+    ];
+    for idx in 0..6 {
+        ns = size(&buf.bytes);
+        d0 = buf.pushStr(get(&names6, idx));
+        ne = size(&buf.bytes);
+        ps = size(&buf.bytes);
+        d1 = buf.pushStr(get(&pays6, idx));
+        pe = size(&buf.bytes);
+        spans.push(EncodedFrameSpan { nameStart: ns, nameEnd: ne, payStart: ps, payEnd: pe });
+    };
+    encV = buf.asStr();
+    // Physical view must retain all 6 spans in order [0,1,2,3,4,5], even with enabled counterparts!
+    (physIdx, bPV, sPV) = selectFrameIndicesForView(encV, &spans, ProofViewKind::Physical, &checkedPhys);
+    if size(&physIdx) != 6 {
+        return String::fromStr("selectFrameIndicesForView skipped frames in Physical view");
+    };
+    // Build span counterparts from span 0 only.
+    let onlyZero: List<Int> = [0];
+    spanCounterparts = enableCheckedCounterparts(
+        collectCheckedSpanCounterparts(encV, &spans, &onlyZero, &physBridges),
+        true
+    );
+    (keptIdx, bLV, sLV) = selectFrameIndicesForView(encV, &spans, ProofViewKind::Logical, &spanCounterparts);
+    if size(&keptIdx) != 5 || get(&keptIdx, 0) != 1 || get(&keptIdx, 1) != 2 || get(&keptIdx, 2) != 3 || get(&keptIdx, 3) != 4 || get(&keptIdx, 4) != 5 {
+        return String::fromStr("selectFrameIndicesForView retained wrong index set (must be [1,2,3,4,5])");
+    };
+    // Disabled counterparts must retain all 6 spans.
+    (allIdxDis, bDis, sDis) = selectFrameIndicesForView(encV, &spans, ProofViewKind::Logical, &candFail);
+    if size(&allIdxDis) != 6 {
+        return String::fromStr("selectFrameIndicesForView skipped frames when counterparts were disabled");
+    };
+
+    // (c) Direct isExemptLogicalBridge sanity: same-name payload hash check & no prefix matching.
+    if !isExemptLogicalBridge(ProofViewKind::Logical, &checkedPhys, "std$core$storage$listSubSlice", wValidCheck.asStr()) {
+        return String::fromStr("isExemptLogicalBridge refused exact checked counterpart");
+    };
+    if isExemptLogicalBridge(ProofViewKind::Physical, &checkedPhys, "std$core$storage$listSubSlice", wValidCheck.asStr()) {
+        return String::fromStr("isExemptLogicalBridge exempted frame in Physical view");
+    };
+    if isExemptLogicalBridge(ProofViewKind::Logical, &checkedPhys, "std$core$storage$listSubSlice<Int>", wValidCheck.asStr()) {
+        return String::fromStr("isExemptLogicalBridge exempted specialized/narrowed copy by prefix");
+    };
+    if isExemptLogicalBridge(ProofViewKind::Logical, &checkedPhys, "std$core$storage$listSubSlice", wRemovedCheck.asStr()) {
+        return String::fromStr("isExemptLogicalBridge exempted same-name payload with removed Check");
+    };
+    if isExemptLogicalBridge(ProofViewKind::Logical, &checkedPhys, "std$core$storage$listSubSlice", wTurnedAssume.asStr()) {
+        return String::fromStr("isExemptLogicalBridge exempted same-name payload with Check turned into Assume");
+    };
+
+    // (d) Swapped-hash CheckedCounterparts refusal: swapping digests between two bridges
+    //     must cause BOTH direct and framed selection to retain BOTH occurrences.
+    let swapMap: HashMap<String, String> = HashMap::new();
+    swapMap.insert(String::fromStr("std$core$storage$listSubSlice"), sha256String(&wFailCheck));
+    swapMap.insert(String::fromStr("std$core$storage$listAsSlice"), sha256String(&wValidCheck));
+    swappedCp = CheckedCounterparts { enabled: true, payloadHashes: swapMap };
+    if isExemptLogicalBridge(ProofViewKind::Logical, &swappedCp, "std$core$storage$listSubSlice", wValidCheck.asStr()) {
+        return String::fromStr("isExemptLogicalBridge accepted swapped counterpart hash for listSubSlice");
+    };
+    if isExemptLogicalBridge(ProofViewKind::Logical, &swappedCp, "std$core$storage$listAsSlice", wFailCheck.asStr()) {
+        return String::fromStr("isExemptLogicalBridge accepted swapped counterpart hash for listAsSlice");
+    };
+    let swapFrames: List<EncodedFrame> = [
+        EncodedFrame { name: String::fromStr("std$core$storage$listSubSlice"), payload: wValidCheck.clone() },
+        EncodedFrame { name: String::fromStr("std$core$storage$listAsSlice"), payload: wFailCheck.clone() }
+    ];
+    keptSwap = provedLogicalSelectionControl(swapFrames, &swappedCp);
+    if size(&keptSwap) != 2 {
+        return String::fromStr("selectFramesForView exempted a frame under swapped CheckedCounterparts hashes");
+    };
+    // Also exercise framed selection (`selectFrameIndicesForView`) against swapped CheckedCounterparts hashes.
+    swapBuf = String::new();
+    let swapSpans: List<EncodedFrameSpan> = [];
+    ns0 = size(&swapBuf.bytes);
+    ds0 = swapBuf.pushStrView("std$core$storage$listSubSlice");
+    ne0 = size(&swapBuf.bytes);
+    ps0 = size(&swapBuf.bytes);
+    dp0 = swapBuf.pushStr(&wValidCheck);
+    pe0 = size(&swapBuf.bytes);
+    swapSpans.push(EncodedFrameSpan { nameStart: ns0, nameEnd: ne0, payStart: ps0, payEnd: pe0 });
+    ns1 = size(&swapBuf.bytes);
+    ds1 = swapBuf.pushStrView("std$core$storage$listAsSlice");
+    ne1 = size(&swapBuf.bytes);
+    ps1 = size(&swapBuf.bytes);
+    dp1 = swapBuf.pushStr(&wFailCheck);
+    pe1 = size(&swapBuf.bytes);
+    swapSpans.push(EncodedFrameSpan { nameStart: ns1, nameEnd: ne1, payStart: ps1, payEnd: pe1 });
+    (keptSwapIdx, bSwV, sSwV) = selectFrameIndicesForView(swapBuf.asStr(), &swapSpans, ProofViewKind::Logical, &swappedCp);
+    if size(&keptSwapIdx) != 2 || get(&keptSwapIdx, 0) != 0 || get(&keptSwapIdx, 1) != 1 {
+        return String::fromStr("selectFrameIndicesForView exempted a frame under swapped CheckedCounterparts hashes");
+    };
+
+    return String::new();
+};
+
+fn testScheduleCompletionAndHashPairing() -> String ~ {
+    // 1. Valid schedule covering 3 frames across 2 batches (also exercises SlotProbe bijection control).
+    let goodBatches: List<ScheduledBatch> = [
+        ScheduledBatch { batchId: 0, ordinals: [2, 0] },
+        ScheduledBatch { batchId: 1, ordinals: [1] }
+    ];
+    if !provedScheduleBijectionControl(3, &goodBatches, 0, 1) {
+        return String::fromStr("verifyBatchScheduleProved rejected valid 2-batch partition");
+    };
+
+    // 2. Missing frame ordinal (frame 1 omitted).
+    let missBatches: List<ScheduledBatch> = [
+        ScheduledBatch { batchId: 0, ordinals: [0] },
+        ScheduledBatch { batchId: 1, ordinals: [2] }
+    ];
+    (scMiss, wMiss) = verifyBatchScheduleProved(3, &missBatches, ghost SlotProbe { bi: 0, oi: 0 });
+    if scMiss.ok {
+        return String::fromStr("verifyBatchScheduleProved accepted schedule with missing frame");
+    };
+
+    // 3. Duplicate frame ordinal (frame 0 appears twice).
+    let dupBatches: List<ScheduledBatch> = [
+        ScheduledBatch { batchId: 0, ordinals: [0, 1] },
+        ScheduledBatch { batchId: 1, ordinals: [0, 2] }
+    ];
+    (scDup, wDup) = verifyBatchScheduleProved(3, &dupBatches, ghost SlotProbe { bi: 0, oi: 0 });
+    if scDup.ok {
+        return String::fromStr("verifyBatchScheduleProved accepted schedule with duplicate occurrence");
+    };
+
+    // 4. Completion reconciliation: missing batch and duplicate batch must fail.
+    let nms0: List<String> = [String::fromStr("f2"), String::fromStr("f0")];
+    let nms1: List<String> = [String::fromStr("f1")];
+    exOk = ExecOut { ok: true, exitedZero: true, code: 0, signaled: false, stdout: String::fromStr("0 0 -1 -1 -1\n0\n"), stderr: String::new() };
+    vOk0 = evaluateValidatorExec(0, 2, &nms0, &exOk);
+    vOk1 = evaluateValidatorExec(1, 1, &nms1, &exOk);
+    let goodOut: List<BatchOutcome> = [vOk0.clone(), vOk1.clone()];
+    (recGood, rwGood) = reconcileBatchOutcomesProved(2, &goodOut);
+    if !recGood.ok || size(&recGood.validBatchIds) != 2 {
+        return String::fromStr("reconcileBatchOutcomesProved rejected valid completion");
+    };
+    let missOut: List<BatchOutcome> = [vOk0.clone()];
+    (recMiss, rwMiss) = reconcileBatchOutcomesProved(2, &missOut);
+    if recMiss.ok {
+        return String::fromStr("reconcileBatchOutcomesProved accepted missing batch completion");
+    };
+    let dupOut: List<BatchOutcome> = [vOk0.clone(), vOk0.clone()];
+    (recDup, rwDup) = reconcileBatchOutcomesProved(2, &dupOut);
+    if recDup.ok {
+        return String::fromStr("reconcileBatchOutcomesProved accepted duplicate batch completion");
+    };
+    // Duplicate [Valid(bid=0), Refusal(bid=0)] must mark batch 0 duplicate (state=4) and exclude it from validBatchIds!
+    exRef = ExecOut { ok: true, exitedZero: true, code: 0, signaled: false, stdout: String::fromStr("1 0 0 0 0\n0\n"), stderr: String::new() };
+    vRef0 = evaluateValidatorExec(0, 2, &nms0, &exRef);
+    let dupMixedOut: List<BatchOutcome> = [vOk0.clone(), vRef0];
+    (recDupMix, rwDupMix) = reconcileBatchOutcomesProved(1, &dupMixedOut);
+    if recDupMix.ok || size(&recDupMix.validBatchIds) != 0 {
+        return String::fromStr("reconcileBatchOutcomesProved did not exclude duplicate [Valid(0), Refusal(0)] from validBatchIds");
+    };
+
+    // 5. Swapped hash pair detection: hashing actual payloads must match paired digest per frame.
+    p0 = encodeSampleCheckFn(0);
+    p1 = encodeSampleCheckFn(3);
+    h0 = sha256String(&p0);
+    h1 = sha256String(&p1);
+    if h0 = h1 {
+        return String::fromStr("distinct payloads produced identical sha256");
+    };
+    if sha256Str(p0.asStr()) != h0 || sha256Str(p1.asStr()) != h1 {
+        return String::fromStr("sha256Str disagreed with sha256String");
+    };
+    // Swapping (p0, h1) and (p1, h0) must mismatch actual payload hashes.
+    if sha256String(&p0) = h1 || sha256String(&p1) = h0 {
+        return String::fromStr("swapped hash pair went undetected");
+    };
+
+    // 6. Cache reuse gating: verdict cache + pre-encode cache negative & positive controls.
+    s64 = sha256String(&p0);
+    tmpPath = String::fromStr("/tmp");
+    if canReuseVerdictCache(true, &tmpPath, &s64, &s64, &s64) {
+        return String::fromStr("canReuseVerdictCache allowed skipCache=true");
+    };
+    if !canReuseVerdictCache(false, &tmpPath, &s64, &s64, &s64) {
+        return String::fromStr("canReuseVerdictCache refused valid matching E0 image");
+    };
+    goodImg = WorkerImage { running: true, digest: MaybeString { ok: true, value: s64.clone() } };
+    notRunImg = WorkerImage { running: false, digest: MaybeString { ok: true, value: s64.clone() } };
+    badDigImg = WorkerImage { running: true, digest: MaybeString { ok: false, value: s64.clone() } };
+    shortImg = WorkerImage { running: true, digest: MaybeString { ok: true, value: String::fromStr("deadbeef") } };
+    if canReusePreEncodeCache(false, true, &goodImg) {
+        return String::fromStr("canReusePreEncodeCache allowed frameEligible=false");
+    };
+    if canReusePreEncodeCache(true, false, &goodImg) {
+        return String::fromStr("canReusePreEncodeCache allowed inproc=false");
+    };
+    if canReusePreEncodeCache(true, true, &notRunImg) {
+        return String::fromStr("canReusePreEncodeCache allowed running=false");
+    };
+    if canReusePreEncodeCache(true, true, &badDigImg) {
+        return String::fromStr("canReusePreEncodeCache allowed digest.ok=false");
+    };
+    if canReusePreEncodeCache(true, true, &shortImg) {
+        return String::fromStr("canReusePreEncodeCache allowed non-64-byte digest");
+    };
+    if !canReusePreEncodeCache(true, true, &goodImg) {
+        return String::fromStr("canReusePreEncodeCache refused valid running inproc image");
+    };
+
+    return String::new();
+};
+
+fn testAll() -> Int ~ {
+    e1 = testPackingFidelity();
+    if size(&e1.bytes) > 0 { return fail(&e1); };
+    e2 = testSelectionAndExemptionGate();
+    if size(&e2.bytes) > 0 { return fail(&e2); };
+    e3 = testScheduleCompletionAndHashPairing();
+    if size(&e3.bytes) > 0 { return fail(&e3); };
+    "D2B_SELECTION_PACKING_OK\n".print();
+    return 0;
+};
+
+rtEntryFinish(testAll());

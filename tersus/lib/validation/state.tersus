@@ -12,31 +12,41 @@ import data::validator::validator {
     ExecutionState,
     ExecutionStep,
     ForallTemplate,
+    TemplateNode,
+    TemplateNodeKind,
+    TemplateRelation,
     ValidatorBuiltin,
     ValidatorContext,
     ValidatorFn,
     ValidatorRelation,
-    ValueRef
+    ValueRef,
+    sameRelation,
+    sameTemplateNodeKind,
+    sameValidatorFn
 };
 
 import validation::context { IntKeyQuery };
 import validation::execution { localGoal };
 import validation::model {
     ArgumentsLookup,
+    Arrival,
     FactIndex,
+    FrozenNode,
+    FrozenTemplate,
     MergePair,
     NegatedRelation,
     TrailEntry,
+    Trunk,
     ValidatorGoal,
     ValueLookup
 };
-import validation::relations { emptyIntMap, leastClasses, sameIn, sameSymbolId };
+import validation::relations { emptyIntMap, intAt, leastClasses, maxInt, sameIn, sameSymbolId };
 import validation::validation { entailsAnyIn };
 import validation::valint { viAsSmall, viIsSmall };
 
 
 
-fn noTemplates() -> List<ForallTemplate> { return []; };
+fn noTemplates() -> List<ForallTemplate> [{}] [{ affirm size(return) = 0; }] { return []; };
 
 fn emptyMergePairs() -> List<MergePair> [{}] [{ affirm size(return) = 0; }] { return []; };
 
@@ -286,11 +296,17 @@ ghost fn lemmaTrailUndoUnchanged(locals: &HashMap<Int, Int>, trail: &List<TrailE
 
 // Term references are supplied by the host's term interner; a Local reference
 // must already be bound on this path. Unknown variants and locals fail closed.
-fn resolveValue(state: &ExecutionState, value: ValueRef) -> ValueLookup {
-    match value {
-        ValueRef::Local { local } => { return lookupLocal(state.locals, local); },
-        ValueRef::Term { term } => { return ValueLookup::Found { term: term }; },
+fn resolveValue(state: &ExecutionState, value: ValueRef) -> ValueLookup
+    [{}]
+    [{
+        affirm (value is ValueRef::Local) => return === lookupLocal(state.locals, (value as ValueRef::Local).local);
+        affirm (value is ValueRef::Term) => return === ValueLookup::Found { term: (value as ValueRef::Term).term };
+    }]
+{
+    if value is ValueRef::Local {
+        return lookupLocal(state.locals, (value as ValueRef::Local).local);
     };
+    return ValueLookup::Found { term: (value as ValueRef::Term).term };
 };
 
 fn resolveArguments(state: &ExecutionState, values: &List<ValueRef>) -> ArgumentsLookup {
@@ -417,12 +433,374 @@ fn booleanCheck(context: &ValidatorContext, relation: ValidatorRelation, left: I
     return entailsAnyIn(context, goals);
 };
 
-fn commonTemplates(left: &List<ForallTemplate>, right: &List<ForallTemplate>) -> List<ForallTemplate> {
+fn sameValueRef(a: &ValueRef, b: &ValueRef) -> Bool {
+    if a is ValueRef::Term && b is ValueRef::Term { return (a as ValueRef::Term).term = (b as ValueRef::Term).term; };
+    if a is ValueRef::Local && b is ValueRef::Local { return (a as ValueRef::Local).local = (b as ValueRef::Local).local; };
+    return false;
+};
+
+fn sameIntList(a: &List<Int>, b: &List<Int>) -> Bool {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) { if get(a, i) != get(b, i) { return false; }; };
+    return true;
+};
+
+fn sameTemplateNode(a: &TemplateNode, b: &TemplateNode) -> Bool {
+    if sameTemplateNodeKind(a.kind, b.kind) = false || sameValidatorFn(a.function, b.function) = false { return false; };
+    if sameValueRef(a.value, b.value) = false { return false; };
+    return sameIntList(a.arguments, b.arguments);
+};
+
+fn sameTemplateRelation(a: &TemplateRelation, b: &TemplateRelation) -> Bool {
+    return sameRelation(a.relation, b.relation) && a.left = b.left && a.right = b.right;
+};
+
+fn sameTemplate(a: &ForallTemplate, b: &ForallTemplate) -> Bool {
+    if sameTemplateRelation(a.body, b.body) = false { return false; };
+    if size(a.nodes) != size(b.nodes) || size(a.guards) != size(b.guards) { return false; };
+    for i in 0..size(a.nodes) { if sameTemplateNode(get(a.nodes, i), get(b.nodes, i)) = false { return false; }; };
+    for j in 0..size(a.guards) { if sameTemplateRelation(get(a.guards, j), get(b.guards, j)) = false { return false; }; };
+    return true;
+};
+
+fn templateNodeFrozen(node: &TemplateNode) -> Bool
+    [{}]
+    [{
+        affirm (node.kind is TemplateNodeKind::Value) => return === (node.value is ValueRef::Term);
+        affirm !(node.kind is TemplateNodeKind::Value) => return === true;
+    }]
+{
+    if node.kind is TemplateNodeKind::Value { return node.value is ValueRef::Term; };
+    return true;
+};
+
+fn firstUnfrozenNode(t: &ForallTemplate) -> Int
+    [{}]
+    [{
+        affirm return >= -1;
+        affirm return < size(t.nodes);
+        affirm return >= 0 => templateNodeFrozen(get(t.nodes, return)) === false;
+        affirm forall k where return < 0, k >= 0, k
+            < size(t.nodes): templateNodeFrozen(get(t.nodes, k)) === true;
+    }]
+{
+    for i in 0..size(t.nodes)
+        [{
+            affirm i >= 0;
+            affirm i <= size(t.nodes);
+            affirm forall k where k >= 0, k < i: templateNodeFrozen(get(t.nodes, k)) === true;
+        }]
+    {
+        if templateNodeFrozen(get(t.nodes, i)) { } else { return i; };
+    };
+    return -1;
+};
+
+fn templateFrozen(t: &ForallTemplate) -> Bool
+    [{}]
+    [{
+        affirm return === true => firstUnfrozenNode(t) < 0;
+        affirm firstUnfrozenNode(t) < 0 => return === true;
+        affirm forall k where return === true, k >= 0, k
+            < size(t.nodes): templateNodeFrozen(get(t.nodes, k)) === true;
+    }]
+{
+    return firstUnfrozenNode(t) < 0;
+};
+
+ghost fn lemmaAllNodesFrozen(t: &ForallTemplate) -> Int
+    [{
+        affirm forall k where k >= 0, k
+            < size(t.nodes): templateNodeFrozen(get(t.nodes, k)) === true;
+    }]
+    [{ affirm templateFrozen(t) === true; }]
+{
+    idx = firstUnfrozenNode(t);
+    if idx >= 0 { f = templateNodeFrozen(get(t.nodes, idx)); };
+    res = templateFrozen(t);
+    return 0;
+};
+
+fn templatesValidForPrefix(templates: &List<ForallTemplate>, prefixLimit: Int) -> Bool {
+    for ti in 0..size(templates) {
+        t = get(templates, ti);
+        for ni in 0..size(t.nodes) {
+            nd = get(t.nodes, ni);
+            if nd.kind is TemplateNodeKind::Value {
+                if !(nd.value is ValueRef::Term) { return false; };
+                if (nd.value as ValueRef::Term).term >= prefixLimit { return false; };
+            };
+        };
+    };
+    return true;
+};
+
+ghost fn valueNodeCaptured(locals: &HashMap<Int, Int>, orig: &TemplateNode, frozen: &TemplateNode) -> Bool
+    [{}]
+    [{
+        affirm return === true => (orig.kind is TemplateNodeKind::Value) => (frozen.value is ValueRef::Term);
+        affirm return === true => (orig.kind is TemplateNodeKind::Value) => (orig.value is ValueRef::Local) => lookupLocal(locals, (orig.value as ValueRef::Local).local) === ValueLookup::Found { term: (frozen.value as ValueRef::Term).term };
+        affirm return === true => (orig.kind is TemplateNodeKind::Value) => (orig.value is ValueRef::Term) => (frozen.value as ValueRef::Term).term = (orig.value as ValueRef::Term).term;
+        affirm (orig.kind is TemplateNodeKind::Value) => (orig.value is ValueRef::Local) => (frozen.value is ValueRef::Term) => lookupLocal(locals, (orig.value as ValueRef::Local).local) === ValueLookup::Found { term: (frozen.value as ValueRef::Term).term } => return === true;
+        affirm (orig.kind is TemplateNodeKind::Value) => (orig.value is ValueRef::Term) => (frozen.value is ValueRef::Term) => (orig.value as ValueRef::Term).term = (frozen.value as ValueRef::Term).term => return === true;
+        affirm !(orig.kind is TemplateNodeKind::Value) => return === true;
+    }]
+{
+    if orig.kind is TemplateNodeKind::Value {
+        if !(frozen.value is ValueRef::Term) { return false; };
+        ft = (frozen.value as ValueRef::Term).term;
+        if orig.value is ValueRef::Local {
+            r = lookupLocal(locals, (orig.value as ValueRef::Local).local);
+            if r is ValueLookup::Found { return (r as ValueLookup::Found).term = ft; };
+            return false;
+        };
+        if orig.value is ValueRef::Term { return (orig.value as ValueRef::Term).term = ft; };
+        return false;
+    };
+    return true;
+};
+
+fn freezeTemplateNode(locals: &HashMap<Int, Int>, node: &TemplateNode) -> FrozenNode
+    [{}]
+    [{
+        affirm return.ok === true => templateNodeFrozen(return.node) === true;
+        affirm return.ok === true => return.node.kind === node.kind;
+        affirm return.ok === true => valueNodeCaptured(locals, node, return.node) === true;
+        affirm (node.kind is TemplateNodeKind::Value)
+            => (node.value is ValueRef::Local)
+            => lookupLocal(locals, (node.value as ValueRef::Local).local) === ValueLookup::Missing
+            => return.ok === false;
+    }]
+{
+    if node.kind is TemplateNodeKind::Value {
+        if node.value is ValueRef::Local {
+            found = lookupLocal(locals, (node.value as ValueRef::Local).local);
+            if found is ValueLookup::Found {
+                out = TemplateNode { kind: node.kind, function: node.function, value: ValueRef::Term { term: (found as ValueLookup::Found).term }, arguments: clone(node.arguments) };
+                ghost vc = valueNodeCaptured(locals, node, &out);
+                return FrozenNode { ok: true, node: out };
+            };
+            return FrozenNode { ok: false, node: TemplateNode { kind: node.kind, function: node.function, value: node.value, arguments: clone(node.arguments) } };
+        };
+        if node.value is ValueRef::Term {
+            out = TemplateNode { kind: node.kind, function: node.function, value: node.value, arguments: clone(node.arguments) };
+            ghost vc = valueNodeCaptured(locals, node, &out);
+            return FrozenNode { ok: true, node: out };
+        };
+        return FrozenNode { ok: false, node: TemplateNode { kind: node.kind, function: node.function, value: node.value, arguments: clone(node.arguments) } };
+    };
+    out = TemplateNode { kind: node.kind, function: node.function, value: node.value, arguments: clone(node.arguments) };
+    ghost vc = valueNodeCaptured(locals, node, &out);
+    return FrozenNode { ok: true, node: out };
+};
+
+fn freezeTemplate(locals: &HashMap<Int, Int>, template: &ForallTemplate) -> FrozenTemplate
+    [{}]
+    [{
+        affirm return.ok === true => return.template.id = template.id;
+        affirm return.ok === true => size(return.template.nodes) = size(template.nodes);
+        affirm return.ok === true => return.template.body === template.body;
+        affirm return.ok === true => return.template.guards === template.guards;
+        affirm return.ok === true => templateFrozen(return.template) === true;
+        affirm forall k where return.ok === true, k >= 0, k
+            < size(template.nodes): valueNodeCaptured(locals, get(template.nodes, k), get(return.template.nodes, k)) === true;
+    }]
+{
+    n = size(template.nodes);
+    let nodes: List<TemplateNode> = [];
+    for i in 0..n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm size(nodes) = i;
+            affirm forall k where k >= 0, k < i: templateNodeFrozen(get(nodes, k)) === true;
+            affirm forall k where k >= 0, k
+                < i: valueNodeCaptured(locals, get(template.nodes, k), get(nodes, k)) === true;
+        }]
+    {
+        fnRes = freezeTemplateNode(locals, get(template.nodes, i));
+        if fnRes.ok { } else {
+            return FrozenTemplate { ok: false, template: ForallTemplate { id: template.id, nodes: [], guards: [], body: template.body } };
+        };
+        nodes.push(fnRes.node);
+    };
+    outT = ForallTemplate { id: template.id, nodes: nodes, guards: clone(template.guards), body: template.body };
+    ghost lf = lemmaAllNodesFrozen(&outT);
+    return FrozenTemplate { ok: true, template: outT };
+};
+
+fn hasSameTemplate(templates: &List<ForallTemplate>, target: &ForallTemplate) -> Bool
+    [{}]
+    [{
+        affirm forall i where return === false, i >= 0, i
+            < size(templates): sameTemplate(get(templates, i), target) === false;
+    }]
+{
+    for i in 0..size(templates)
+        [{
+            affirm i >= 0;
+            affirm i <= size(templates);
+            affirm forall k where k >= 0, k < i: sameTemplate(get(templates, k), target) === false;
+        }]
+    {
+        if sameTemplate(get(templates, i), target) { return true; };
+    };
+    return false;
+};
+
+fn commonTemplates(left: &List<ForallTemplate>, right: &List<ForallTemplate>) -> List<ForallTemplate>
+    [{}]
+    [{
+        affirm forall i where i >= 0, i < size(return): templateFrozen(get(return, i)) === true;
+        affirm forall i where i >= 0, i
+            < size(return): hasSameTemplate(right, get(return, i)) === true;
+    }]
+{
     kept = noTemplates();
-    for t in left {
-        for u in right {
-            if u.id = t.id { kept.push(clone(t)); break; };
+    for tPosition in 0..size(left)
+        [{
+            affirm tPosition >= 0;
+            affirm tPosition <= size(left);
+            affirm forall k where k >= 0, k < size(kept): templateFrozen(get(kept, k)) === true;
+            affirm forall k where k >= 0, k
+                < size(kept): hasSameTemplate(right, get(kept, k)) === true;
+        }]
+    {
+        t = get(left, tPosition);
+        if templateFrozen(t) {
+            if hasSameTemplate(right, t) {
+                if hasSameTemplate(&kept, t) = false { kept.push(clone(t)); };
+            };
         };
     };
     return kept;
+};
+
+fn pushTrunkStamp(history: List<Int>, state: &ExecutionState, trailLen: Int, epoch: Int, prefixNextTerm: Int) -> List<Int> {
+    history.push(size(state.context.equalities));
+    history.push(size(state.context.applications));
+    history.push(size(state.context.constants));
+    history.push(size(state.context.orders));
+    history.push(size(state.context.different));
+    history.push(size(state.context.variants));
+    history.push(size(state.context.differences));
+    history.push(trailLen);
+    history.push(epoch);
+    history.push(prefixNextTerm);
+    return history;
+};
+
+fn stampAtMatchesState(history: &List<Int>, base: Int, state: &ExecutionState, trailLen: Int) -> Bool {
+    if base < 0 || base > size(history) - 10 { return false; };
+    if get(history, base + 7) != trailLen { return false; };
+    if get(history, base) != size(state.context.equalities) { return false; };
+    if get(history, base + 1) != size(state.context.applications) { return false; };
+    if get(history, base + 2) != size(state.context.constants) { return false; };
+    if get(history, base + 3) != size(state.context.orders) { return false; };
+    if get(history, base + 4) != size(state.context.different) { return false; };
+    if get(history, base + 5) != size(state.context.variants) { return false; };
+    return get(history, base + 6) = size(state.context.differences);
+};
+
+fn stampAtMatchesMark(history: &List<Int>, base: Int, mark: &List<Int>) -> Bool
+    [{}]
+    [{
+        affirm return === true => size(mark) = 9;
+        affirm return === true => base >= 0;
+        affirm return === true => base + 10 <= size(history);
+        affirm return === true => get(history, base + 8) = intAt(mark, 8, -1);
+    }]
+{
+    if size(mark) != 9 { return false; };
+    if base < 0 { return false; };
+    if base > size(history) - 10 { return false; };
+    if get(history, base + 8) != intAt(mark, 8, -1) { return false; };
+    if get(history, base + 7) != intAt(mark, 7, 0) { return false; };
+    if get(history, base) != intAt(mark, 0, 0) { return false; };
+    if get(history, base + 1) != intAt(mark, 1, 0) { return false; };
+    if get(history, base + 2) != intAt(mark, 2, 0) { return false; };
+    if get(history, base + 3) != intAt(mark, 3, 0) { return false; };
+    if get(history, base + 4) != intAt(mark, 4, 0) { return false; };
+    if get(history, base + 5) != intAt(mark, 5, 0) { return false; };
+    return get(history, base + 6) = intAt(mark, 6, 0);
+};
+
+fn markAtMostStampAt(mark: &List<Int>, history: &List<Int>, base: Int) -> Bool {
+    if size(mark) < 8 || base < 0 || base > size(history) - 10 { return false; };
+    for k in 0..8 {
+        if intAt(mark, k, 0) > get(history, base + k) { return false; };
+    };
+    return true;
+};
+
+fn stampMarkAt(history: &List<Int>, base: Int) -> List<Int>
+    [{}]
+    [{ affirm size(return) = 9; }]
+{
+    return [
+        intAt(history, base, 0),
+        intAt(history, base +| 1, 0),
+        intAt(history, base +| 2, 0),
+        intAt(history, base +| 3, 0),
+        intAt(history, base +| 4, 0),
+        intAt(history, base +| 5, 0),
+        intAt(history, base +| 6, 0),
+        intAt(history, base +| 7, 0),
+        intAt(history, base +| 8, -1),
+    ];
+};
+
+fn trunkCurrentEpoch(trunk: &Trunk) -> Int
+    [{}]
+    [{
+        affirm size(trunk.history) >= 10 => return = get(trunk.history, size(trunk.history) - 2);
+        affirm size(trunk.history) < 10 => return = -1;
+    }]
+{
+    n = size(trunk.history);
+    if n >= 10 { return get(trunk.history, n - 2); };
+    return -1;
+};
+
+fn trunkPrefixNextTerm(trunk: &Trunk) -> Int
+    [{}]
+    [{
+        affirm size(trunk.history) >= 10
+            => return
+                = maxInt(trunk.state.alloc.hostLimit, get(trunk.history, size(trunk.history) - 1));
+        affirm size(trunk.history) < 10 => return = trunk.state.alloc.hostLimit;
+    }]
+{
+    n = size(trunk.history);
+    if n >= 10 { return maxInt(trunk.state.alloc.hostLimit, get(trunk.history, n - 1)); };
+    return trunk.state.alloc.hostLimit;
+};
+
+fn trunkHistoryIndex(trunk: &Trunk, mark: &List<Int>) -> Int
+    [{}]
+    [{
+        affirm return >= -1;
+        affirm return >= 0 => return + 10 <= size(trunk.history);
+        affirm return >= 0 => stampAtMatchesMark(trunk.history, return, mark) === true;
+    }]
+{
+    count = size(trunk.history) / 10;
+    for back in 0..count [{ affirm back >= 0; affirm back <= count; }] {
+        base = (count - 1 - back) * 10;
+        if stampAtMatchesMark(trunk.history, base, mark) { return base; };
+    };
+    return -1;
+};
+
+fn arrivalMatchesTrunk(trunk: &Trunk, arrival: &Arrival) -> Bool
+    [{}]
+    [{
+        affirm return === true => size(trunk.history) >= 10;
+        affirm return === true
+            => stampAtMatchesMark(trunk.history, size(trunk.history) - 10, arrival.mark) === true;
+    }]
+{
+    n = size(trunk.history);
+    if n < 10 { return false; };
+    return stampAtMatchesMark(trunk.history, n - 10, arrival.mark);
 };

@@ -38,7 +38,7 @@ import validation::execution {
 };
 import validation::hull { linkAppend, linkedItems, noLinks };
 import validation::joins {
-    emptyContext, maxTermInUse, mergeArrivals
+    emptyContext, maxTermInUse, mergeArrivals, mergeArrivalsChecked
 };
 import validation::loopInference { copyPartners, inferLoopCandidateGoals, loopMentions };
 import validation::model {
@@ -46,6 +46,7 @@ import validation::model {
     CandidateSteps,
     ExecutionFlowResult,
     ExecutionResult,
+    FactIndex,
     HullLinks,
     InferGoal,
     IntegerLookup,
@@ -53,6 +54,7 @@ import validation::model {
     LoopFrame,
     LoopIteration,
     LoopRound,
+    MergedArrival,
     StepsRun,
     SweepOrder,
     SweepResult,
@@ -69,8 +71,10 @@ import validation::slice {
     withFacts
 };
 import validation::state {
-    assumesForall, countPast, localEntry, localsUndone, negateRelation, noTemplates, resolveValue,
-    stateLocalsBefore, stepLocals
+    arrivalMatchesTrunk, assumesForall, countPast, freezeTemplate, localEntry, localsUndone,
+    markAtMostStampAt, negateRelation, noTemplates, pushTrunkStamp, resolveValue,
+    stampAtMatchesMark, stampAtMatchesState, stampMarkAt, stateLocalsBefore, stepLocals,
+    trunkCurrentEpoch, trunkHistoryIndex, trunkPrefixNextTerm
 };
 import validation::valint { viIsZero };
 
@@ -125,7 +129,7 @@ fn emptyState() -> ExecutionState {
 };
 
 fn trunkMark(trunk: &Trunk) -> List<Int> {
-    p4r0 = contextSizes(trunk.state); p4r0.push(size(trunk.trail));
+    p4r0 = contextSizes(trunk.state); p4r0.push(size(trunk.trail)); p4r0.push(trunkCurrentEpoch(trunk));
     return p4r0;
 };
 
@@ -142,14 +146,40 @@ fn positionsTo(positions: List<Int>, length: Int) -> List<Int> {
 };
 
 fn markAtMost(a: &List<Int>, b: &List<Int>) -> Bool {
-    if size(a) != size(b) { return false; };
-    for k in 0..size(a) { if intAt(a, k, 0) > intAt(b, k, 0) { return false; }; };
+    if size(a) < 8 || size(b) < 8 { return false; };
+    for k in 0..8 { if intAt(a, k, 0) > intAt(b, k, 0) { return false; }; };
     return true;
 };
 
-fn markMin(a: &List<Int>, b: &List<Int>) -> List<Int> {
-    out = [];
-    for k in 0..size(a) { out.push(minInt(intAt(a, k, 0), intAt(b, k, 0))); };
+fn makeTrunk(state: ExecutionState, index: FactIndex) -> Trunk {
+    nt = maxInt(state.alloc.hostLimit, state.alloc.nextTerm);
+    h0 = pushTrunkStamp([], &state, 0, 0, nt);
+    return Trunk { state: state, index: index, trail: [], saved: [], history: h0, nextEpoch: 1 };
+};
+
+fn trunkRecordStep(trunk: Trunk) -> Trunk {
+    tLen = size(&trunk.trail);
+    n = size(&trunk.history);
+    if n < 10 || stampAtMatchesState(&trunk.history, n - 10, &trunk.state, tLen) = false {
+        nt = maxInt(trunk.state.alloc.hostLimit, trunk.state.alloc.nextTerm);
+        ep = trunk.nextEpoch;
+        prevH = mem::replace(&mut trunk.history, []);
+        trunk.history = pushTrunkStamp(prevH, &trunk.state, tLen, ep, nt);
+        trunk.nextEpoch = ep +| 1;
+    };
+    return trunk;
+};
+
+fn historyTo(history: List<Int>, mark: &List<Int>) -> List<Int> {
+    out = history;
+    while size(out) >= 10 [{ affirm size(out) >= 0; }] shrinks size(out) {
+        base = size(out) - 10;
+        if stampAtMatchesMark(&out, base, mark) || markAtMostStampAt(mark, &out, base) = false {
+            return out;
+        };
+        out.pop(); out.pop(); out.pop(); out.pop(); out.pop();
+        out.pop(); out.pop(); out.pop(); out.pop(); out.pop();
+    };
     return out;
 };
 
@@ -192,15 +222,15 @@ fn stepOutcomeToValidation(outcome: StepOutcome, block: Int, useStep: Bool) -> V
 };
 
 fn runOnTrunk(trunk: Trunk, steps: &List<ExecutionStep>) -> TrunkRun {
-    Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
-    trail = stateLocalsBefore(trail, state, steps);
+    Trunk { state: state, index: index, trail: trail, saved: saved, history: history, nextEpoch: nextEpoch } = trunk;
+    trail = stateLocalsBefore(trail, &state, steps);
     if assumesForall(steps) {
         trail.push(templatesEntry());
-        saved.push(templatesOf(state));
+        saved.push(templatesOf(&state));
     };
     StepsRun { result: result, index: after } = executeIndexed(state, index, steps);
     ExecutionResult { outcome: outcome, state: ran } = result;
-    return TrunkRun { trunk: Trunk { state: ran, index: after, trail: trail, saved: saved }, outcome: outcome };
+    return TrunkRun { trunk: trunkRecordStep(Trunk { state: ran, index: after, trail: trail, saved: saved, history: history, nextEpoch: nextEpoch }), outcome: outcome };
 };
 
 fn runRealSteps(trunk: Trunk, steps: &List<ExecutionStep>, block: Int, nested: Bool, observation: &mut ProofObservation) -> TrunkRun writes(observation) {
@@ -212,21 +242,21 @@ fn runRealSteps(trunk: Trunk, steps: &List<ExecutionStep>, block: Int, nested: B
 };
 
 fn rewindTrunk(trunk: Trunk, mark: &List<Int>) -> Trunk {
-    Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
+    Trunk { state: state, index: index, trail: trail, saved: saved, history: history, nextEpoch: nextEpoch } = trunk;
     Truncated { state: cut, index: cutIndex } = truncatedState(state, index, mark);
-    ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } = cut;
     length = intAt(mark, 7, 0);
-    locals = localsUndone(locals, trail, length);
-    for back in 0..countPast(size(trail), length) {
-        k = size(trail) - 1 -| back;
-        if k >= 0 && k < size(trail) {
-            if get(trail, k).isTemplates && size(saved) > 0 {
-                templates = clone(last(saved));
+    prevLocals = mem::replace(&mut cut.locals, emptyIntMap());
+    cut.locals = localsUndone(prevLocals, &trail, length);
+    for back in 0..countPast(size(&trail), length) {
+        k = size(&trail) - 1 -| back;
+        if k >= 0 && k < size(&trail) {
+            if get(&trail, k).isTemplates && size(&saved) > 0 {
+                cut.templates = clone(last(&saved));
                 saved.pop();
             };
         };
     };
-    return Trunk { state: ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit }, index: cutIndex, trail: trailTo(trail, length), saved: saved };
+    return Trunk { state: cut, index: cutIndex, trail: trailTo(trail, length), saved: saved, history: historyTo(history, mark), nextEpoch: nextEpoch };
 };
 
 struct TrailSpan { pub overlay: HashMap<Int, Int>, pub templates: Bool };
@@ -275,7 +305,7 @@ fn rebased(trunk: &Trunk, arrival: Arrival, target: &List<Int>) -> Arrival {
 };
 
 fn restore(trunk: Trunk, arrival: Arrival) -> Trunk {
-    Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
+    Trunk { state: state, index: index, trail: trail, saved: saved, history: history, nextEpoch: nextEpoch } = trunk;
     Arrival { mark: mark, suffix: suffix, overlay: overlay, ownTemplates: ownTemplates, templates: own, alloc: alloc, localLimit: localLimit } = arrival;
     ExecutionState { context: context, locals: locals, templates: templates, alloc: oldAlloc, localLimit: oldLocal } = state;
     context = withFacts(context, suffix);
@@ -285,7 +315,7 @@ fn restore(trunk: Trunk, arrival: Arrival) -> Trunk {
         binding = overlay.entryRef(ei);
         bk = (*binding).key;
         bv = (*binding).value;
-        trail.push(localEntry(locals, bk));
+        trail.push(localEntry(&locals, bk));
         locals.insert(bk, bv);
         ei = ei + 1;
     };
@@ -294,13 +324,14 @@ fn restore(trunk: Trunk, arrival: Arrival) -> Trunk {
         saved.push(templates);
         templates = own;
     };
-    index = indexFacts(index, context);
-    return Trunk { state: ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit }, index: index, trail: trail, saved: saved };
+    index = indexFacts(index, &context);
+    return trunkRecordStep(Trunk { state: ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit }, index: index, trail: trail, saved: saved, history: history, nextEpoch: nextEpoch });
 };
 
 fn extendedTrunk(trunk: Trunk) -> Trunk {
-    Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
-    return Trunk { index: indexTo(index, state), state: state, trail: trail, saved: saved };
+    prevIdx = mem::replace(&mut trunk.index, noFactIndex());
+    trunk.index = indexTo(prevIdx, &trunk.state);
+    return trunk;
 };
 
 fn resolveOn(trunk: &Trunk, value: ValueRef) -> ValueLookup {
@@ -324,11 +355,11 @@ fn contradictoryOn(trunk: &Trunk, seeds: &List<Int>) -> Bool {
 };
 
 fn withFactsAbove(trunk: Trunk, facts: &ValidatorContext) -> Trunk {
-    Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
-    ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } = state;
-    context = withFacts(context, facts);
-    index = indexFacts(index, context);
-    return Trunk { state: ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit }, index: index, trail: trail, saved: saved };
+    prevCtx = mem::replace(&mut trunk.state.context, emptyContext());
+    trunk.state.context = withFacts(prevCtx, facts);
+    prevIdx = mem::replace(&mut trunk.index, noFactIndex());
+    trunk.index = indexFacts(prevIdx, &trunk.state.context);
+    return trunkRecordStep(trunk);
 };
 
 struct TrunkRelationAnswer { pub trunk: Trunk, pub holds: Bool, pub hints: LimitHints };
@@ -352,7 +383,10 @@ fn sweepFailure(outcome: ValidationOutcome, trunk: Trunk) -> SweepResult {
     return SweepResult { result: ExecutionFlowResult { outcome: outcome, state: emptyState() }, dropped: [], exits: [], bodyArrivals: [], arrivals: 0, merges: 0, trunk: trunk };
 };
 
-fn settleWith(work: SweepWork, outcome: ValidationOutcome, block: Int) -> SweepWork {
+fn settleWith(work: SweepWork, outcome: ValidationOutcome, block: Int) -> SweepWork
+    [{}]
+    [{ affirm return.settled === true; }]
+{
     work.outcome = outcome;
     work.block = block;
     work.settled = true;
@@ -380,20 +414,28 @@ struct Opened { pub work: SweepWork, pub trunk: Trunk };
 
 fn opened(work: SweepWork) -> Opened {
     SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
-    empty = Trunk { state: emptyState(), index: noFactIndex(), trail: [], saved: [] };
+    empty = makeTrunk(emptyState(), noFactIndex());
     return Opened { work: SweepWork { trunk: empty, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges }, trunk: trunk };
 };
 
 fn stored(work: SweepWork, arrival: Arrival) -> SweepWork {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
-    top = intAt(live, size(live) - 1, -1);
-    if top >= 0 && top < size(marks) && markAtMost(get(marks, top), arrival.mark) = false {
-        return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: ValidationOutcome::InvalidGraph { block: block }, block: block, settled: true, arrivals: arrivals, merges: merges };
+    arrIdx = trunkHistoryIndex(&work.trunk, &arrival.mark);
+    if arrIdx < 0 {
+        b = work.block;
+        return settleWith(work, ValidationOutcome::InvalidGraph { block: b }, b);
     };
-    live.push(size(waiting));
-    marks.push(clone(arrival.mark));
-    waiting.push(arrival);
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges };
+    top = intAt(work.live, size(work.live) - 1, -1);
+    if top >= 0 && top < size(work.marks) {
+        topIdx = trunkHistoryIndex(&work.trunk, get(work.marks, top));
+        if topIdx < 0 || topIdx > arrIdx {
+            b = work.block;
+            return settleWith(work, ValidationOutcome::InvalidGraph { block: b }, b);
+        };
+    };
+    work.live.push(size(work.waiting));
+    work.marks.push(clone(arrival.mark));
+    work.waiting.push(arrival);
+    return work;
 };
 
 fn markOf(work: &SweepWork, position: Int) -> List<Int> {
@@ -403,78 +445,161 @@ fn markOf(work: &SweepWork, position: Int) -> List<Int> {
 struct TakenArrival { pub work: SweepWork, pub arrival: Arrival };
 
 fn takeArrival(work: SweepWork, position: Int) -> TakenArrival {
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
-    arrival = arrivalAtTop(trunk);
-    if position >= 0 && position < size(waiting) {
-        arrival = arrivalAt(waiting, position);
-        waiting.set(position, Arrival { mark: [], suffix: emptyContext(), overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), alloc: emptyAlloc(), localLimit: 0 });
-    } else { settled = true; outcome = ValidationOutcome::InvalidGraph { block: block }; };
-    consumed.insert(position);
-    return TakenArrival { work: SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges }, arrival: arrival };
+    arrival = arrivalAtTop(&work.trunk);
+    if position >= 0 && position < size(work.waiting) {
+        arrival = arrivalAt(&work.waiting, position);
+        work.waiting.set(position, Arrival { mark: [], suffix: emptyContext(), overlay: emptyIntMap(), ownTemplates: false, templates: noTemplates(), alloc: emptyAlloc(), localLimit: 0 });
+    } else {
+        b = work.block;
+        work.settled = true;
+        work.outcome = ValidationOutcome::InvalidGraph { block: b };
+    };
+    work.consumed.insert(position);
+    return TakenArrival { work: work, arrival: arrival };
 };
 
 fn rewindWork(work: SweepWork, target: &List<Int>) -> SweepWork {
     if work.settled { return work; };
-    SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges } = work;
-    broken = markAtMost(base, target) = false || markAtMost(target, trunkMark(trunk)) = false;
-    cut = size(live);
-    scan = size(live);
+    baseIdx = trunkHistoryIndex(&work.trunk, &work.base);
+    targetIdx = trunkHistoryIndex(&work.trunk, target);
+    curMark = trunkMark(&work.trunk);
+    broken = baseIdx < 0 || targetIdx < 0 || baseIdx > targetIdx || markAtMost(&work.base, target) = false || markAtMost(target, &curMark) = false;
+    cut = size(work.live);
+    scan = size(work.live);
     stop = false;
     while scan > 0 && stop = false [{ affirm scan >= 0; }] shrinks scan {
         scan = scan - 1;
-        p = intAt(live, scan, -1);
-        if consumed.contains(p) {
+        p = intAt(&work.live, scan, -1);
+        if work.consumed.contains(p) {
             cut = scan;
         } else {
-            at = markAt(marks, p);
-            if markAtMost(at, target) { stop = true; } else {
-                if markAtMost(target, at) = false { broken = true; };
+            at = markAt(&work.marks, p);
+            pIdx = trunkHistoryIndex(&work.trunk, &at);
+            if pIdx < 0 {
+                broken = true;
+                cut = scan;
+            } else if pIdx <= targetIdx {
+                stop = true;
+            } else {
+                if markAtMost(target, &at) = false { broken = true; };
                 cut = scan;
             };
         };
     };
     if broken {
-        return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: ValidationOutcome::InvalidGraph { block: block }, block: block, settled: true, arrivals: arrivals, merges: merges };
+        b = work.block;
+        return settleWith(work, ValidationOutcome::InvalidGraph { block: b }, b);
     };
     lifted = [];
-    for k in clampedStart(cut, size(live))..size(live) {
-        p = get(live, k);
-        if consumed.contains(p) = false { lifted.push(p); };
+    for k in clampedStart(cut, size(work.live))..size(work.live) {
+        p = get(&work.live, k);
+        if work.consumed.contains(p) = false { lifted.push(p); };
     };
-    live = positionsTo(live, cut);
-    for back in 0..size(lifted) {
-        p = intAt(lifted, size(lifted) - 1 -| back, -1);
-        if p >= 0 && p < size(waiting) && p < size(marks) {
-            trunk = rewindTrunk(trunk, markAt(marks, p));
-            arrival = arrivalAt(waiting, p);
-            waiting.set(p, rebased(trunk, arrival, target));
-            marks.set(p, clone(target));
+    prevLive = mem::replace(&mut work.live, []);
+    work.live = positionsTo(prevLive, cut);
+    Opened { work: rest, trunk: trunk } = opened(work);
+    for back in 0..size(&lifted) {
+        p = intAt(&lifted, size(&lifted) - 1 -| back, -1);
+        if p >= 0 && p < size(&rest.waiting) && p < size(&rest.marks) {
+            pm = markAt(&rest.marks, p);
+            trunk = rewindTrunk(trunk, &pm);
+            arrival = arrivalAt(&rest.waiting, p);
+            rb = rebased(&trunk, arrival, target);
+            rest.waiting.set(p, rb);
+            rest.marks.set(p, clone(target));
         };
     };
-    trunk = rewindTrunk(trunk, target);
-    for p in lifted { live.push(p); };
-    return SweepWork { trunk: trunk, base: base, waiting: waiting, marks: marks, live: live, consumed: consumed, pending: pending, exits: exits, bodyArrivals: bodyArrivals, dropped: dropped, outcome: outcome, block: block, settled: settled, arrivals: arrivals, merges: merges };
+    rest.trunk = rewindTrunk(trunk, target);
+    for p in lifted { rest.live.push(p); };
+    return rest;
 };
 
-fn mergeTaken(work: SweepWork, taken: &List<Int>) -> SweepWork {
+fn workArrivalHistoryIndex(work: &SweepWork, arrivalPos: Int) -> Int
+    [{}]
+    [{
+        affirm return >= -1;
+        affirm return >= 0 => return + 10 <= size(work.trunk.history);
+        affirm return >= 0 => arrivalPos >= 0;
+        affirm return >= 0 => arrivalPos < size(work.marks);
+        affirm return >= 0
+            => stampAtMatchesMark(work.trunk.history, return, get(work.marks, arrivalPos)) === true;
+    }]
+{
+    if arrivalPos >= 0 && arrivalPos < size(work.marks) {
+        return trunkHistoryIndex(&work.trunk, get(work.marks, arrivalPos));
+    };
+    return -1;
+};
+
+fn commonTakenHistoryIndex(work: &SweepWork, taken: &List<Int>) -> Int
+    [{}]
+    [{
+        affirm return >= -1;
+        affirm return >= 0 => return + 10 <= size(work.trunk.history);
+        affirm size(taken) = 0 => return = -1;
+        affirm forall i where return >= 0, i >= 0, i
+            < size(taken): workArrivalHistoryIndex(work, get(taken, i)) >= 0;
+    }]
+{
+    if size(taken) = 0 { return -1; };
+    minIdx = -1;
+    for position in 0..size(taken)
+        [{
+            affirm position >= 0;
+            affirm position <= size(taken);
+            affirm minIdx >= -1;
+            affirm minIdx >= 0 => minIdx + 10 <= size(work.trunk.history);
+            affirm position > 0 => minIdx >= 0;
+            affirm forall k where k >= 0, k < position: workArrivalHistoryIndex(work, get(taken, k))
+                >= 0;
+        }]
+    {
+        idx = workArrivalHistoryIndex(work, get(taken, position));
+        if idx < 0 { return -1; };
+        if minIdx < 0 || idx < minIdx { minIdx = idx; };
+    };
+    return minIdx;
+};
+
+fn mergeTaken(work: SweepWork, taken: &List<Int>) -> SweepWork
+    [{}]
+    [{
+        affirm size(taken) = 0 => return.settled === true;
+        affirm forall i where return.settled === false, i >= 0, i
+            < size(taken): workArrivalHistoryIndex(work, get(taken, i)) >= 0;
+    }]
+{
     if size(taken) = 0 { return settleWith(work, ValidationOutcome::Malformed { block: -1, step: -1 }, -1); };
-    common = markOf(work, get(taken, 0));
-    for position in 1..size(taken) { common = markMin(common, markOf(work, get(taken, position))); };
-    rewound = rewindWork(work, common);
+    if work.settled { return work; };
+    minIdx = commonTakenHistoryIndex(&work, taken);
+    if minIdx < 0 {
+        b = work.block;
+        return settleWith(work, ValidationOutcome::InvalidGraph { block: b }, b);
+    };
+    common = stampMarkAt(&work.trunk.history, minIdx);
+    rewound = rewindWork(work, &common);
     if rewound.settled { return rewound; };
     TakenArrival { work: first, arrival: folded } = takeArrival(rewound, get(taken, 0));
+    if first.settled { return first; };
     Opened { work: rest, trunk: trunk } = opened(first);
     trunk = extendedTrunk(trunk);
     for position in 1..size(taken) {
         TakenArrival { work: next, arrival: arrival } = takeArrival(rest, get(taken, position));
         rest = next;
-        folded = mergeArrivals(trunk, folded, arrival);
+        if rest.settled { return withTrunk(rest, trunk); };
+        mergedRes = mergeArrivalsChecked(&trunk, folded, arrival);
+        if mergedRes.ok = false {
+            rb = rest.block;
+            return settleWith(withTrunk(rest, trunk), ValidationOutcome::InvalidGraph { block: rb }, rb);
+        };
+        folded = mergedRes.arrival;
     };
     return withTrunk(rest, restore(trunk, folded));
 };
 
 fn materialized(work: SweepWork, position: Int) -> SweepWork {
-    rewound = rewindWork(work, markOf(work, position));
+    m = markOf(&work, position);
+    rewound = rewindWork(work, &m);
     if rewound.settled { return rewound; };
     TakenArrival { work: taken, arrival: arrival } = takeArrival(rewound, position);
     Opened { work: rest, trunk: trunk } = opened(taken);
@@ -646,10 +771,9 @@ fn assumeStep(term: Int, literal: Int) -> List<ExecutionStep> {
 };
 
 fn decidedTrunk(trunk: Trunk, term: Int, literal: Int) -> Trunk {
-    Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
-    ExecutionState { context: context, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit } = state;
-    decided = assumeBooleanFact(assumeRelation(context, ValidatorRelation::Equal, term, literal), index, term, literal);
-    return Trunk { state: ExecutionState { context: decided, locals: locals, templates: templates, alloc: alloc, localLimit: localLimit }, index: index, trail: trail, saved: saved };
+    prevCtx = mem::replace(&mut trunk.state.context, emptyContext());
+    trunk.state.context = assumeBooleanFact(assumeRelation(prevCtx, ValidatorRelation::Equal, term, literal), &trunk.index, term, literal);
+    return trunkRecordStep(trunk);
 };
 
 fn decides(trunk: &Trunk, term: Int, literal: Int) -> Bool {
@@ -772,10 +896,10 @@ fn testTermsOf(trunk: &Trunk, test: &LoopTest) -> TestTerms {
 
 fn loopEdgeTrunk(trunk: Trunk, relation: &ValidatorRelation, left: Int, right: Int) -> Trunk {
     if *relation is ValidatorRelation::Equal {
-        Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
+        Trunk { state: state, index: index, trail: trail, saved: saved, history: history, nextEpoch: nextEpoch } = trunk;
         state = assumedState(state, index, *relation, left, right);
         index = indexTo(index, state);
-        return Trunk { state: state, index: index, trail: trail, saved: saved };
+        return trunkRecordStep(Trunk { state: state, index: index, trail: trail, saved: saved, history: history, nextEpoch: nextEpoch });
     };
     facts = assumeBooleanTest(&trunk.state.context, &trunk.index, assumeRelation(emptyContext(), *relation, left, right), *relation, left, right);
     return withFactsAbove(trunk, facts);
@@ -874,20 +998,62 @@ fn hasExactOrderFact(orders: &List<OrderFact>, target: OrderFact) -> Bool {
     return false;
 };
 
-struct MergedBody { pub trunk: Trunk, pub arrival: Arrival };
+fn mergeBodyOrderEligible(ord: OrderFact, preNextTerm: Int) -> Bool
+    [{}]
+    [{
+        affirm return === true => ord.smaller >= 0;
+        affirm return === true => ord.smaller < preNextTerm;
+        affirm return === true => ord.greater >= 0;
+        affirm return === true => ord.greater < preNextTerm;
+        affirm ord.smaller >= 0
+            => ord.smaller < preNextTerm
+            => ord.greater >= 0
+            => ord.greater < preNextTerm
+            => return === true;
+    }]
+{
+    if ord.smaller < 0 { return false; };
+    if ord.smaller >= preNextTerm { return false; };
+    if ord.greater < 0 { return false; };
+    return ord.greater < preNextTerm;
+};
 
-fn mergeBodyArrivals(trunk: Trunk, arrivals: &List<Arrival>) -> MergedBody {
+struct MergedBody { pub ok: Bool, pub trunk: Trunk, pub arrival: Arrival };
+
+fn mergeBodyArrivals(trunk: Trunk, arrivals: &List<Arrival>) -> MergedBody
+    [{}]
+    [{
+        affirm forall k where return.ok === true, k >= 0, k
+            < size(arrivals): arrivalMatchesTrunk(trunk, get(arrivals, k)) === true;
+    }]
+{
     if size(arrivals) = 0 {
-        return MergedBody { trunk: trunk, arrival: arrivalAtTop(trunk) };
+        return MergedBody { ok: true, trunk: trunk, arrival: arrivalAtTop(trunk) };
+    };
+    for k in 0..size(arrivals)
+        [{
+            affirm k >= 0;
+            affirm k <= size(arrivals);
+            affirm forall j where j >= 0, j
+                < k: arrivalMatchesTrunk(trunk, get(arrivals, j)) === true;
+        }]
+    {
+        if arrivalMatchesTrunk(&trunk, get(arrivals, k)) { } else {
+            return MergedBody { ok: false, trunk: trunk, arrival: arrivalAtTop(&trunk) };
+        };
     };
     if size(arrivals) = 1 {
-        return MergedBody { trunk: trunk, arrival: clone(get(arrivals, 0)) };
+        return MergedBody { ok: true, trunk: trunk, arrival: clone(get(arrivals, 0)) };
     };
-    preNextTerm = trunk.state.alloc.nextTerm;
+    preNextTerm = trunkPrefixNextTerm(&trunk);
     cur = extendedTrunk(trunk);
     folded = clone(get(arrivals, 0));
     for i in 1..size(arrivals) {
-        folded = mergeArrivals(cur, folded, clone(get(arrivals, i)));
+        mergedRes = mergeArrivalsChecked(&cur, folded, clone(get(arrivals, i)));
+        if mergedRes.ok = false {
+            return MergedBody { ok: false, trunk: cur, arrival: arrivalAtTop(&cur) };
+        };
+        folded = mergedRes.arrival;
     };
     checked = 0;
     for ai in 0..size(arrivals) {
@@ -895,7 +1061,7 @@ fn mergeBodyArrivals(trunk: Trunk, arrivals: &List<Arrival>) -> MergedBody {
         for oi in 0..size(src.suffix.orders) {
             if checked < 16 {
                 ord = get(src.suffix.orders, oi);
-                if ord.smaller >= 0 && ord.smaller < preNextTerm && ord.greater >= 0 && ord.greater < preNextTerm && hasExactOrderFact(folded.suffix.orders, ord) = false {
+                if mergeBodyOrderEligible(ord, preNextTerm) && hasExactOrderFact(folded.suffix.orders, ord) = false {
                     checked = checked + 1;
                     goal = if ord.strict { ValidatorGoal::Less { left: ord.smaller, right: ord.greater } } else { ValidatorGoal::AtMost { left: ord.smaller, right: ord.greater } };
                     allHold = true;
@@ -911,7 +1077,7 @@ fn mergeBodyArrivals(trunk: Trunk, arrivals: &List<Arrival>) -> MergedBody {
             };
         };
     };
-    return MergedBody { trunk: cur, arrival: folded };
+    return MergedBody { ok: true, trunk: cur, arrival: folded };
 };
 
 fn loopCfgRound(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, Int>, frame: &LoopFrame, block: &ExecutionBlock, trunk: Trunk, cands: &CandidateSteps, total: Int, measure: Int, observation: &mut ProofObservation) -> LoopRound writes(observation)
@@ -972,7 +1138,10 @@ fn loopCfgRound(blocks: &HashMap<Int, ExecutionBlock>, partners: &MultiMap<Int, 
         dRec = setLoopObs(observation, id, 18);
         return LoopRound { swept: sweepFailure(ValidationOutcome::Unproved { block: id, step: -1, hints: startHints }, wfTrunk), exits: [] };
     };
-    MergedBody { trunk: preBodyTrunk, arrival: bodyEntry } = mergeBodyArrivals(wfTrunk, bodyArrivals);
+    MergedBody { ok: bodyOk, trunk: preBodyTrunk, arrival: bodyEntry } = mergeBodyArrivals(wfTrunk, bodyArrivals);
+    if bodyOk = false {
+        return LoopRound { swept: sweepFailure(ValidationOutcome::InvalidGraph { block: id }, preBodyTrunk), exits: [] };
+    };
     activeBody = clone(frame.active); activeBody.push(id);
     bodyFrame = LoopFrame {
         cfgLoop: true,
@@ -1689,7 +1858,7 @@ fn sweepExecution(blocks: &List<ExecutionBlock>, entry: Int, initial: &Execution
 };
 
 fn sweepObserved(blocks: &List<ExecutionBlock>, entry: Int, initial: &ExecutionState, observation: &mut ProofObservation) -> SweepResult writes(observation) {
-    if uniqueExecutionBlocks(blocks) = false { return withFinalState(sweepFailure(ValidationOutcome::InvalidGraph { block: entry }, Trunk { state: clone(initial), index: noFactIndex(), trail: [], saved: [] })); };
+    if uniqueExecutionBlocks(blocks) = false { return withFinalState(sweepFailure(ValidationOutcome::InvalidGraph { block: entry }, makeTrunk(clone(initial), noFactIndex()))); };
     whole = List::withCapacity(size(blocks));
     for blockPosition in 0..size(blocks) {
         block = get(blocks, blockPosition);
@@ -1697,7 +1866,7 @@ fn sweepObserved(blocks: &List<ExecutionBlock>, entry: Int, initial: &ExecutionS
         if block.end is ExecutionEnd::Loop {
             header = block.end as ExecutionEnd::Loop;
             if size(header.orTests) > 0 || header.variantTest is Option::Some {
-                return withFinalState(sweepFailure(ValidationOutcome::Malformed { block: block.id, step: -1 }, Trunk { state: clone(initial), index: noFactIndex(), trail: [], saved: [] }));
+                return withFinalState(sweepFailure(ValidationOutcome::Malformed { block: block.id, step: -1 }, makeTrunk(clone(initial), noFactIndex())));
             };
         };
         whole.push(block.id);
@@ -1738,14 +1907,25 @@ fn sweepObserved(blocks: &List<ExecutionBlock>, entry: Int, initial: &ExecutionS
     start = clone(initial);
     start.alloc = TermAllocator { hostLimit: hostLimit, nextTerm: nextTerm };
     start.localLimit = localLimit;
-    return withFinalState(sweep(executionTable(blocks), copyPartners(blocks), outer, entry, Trunk { state: start, index: noFactIndex(), trail: [], saved: [] }, size(blocks), 3 * size(blocks) + 3, observation));
+    if size(start.templates) > 0 {
+        frozenInit = noTemplates();
+        for ti in 0..size(start.templates) {
+            fr = freezeTemplate(&start.locals, get(start.templates, ti));
+            if fr.ok = false {
+                return withFinalState(sweepFailure(ValidationOutcome::Malformed { block: entry, step: -1 }, makeTrunk(start, noFactIndex())));
+            };
+            frozenInit.push(fr.template);
+        };
+        start.templates = frozenInit;
+    };
+    return withFinalState(sweep(executionTable(blocks), copyPartners(blocks), outer, entry, makeTrunk(start, noFactIndex()), size(blocks), 3 * size(blocks) + 3, observation));
 };
 
 fn withFinalState(swept: SweepResult) -> SweepResult {
     SweepResult { result: result, dropped: dropped, exits: exits, bodyArrivals: bodyArrivals, arrivals: arrivals, merges: merges, trunk: trunk } = swept;
-    Trunk { state: state, index: index, trail: trail, saved: saved } = trunk;
+    Trunk { state: state, index: index, trail: trail, saved: saved, history: history, nextEpoch: nextEpoch } = trunk;
     ExecutionFlowResult { outcome: outcome, state: none } = result;
-    return SweepResult { result: ExecutionFlowResult { outcome: outcome, state: state }, dropped: dropped, exits: exits, bodyArrivals: bodyArrivals, arrivals: arrivals, merges: merges, trunk: Trunk { state: emptyState(), index: index, trail: trail, saved: saved } };
+    return SweepResult { result: ExecutionFlowResult { outcome: outcome, state: state }, dropped: dropped, exits: exits, bodyArrivals: bodyArrivals, arrivals: arrivals, merges: merges, trunk: Trunk { state: emptyState(), index: index, trail: trail, saved: saved, history: history, nextEpoch: nextEpoch } };
 };
 
 fn validateExecutionObserved(blocks: &List<ExecutionBlock>, entry: Int, initial: &ExecutionState, obsOut: &mut List<Int>) -> ExecutionFlowResult writes(obsOut) {
