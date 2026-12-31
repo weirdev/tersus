@@ -72,7 +72,7 @@ import mir::encode::variants {
 };
 import mir::encode::wire {
     ArenaStepsResult, BuildState, CtorFieldId, EncStep, LambdaInfo, ProofSeqEntry, ScalarRelShape, StepsResult, ValidatorSymbol,
-    addProofHint, applyBuiltinStep, applySymStep, arraySizeSteps, assignStep, assumeStep, checkStep, checkStepRel, encStep, encStepRel, encStepTag, expectedValidatorRel, fieldSymbol, freshLocal, freshLocalIn,
+    addProofHint, applyBuiltinStep, applySymStep, arraySizeSteps, assignStep, assumeStep, canonicalCtorKey, checkStep, checkStepRel, encStep, encStepRel, encStepTag, expectedValidatorRel, fieldSymbol, freshLocal, freshLocalIn,
     havocStep, internSymbol, literalBigInt, literalInt, localRef,
     operandAt, prependCtorFields, scalarRelOfProof, splitConjuncts, splitImpliesParts, splitNameValue, splitTermItems, splitTermView, splitTransportNames, stripEncSteps, termRef, trimRecipes, validatorSymbol
 };
@@ -312,6 +312,7 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         if size(&args) != 1 { return unmodeledProof(extra, state); };
         proj = symbol.value as AstBuiltin::Project;
         field = splitNameValue(&penv.baseArena, &extra, proj.f);
+        variant = splitNameValue(&penv.baseArena, &extra, proj.n);
         object = proofOperand(penv, extra, env, get(&args, 0), state);
         if !object.ok { return object; };
         stObj = object.state;
@@ -319,7 +320,7 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         fnId = internSymbol(sym, &mut stObj);
         ov1 = clone(object.value);
         emptyOwner = String::new();
-        app = finishFieldProjection(penv, false, &emptyOwner, &field, &ov1, finishApplication(object.extra, fnSymbol(fnId), object.steps, [object.value], stObj));
+        app = finishFieldProjection(penv, &emptyOwner, &variant, &field, &ov1, finishApplication(object.extra, fnSymbol(fnId), object.steps, [object.value], stObj));
         if app.ok && app.value is ValueRef::Local {
             dFt = recordFieldTempType(penv, &mut app.state, (app.value as ValueRef::Local).local, &ov1, object.tyHint, &field);
         };
@@ -349,7 +350,8 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         sym = fieldSymbol(&penv.storage, &stObj, hasOwner, &ownerName, &field);
         fnId = internSymbol(sym, &mut stObj);
         ov2 = clone(object.value);
-        app = finishFieldProjection(penv, hasOwner, &ownerName, &field, &ov2, finishApplication(object.extra, fnSymbol(fnId), object.steps, [object.value], stObj));
+        variant = if hasOwner { String::new() } else { castVariantName(&penv.baseArena, &object.extra, get(&args, 0)) };
+        app = finishFieldProjection(penv, &ownerName, &variant, &field, &ov2, finishApplication(object.extra, fnSymbol(fnId), object.steps, [object.value], stObj));
         if app.ok && app.value is ValueRef::Local {
             dFt = recordFieldTempType(penv, &mut app.state, (app.value as ValueRef::Local).local, &ov2, object.tyHint, &field);
         };
@@ -1459,7 +1461,29 @@ fn sequenceSteps<'a>(op: Str<'a>, local: Int, args: &List<ValueRef>, state: Buil
     };
     return StepsResult { ok: false, steps: [], state: state };
 };
-fn finishFieldProjection(penv: &ProgramEnv, hasOwner: Bool, ownerName: &String, field: &String, objRef: &ValueRef, res: ProofResult) -> ProofResult ~ {
+// Rule clauses are not typed, so a field read there names its variant only in the cast below it.
+fn castVariantName(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> String ~ {
+    p = splitTermView(base, extra, id);
+    if !(p is PackTerm::Call) { return String::new(); };
+    symbol = proofBuiltin(base, extra, (p as PackTerm::Call).f);
+    if !symbol.found || !(symbol.value is AstBuiltin::Cast) { return String::new(); };
+    return splitNameValue(base, extra, (symbol.value as AstBuiltin::Cast).n);
+};
+// The index of the variant `name` names, or -1. A one-variant enum is read without a cast, so the
+// enum's own name names its variant.
+fn namedVariantIndex(decl: &TypeDeclInfo, name: &String) -> Int
+    [{}]
+    [{ affirm return < size(decl.enumVariants); }] ~ {
+    key = canonicalCtorKey(name.asStr());
+    for i in 0..size(&(*decl).enumVariants) {
+        variantKey = canonicalCtorKey(get((*decl).enumVariants, i).name.asStr());
+        if variantKey.asStr().same(key.asStr()) { return i; };
+    };
+    enumKey = canonicalCtorKey((*decl).name.asStr());
+    if size(&(*decl).enumVariants) = 1 && enumKey.asStr().same(key.asStr()) { return 0; };
+    return 0 - 1;
+};
+fn finishFieldProjection(penv: &ProgramEnv, ownerName: &String, variant: &String, field: &String, objRef: &ValueRef, res: ProofResult) -> ProofResult ~ {
     if !res.ok || res.state.inTemplate { return res; };
     rv = clone(res.value);
     if !(rv is ValueRef::Local) { return res; };
@@ -1479,7 +1503,7 @@ fn finishFieldProjection(penv: &ProgramEnv, hasOwner: Bool, ownerName: &String, 
             }
         );
     };
-    owner = if hasOwner && size(&ownerName.bytes) > 0 { clone(*ownerName) } else { String::new() };
+    owner = clone(*ownerName);
     if size(&owner.bytes) = 0 {
         ov = clone(*objRef);
         if ov is ValueRef::Local {
@@ -1516,29 +1540,30 @@ fn finishFieldProjection(penv: &ProgramEnv, hasOwner: Bool, ownerName: &String, 
                 };
             };
         } else {
-            vname = enumVariantOf(&owner);
-            for ev in &(*decl).enumVariants {
-                if size(&vname.bytes) = 0 || ev.name = vname || ev.name = owner {
-                    for sf in &ev.fields {
-                        if sf.name = *field {
-                            fty = unwrapRefTokens(&sf.ty);
-                            le = listElement(&penv.storage, &fty);
-                            if le is Option::Some {
-                                st.symbols.seqElemTypes.insert(floc, (le as Option::Some).value);
-                            } else if wordIs(&fty, 0, "array") {
-                                ae = typeEnd(&fty, 1);
-                                if ae > 1 && ae <= size(&fty) {
-                                    st.symbols.seqElemTypes.insert(floc, sliceTokens(&fty, 1, ae));
-                                };
-                            } else if wordIs(&fty, 0, "named") {
-                                st.symbols.structLocalTypes.insert(floc, instanceNameAt(&fty, 0));
+            // Siblings may give the field another type: with no variant named, nothing is known of it.
+            hasVariant = size(&variant.bytes) > 0;
+            variantAt = if hasVariant { namedVariantIndex(decl, variant) } else { namedVariantIndex(decl, &owner) };
+            if hasVariant && variantAt < 0 { return unmodeledProof(res.extra, st); };
+            if variantAt >= 0 {
+                for sf in &get((*decl).enumVariants, variantAt).fields {
+                    if sf.name = *field {
+                        fty = unwrapRefTokens(&sf.ty);
+                        le = listElement(&penv.storage, &fty);
+                        if le is Option::Some {
+                            st.symbols.seqElemTypes.insert(floc, (le as Option::Some).value);
+                        } else if wordIs(&fty, 0, "array") {
+                            ae = typeEnd(&fty, 1);
+                            if ae > 1 && ae <= size(&fty) {
+                                st.symbols.seqElemTypes.insert(floc, sliceTokens(&fty, 1, ae));
                             };
-                            if !st.inTemplate && !st.symbols.skipIntRangeChecks {
-                                bd = assumeTypeIntAndFieldBounds(penv, &fty, floc, steps, st);
-                                if !bd.ok { return unmodeledProof(res.extra, bd.state); };
-                                steps = bd.steps;
-                                st = bd.state;
-                            };
+                        } else if wordIs(&fty, 0, "named") {
+                            st.symbols.structLocalTypes.insert(floc, instanceNameAt(&fty, 0));
+                        };
+                        if !st.inTemplate && !st.symbols.skipIntRangeChecks {
+                            bd = assumeTypeIntAndFieldBounds(penv, &fty, floc, steps, st);
+                            if !bd.ok { return unmodeledProof(res.extra, bd.state); };
+                            steps = bd.steps;
+                            st = bd.state;
                         };
                     };
                 };
