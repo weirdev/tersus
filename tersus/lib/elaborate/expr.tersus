@@ -231,7 +231,12 @@ import elaborate::expplace {
     unwrapCloneBaseExpr,
     validateRebindTarget
 };
-import elaborate::exprmethods { autoBorrowMethodReceiver, inferDotArgs, inferMethodCall };
+import elaborate::exprmethods {
+    autoBorrowMethodReceiver,
+    inferDotArgs,
+    inferMethodCall,
+    sequenceType
+};
 import elaborate::exprnumeric {
     checkedArithmetic,
     inferCheckedArith,
@@ -240,6 +245,7 @@ import elaborate::exprnumeric {
     inferNumericPair,
     inferOrdering
 };
+import elaborate::implchecking { realSizeCount };
 import elaborate::integerlimits { hasAssociatedFunction, integerLimit, integerLimitExpr };
 import elaborate::out {
     emitIn,
@@ -425,6 +431,17 @@ fn inferDeclaredArg(st: St, params: &List<Int>, i: Int, e: Int) -> St ~ {
         return st;
     };
     if wanted < 0 || !integerType(&st, wanted) { return inferExpr(st, e); };
+    return inferIntegerArg(st, wanted, e);
+};
+fn sequenceIndex(op: AstPrim, i: Int) -> Bool {
+    if op is AstPrim::ListSliceCopy { return i = 1 || i = 2; };
+    return i = 1 && (op is AstPrim::Get || op is AstPrim::Set || op is AstPrim::SetMut || op is AstPrim::ListSet || op is AstPrim::Replace);
+};
+fn inferIndexArg(st: St, e: Int) -> St ~ {
+    st = simpleTy(st, TyKind::Int);
+    return inferIntegerArg(st, st.ty, e);
+};
+fn inferIntegerArg(st: St, wanted: Int, e: Int) -> St ~ {
     if needsIntegerContext(&st, wanted, e) { return inferExpected(st, String::fromStr("argument"), wanted, e, false); };
     st = inferExpr(st, e);
     if st.status != 0 { return st; };
@@ -460,7 +477,15 @@ fn inferArgs(st: St, ft: Int, args: &List<Int>, binders: &List<String>, callee: 
     if f.kind = TyKind::Forall && size(&f.args) > 0 { f = tyAt(st, resolve(&st, nth(&f.args, 0))); };
     params = [];
     if f.kind = TyKind::Fn { params = argsOfFn(&f); };
-    if size(params) != size(args) { return inferAll(st, args); };
+    if size(params) != size(args) {
+        // Size witnesses follow the source arguments in the signature.
+        if size(params) > size(args) && size(params) - size(args) = realSizeCount(binders) {
+            return inferDeclaredArgs(st, &params, args, false);
+        };
+        return inferAll(st, args);
+    };
+    calleeBuiltin = builtinHead(&st, callee);
+    prim = builtinPrimAt(&st, calleeBuiltin);
     tes = [];
     i = 0;
     while i < size(args) [{ affirm i >= 0; affirm size(params) = size(args); }] ~ {
@@ -484,7 +509,9 @@ fn inferArgs(st: St, ft: Int, args: &List<Int>, binders: &List<String>, callee: 
             };
         } else if hasDynOrConvertExpr(&st, a) {
             st = inferExpected(st, String::fromStr("expression result"), rawP, a, false);
-        } else if needsIntegerContext(&st, rawP, a) && builtinHead(&st, callee) < 0 {
+        } else if prim is Option::Some && sequenceIndex((prim as Option::Some).value, i) && sequenceType(&st, unrefOf(&st, resolve(&st, teHeadAt(&tes, 0)))) {
+            st = inferIntegerArg(st, rawP, a);
+        } else if calleeBuiltin < 0 && needsIntegerContext(&st, rawP, a) {
             st = inferExpected(st, String::fromStr("argument"), rawP, a, false);
         } else if isListTy(st, p) && literalContext(st, a) {
             st = inferExpected(st, String::fromStr("expression result"), p, a, false);
@@ -2342,6 +2369,16 @@ fn pointerCall(st: St, name: String, index: Int, args: &List<Int>) -> St ~ {
         if isIntBinOpPrim(primIdx) || isIntShiftPrim(primIdx) || isIntUnaryPrim(primIdx) || isIntBitCountPrim(primIdx) || isIntRotatePrim(primIdx) {
             return inferIntOp(st, primIdx, args);
         };
+    };
+    if hasPrimIdx && sequenceIndex(primIdx, 1) {
+        let values: List<TE> = [];
+        for a in args {
+            if sequenceIndex(primIdx, size(&values)) { st = inferIndexArg(st, a); }
+            else { st = inferExpr(st, a); };
+            if st.status != 0 { return st; };
+            values.push(takeTE(&mut st));
+        };
+        return pointerCallInferred(st, name, index, bIdxOpt, hasPrimIdx, primIdx, values);
     };
     st = inferAll(st, args);
     if st.status != 0 { return st; };
