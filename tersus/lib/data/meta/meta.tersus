@@ -1,6 +1,9 @@
 import std::core::types { Option };
 
 import data::codec::codec {
+    GenericArg,
+    Region,
+    Type,
     Token,
     Parsed,
     failed,
@@ -8,6 +11,7 @@ import data::codec::codec {
     nameAt,
     intAt,
     countAt,
+    intsAt,
     isWord,
     printInt,
     printWord,
@@ -15,7 +19,10 @@ import data::codec::codec {
     newLine,
     pushInt,
     pushWord,
-    pushName
+    pushName,
+    sliceTokenRange,
+    typeAt,
+    pushTokens
 };
 
 // Structured metadata for MIR locals and functions.
@@ -245,6 +252,19 @@ struct MirAttr {
 impl Clone for MirAttr { };
 impl Eq for MirAttr { };
 
+struct BoundRegionLink {
+    pub callerDef: Int, pub templateDef: Int, pub targetDef: Int, pub formal: String,
+};
+impl Clone for BoundRegionLink { };
+
+struct BoundRegionSite {
+    pub site: Int, pub block: Int,
+    pub template: String, pub templateKind: FnKind,
+    pub typeArg: Int, pub regionArg: Int, pub originalType: List<Token>,
+    pub call: List<Token>, pub linked: Option<BoundRegionLink>,
+};
+impl Clone for BoundRegionSite { };
+
 struct FnMeta {
     pub defId: Int,
     pub kind: FnKind,
@@ -261,6 +281,7 @@ struct FnMeta {
     pub exactEqLocals: List<Int>,
     pub hasDispatch: Bool,
     pub dispatchTargets: List<String>,
+    pub boundRegions: List<BoundRegionSite>,
 };
 impl Clone for FnMeta { };
 fn defaultFnMeta(kind: FnKind) -> FnMeta [{}] [{}] {
@@ -280,6 +301,7 @@ fn defaultFnMeta(kind: FnKind) -> FnMeta [{}] [{}] {
         exactEqLocals: [],
         hasDispatch: false,
         dispatchTargets: [],
+        boundRegions: [],
     };
 };
 fn hasMirAttr<'a>(attrs: &List<MirAttr>, name: Str<'a>) -> Bool [{}] [{}] {
@@ -396,7 +418,7 @@ fn fnMetaFlagInt(b: Bool) -> Int [{}] [{}] {
     if b { return 1; };
     return 0;
 };
-fn fnMetaAt(ts: &List<Token>) -> Parsed<FnMeta> [{}] [{}] {
+fn fnMetaPrefixAt(ts: &List<Token>) -> Parsed<FnMeta> [{}] [{}] {
     if size(ts) < 12 || !isWord(ts, 0, "fnmeta") || !isWord(ts, 1, "kind") { return failed(ts); };
     kwTok = get(ts, 2);
     if kwTok.quoted { return failed(ts); };
@@ -545,7 +567,6 @@ fn fnMetaAt(ts: &List<Token>) -> Parsed<FnMeta> [{}] [{}] {
         defId = (dp.out as Option::Some).value;
         p = dp.pos;
     };
-    if p != size(ts) { return failed(ts); };
     return done(FnMeta {
         defId: defId,
         kind: kind,
@@ -562,8 +583,96 @@ fn fnMetaAt(ts: &List<Token>) -> Parsed<FnMeta> [{}] [{}] {
         exactEqLocals: exactEqLocals,
         hasDispatch: hasDispatch,
         dispatchTargets: dispatchTargets,
+        boundRegions: [],
     }, p);
 };
+
+fn fnMetaAt(ts: &List<Token>) -> Parsed<FnMeta> [{}] [{}] {
+    parsed = fnMetaPrefixAt(ts);
+    if parsed.pos != size(ts) { return failed(ts); };
+    return parsed;
+};
+
+fn boundRegionLinkAt(ts: &List<Token>, at: Int) -> Parsed<Option<BoundRegionLink>> ~ {
+    if at < 0 || at >= size(ts) { return failed(ts); };
+    if isWord(ts, at, "unlinked") { return done(Option::None, at + 1); };
+    if !isWord(ts, at, "linked") || at > size(ts) - 5 { return failed(ts); };
+    ids = intsAt(ts, at + 1, 3);
+    let Option::Some { value: values } = ids.out else { return failed(ts); };
+    caller = get(&values, 0); template = get(&values, 1); target = get(&values, 2);
+    formal = nameAt(ts, at + 4);
+    let Option::Some { value: name } = formal.out else { return failed(ts); };
+    if caller < 0 || template < 0 || target < 0 || size(&name.bytes) = 0 { return failed(ts); };
+    return done(Option::Some { value: BoundRegionLink { callerDef: caller, templateDef: template, targetDef: target, formal: name } }, formal.pos);
+};
+
+fn validBoundRegionType(ty: &Type, regionArg: Int) -> Bool ~ {
+    if !(ty is Type::TNamed) { return false; };
+    named = ty as Type::TNamed;
+    if size(&named.base.bytes) = 0 || regionArg < 0 || regionArg != size(&named.args) - 1 { return false; };
+    for i in 0..size(&named.args) {
+        arg = get(&named.args, i);
+        if i = regionArg {
+            if !(arg is GenericArg::RegionArg) || !((arg as GenericArg::RegionArg).rg is Region::RSystem) { return false; };
+        } else if arg is GenericArg::RegionArg {
+            return false;
+        };
+    };
+    return true;
+};
+
+fn boundRegionSiteAt(ts: &List<Token>, at: Int) -> Parsed<BoundRegionSite> ~ {
+    if at < 0 || at > size(ts) - 7 { return failed(ts); };
+    let Option::Some { value: nums } = intsAt(ts, at, 4).out else { return failed(ts); };
+    site = get(&nums, 0); block = get(&nums, 1); typeArg = get(&nums, 2); regionArg = get(&nums, 3);
+    if site < 0 || block < 0 || typeArg < 0 || regionArg < 0 { return failed(ts); };
+    tn = nameAt(ts, at + 4);
+    let Option::Some { value: template } = tn.out else { return failed(ts); };
+    kindToken = get(ts, at + 5);
+    if kindToken.quoted || size(&template.bytes) = 0 { return failed(ts); };
+    let Option::Some { value: kind } = fnKindFromWord(&kindToken.text) else { return failed(ts); };
+    ty = typeAt(ts, at + 6);
+    let Option::Some { value: original } = ty.out else { return failed(ts); };
+    if !validBoundRegionType(&original, regionArg) || ty.pos < at + 6 || ty.pos >= size(ts) { return failed(ts); };
+    originalTokens = sliceTokenRange(ts, at + 6, ty.pos);
+    link = boundRegionLinkAt(ts, ty.pos);
+    let Option::Some { value: linked } = link.out else { return failed(ts); };
+    if link.pos < 0 || link.pos >= size(ts) { return failed(ts); };
+    nr = countAt(ts, link.pos);
+    let Option::Some { value: n } = nr.out else { return failed(ts); };
+    start = link.pos + 1;
+    if n < 4 || n > size(ts) - start { return failed(ts); };
+    if !isWord(ts, start, "call") || !isWord(ts, start + 1, "const") || !isWord(ts, start + 2, "fn") || !get(ts, start + 3).quoted { return failed(ts); };
+    end = start + n;
+    return done(BoundRegionSite { site: site, block: block, template: template, templateKind: kind, typeArg: typeArg, regionArg: regionArg, originalType: originalTokens, call: sliceTokenRange(ts, start, end), linked: linked }, end);
+};
+
+fn proofFnMetaAt(ts: &List<Token>) -> Parsed<FnMeta> ~ {
+    parsed = fnMetaPrefixAt(ts);
+    if parsed.pos = size(ts) { return parsed; };
+    if parsed.out is Option::None { return failed(ts); };
+    meta = clone((parsed.out as Option::Some).value);
+    at = parsed.pos;
+    if at < 0 || at > size(ts) - 3 || !isWord(ts, at, "boundregions") || !isWord(ts, at + 1, "1") { return failed(ts); };
+    countPos = at + 2;
+    if countPos < 0 || countPos >= size(ts) { return failed(ts); };
+    countToken = countAt(ts, countPos);
+    let Option::Some { value: count } = countToken.out else { return failed(ts); };
+    if count <= 0 { return failed(ts); };
+    at = countToken.pos;
+    ids = HashSet::new(); blocks = HashSet::new();
+    for i in 0..count {
+        site = boundRegionSiteAt(ts, at);
+        let Option::Some { value: value } = site.out else { return failed(ts); };
+        if ids.contains(value.site) || blocks.contains(value.block) { return failed(ts); };
+        ids.insert(value.site); blocks.insert(value.block);
+        meta.boundRegions.push(value);
+        at = site.pos;
+    };
+    if at != size(ts) { return failed(ts); };
+    return done(meta, at);
+};
+
 fn fnMetaTokens(m: &FnMeta) -> List<Token> [{}] [{}] {
     out = [
         Token { quoted: false, text: String::fromStr("fnmeta") },
@@ -732,6 +841,74 @@ fn fnMetaLine(m: &FnMeta) -> String ~ {
 fn pushFnMeta(buf: &mut String, m: &FnMeta) -> Int writes(buf) ~ {
     d0 = pushFnMetaBody(buf, m);
     d1 = buf.pushByte(toByte(10));
+    return 0;
+};
+
+fn boundRegionWord<'a>(s: Str<'a>) -> Token ~ { return Token { quoted: false, text: s.toString() }; };
+fn boundRegionInt(n: Int) -> Token ~ { return Token { quoted: false, text: String::fromInt(n) }; };
+fn boundRegionName(s: &String) -> Token ~ { return Token { quoted: true, text: clone(s) }; };
+
+fn boundRegionTokens(sites: &List<BoundRegionSite>) -> List<Token> ~ {
+    if size(sites) = 0 { return []; };
+    out = [boundRegionWord("boundregions"), boundRegionWord("1"), boundRegionInt(size(sites))];
+    for s in sites {
+        out.push(boundRegionInt(s.site)); out.push(boundRegionInt(s.block));
+        out.push(boundRegionInt(s.typeArg)); out.push(boundRegionInt(s.regionArg));
+        out.push(boundRegionName(&s.template)); out.push(boundRegionWord(fnKindWord(s.templateKind)));
+        out = pushTokens(out, &s.originalType);
+        if s.linked is Option::Some {
+            linked = s.linked as Option::Some;
+            out.push(boundRegionWord("linked"));
+            out.push(boundRegionInt(linked.value.callerDef)); out.push(boundRegionInt(linked.value.templateDef));
+            out.push(boundRegionInt(linked.value.targetDef)); out.push(boundRegionName(&linked.value.formal));
+        } else {
+            out.push(boundRegionWord("unlinked"));
+        };
+        out.push(boundRegionInt(size(&s.call)));
+        out = pushTokens(out, &s.call);
+    };
+    return out;
+};
+
+fn proofFnMetaTokens(m: &FnMeta) -> List<Token> ~ {
+    out = fnMetaTokens(m);
+    if size(&m.boundRegions) = 0 { return out; };
+    suffix = boundRegionTokens(&m.boundRegions);
+    return pushTokens(out, &suffix);
+};
+
+fn pushBoundRegionSuffix(buf: &mut String, m: &FnMeta) -> Int writes(buf) ~ {
+    if size(&m.boundRegions) = 0 { return 0; };
+    suffix = boundRegionTokens(&m.boundRegions);
+    for t in &suffix {
+        if t.quoted { d = pushName(buf, &t.text); }
+        else { d = pushWord(buf, t.text.asStr()); };
+    };
+    return 0;
+};
+
+fn sameBoundRegionEvidence(a: &FnMeta, b: &FnMeta) -> Bool ~ {
+    if size(&a.boundRegions) != size(&b.boundRegions) { return false; };
+    if size(&a.boundRegions) = 0 { return true; };
+    aa = boundRegionTokens(&a.boundRegions); bb = boundRegionTokens(&b.boundRegions);
+    if size(&aa) != size(&bb) { return false; };
+    for i in 0..size(&aa) {
+        x = get(&aa, i); y = get(&bb, i);
+        if x.quoted != y.quoted || x.text != y.text { return false; };
+    };
+    return true;
+};
+
+fn proofFnMetaLine(m: &FnMeta) -> String ~ {
+    out = fnMetaLine(m);
+    d = pushBoundRegionSuffix(&mut out, m);
+    return out;
+};
+
+fn pushProofFnMeta(buf: &mut String, m: &FnMeta) -> Int writes(buf) ~ {
+    d0 = pushFnMetaBody(buf, m);
+    d1 = pushBoundRegionSuffix(buf, m);
+    d2 = buf.pushByte(toByte(10));
     return 0;
 };
 
