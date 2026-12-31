@@ -15,7 +15,7 @@ import mir::full::read { noFull };
 import mir::full::tokens { quotedAt, textAt, textStrAt, wordIs };
 import mir::full::write { compactProgramArena };
 
-import compiler::bootstrap { Toolchain, runtimeImportSource };
+import compiler::bootstrap { Toolchain, defaultEmitUnitOpts, runtimeImportSource };
 import compiler::bootstrap::materialize { materializeExecutable };
 import compiler::bootstrap::toolchain { profileBuildEnabled };
 import compiler::capture {
@@ -26,6 +26,7 @@ import compiler::capture {
     captureFileEntryWithRoots,
     captureSourceTextFromSnap
 };
+import compiler::coverage { coverageError, parseProved, renderProved };
 import compiler::elf { auditElfPath };
 import compiler::os {
     Worker,
@@ -60,7 +61,7 @@ import compiler::pipeline {
     captureFullMir,
     elaborateAndLink,
     hashFullProgram,
-    lowerAndEmitFused,
+    lowerAndEmitUnchecked,
     profEnabled,
     profLog,
     runE0,
@@ -86,7 +87,8 @@ import compiler::proofbatch {
 struct ProofOut {
     pub ok: Bool,
     pub refused: Bool,
-    pub error: String
+    pub error: String,
+    pub proved: List<String>
 };
 impl Clone for ProofOut { };
 
@@ -1408,12 +1410,12 @@ fn directEntriesToFrames(entries: List<E0EncodedEntry>) -> List<EncodedFrame> ~ 
     return out;
 };
 
-fn storePreEncodeMarker(cacheDir: &String, verdictNs: &String, marker: &String) -> Int ~ {
+fn storePreEncodeMarker(cacheDir: &String, verdictNs: &String, marker: &String, proved: &List<String>) -> Int ~ {
     if size(&marker.bytes) = 0 { return 0; };
     vDirName = verdictDirName(verdictNs);
     vDir = joinPath(cacheDir, &vDirName);
     dMk = ensureDir(&vDir);
-    dWr = writeFileAtomic(marker, String::fromStr("VERIFIED\n"), 420);
+    dWr = writeFileAtomic(marker, renderProved(proved), 420);
     return 0;
 };
 
@@ -1423,7 +1425,8 @@ struct ProofDetailedOut {
     pub error: String,
     pub uncachedFrames: Int,
     pub usedPool: Bool,
-    pub noteReplayed: Bool
+    pub noteReplayed: Bool,
+    pub proved: List<String>
 };
 
 fn proofDetailedErr(msg: String) -> ProofDetailedOut ~ {
@@ -1431,7 +1434,32 @@ fn proofDetailedErr(msg: String) -> ProofDetailedOut ~ {
 };
 
 fn proofDetailedFailure(refused: Bool, msg: String) -> ProofDetailedOut ~ {
-    return ProofDetailedOut { ok: false, refused: refused, error: msg, uncachedFrames: 0, usedPool: false, noteReplayed: false };
+    return ProofDetailedOut { ok: false, refused: refused, error: msg, uncachedFrames: 0, usedPool: false, noteReplayed: false, proved: [] };
+};
+
+// The functions a stored verdict covers, or none when there is no verdict to reuse.
+fn storedProved(marker: &String) -> Option<List<String>> ~ {
+    if size(&marker.bytes) = 0 || !isFile(marker) { return Option::None; };
+    stored = readFileAll(marker);
+    if !stored.ok { return Option::None; };
+    return parseProved(&stored.value);
+};
+fn appendNames(out: &mut List<String>, names: &List<String>) -> Int ~ {
+    for n in names { (*out).push(clone(n)); };
+    return size(names);
+};
+// The storage proof has an entry of its own, `main`, which says nothing of the program's.
+fn appendCoreNames(out: &mut List<String>, names: &List<String>) -> Int ~ {
+    for n in names { if !n.eqStr("main") { (*out).push(clone(n)); }; };
+    return size(names);
+};
+fn frameNames(frames: &List<EncodedFrame>, proved: &mut List<String>) -> Int ~ {
+    for f in frames { (*proved).push(clone(f.name)); };
+    return size(frames);
+};
+fn frameViewNames<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, kept: &List<Int>, proved: &mut List<String>) -> Int ~ {
+    for i in kept { if i >= 0 && i < size(spans) { (*proved).push(get(spans, i).view(encoded).name.toString()); }; };
+    return size(kept);
 };
 
 fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: &LinkOut, skipCache: Bool) -> ProofDetailedOut ~ {
@@ -1455,6 +1483,7 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
     transport = if e0.directE0 { "typed-" } else { "framed-" };
     let physBridges: HashSet<String> = HashSet::new();
     coreSelector = String::fromStr("no-core");
+    let proved: List<String> = [];
 
     tPhys = monotonicMs();
     if prof {
@@ -1470,11 +1499,13 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
         physMark = if usePreEncodeCache {
             coreSelector = sha256String(&sMirRes.value);
             if size(&coreSelector.bytes) = 64 {
-                physKey = "phys-v3-".concat(transport).concatStr(coreSelector.asStr());
+                physKey = "phys-v5-".concat(transport).concatStr(coreSelector.asStr());
                 verdictMarkerPath(cacheDir, &val.verdictNs, &physKey)
             } else { String::new() }
         } else { String::new() };
-        if size(&physMark.bytes) = 0 || !isFile(&physMark) {
+        physStored = storedProved(&physMark);
+        if physStored is Option::None {
+            let physProved: List<String> = [];
             sCheck = if e0.directE0 {
                 seResp = callE0Direct(e0ReqEncode(compactProgramArena(corePrep.view), true, true));
                 if !seResp.ok {
@@ -1489,6 +1520,7 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
                     return proofDetailedErr(String::fromStr("malformed validation encoder OK header"));
                 };
                 sFrames = directEntriesToFrames(seResp.entries);
+                dNp = frameNames(&sFrames, &mut physProved);
                 runValidatorFrames(&val.path, &val.hash16, &val.verdictNs, cacheDir, sFrames, useFrameCache, prof, traceKeys, e0, true, &sMirRes.value, false, &linked.linkedProg, false)
             } else {
                 sN = size(&sMirRes.value.bytes);
@@ -1505,12 +1537,15 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
                 if !sBatch.ok { return proofDetailedErr(sBatch.error); };
                 let noBridges: HashSet<String> = HashSet::new();
                 sKept = filterBridgeFrameIndices(sEncV, &sBatch.spans, &noBridges);
+                dNv = frameViewNames(sEncV, &sBatch.spans, &sKept, &mut physProved);
                 runValidatorFrameViews(&val.path, &val.verdictNs, cacheDir, sEncV, &sBatch.spans, &sKept, useFrameCache, prof, traceKeys, e0, true, &sMirRes.value)
             };
             if !sCheck.ok { return proofDetailedErr(sCheck.error); };
-            dWrP = storePreEncodeMarker(cacheDir, &val.verdictNs, &physMark);
+            dWrP = storePreEncodeMarker(cacheDir, &val.verdictNs, &physMark, &physProved);
+            dCp = appendCoreNames(&mut proved, &physProved);
             dpEncP = profLog(prof, "val_phys_encode", tPhys);
         } else {
+            dCh = appendCoreNames(&mut proved, &(physStored as Option::Some).value);
             dpHitP = profLog(prof, "val_phys_cache_hit", tPhys);
         };
     };
@@ -1526,14 +1561,16 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
     progMark = if usePreEncodeCache {
         progSha = if e0.directE0 { hashFullProgram(&prep.view) } else { sha256String(&viewMirRes.value) };
         if size(&progSha.bytes) = 64 && (!linked.hasCore || size(&coreSelector.bytes) = 64) {
-            mode = if prep.mono { "prog-mono-v3-" } else { "prog-plain-v3-" };
+            mode = if prep.mono { "prog-mono-v5-" } else { "prog-plain-v5-" };
             // The physical proof view supplies the bridge set used to select logical frames.
             progKey = mode.concat(transport).concatStr(progSha.asStr()).concatStr("-").concatStr(coreSelector.asStr());
             verdictMarkerPath(cacheDir, &val.verdictNs, &progKey)
         } else { String::new() }
     } else { String::new() };
     dpSer = profLog(prof, "val_prep_ser_sha", tSer);
-    if size(&progMark.bytes) = 0 || !isFile(&progMark) {
+    progStored = storedProved(&progMark);
+    if progStored is Option::None {
+        let progProved: List<String> = [];
         tEnc = monotonicMs();
         if e0.directE0 {
             compView = compactProgramArena(prep.view);
@@ -1554,6 +1591,7 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
             rawFrames = directEntriesToFrames(eResp.entries);
             tRun = monotonicMs();
             framesToCheck = filterBridgeFrames(rawFrames, &physBridges);
+            dNf = frameNames(&framesToCheck, &mut progProved);
             vCheck = runValidatorFramesDetailed(&val.path, &val.hash16, &val.verdictNs, cacheDir, framesToCheck, useFrameCache, prof, traceKeys, e0, prep.mono, &viewMirRes.value, allowNoteReplay, &linked.linkedProg, !hasSelected, allowNoteReplay);
             dpRun = profLog(prof, "val_run", tRun);
             if !vCheck.ok {
@@ -1563,17 +1601,20 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
                     error: vCheck.error,
                     uncachedFrames: vCheck.uncachedFrames,
                     usedPool: vCheck.usedPool,
-                    noteReplayed: vCheck.noteReplayed
+                    noteReplayed: vCheck.noteReplayed,
+                    proved: []
                 };
             };
-            dWrV = storePreEncodeMarker(cacheDir, &val.verdictNs, &progMark);
+            dWrV = storePreEncodeMarker(cacheDir, &val.verdictNs, &progMark, &progProved);
+            dAp = appendNames(&mut proved, &progProved);
             return ProofDetailedOut {
                 ok: true,
                 refused: false,
                 error: String::new(),
                 uncachedFrames: vCheck.uncachedFrames,
                 usedPool: vCheck.usedPool,
-                noteReplayed: vCheck.noteReplayed
+                noteReplayed: vCheck.noteReplayed,
+                proved: proved
             };
         } else {
             vN = size(&viewMirRes.value.bytes);
@@ -1591,17 +1632,20 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
             if !batch.ok { return proofDetailedFailure(batch.refused, batch.error); };
             tRun = monotonicMs();
             keptIdx = filterBridgeFrameIndices(encV, &batch.spans, &physBridges);
+            dNk = frameViewNames(encV, &batch.spans, &keptIdx, &mut progProved);
             vc1 = runValidatorFrameViews(&val.path, &val.verdictNs, cacheDir, encV, &batch.spans, &keptIdx, useFrameCache, prof, traceKeys, e0, prep.mono, &viewMirRes.value);
             dpRun = profLog(prof, "val_run", tRun);
             if !vc1.ok { return proofDetailedFailure(vc1.refused, vc1.error); };
-            dWrV = storePreEncodeMarker(cacheDir, &val.verdictNs, &progMark);
-            return ProofDetailedOut { ok: true, refused: false, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false };
+            dWrV = storePreEncodeMarker(cacheDir, &val.verdictNs, &progMark, &progProved);
+            dAv = appendNames(&mut proved, &progProved);
+            return ProofDetailedOut { ok: true, refused: false, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false, proved: proved };
         };
     } else {
+        dAs = appendNames(&mut proved, &(progStored as Option::Some).value);
         dpHitV = profLog(prof, "val_prog_cache_hit", tSer);
     };
 
-    return ProofDetailedOut { ok: true, refused: false, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false };
+    return ProofDetailedOut { ok: true, refused: false, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false, proved: proved };
 };
 
 struct PreparedLibVal {
@@ -1679,7 +1723,7 @@ fn encodeProgramFrames(e0: &Worker, view: FullProgram, mono: Bool, physical: Boo
 
 fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: &LinkOut, skipCache: Bool) -> ProofOut ~ {
     d = validateLinkedProgramDetailed(e0, val, cacheDir, linked, skipCache);
-    return ProofOut { ok: d.ok, refused: d.refused, error: d.error };
+    return ProofOut { ok: d.ok, refused: d.refused, error: d.error, proved: d.proved };
 };
 
 // REQ-008: Build the validator from lib/validation/ and prove ALL THREE fresh sides before caching or trusting it.
@@ -1770,7 +1814,7 @@ fn ensureValidatorEntry(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bo
         certRd = readFileAll(&certPath);
         binSha = sha256FileStd(&valBin);
         if certRd.ok && binSha.ok {
-            expectedPrefix = "checks-v5 ".concatString(&binSha.value);
+            expectedPrefix = "checks-v7 ".concatString(&binSha.value);
             if certRd.value.startsWith(expectedPrefix.asStr()) {
                 aud = auditElfPath(&valBin);
                 if aud.ok {
@@ -1784,7 +1828,9 @@ fn ensureValidatorEntry(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bo
     if !valLinked.ok { return valErr("validator link failed: ".concatString(&valLinked.error)); };
     if !valLinked.hasCore { return valErr(String::fromStr("validator link missing std::core")); };
 
-    valIr = lowerAndEmitFused(e0, valLinked.linkedProg.clone(), false, capVal.hasStd);
+    valEmit = defaultEmitUnitOpts();
+    valEmit.trustedStd = capVal.hasStd;
+    valIr = lowerAndEmitUnchecked(e0, valLinked.linkedProg.clone(), false, &valEmit, String::new());
     if !valIr.ok { return valErr("validator emit failed: ".concatString(&valIr.error)); };
 
     candPath = joinPath(&tc.cacheDir, &candName);
@@ -1799,6 +1845,11 @@ fn ensureValidatorEntry(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bo
     if !s12.ok {
         du = unlinkPath(&candPath);
         return valErr("validator self-check failed (side 1/2): ".concatString(&s12.error));
+    };
+    why12 = coverageError(&valIr.emitted, &s12.proved);
+    if size(&why12.bytes) > 0 {
+        du = unlinkPath(&candPath);
+        return valErr("validator self-check failed (side 1/2): ".concatString(&why12));
     };
 
     rtLinked = elaborateAndLink(f0, e0, capRt.request, capRt.hasStd);
@@ -1817,7 +1868,7 @@ fn ensureValidatorEntry(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bo
         return valErr(String::fromStr("could not publish certified validator"));
     };
     certBody = String { bytes: List::withCapacity(11 + size(&candSha.value.bytes)) };
-    dCb0 = certBody.pushStrView("checks-v5 ");
+    dCb0 = certBody.pushStrView("checks-v7 ");
     dCb1 = certBody.pushStr(&candSha.value);
     dCb2 = certBody.pushByte(toByte(10));
     if !writeFileAtomic(&certPath, &certBody, 384) {

@@ -116,7 +116,7 @@ encoder_sha=$(sha256sum -- "$compiler" | awk '{print $1}')
 matches=()
 for cert in "$TERSUS_CACHE_DIR"/validator-checked-*.cert; do
     read -r cert_version val_sha extra < "$cert" || continue
-    [[ $cert_version == checks-v5 && $val_sha =~ ^[0-9a-f]{64}$ && -z $extra ]] || continue
+    [[ $cert_version == checks-v7 && $val_sha =~ ^[0-9a-f]{64}$ && -z $extra ]] || continue
     candidate_ns=$(printf 'verdict-v2\n%s\n%s' "$val_sha" "$encoder_sha" | sha256sum | awk '{print $1}')
     [[ $candidate_ns == "$active_ns" ]] || continue
     bin=${cert%.cert}
@@ -125,7 +125,7 @@ for cert in "$TERSUS_CACHE_DIR"/validator-checked-*.cert; do
     fi
 done
 if [[ ${#matches[@]} -lt 1 ]]; then
-    printf 'expected at least one checks-v5 validator matching namespace %s, found %s\n' "$active_ns" "${#matches[@]}" >&2
+    printf 'expected at least one checks-v7 validator matching namespace %s, found %s\n' "$active_ns" "${#matches[@]}" >&2
     exit 1
 fi
 VAL_BIN=${matches[0]}

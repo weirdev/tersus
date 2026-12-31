@@ -121,7 +121,8 @@ class ManifestTest(unittest.TestCase):
              'validator_observation_launcher', 'loop_observation'],
         ])
         self.assertEqual([s.name for s in heavy_b1.lanes[0].suites],
-                         ['native_declarations', 'opt_replay', 'counted_loops', 'hrtb-pr1', 'hrtb-pr2'])
+                         ['native_declarations', 'proof_coverage:checked', 'opt_replay', 'counted_loops',
+                          'hrtb-pr1', 'hrtb-pr2'])
         self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
                          ['selected_imports:fast'])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_b2.lanes], [

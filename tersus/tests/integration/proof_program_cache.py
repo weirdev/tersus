@@ -15,7 +15,7 @@ import traceback
 
 REPO = Path(__file__).resolve().parents[2]
 HEX = r'[0-9a-f]{64}'
-OUTER = re.compile(rf'(phys|prog-plain|prog-mono)-v3-(typed|framed)-({HEX})(?:-(no-core|{HEX}))?')
+OUTER = re.compile(rf'(phys|prog-plain|prog-mono)-v5-(typed|framed)-({HEX})(?:-(no-core|{HEX}))?')
 SOURCE = 'xs = [11, 22];\nreturn get(xs, 0);\n'
 BATCH_SUMMARY = re.compile(
     r'^\[PROF\] val_batches: (typed|framed) hits=(\d+) misses=(\d+) batches=(\d+) '
@@ -339,6 +339,21 @@ def exercise(binary, legacy, root):
             expect_schedule(report, 'framed', report['hits'], [])
         assert markers() == before_subprocess and frame_stamps() == fs_sub
 
+        # A library function with bounds is proved as written, although only copies of it are linked for the program.
+        std = root / 'std-bounded'
+        shutil.copytree(REPO / 'lib/std', std)
+        std_map = std / 'map/map.tersus'
+        text = std_map.read_text()
+        head = '    fn replace(self: Self, value: V) -> V {\n'
+        assert text.count(head) == 1, 'update the library fixture'
+        std_map.write_text(text.replace(head, head + '        affirm 0 = 1;\n'))
+        src.write_text('import std::map { HashMap, MapEntry };\nlet m: HashMap<Int, Int> = HashMap::new();\n'
+                       'd = m.insert(1, 2);\nreturn match m.entry(1) {\n    MapEntry::Occupied { entry: e } => e.replace(3),\n'
+                       '    MapEntry::Vacant { entry: e } => 0,\n};\n')
+        proc = run(binary, '--std-root', str(std), 'check', str(src), expected_rc=1)
+        assert 'Could not prove: 0 = 1' in proc.stderr and refused_named(proc.stderr, '<std$map$map$OccupiedEntry>::replace'), proc.stderr
+        print('PASS a false claim in a library function with bounds is refused', flush=True)
+
         src.write_text('return 0;\n')
         before_plain = markers()
         check(binary, 'plain proof with no core encodes', has_core=False, flags=('--no-prelude',))
@@ -347,6 +362,29 @@ def exercise(binary, legacy, root):
         mode, transport, _, selector = fields(next(iter(plain)))
         assert (mode, transport, selector) == ('prog-plain', 'typed', 'no-core')
         check(binary, 'plain proof with no core warm hit', has_core=False, hit=True, flags=('--no-prelude',))
+
+        # A verdict covers only the functions it names, and native code is refused for any other it would run.
+        src.write_text('fn once(x: Int) -> Int { return x +| 1; };\nreturn once(4);\n')
+        before_run = markers()
+        assert run(binary, 'run', str(src)).stdout == '5\n'
+        named = [m for m in markers() - before_run if fields(m)[0].startswith('prog-')]
+        assert len(named) == 1, named
+        verdict = named[0].read_text()
+        rows = verdict.splitlines()
+        assert rows[0] == f'proved {len(rows) - 2}' and rows[-1] == 'end' and {'once', 'main'} <= set(rows), verdict
+        for lost in ('once', 'main'):
+            fewer = [r for r in rows[1:-1] if r != lost]
+            named[0].write_text('\n'.join([f'proved {len(fewer)}', *fewer, 'end', '']))
+            proc = run(binary, 'run', str(src), expected_rc=1)
+            assert '[PROF] val_prog_cache_hit:' in proc.stderr and proc.stdout == '', proc.stderr
+            assert f'native code would run a function that was not proved: {lost}\n' in proc.stderr, proc.stderr
+            print(f'PASS native code is refused when no verdict covers {lost}', flush=True)
+        for stale in ('1', 'proved 1\nonce\n', '\n'.join(['proved 1', *rows[1:]]), verdict[:-1]):
+            named[0].write_text(stale)
+            proc = run(binary, 'run', str(src))
+            assert proc.stdout == '5\n' and '[PROF] val_prog_cache_hit:' not in proc.stderr, (stale, proc.stderr)
+            assert named[0].read_text() == verdict, stale
+        print('PASS a verdict that does not list what it proved is not reused', flush=True)
 
         for mode, transport, setting, salt in [('typed', 'typed', '', 1000), ('framed', 'mailbox', str(dumps), 2000)]:
             flags = ('--no-prelude',)

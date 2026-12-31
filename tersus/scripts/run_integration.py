@@ -80,6 +80,7 @@ def manifest(compiler):
         Bucket('integration-heavy-b1', [
             Lane(2, [
                 python('native_declarations'),
+                native('proof_coverage', mir, entry_finish=True),
                 python('opt_replay'),
                 python('counted_loops'),
                 Suite('hrtb-pr1', ['bash', 'scripts/check-hrtb-pr1.sh', compiler]),

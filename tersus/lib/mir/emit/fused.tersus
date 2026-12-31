@@ -1,6 +1,7 @@
 import std::core::types { Option };
 
 import data::codec::codec { Token, isWord };
+import data::defs::defs { defBaseName };
 import data::prof::prof { profIsEnabled, profStart, profEnd };
 
 import mir::abi::selected { SelectedBinding };
@@ -10,10 +11,12 @@ import mir::full::full {
     programHasSendPack,
     programHasDuplicateFullLocal
 };
+import mir::full::handoff { E0EncodedEntry };
 import mir::full::read { noFull, takeRows };
 import mir::full::tokens { integerAt };
 import mir::full::write { ownershipProgramLines };
-import mir::mono::mono { monomorphize };
+import mir::mono::mono { MonoNamedKey, monoKeyByName, monomorphize };
+import mir::mono::tokens { stripLifetimeFromName };
 import mir::moves::base { captureDefinitionEvidence };
 import mir::moves::moves { checkConcreteBoxPacks, programHasSymbolicBoxCapture };
 import mir::origins::packorigins {
@@ -34,6 +37,7 @@ import mir::ownership::mono { checkedMeta };
 import mir::ownership::rewrite { insertOwnershipWithSelected };
 import mir::reader::reader { Program, ghostProgramAt, noProgram };
 import mir::support::cfg { blocksWellFormed };
+import mir::validationmono::proved { needsProof, proofLabel };
 import mir::verify::verify {
     verifyProgramWithSelected,
     programHasMisplacedPack,
@@ -131,7 +135,7 @@ fn finishOwnedProgram(
         if size(problem.bytes) > 0 { return failedFused(2, &problem); };
     };
     if checkOnly {
-        return FusedEmit { status: 0, error: String::new(), program: noProgram(), sendChecked: sendChecked, optStart: optStart };
+        return FusedEmit { status: 0, error: String::new(), program: noProgram(), sendChecked: sendChecked, optStart: optStart, emitted: [] };
     };
     if prune {
         spPrune = profStart(prof);
@@ -142,9 +146,24 @@ fn finishOwnedProgram(
         };
         dpPrune = profEnd(String::fromStr("PROF:E0"), String::fromStr("emit_prune"), &spPrune);
     };
-    return FusedEmit { status: 0, error: String::new(), program: native, sendChecked: sendChecked, optStart: optStart };
+    return FusedEmit { status: 0, error: String::new(), program: native, sendChecked: sendChecked, optStart: optStart, emitted: [] };
 };
 
+// The entry and each function the native code keeps: the name its proof has, and the generic function it was made from.
+fn emittedFunctions(p: &Program, instances: &List<MonoNamedKey>) -> List<E0EncodedEntry> ~ {
+    labels = monoKeyByName(instances);
+    out = [E0EncodedEntry { name: String::fromStr("main"), text: String::new() }];
+    for fi in 0..size(&p.functions) {
+        f = &get(p.functions, fi);
+        if needsProof(&p.defs, (*f).defId, (*f).meta.kind) {
+            at = labels.lookup(&(*f).name, 0 - 1);
+            label = if at >= 0 && at < size(instances) { proofLabel(&get(*instances, at).key) } else { stripLifetimeFromName(&(*f).name) };
+            origin = defBaseName(&p.defs, (*f).defId);
+            out.push(E0EncodedEntry { name: label, text: stripLifetimeFromName(&origin) });
+        };
+    };
+    return out;
+};
 fn prepareDirectCore(progIn: FullProgram, verifyMode: Int, prune: Bool, checkOnly: Bool, optStart: Int, extraFnRoots: &HashSet<String>, includeExports: Bool) -> FusedEmit ~ {
     if !checkOnly && size(&progIn.selected) > 0 {
         return failedFused(1, String::fromStr("selected imports cannot run LLVM emission yet; use check-only ownership verification"));
@@ -157,6 +176,7 @@ fn prepareDirectCore(progIn: FullProgram, verifyMode: Int, prune: Bool, checkOnl
     monoRes = monomorphize(progIn);
     if !monoRes.ok { return failedFused(1, &monoRes.error); };
     specialized = monoRes.program;
+    instances = monoRes.instances;
     sendChecked = programHasSendPack(&specialized);
     issue = checkConcreteBoxPacks(&specialized, &original, symbolicBox);
     if size(&issue.bytes) != 0 { return failedFused(2, &issue); };
@@ -174,7 +194,9 @@ fn prepareDirectCore(progIn: FullProgram, verifyMode: Int, prune: Bool, checkOnl
     full = if !checkOnly && prune { specialized } else { noFull() };
     program = (runtime.out as Option::Some).value;
     dpMono = profEnd(String::fromStr("PROF:E0"), String::fromStr("emit_mono"), &spMono);
-    return finishOwnedProgram(program, full, &selected, verifyMode, prune, sendChecked, checkOnly, optStart, extraFnRoots, includeExports);
+    out = finishOwnedProgram(program, full, &selected, verifyMode, prune, sendChecked, checkOnly, optStart, extraFnRoots, includeExports);
+    if out.status = 0 && !checkOnly { out.emitted = emittedFunctions(&out.program, &instances); };
+    return out;
 };
 
 fn prepareFusedEmit(lines: &List<List<Token>>) -> FusedEmit ~ {
@@ -218,7 +240,9 @@ fn prepareFusedEmit(lines: &List<List<Token>>) -> FusedEmit ~ {
     runtime = ghostProgramAt(input);
     if runtime.out is Option::None { return failedFused(1, String::fromStr("the ownership input is not the MIR as data")); };
     let noSel: List<SelectedBinding> = [];
-    return finishOwnedProgram((runtime.out as Option::Some).value, noFull(), &noSel, verifyMode, false, false, false, optStart, &textLibRoots, includeExports);
+    out = finishOwnedProgram((runtime.out as Option::Some).value, noFull(), &noSel, verifyMode, false, false, false, optStart, &textLibRoots, includeExports);
+    if out.status = 0 { out.emitted = emittedFunctions(&out.program, []); };
+    return out;
 };
 
 fn prepareFusedEmitDirectWithRoots(progIn: FullProgram, verifyMode: Int, prune: Bool, extraFnRoots: &HashSet<String>, includeExports: Bool) -> FusedEmit ~ {

@@ -69,7 +69,9 @@ def main():
     prime = root / 'prime'
     prime_result, _ = execute(binary, repo, repo / 'examples/hello.tersus', prime)
     require(prime_result == (0, b'OK\n', b''), prime_result)
-    warm = [x for x in prime.iterdir() if x.name.startswith(('std-cache-', 'validator-checked-')) or x.name.endswith('.o')]
+    # With std's verdicts each case has few enough functions left for the serial route, which observes them.
+    warm = [x for x in prime.iterdir()
+            if x.name.startswith(('std-cache-', 'validator-checked-', 'verdicts-')) or x.name.endswith('.o')]
     require(any(x.name.startswith('validator-checked-') and x.suffix == '.cert' for x in warm),
             'warm-up did not produce a validator certificate')
     errors = []

@@ -152,6 +152,16 @@ def check_e0(binary):
         expect_verified(proc)
         proc.stdin.close()
 
+    # Owned MIR made elsewhere says what it keeps too.
+    with worker(binary, "em", "kept functions of owned MIR") as proc:
+        send(proc, VERIFY_FRAME.replace(
+            b"pass verify\ntersus-mir 1\n", b"pass ownership-emit verify with-functions\ntersus-mir 2\n"
+        ))
+        expect(proc.stdout, b'functions 1\n"main" ""\n')
+        proc.stdin.close()
+        assert proc.stdout.read().endswith(OK)
+        expect(proc.stderr, ERR_END)
+
     with worker(binary, "em", "last record ends at EOF") as proc:
         send(proc, VERIFY_FRAME[:-1])
         proc.stdin.close()

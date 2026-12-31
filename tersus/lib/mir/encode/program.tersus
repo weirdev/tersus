@@ -8,7 +8,6 @@ import data::ast::ast { AstNode, AstExpression, AstProof };
 import data::codec::codec { Token, closureModeConsumes, quoteName };
 import data::defs::defs {
     DefEntry,
-    defBaseName,
     defCoroFutureForStateName,
     defImplNameForCheckNameMap,
     defIsGhost,
@@ -16,7 +15,10 @@ import data::defs::defs {
     defTableHasCoroTypes,
     defTraitIndexMap,
     defTypeIndexMap,
-    parseRegionAllocCall
+    parseRegionAllocCall,
+    DefKind,
+    defFnIndexMap,
+    defBaseName
 };
 import data::intrinsics::intrinsics { AstPrim, astPrimDeclName };
 import data::meta::meta { FnKind, hasMirModelAttr };
@@ -82,7 +84,8 @@ import mir::encode::calls {
     fnValueType,
     mentionsParameter,
     sameConversion,
-    stripBuiltin
+    stripBuiltin,
+    provedAsWritten
 };
 import mir::encode::checks {
     FnConversion,
@@ -94,7 +97,8 @@ import mir::encode::checks {
     fnConversions,
     indirectCycleWithMain,
     indirectCycleWithMainClonesWith,
-    localTypeOf
+    localTypeOf,
+    callNamesOf
 };
 import mir::encode::composites { buildInvariantsMap, buildInvariantsMapFiltered };
 import mir::encode::contracts {
@@ -114,6 +118,7 @@ import mir::encode::models {
     validateProgramModels
 };
 import mir::encode::notes { NoteResult, noteFromBlocks };
+import mir::encode::refstate { lentInsideNames };
 import mir::encode::scalarblocks { FunctionWireEncoding, encodeFunctionWire };
 import mir::encode::types {
     ProgramEnv,
@@ -170,6 +175,7 @@ import mir::full::tokens {
 };
 import mir::instances::names { instanceNameAt };
 import mir::pack::proofs { ghostValidationAt };
+import mir::validationmono::mono { valRealSizeCount };
 
 // Program-level proof MIR encoder matching SelfHostedMir.encodeMono / encodePrepared and obligationNotePrepared.
 
@@ -474,12 +480,54 @@ fn narrowedCopyBoundary(penv: &ProgramEnv, narrowed: &NarrowedCallees, fnInfo: &
     };
     return false;
 };
+// Whether a function is of a type or size that a caller picks. A region or a lifetime is neither.
+fn isOpenFn(fnInfo: &FnInfo) -> Bool ~ { return size(&fnInfo.typeParams) != 0 || valRealSizeCount(&fnInfo.sizeParams) != 0; };
+// Whether a body is relied on by itself, not through copies or instances of it that are proved or checked too.
+fn standsAlone(modelClosure: &HashSet<String>, physical: Bool, fnInfo: &FnInfo) -> Bool ~ {
+    if fnInfo.meta.kind = FnKind::TraitStub { return false; };
+    return physical || !isOpenFn(fnInfo) || provedAsWritten(fnInfo)
+        || modelClosure.contains(&fnInfo.name) || hasMirModelAttr(&fnInfo.meta.attrs);
+};
+// The functions whose contract a proof may not read: nothing here proves it for the types of the proof.
+// A trait's own contract is proved by each impl, so by none if one is missing. Foreign and builtin functions
+// are trusted.
+fn unprovedContracts(defs: &List<DefEntry>, modelClosure: &HashSet<String>, physical: Bool, fns: &FnTable) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    defIdx = defFnIndexMap(defs);
+    for f in &fns.items {
+        kind = f.meta.kind;
+        if !f.isSelected && kind != FnKind::TraitStub && kind != FnKind::TraitCheck && kind != FnKind::ExternFn && kind != FnKind::BuiltinWrapper {
+            proved = standsAlone(modelClosure, physical, f);
+            // A covered copy, and an instance read in a proof, answer to the generic function.
+            if f.meta.isCovered || (f.meta.isMono && !isOpenFn(f)) {
+                base = defBaseName(defs, defIdx.lookup(&f.name, 0 - 1));
+                ti = fnTableIndex(fns, &base);
+                proved = ti >= 0 && ti < size(&fns.items) && (standsAlone(modelClosure, physical, &get(fns.items, ti)) || (f.meta.isCovered && get(fns.items, ti).meta.isGeneric));
+            };
+            if !proved { out.insertBorrowed(&f.name); };
+        };
+    };
+    let methods: HashSet<Int> = HashSet::new();
+    for d in defs { if d.kind = DefKind::TraitImpl && d.targetDef >= 0 && out.contains(&d.canonicalName) { methods.insert(d.targetDef); }; };
+    if methods.size() > 0 {
+        for d in defs { if d.kind = DefKind::TraitStub && methods.contains(&d.targetDef) { out.insertBorrowed(&d.canonicalName); }; };
+    };
+    return out;
+};
+// Whether a body calls a generic function by its own name, not through an instance, when nothing proves it.
+fn callsUnproved(unproved: &HashSet<String>, fns: &FnTable, fnInfo: &FnInfo) -> Bool ~ {
+    for callee in callNamesOf(fnInfo) {
+        fi = fnTableIndex(fns, &callee);
+        if unproved.contains(&callee) && fi >= 0 && fi < size(&fns.items) && isOpenFn(&get(fns.items, fi)) { return true; };
+    };
+    return false;
+};
 fn isValidatedFunction(penv: &ProgramEnv, narrowed: &NarrowedCallees, modelClosure: &HashSet<String>, physical: Bool, fnInfo: &FnInfo) -> Bool ~ {
     if fnInfo.meta.kind = FnKind::TraitStub { return false; };
     // The generic proof may not see a tag precondition exposed at a concrete call.
     if fnInfo.meta.isCovered { return narrowedCopyBoundary(penv, narrowed, fnInfo); };
-    if modelClosure.contains(&fnInfo.name) || hasMirModelAttr(&fnInfo.meta.attrs) { return true; };
-    return physical || size(&fnInfo.typeParams) = 0 || fnInfo.meta.kind = FnKind::TraitCheck || fnInfo.meta.isGeneric;
+    // A size-generic body has to hold for every size, though only its proofs at each size used are relied on.
+    return standsAlone(modelClosure, physical, fnInfo) || size(&fnInfo.typeParams) = 0 || fnInfo.meta.kind = FnKind::TraitCheck || fnInfo.meta.isGeneric;
 };
 
 struct RuleBindAcc { pub env: List<EnvEntry>, pub bindings: List<LocalBindingPair>, pub state: BuildState };
@@ -1121,7 +1169,7 @@ fn isReadOnlyCoroutineStateSwap(defs: &List<DefEntry>, typeDefIds: &HashMap<Stri
 };
 
 fn fnHasRefSwapRef(defs: &List<DefEntry>, typeDefIds: &HashMap<String, Int>, traitDefIds: &HashMap<String, Int>, storage: &StorageInfo, table: &TypeTable, fnInfo: &FnInfo) -> Bool ~ {
-    if size(&fnInfo.typeParams) > 0 { return false; };
+    if size(&fnInfo.typeParams) > 0 && !provedAsWritten(fnInfo) { return false; };
     for blk in &fnInfo.blocks {
         n = size(&blk.lines);
         if n > 1 {
@@ -2908,9 +2956,11 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
     ghost dRuleAcyclic = certifyAcyclicRuleAcceptance(&prog.arena, &ruleDeps);
 
     // 12. fnConversions, dyn-slot call safety, indirectCycle, BoxedConversion MayDiverge, conversionWitness
+    unproved = unprovedContracts(&prog.defs, &modelClosure, physical, &allFns);
     progInvNames = nonEmptyInvariants(prog);
     dynStP = dynProgramCheckInit(prog);
     rawConvs = [];
+    if callsUnproved(&unproved, &allFns, &mainInfo) { return coreError(String::fromStr("a call to a function that is not proved for every type in main")); };
     mc = fnConversions(&progInvNames, &table, &allFns, &mainInfo, &mut dynStP);
     if !mc.ok { return coreError(mc.error); };
     for c in &mc.conversions { rawConvs.push(clone(c)); };
@@ -2918,7 +2968,8 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         fi = fnTableIndex(&allFns, name);
         if fi >= 0 && fi < size(&allFns.items) {
             fItem = &get(allFns.items, fi);
-            if size(&(*fItem).typeParams) = 0 && size(&(*fItem).sizeParams) = 0 {
+            if standsAlone(&modelClosure, physical, fItem) {
+                if callsUnproved(&unproved, &allFns, fItem) { return coreError("a call to a function that is not proved for every type in ".concatString(name)); };
                 fc = fnConversions(&progInvNames, &table, &allFns, fItem, &mut dynStP);
                 if !fc.ok { return coreError(fc.error); };
                 for c in &fc.conversions { rawConvs.push(clone(c)); };
@@ -2992,6 +3043,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
     };
     worldReaders = worldReadersByMapWithSelected(&prog.defs, &sharedData, &allFns, &sortedFnNames, &prog.selected, &ghostFnSet, true);
     inputReaders = worldReadersByMapWithSelected(&prog.defs, &sharedData, &allFns, &sortedFnNames, &prog.selected, &ghostFnSet, false);
+    for i in 0..unproved.size() { if i < unproved.size() { inputReaders.insertBorrowed(unproved.elementRef(i)); }; };
     callGraph = buildCallGraphWith(prog, &storage, &cloneByOwner, &sharedData, &instTargets, &checkToImpl, &allFns, &sortedFnNames);
 
     baseArena = clone(prog.arena);
@@ -3008,6 +3060,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
 
     stubBlankets = buildStubBlanketSpecs(&prog.defs, &allFns);
     genStructParams = buildGenericStructParams(prog);
+    lentInside = lentInsideNames(&storage, &table, &allFns);
     penv = ProgramEnv {
         baseArena: penvArena,
         functions: allFns,
@@ -3028,7 +3081,8 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
             stubBlankets: stubBlankets,
             genericStructParams: genStructParams,
             dropByOwner: dropByOwner,
-            monoByBase: monoByBase
+            monoByBase: monoByBase,
+            lentInside: lentInside
         }
     };
 

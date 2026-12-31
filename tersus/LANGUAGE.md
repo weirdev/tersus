@@ -255,6 +255,8 @@ A worked package is in [examples/modules/](examples/modules/) (check it with `./
 
 ## How Validation Works
 
+Every function that runs has been proved, whichever way the program reaches it: called, used as a value, called through a trait, `dyn` or a region's allocator, or run by the compiler when a value goes out of scope. The compiler compares the functions it is about to compile with those it proved, and refuses the program if one is missing (`native code would run a function that was not proved: f`). The exceptions are what a program states without proof (`./tersus assumptions` lists them) and `extern fn`.
+
 Checking every proposition a real program could need is not feasible, so validation is a bounded search that is sound but incomplete:
 
 1. **Heuristics do the common work.** The validator tries, without any help from the program: equalities between terms and their parts, integer comparisons (see Arithmetic), evaluation of builtins on known values, `forall` facts at the elements the program reads, the facts that function contracts export (and nothing else about a callee, see Function Contracts), and the invariants of a loop that follow from how its counters and lists start and change (see Inferred invariants). Each search is bounded: a fixed number of `forall` instantiation rounds, and a fixed number of case splits.

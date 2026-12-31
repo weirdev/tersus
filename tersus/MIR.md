@@ -318,6 +318,54 @@ refused checks are computed on demand via `pass validation-note` and
 and its test harnesses are retired; `pass validation-mono` remains available
 for standalone validation-mono checks.
 
+### What is proved is what runs
+
+Validation and native code choose their functions separately: `lib/mir/validationmono/`
+makes the instances the proofs are about, `lib/mir/mono/` and ownership the ones that run.
+**Every function that reaches native code must have been proved, as that instance or as the
+generic function it was made from, whose proof holds for every type.** The driver checks this
+each time it makes native code, and refuses the program otherwise (`Validation failed: native
+code would run a function that was not proved: f<Int>`):
+
+- The emitter returns, with the IR, the entry and each function native code keeps: the name
+  its proof has (`proofLabel` in `lib/mir/validationmono/proved.tersus`, the native instance key
+  without regions, lifetimes and allocator kinds) and the generic function it was made from.
+- The proof gate returns the names of the functions it proved. A stored whole-program verdict
+  (`phys-v5-*`, `prog-*-v5-*`) lists them, and one that does not is not reused.
+- `compiler/coverage/` compares the two. The validator is built before it can prove itself, so
+  it is compared after its self-check, before it is trusted.
+
+`extern fn`s have no body to prove and builtin wrappers are trusted, so both are left out, when
+the definition and the function agree on what it is (`needsProof`). The emitter's own
+helpers are not functions of the program and are trusted with it: the per-type `drop.*` and
+`print.*` code and the entry trampolines of threads and call-once closures. `check`, `mir` and
+`owned` make no native code, so they do not run the comparison.
+
+What validation selects, besides what the program calls:
+
+- A bounded function's generic body, whenever a copy of it is kept. Pruning a library follows a
+  covered copy to that body (`functionRefsWith`).
+- The drop, clone and deref of every type an instance can hold, repeated until no new instance
+  appears, with an ownership row for a type that first appears inside an instance.
+- The allocator functions a region can dispatch to. Erasing regions turns `a.free(p, b)` into the
+  primitive, which would lose the call, so each impl of a method the program calls through a
+  region is proved as written, for any type.
+- `@model(...)` code. Callers only see a model struct as its value and a model function as its
+  contract, so the drop of the struct and the generic functions are proved as written too.
+- Generic functions that a proof calls. A proof call carries no type, so what it reads of the
+  function has to hold for every type. A trait method called there stands for each impl.
+- What code proved as written can run at a type of its own (`proveAsWritten`): each generic
+  function it calls, and the drop, clone and deref of each type it holds, in a local or in a
+  field at any depth, are proved the same way. An associated type still open there counts as
+  each type an impl that may apply gives it. A use at a known type is an ordinary instance.
+
+The encoder checks this selection and refuses a program where it fell short. A proof may not
+read the contract of a function that nothing proves (`unprovedContracts`), and no body may call
+one by its generic name (`callsUnproved`). Function values made in code proved as written get
+their conversion proof like any other. When a type parameter is in the type of a call through a
+function value, or in the type the value was made with, the call counts as one to every function
+value whose type could be the same.
+
 ## Moves
 
 The checker resolves source `clone(x)` calls to the type's `Clone` implementation. A clone left as a builtin over a type parameter becomes the MIR rvalue `CopyOf`; only the native list and Box helpers leave one, since a program clones a value of a type parameter only under a `Clone` bound, and the function is then made for each type. The validator and reference executor treat `CopyOf` as `Use` over the same immutable value; native code calls an available `Clone` implementation or copies the fields structurally. Inside a type's own `Clone` implementation, structural copying avoids a recursive call to that same implementation. `MirMoves.checkMoves` runs during lowering, before validation, and rejects uses of moved values:

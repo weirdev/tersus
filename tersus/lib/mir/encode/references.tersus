@@ -63,7 +63,7 @@ import mir::encode::analysis {
     writeTarget
 };
 import mir::encode::candidates { candidateBounded };
-import mir::encode::checks { localTypeOf };
+import mir::encode::checks { isOpenTypeAt, localTypeOf };
 import mir::encode::composites {
     TypedSteps,
     checkStructInvariantSteps,
@@ -88,6 +88,10 @@ import mir::encode::refstate {
     isWholeObjectMutEscapeCall,
     localHoldsMutRef,
     localMustBeObserved,
+    callKeepsMut,
+    lendsOnlyWhole,
+    mayHoldOutsideCell,
+    opaqueIn,
     localMustBeObservedAt,
     observed,
     paramHoldsMutRef,
@@ -525,7 +529,7 @@ fn freshOf(
     b0: BuildState
 ) -> TypedPlaceResult ~ {
     innerTy = unref(refTy);
-    if !invariantFree(penv, &innerTy) { return badTypedPlace(extra, b0); };
+    if !invariantFree(penv, &innerTy, opaqueIn(penv, fnInfo)) { return badTypedPlace(extra, b0); };
     alloc = freshLocal(b0);
     local = alloc.id;
     val = localRef(local);
@@ -646,7 +650,7 @@ fn holderUpdates(
             if !leaves.ok { return badTypedSteps(curExtra, curState); };
             holderTy = localTypeOf(fnInfo, holder).unwrapOr(emptyTokens());
             if size(&leaves.leaves) != 1 {
-                if !isEnumType(penv, &holderTy) || !invariantFree(penv, &holderTy) { return badTypedSteps(curExtra, curState); };
+                if !isEnumType(penv, &holderTy) || !invariantFree(penv, &holderTy, opaqueIn(penv, fnInfo)) { return badTypedSteps(curExtra, curState); };
                 if !intListHas(&havockedHolders, holder) {
                     havockedHolders.push(holder);
                     hv = havocOne(penv, ctx, fnInfo, hasDefined, defined, holder, TypedStepsAcc { ok: true, extra: curExtra, steps: [], state: curState });
@@ -809,6 +813,8 @@ fn isCellInnerMutRef(penv: &ProgramEnv, fnInfo: &FnInfo, root: Int) -> Bool ~ {
     rty = (lt as Option::Some).value;
     if !wordIs(&rty, 0, "mutref") || size(&rty) < 2 { return false; };
     inner = sliceTokens(&rty, 1, size(&rty));
+    // A cell inside a value of an unknown type is not one that a local of this function can name.
+    if isOpenTypeAt(&inner, 0) { return opaqueIn(penv, fnInfo); };
     return !typeContainsCellOrPerm(penv, &inner);
 };
 fn isRawCellOrPermTy(penv: &ProgramEnv, ty: &List<Token>) -> Bool ~ {
@@ -831,6 +837,21 @@ fn isCellOrPermLocal(penv: &ProgramEnv, fnInfo: &FnInfo, l: Int) -> Bool ~ {
     lt = localTypeOf(fnInfo, l);
     if lt is Option::None { return false; };
     return isCellOrPermStorageTy(penv, &(lt as Option::Some).value);
+};
+// Whether a write through `root`, a `&mut` to what holds no cell, changes only what a cell in `l` holds. A write to an
+// ordinary field of a struct that also holds a cell changes the struct.
+fn writesOnlyCellOf(penv: &ProgramEnv, fnInfo: &FnInfo, root: Int, l: Int) -> Bool ~ {
+    if isRawCellOrPermLocal(penv, fnInfo, l) { return true; };
+    if !isCellOrPermLocal(penv, fnInfo, l) { return false; };
+    rt = localTypeOf(fnInfo, root);
+    lt = localTypeOf(fnInfo, l);
+    if rt is Option::None || lt is Option::None { return false; };
+    rootTy = (rt as Option::Some).value;
+    holderTy = (lt as Option::Some).value;
+    target = unref(&rootTy);
+    holder = unref(&holderTy);
+    let seen: HashSet<String> = HashSet::new();
+    return !mayHoldOutsideCell(penv, &holder, &target, &mut seen);
 };
 fn paramMayPointToLocal(ctx: &RefContext, local: Int, target: Int) -> Bool ~ {
     if !ctx.candidates.ok { return true; };
@@ -872,14 +893,14 @@ fn afterChangeChecked(
     stale = [];
     for sl in &rawStale {
         skipMutDisjoint = topIsMutParam && intListHas(&fnInfo.params, sl) && sl != topRoot && !paramMayPointToLocal(ctx, sl, topRoot);
-        if !(cellInnerWrite && isCellOrPermLocal(penv, fnInfo, sl)) && !skipMutDisjoint { stale.push(sl); };
+        if !(cellInnerWrite && writesOnlyCellOf(penv, fnInfo, root, sl)) && !skipMutDisjoint { stale.push(sl); };
     };
     reach = [root];
     if !placed {
         ct = completeTargets(ctx, root);
         if ct.ok {
             for p in &ct.points {
-                if !(cellInnerWrite && isCellOrPermLocal(penv, fnInfo, p.root)) {
+                if !(cellInnerWrite && writesOnlyCellOf(penv, fnInfo, root, p.root)) {
                     reach = pushUniqueInt(reach, p.root);
                 };
             };
@@ -910,7 +931,7 @@ fn afterChangeChecked(
                             for pi in 0..size(tRef) {
                                 if pi < size(tRef) {
                                     pr = get(*tRef, pi).root;
-                                    if !(cellInnerWrite && isCellOrPermLocal(penv, fnInfo, pr)) {
+                                    if !(cellInnerWrite && writesOnlyCellOf(penv, fnInfo, root, pr)) {
                                         reach = pushUniqueInt(reach, pr);
                                     };
                                 };
@@ -922,7 +943,7 @@ fn afterChangeChecked(
             if !usedTargets {
                 for e in sortedIntSet(&ctx.alias.mutEscaped) {
                     skipReachDisj = topIsMutParam && intListHas(&fnInfo.params, e) && e != topRoot && !paramMayPointToLocal(ctx, e, topRoot);
-                    if !(cellInnerWrite && isCellOrPermLocal(penv, fnInfo, e)) && !skipReachDisj {
+                    if !(cellInnerWrite && writesOnlyCellOf(penv, fnInfo, root, e)) && !skipReachDisj {
                         reach = pushUniqueInt(reach, e);
                     };
                 };
@@ -975,8 +996,9 @@ fn afterChangeChecked(
                 };
             };
         };
+        lendsWhole = !deadExtractedHolder && rootIsCheckedMutLeaf && lendsOnlyWhole(penv, fnInfo, &b0, l, &rootWriteList);
         if !deadExtractedHolder && ctx.alias.holders.contains(&l) && !intListHas(&fnInfo.mutBorrowed, l) && b0.hasLive
-            && localHoldsMutRef(penv, fnInfo, l) && !b0.live.contains(&l) && !localMustBeObservedAt(penv, fnInfo, &b0, l) {
+            && localHoldsMutRef(penv, fnInfo, l) && !b0.live.contains(&l) && (lendsWhole || !localMustBeObservedAt(penv, fnInfo, &b0, l)) {
             if !hasClosedNoRoot {
                 liveNoRoot = clone(b0.live);
                 liveNoRoot.remove(&root);
@@ -1124,7 +1146,7 @@ fn deferOwnerAndAliases(
             lt = localTypeOf(fnInfo, l);
             if lt is Option::Some {
                 ltVal = (lt as Option::Some).value;
-                if !invariantFree(penv, &ltVal) {
+                if !invariantFree(penv, &ltVal, opaqueIn(penv, fnInfo)) {
                     aliasesOwner = resolveRef(&ctx.alias.borrows.places, l).root = owner;
                     if !aliasesOwner && ctx.candidates.ok {
                         for cr in candidateBounded(fnInfo, &ctx.candidates.places, l) {
@@ -1204,7 +1226,7 @@ fn writeViaWithDefer(
     wtPlace = wt.place;
     top = wtPlace.root;
     above = wtPlace.steps;
-    if cellInnerRoot && isCellOrPermLocal(penv, fnInfo, top) {
+    if cellInnerRoot && writesOnlyCellOf(penv, fnInfo, root, top) {
         top = root;
         above = [];
         placed = false;
@@ -1217,7 +1239,7 @@ fn writeViaWithDefer(
         cellInnerW = isCellInnerMutRef(penv, fnInfo, root);
         pts = [];
         for pt in &ct.points {
-            if !(cellInnerW && isCellOrPermLocal(penv, fnInfo, pt.root)) { pts.push(clone(pt)); };
+            if !(cellInnerW && writesOnlyCellOf(penv, fnInfo, root, pt.root)) { pts.push(clone(pt)); };
         };
         if size(&pts) >= 2 {
             alt = alternativeWrites(penv, ctx, fnInfo, false, &pts, place, valueRef, ex3, b3);
@@ -1851,7 +1873,7 @@ fn finishCallEffects(
             rawStale = pushUniqueInt(rawStale, sl);
         };
     };
-    hasCellInnerMutArg = false;
+    let cellInnerArgs: List<Int> = [];
     hasCellStorageArg = false;
     for aTok in &parsedCall.args {
         if size(aTok) = 2 && (wordIs(aTok, 0, "copy") || wordIs(aTok, 0, "move")) {
@@ -1864,10 +1886,10 @@ fn finishCallEffects(
                     hasCellStorageArg = true;
                 } else {
                     altVal = (altC as Option::Some).value;
-                    if typeContainsCellOrPerm(penv, &altVal) {
+                    if isCellInnerMutRef(penv, caller, al) {
+                        cellInnerArgs.push(al);
+                    } else if !(isOpenTypeAt(&altVal, 0) && opaqueIn(penv, caller)) && typeContainsCellOrPerm(penv, &altVal) {
                         hasCellStorageArg = true;
-                    } else if isCellInnerMutRef(penv, caller, al) {
-                        hasCellInnerMutArg = true;
                     };
                 };
             };
@@ -1875,7 +1897,7 @@ fn finishCallEffects(
             hasCellStorageArg = true;
         };
     };
-    if hasCellStorageArg { hasCellInnerMutArg = false; };
+    if hasCellStorageArg { cellInnerArgs = []; };
     versionedOwners = dynMutVersioned;
     callMutOwners = [];
     callMutAllKnown = false;
@@ -1960,7 +1982,9 @@ fn finishCallEffects(
             };
             skipDisjParam = allDisj;
         };
-        if l != callDest && !(hasCellInnerMutArg && isCellOrPermLocal(penv, caller, l)) && !skipVer && !skipDisjParam { stale.push(l); };
+        skipCell = size(&cellInnerArgs) > 0;
+        for ca in &cellInnerArgs { if skipCell && !writesOnlyCellOf(penv, caller, ca, l) { skipCell = false; }; };
+        if l != callDest && !skipCell && !skipVer && !skipDisjParam { stale.push(l); };
     };
     mutCallArgs = [];
     for aTok in &parsedCall.args {
@@ -2000,6 +2024,11 @@ fn finishCallEffects(
             };
         };
     };
+    lendsHolder = false;
+    for aTok in &parsedCall.args {
+        alH = operandLocalTok(aTok);
+        if alH is Option::Some && ctx.alias.holders.contains((alH as Option::Some).value) { lendsHolder = true; };
+    };
     staleRoots = if callMutAllKnown && !callHasInteriorMutArg { callMutOwners } else { sortedIntSet(&ctx.alias.mutEscaped) };
     for w in &checked { staleRoots.push(w); };
     for l in &stale {
@@ -2014,6 +2043,7 @@ fn finishCallEffects(
                 };
             };
             if !isSafeInvMutWriteTo(penv, ctx, caller, &ownerMutArgs, l)
+                && !(callIsDirect && !lendsHolder && callKeepsMut(penv, caller, &callCallee, callDest) && lendsOnlyWhole(penv, caller, &curState, l, &mutCallArgs))
                 && !isWholeObjectMutEscapeCall(penv, ctx, caller, &curState, callIsDirect, &callCallee, &parsedCall.args, &mutCallArgs, l) {
                 return badTypedSteps(curExtra, curState);
             };
@@ -2245,7 +2275,7 @@ fn deferredInvTransferStmt(
                 wtPlace = wt.place;
                 top = wtPlace.root;
                 above = wtPlace.steps;
-                if cellInnerRoot && isCellOrPermLocal(penv, fnInfo, top) {
+                if cellInnerRoot && writesOnlyCellOf(penv, fnInfo, srId, top) {
                     top = srId;
                     above = [];
                 };

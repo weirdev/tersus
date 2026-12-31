@@ -1,0 +1,134 @@
+import data::codec::codec { eraseUninitBlockInName, pushIntDigits, quoteName };
+import data::reader::reader { tokenizeMirStr };
+import mir::full::handoff { E0EncodedEntry };
+import mir::full::tokens { integerAt, quotedAt, textAt, wordIs };
+
+// What a verdict covers: the functions it proved, one to a line, between a count and an end mark.
+fn renderProved(names: &List<String>) -> String ~ {
+    out = String::fromStr("proved ");
+    d0 = pushIntDigits(&mut out, size(names));
+    d1 = out.pushByte(toByte(10));
+    for n in names { d2 = out.pushStr(n); d3 = out.pushByte(toByte(10)); };
+    d4 = out.pushStrView("end\n");
+    return out;
+};
+fn parseProved(text: &String) -> Option<List<String>> ~ {
+    out = [];
+    total = size(&text.bytes);
+    left = 0 - 1; at = 0;
+    while left != 0 ~ {
+        if at < 0 || at > total { return Option::None; };
+        nl = text.find(toByte(10), at);
+        if nl >= total { return Option::None; };
+        line = text.sub(at, nl);
+        at = nl +| 1;
+        if left < 0 {
+            row = tokenizeMirStr(line).out.unwrapOr([]);
+            left = integerAt(&row, 1).unwrapOr(0 - 1);
+            if size(&row) != 2 || !wordIs(&row, 0, "proved") || left <= 0 { return Option::None; };
+        } else {
+            if line.bytes.len = 0 { return Option::None; };
+            out.push(line.toString());
+            left = left -| 1;
+        };
+    };
+    if at < 0 || at > total || !text.sub(at, total).same("end\n") { return Option::None; };
+    return Option::Some { value: out };
+};
+
+fn hexValue(b: Byte) -> Int ~ {
+    c = toInt(b);
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    return 0 - 1;
+};
+// A type that holds a boxed closure is named by its tokens in hex. Spells them out without each `uninit`.
+fn openBoxedNames(name: &String) -> String ~ {
+    mark = "@boxed:"; w = mark.bytes.len;
+    out = String::new();
+    at = 0; n = size(&name.bytes);
+    while at < n [{ affirm at >= 0; affirm n = size(name.bytes); }] ~ {
+        if w >= 0 && w <= n - at && name.sub(at, at + w).same(mark) {
+            text = String::new();
+            at = at + w;
+            hi = 0;
+            while at < n - 1 && hi >= 0
+                [{ affirm at >= 0; affirm at <= n; affirm n = size(name.bytes); }] ~ {
+                hi = hexValue(get(&name.bytes, at));
+                lo = hexValue(get(&name.bytes, at + 1));
+                if hi >= 0 && lo >= 0 && hi < 16 && lo < 16 { d0 = text.pushByte(toByte(hi * 16 + lo)); at = at + 2; } else { hi = 0 - 1; };
+            };
+            d1 = out.pushStrView(mark);
+            for t in tokenizeMirStr(text.asStr()).out.unwrapOr([]) {
+                if t.quoted { d2 = out.pushStr(quoteName(&t.text)); d3 = out.pushStrView(" "); }
+                else if !t.text.eqStr("uninit") { d4 = out.pushStr(&t.text); d5 = out.pushStrView(" "); };
+            };
+        } else {
+            d6 = out.pushByte(get(&name.bytes, at));
+            at = at + 1;
+        };
+    };
+    return out;
+};
+// A function's name to compare by. Native code holds an `Uninit<T>` as a `T`, so the wrapper goes from the
+// arguments. The function itself may be called `Uninit` or `Block`: the mark keeps its own name whole.
+fn comparedName(name: &String) -> String ~ {
+    marked = "$".concatString(name);
+    if name.contains("@boxed:") { marked = openBoxedNames(&marked); };
+    return eraseUninitBlockInName(&marked);
+};
+// The functions native code keeps that no proof covers. An entry's `name` is what the proof of that very
+// function is called; its `text` is the generic function it was made from, whose own proof holds for every type.
+fn unprovedEmitted(emitted: &List<E0EncodedEntry>, proved: &List<String>) -> List<String> ~ {
+    let covered: HashSet<String> = HashSet::withCapacity(size(proved));
+    for p in proved { covered.insert(comparedName(p)); };
+    out = [];
+    for e in emitted {
+        name = comparedName(&e.name);
+        origin = comparedName(&e.text);
+        byOrigin = size(&e.text.bytes) > 0 && covered.contains(&origin);
+        if !byOrigin && !covered.contains(&name) { out.push(clone(e.name)); };
+    };
+    return out;
+};
+fn coverageError(emitted: &List<E0EncodedEntry>, proved: &List<String>) -> String ~ {
+    if size(emitted) = 0 { return String::fromStr("Validation failed: the emitter did not say which functions reach native code"); };
+    missing = unprovedEmitted(emitted, proved);
+    n = size(&missing);
+    if n = 0 { return String::new(); };
+    out = String::fromStr("Validation failed: native code would run a function that was not proved: ");
+    for i in 0..n {
+        if i < 5 {
+            if i > 0 { d0 = out.pushStrView(", "); };
+            d1 = out.pushStr(get(&missing, i));
+        };
+    };
+    if n > 5 { d2 = out.pushStrView(" and "); d3 = pushIntDigits(&mut out, n - 5); d4 = out.pushStrView(" more"); };
+    return out;
+};
+
+struct EmittedReply { pub ok: Bool, pub emitted: List<E0EncodedEntry>, pub next: Int };
+// The `functions <n>` line and its n `"name" "generic"` lines, which come before the emitter's IR.
+fn parseEmitted(raw: &String) -> EmittedReply ~ {
+    out = EmittedReply { ok: false, emitted: [], next: 0 };
+    total = size(&raw.bytes);
+    left = 0 - 1; at = 0;
+    while left != 0 ~ {
+        if at < 0 || at > total { return out; };
+        nl = raw.find(toByte(10), at);
+        if nl >= total { return out; };
+        row = tokenizeMirStr(raw.sub(at, nl)).out.unwrapOr([]);
+        at = nl +| 1;
+        if left < 0 {
+            left = integerAt(&row, 1).unwrapOr(0 - 1);
+            if size(&row) != 2 || !wordIs(&row, 0, "functions") || left <= 0 { return out; };
+        } else {
+            if size(&row) != 2 || !quotedAt(&row, 0) || !quotedAt(&row, 1) { return out; };
+            out.emitted.push(E0EncodedEntry { name: textAt(&row, 0), text: textAt(&row, 1) });
+            left = left -| 1;
+        };
+    };
+    out.ok = true;
+    out.next = at;
+    return out;
+};

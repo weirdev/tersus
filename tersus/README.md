@@ -489,7 +489,9 @@ the validator is a function of its input, so a verdict is reused only where it
 would be the same. A library's functions, met again in the next program, are
 not checked again. A program's verdict is the first refusal in its order of
 functions, as without the cache. Verdicts are cached on disk under the
-validator's build hash.
+validator's build hash. A stored verdict on a whole program also lists the
+functions it covers, and native code is refused for any function that no verdict
+covers (`compiler/coverage/`; MIR.md, What is proved is what runs).
 Because native code of the validator itself is built using `std::core` storage
 (`lib/std/core/types.tersus` and `lib/std/core/storage.tersus`), `./tersus validate-self`
 builds the validator and runs a fresh uncached 3-side self-check — certifying

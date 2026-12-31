@@ -62,6 +62,7 @@ import mir::analysis::types {
 };
 import mir::copies::keys { sameTokens, copyFind };
 import mir::encode::analysis { intListHas, pushUniqueInt, swapRefRootTok };
+import mir::encode::calls { mentionsParameter };
 import mir::encode::types {
     SharedEnvData,
     SuffixFnEntry,
@@ -1516,8 +1517,9 @@ fn resolveProofCalleeNameInTable(
     };
     matches = 0;
     single = String::new();
+    n = size(&named.bytes);
     for k in fnNames {
-        if copyFind(k, String::fromStr("<"), 0) >= 0 && baseNameOf(k) = named {
+        if size(&k.bytes) > n && get(&k.bytes, n) = toByte(60) && k.startsWith(named.asStr()) {
             matches = matches +| 1;
             single = clone(k);
         };
@@ -2208,7 +2210,37 @@ fn traceDirectSlotFieldKeyInBlock(blk: &FullBlock, beforeIdx: Int, calleeLoc: In
     };
     return String::new();
 };
-fn indirectTargetsOfFn(allFns: &FnTable, fnNames: &List<String>, boxedTaken: &HashMap<String, List<String>>, addrTaken: &HashMap<String, List<String>>, dropTaken: &HashMap<String, List<String>>, slotTaken: &HashMap<String, List<String>>, f: &FnInfo) -> List<String> ~ {
+// Whether two function types can take and return the same types once their type parameters are known. Their
+// contracts do not count, as in `fnTypeShapeKey`.
+fn mayBeSameType(a: &List<Token>, b: &List<Token>) -> Bool ~ {
+    if numberAt(a, 1) != numberAt(b, 1) { return false; };
+    aEnd = fnReturnEnd(a, 2, numberAt(a, 1)); bEnd = fnReturnEnd(b, 2, numberAt(b, 1));
+    if aEnd < 2 || bEnd < 2 { return true; };
+    i = 2; j = 2;
+    while i < aEnd && j < bEnd [{ affirm i >= 0; affirm j >= 0; }] ~ {
+        if !quotedAt(a, i) && (wordIs(a, i, "p") || wordIs(a, i, "sassoc")) || !quotedAt(b, j) && (wordIs(b, j, "p") || wordIs(b, j, "sassoc")) { return true; };
+        if isOpenTypeAt(a, i) || isOpenTypeAt(b, j) {
+            i = typeEnd(a, i); j = typeEnd(b, j);
+            if i < 0 || j < 0 { return true; };
+        } else {
+            if quotedAt(a, i) != quotedAt(b, j) || !textStrAt(a, i).same(textStrAt(b, j)) { return false; };
+            i = i + 1; j = j + 1;
+        };
+    };
+    return i = aEnd && j = bEnd;
+};
+fn isOpenTypeAt(ts: &List<Token>, at: Int) -> Bool ~ { return !quotedAt(ts, at) && (wordIs(ts, at, "param") || wordIs(ts, at, "iparam") || wordIs(ts, at, "proj")); };
+// What a call through a value of the type `ty` can run when a type parameter, in it or in the type a function
+// value was made with, hides that they are one type.
+fn openIndirectTargets(conversions: &List<FnConversion>, ty: &List<Token>, mode: Option<ClosureMode>, ind: List<String>) -> List<String> ~ {
+    open = mentionsParameter(ty);
+    for conv in conversions {
+        sameKind = if mode is Option::Some { conv.isBoxed && conv.mode = (mode as Option::Some).value } else { !conv.isBoxed };
+        if sameKind && (open || mentionsParameter(&conv.targetType)) && mayBeSameType(&conv.targetType, ty) { ind.push(clone(conv.name)); };
+    };
+    return ind;
+};
+fn indirectTargetsOfFn(conversions: &List<FnConversion>, allFns: &FnTable, fnNames: &List<String>, boxedTaken: &HashMap<String, List<String>>, addrTaken: &HashMap<String, List<String>>, dropTaken: &HashMap<String, List<String>>, slotTaken: &HashMap<String, List<String>>, f: &FnInfo) -> List<String> ~ {
     ind = [];
     let indSet: HashSet<String> = HashSet::new();
     hasDropTaken = dropTaken.size() > 0;
@@ -2276,6 +2308,7 @@ fn indirectTargetsOfFn(allFns: &FnTable, fnNames: &List<String>, boxedTaken: &Ha
                                 };
                             };
                         };
+                        ind = openIndirectTargets(conversions, &bl.signature, Option::Some { value: bl.mode }, ind);
                     } else if wordIs(&ltTy, 0, "fn") || wordIs(&ltTy, 0, "fnc") {
                         ltt = localTerminationTargets(allFns, f, (ol as Option::Some).value);
                         if ltt.ok {
@@ -2304,6 +2337,7 @@ fn indirectTargetsOfFn(allFns: &FnTable, fnNames: &List<String>, boxedTaken: &Ha
                                 };
                             };
                             if !matchedSlot {
+                                ind = openIndirectTargets(conversions, &ltTy, Option::None, ind);
                                 sk = fnTypeShapeKey(&ltTy);
                                 atIdx = addrTaken.lookupIndex(&sk);
                                 if atIdx >= 0 {
@@ -2976,7 +3010,7 @@ fn indirectCycleWithMainCore(withClones: Bool, withProofBy: Bool, arena: &List<A
             dEdges0 = if withClones { callNamesWithClonesAndDrops(storage, table, allFns, cloneByOwner, dropByOwner, mainInfo) } else { callNamesOf(mainInfo) };
             dEdges = if withProofBy { appendProofByCallEdges(arena, sharedData, instTargets, checkToImpl, allFns, fnNames, mainInfo, dEdges0) } else { dEdges0 };
             directMap.insert(clone(name), dEdges);
-            indirectMap.insert(clone(name), indirectTargetsOfFn(allFns, fnNames, &boxedTaken, &addrTaken, &dropTaken, &slotTaken, mainInfo));
+            indirectMap.insert(clone(name), indirectTargetsOfFn(conversions, allFns, fnNames, &boxedTaken, &addrTaken, &dropTaken, &slotTaken, mainInfo));
         } else {
             fi = fnTableIndex(allFns, name);
             if fi >= 0 && fi < size(&allFns.items) {
@@ -2984,7 +3018,7 @@ fn indirectCycleWithMainCore(withClones: Bool, withProofBy: Bool, arena: &List<A
                 dEdges0 = if withClones { callNamesWithClonesAndDrops(storage, table, allFns, cloneByOwner, dropByOwner, fInfo) } else { callNamesOf(fInfo) };
                 dEdges = if withProofBy { appendProofByCallEdges(arena, sharedData, instTargets, checkToImpl, allFns, fnNames, fInfo, dEdges0) } else { dEdges0 };
                 directMap.insert(clone(name), dEdges);
-                indirectMap.insert(clone(name), indirectTargetsOfFn(allFns, fnNames, &boxedTaken, &addrTaken, &dropTaken, &slotTaken, fInfo));
+                indirectMap.insert(clone(name), indirectTargetsOfFn(conversions, allFns, fnNames, &boxedTaken, &addrTaken, &dropTaken, &slotTaken, fInfo));
             } else {
                 directMap.insert(clone(name), emptyStringList());
                 indirectMap.insert(clone(name), emptyStringList());
