@@ -222,36 +222,34 @@ fn renderModLabelCow(pkg: &String, hasSub: Bool, sub: &String) -> CowStr from pk
 fn replyErr(msg: String) -> ReplyParseResult ~ {
     return ReplyParseResult { refused: false, ok: false, error: msg, units: [] };
 };
-// F0 reports invalid imported metadata and unsupported source features on
-// the same channel. An interface validation fault is not a source refusal.
-fn invalidInterfaceMetadata<'a>(msg: Str<'a>) -> Bool ~ {
-    return msg.contains("impl header") || msg.contains("impl method header") ||
-        msg.contains("trait method header") || msg.startsWith("missing impl association") ||
-        msg.startsWith("missing trait impl declaration") || msg.startsWith("inconsistent impl method declaration") ||
-        msg.startsWith("checked interface ") || msg.startsWith("checked ownership declaration ") ||
-        msg.startsWith("ownership transport ") || msg.startsWith("ownership facts ") ||
-        msg.startsWith("conflicting checked ownership ") || msg.startsWith("the checked ownership target ") ||
-        msg.startsWith("defining context ") || msg.startsWith("defining protocol ") ||
-        msg.startsWith("version 2 requires checked interface ownership transport");
+// Only an explicit, well-formed F0 refusal can satisfy a negative test. F0 statuses `refused`, `unresolved`,
+// `unmodelled` and `notLoaded` judge the source; `interfaceFault` and `internal` report a compiler fault.
+fn statusMessage<'a>(mv: Str<'a>, source: Bool, refused: &mut Bool) -> String writes(refused) ~ {
+    *refused = source && !mv.trim().isEmpty();
+    if let Option::Some { value: rest } = mv.stripPrefix("parse error ") {
+        return "Parse error ".concat(rest);
+    };
+    return mv.toString();
 };
-
-// Only an explicit, well-formed F0 refusal can satisfy a negative test.
 fn readRefusal<'a>(line: Str<'a>, refused: &mut Bool) -> String writes(refused) ~ {
     if let Parsed { out: Option::Some { value: tv }, .. } = tokenizeMirStr(line) {
-        if size(&tv) = 2 && quotedAt(&tv, 1) && (wordIs(&tv, 0, "refused") || wordIs(&tv, 0, "notLoaded") ||
-            wordIs(&tv, 0, "unmodelled") || wordIs(&tv, 0, "interfaceRefused") || wordIs(&tv, 0, "unresolved")) {
-            mv = textStrAt(&tv, 1);
-            diagnostic = mv.trim();
-            *refused = !diagnostic.isEmpty() && !(wordIs(&tv, 0, "unmodelled") && invalidInterfaceMetadata(diagnostic)) &&
-                !diagnostic.startsWith("internal: ") && !diagnostic.same("internal:") &&
-                !diagnostic.startsWith("Type error: internal: ") && !diagnostic.same("Type error: internal:");
-            if let Option::Some { value: rest } = mv.stripPrefix("parse error ") {
-                return "Parse error ".concat(rest);
+        if size(&tv) = 2 && quotedAt(&tv, 1) {
+            source = wordIs(&tv, 0, "refused") || wordIs(&tv, 0, "notLoaded") || wordIs(&tv, 0, "unmodelled") || wordIs(&tv, 0, "unresolved");
+            if source || wordIs(&tv, 0, "interfaceFault") || wordIs(&tv, 0, "internal") {
+                return statusMessage(textStrAt(&tv, 1), source, refused);
             };
-            return mv.toString();
         };
     };
     return "ownership handoff: malformed refusal: ".concat(line);
+};
+// `mir refused` is a lowering diagnostic on the source; `mir failed` is a compiler fault (a broken arena).
+fn readLoweringStop<'a>(line: Str<'a>, refused: &mut Bool) -> String writes(refused) ~ {
+    if let Parsed { out: Option::Some { value: tv }, .. } = tokenizeMirStr(line) {
+        if size(&tv) = 3 && wordIs(&tv, 0, "mir") && quotedAt(&tv, 2) && (wordIs(&tv, 1, "refused") || wordIs(&tv, 1, "failed")) {
+            return statusMessage(textStrAt(&tv, 2), wordIs(&tv, 1, "refused"), refused);
+        };
+    };
+    return "ownership handoff: malformed lowering refusal: ".concat(line);
 };
 
 // Parses F0's `tersus-elaborated 1` reply in memory into checked ElaboratedUnits.
@@ -401,7 +399,7 @@ fn scanFrames<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, checkInterfaces:
             return Result::Ok { value: true };
         };
         // Load failure is the entire package reply, not a module status.
-        if line.startsWith("notLoaded ") {
+        if line.startsWith("notLoaded ") || line.startsWith("internal ") {
             if start != "tersus-elaborated 1\n".bytes.len || ls.pos != n || !tv.endsWith("\n") {
                 return frameErr(String::fromStr("ownership handoff: malformed load refusal"));
             };
@@ -486,15 +484,14 @@ fn scanFrames<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, checkInterfaces:
         if ls.pos >= n { return frameErr(String::fromStr("ownership handoff: missing mir block")); };
         ifaceEnd = ls.pos;
         mirHdrLine = ls.nextLine(tv);
-        loweringRefused = mirHdrLine.startsWith("mir refused ");
-        if ifaceStart != 0 && (loweringRefused || checkInterfaces) {
+        loweringStopped = mirHdrLine.startsWith("mir refused ") || mirHdrLine.startsWith("mir failed ");
+        if ifaceStart != 0 && (loweringStopped || checkInterfaces) {
             if !validReplyAst(tv, ifaceStart, ifaceEnd, "interface") {
                 return frameErr(String::fromStr("ownership handoff: malformed interface AST"));
             };
         };
-        if mirHdrLine.bytes.len >= 4 && loweringRefused {
-            // Lowering also reports broken compiler arenas as `mir refused`.
-            // Accept only source diagnostics, after checking the optional ownership trailer.
+        if loweringStopped {
+            // The optional ownership trailer is checked before the lowering's own status.
             trailer = ReplyFrame { pkg: pkg, hasSub: hasSub, sub: sub, loweringStd: loweringStd, ifaceLines: ifaceLines,
                 mirStart: ls.pos, mirCount: 0, ownStart: 0, ownEnd: 0, payloadError: Option::None };
             if let Option::Some { value: err } = scanPayload(tv, ls, &mut trailer) { return frameErr(err); };
@@ -502,9 +499,7 @@ fn scanFrames<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, checkInterfaces:
             if trailer.ownStart != 0 && !validReplyAst(tv, trailer.ownStart, trailer.ownEnd, "ownership") {
                 return frameErr(String::fromStr("ownership handoff: malformed ownership facts"));
             };
-            msg = readRefusal(mirHdrLine.sub(4, mirHdrLine.bytes.len), refused);
-            *refused = *refused && (msg.startsWith("Type error: ") || msg.startsWith("Integer literal out of range") || msg.startsWith("intrinsic::"));
-            return frameErr(msg);
+            return frameErr(readLoweringStop(mirHdrLine, refused));
         };
         let Parsed { out: Option::Some { value: mh }, .. } = tokenizeMirStr(mirHdrLine) else {
             return frameErr(String::fromStr("ownership handoff: malformed mir header"));
