@@ -1,6 +1,6 @@
-Well typed implementation of ideas I wrote in black FB notebook.
+# Tersus
 
-See [LANGUAGE.md](LANGUAGE.md) for the current syntax and language constructs. For a generic loop that proves termination without knowing the input length, see [finite iterators](LANGUAGE.md#finite-iterators).
+Start with [Writing Tersus programs and proofs](WRITING_TERSUS.md), then use the [language reference](LANGUAGE.md) and [examples](examples/README.md). For a generic loop that proves termination without knowing the input length, see [finite iterators](LANGUAGE.md#finite-iterators).
 
 Tersus is self-hosted in Tersus (`compiler/`, `lib/`). There is no Haskell
 compiler, no MIR interpreter (`MirEval`), and no C runtime dependency for
@@ -13,11 +13,20 @@ For runtime checks, temporary directories and allocation tests, see
 
 Cold-build the freestanding native `tersus` compiler from the two verified LLVM IR
 seeds (`bootstrap/tersus.sha256` for `tersus.ll`, `bootstrap/runtime.sha256` for
-`runtime.ll`) and `clang`:
+`runtime.ll`) and `clang`. From `tersus/` on Linux x86-64, download the pinned
+release assets if you don't have them yet. The build verifies both digests.
 
 ```sh
+for seed in tersus runtime; do
+    tag="bootstrap-$(cut -c1-12 "bootstrap/$seed.sha256")"
+    gh release download "$tag" --repo weirdev/tersus -p "$seed.ll" -D bootstrap
+done
 sh bootstrap/build.sh ./tersus
+./tersus test WRITING_TERSUS.md LANGUAGE.md PROOF_HELPER.md TESTING.md examples/README.md
 ```
+
+To use existing seeds outside `bootstrap/`, export `TERSUS_SEED_FILE` and
+`TERSUS_RUNTIME_SEED_FILE` with their paths instead of downloading them.
 
 From `tersus/` on Linux x86-64, run the validator self-check, the corpus
 (`tests/corpus/*.tests`), and the CI integration suites:
@@ -515,7 +524,9 @@ The CLI in `compiler/compiler.tersus` drives these paths over a source file:
 
 References and borrowing are in [REFERENCES.md](REFERENCES.md): scoped read/update capabilities, escaping references, versioned proof state, and integration with raw-memory permissions and allocator regions. The source checker supports stages 1 to 5, including returned references under `from`, reference-containing holders and all-candidate loan checking. Native validation accepts only reference patterns the bridge models and refuses unresolved mutation targets or unsupported reference layouts; generic unknown List/index effects and unsized references remain unsupported natively. Stage 6 (concurrency) has begun with threads that share nothing (LANGUAGE.md, Threads): a closure or result that holds a reference is not given to a thread; sharing memory between threads is still to come, and the phased plan for race freedom, deadlock freedom, and lock-free / protocol proofs is in [CONCURRENCY_PROOFS.md](CONCURRENCY_PROOFS.md).
 
-Next steps, roughly in priority order:
+## Development history and roadmap
+
+Earlier milestones describe the implementation at the time, including retired Haskell tools. Use the [language guide](LANGUAGE.md) and [current commands](#build-and-tests) for new programs.
 1. Element-level facts about lists (mostly done)
     `forall j in lo..hi: P` is implemented (see LANGUAGE.md): it is a proof form `Forall index guards body` whose index is a `BVar`, proved for a fresh index and instantiated at the `get(L, t)` terms of the closure, and `push`/`set` export frame foralls, so `examples/parallel_sum.tersus` states that each result element is the sum of its pair
     Instances come only from `get(L, j)` terms in the body, so a body that does not read elements is never used; `exists` is not implemented; and `forall` does not nest
