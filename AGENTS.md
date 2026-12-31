@@ -28,7 +28,7 @@ Compiler, validator, and stdlib behavior must follow from typed identity, never 
 ## Project Structure & Module Organization
 Tersus is self-hosted in Tersus under `tersus/`. There is no Haskell implementation or MIR interpreter (`MirEval` and `TERSUS_PARSER=interpreted` are retired; the only non-lowered MIR evaluation is the validator in `lib/validation/`).
 
-- `tersus/compiler/`: the single freestanding native `tersus` compiler binary (`compiler.tersus` and root CLI/proof-assistant sibling files `cliargs`, `clioutput`, `singlefile`, `corpus`, `proofassist`, `proofedit`, `proofreplay`, plus submodules `os`, `elf`, `capture`, `handoff`, `receipt`, `stddeps`, `proof`, `proofbatch`, `backend`, `bootstrap`, and `testrunner`). It embeds filesystem/package/stdin capture, SHA-256 seed verification, `prlimit64` stack raising, persistent `F0` and `E0` workers, proof gating with per-function verdict caching, 3-side validator self-certification, freestanding ELF64 static audit, sealed-`memfd` `execveat(AT_EMPTY_PATH)` execution, and the native test runner (`tersus test`).
+- `tersus/compiler/`: the single freestanding native `tersus` compiler binary (`compiler.tersus` and root CLI/pipeline/proof-assistant sibling files `bootstrapcmd`, `cliargs`, `clioutput`, `corpus`, `fmt`, `nativetests`, `pipeline`, `proofassist`, `proofedit`, `proofreplay`, `selectedcheck`, `singlefile`, `stdcache`, `testbatch`, `testselection`, `validate`, plus submodules `backend`, `bootstrap`, `capture`, `elf`, `fixtures`, `handoff`, `nativeabi`, `os`, `proof`, `proofbatch`, `receipt`, `stddeps`, and `testrunner`). It embeds filesystem/package/stdin capture, SHA-256 seed verification, `prlimit64` stack raising, persistent `F0` and `E0` workers, proof gating with per-function verdict caching, 3-side validator self-certification, freestanding ELF64 static audit, sealed-`memfd` `execveat(AT_EMPTY_PATH)` execution, source formatting (`tersus fmt`), and the native test runner (`tersus test`).
 - `tersus/lib/`:
   - `lib/std/`: the installed standard library package (`core`, `word`, `eq`, `prelude`, `string`, `map`, `set`, `thread`, and freestanding `sys/{mem,linux,console,alloc,io,sha256,directory,runtime}`).
   - `lib/validation/`: the formal validator written in Tersus (`driver.tersus` entry). Certified by a fresh 3-side self-check (physical `std::core` storage, validator's own unpruned source, and freestanding runtime support) before caching or trusting.
@@ -40,10 +40,13 @@ Tersus is self-hosted in Tersus under `tersus/`. There is no Haskell implementat
   - `tersus.sha256`, `runtime.sha256`: SHA-256 pins of the 2 pinned LLVM IR seeds (release assets tagged `bootstrap-<first 12 hex>`). `tersus.ll` combines the separately compiled compiler CLI (`c1_`, `@__tersus_unit_compiler`), elaborator/parser (`f1_`, `@__tersus_unit_frontend`), and MIR passes/emitter (`e1_`, `@__tersus_unit_emitter`) — each emitted natively by `mir/emit` with explicit `symbol-prefix`/`entry-symbol`/`external-rt-state`/`no-decls` options and concatenated directly with the `@tersus_get_argc`/`@tersus_get_argv`/`@tersus_set_args`-backed multi-mode dispatcher — into a single freestanding binary that dispatches same-binary internal `F0`/`E0` workers to in-process threads over a freestanding `%fs:16` TLS `IoCtx` futex mailbox (gated on `slotThreadBackend() == 0`, falling back to `__tersus_fe`/`__tersus_em` subprocesses when targeting another binary or when `TERSUS_INPROC_WORKERS=0`); `runtime.ll` is the freestanding `@tersus_*` runtime built from `std::sys::runtime` via `@export` entry discovery (`runtime-unit` emission).
   - `entry_fast.ll`: single-source freestanding Linux x86-64 `_start` entry shim (`@tersus_entry_checked_flag = weak dso_local global i64 0`, overridden at link time by a 1-line strong flag object for `--freestanding-checked`).
   - `build.sh`: cold-builds the freestanding static `tersus` executable from verified `tersus.ll` + `runtime.ll` + `entry_fast.ll` using only `clang`.
+- `tersus/tools/test/`: freestanding parallel test supervisor (`tools/testrun.tersus` and `tools/test/`) used by `tersus test` for `-j`, timeouts, replay, structured reports, weighted sharding, and integration bridging.
 - `tersus/examples/`: example Tersus programs checked by `tests/corpus/examples.tests`.
 - `tersus/tests/`:
-  - `tests/corpus/*.tests`: 31 byte-counted declarative test suites (format in `tests/FORMAT.md`).
-  - `tests/integration/*.tersus`: native Tersus integration tests (freestanding allocators/SHA-256/memfd, ELF audit, Unicode parser classifier, `E0`/`F0` pass contracts, CLI and seed-mismatch refusal).
+  - `tests/corpus/*.tests`: 131 byte-counted declarative test suites (format in `tests/FORMAT.md`).
+  - `tests/unit/*.tersus`: native `test`, `proof test`, and `reject test` unit suites run by `./tersus test --unit` (see `LANGUAGE.md#tests-in-source-files`).
+  - `tests/fixtures/`: source fixtures (`// test:`), diagnostic `.stderr` snapshots, Markdown doctests, and supervisor fixture programs (see `compiler/fixtures/README.md`).
+  - `tests/integration/*.{tersus,py,sh}`: integration suites driven in CI order by `scripts/run_integration.py` (freestanding allocators/SHA-256/memfd, ELF audit, Unicode parser classifier, formatter, `E0`/`F0` pass contracts, test runner/supervisor, and CLI/seed-mismatch refusal).
 
 ## Build, Test, and Development Commands
 Work from `tersus/`.
@@ -66,7 +69,8 @@ Global flags before the subcommand: `--std-root <dir>`, `--package-root <name=di
 - `./tersus assumptions <file|->`: list the user's unproved assumptions (`assume`, `Block::assumeRaw`/`assumeShared`, `axiom`, `extern fn`) with their positions; the installed std's own are not listed.
 - `./tersus validate-self`: rebuild the validator from `lib/validation/driver.tersus` and run a fresh uncached 3-side self-check.
 - `./tersus bootstrap [--check-fixpoints] [--emit-seed <path>] [--parallel] [--emit-unit <compiler|frontend|emitter|runtime> <path>] [--combine-seed <c.ll> <f.ll> <e.ll> <out.ll>]`: rebuild `C1`, `F1`, `E1` from source (optionally in parallel or one unit at a time, including `runtime` for `runtime.ll`), combine into unified `T1` (`tersus.ll`), and optionally write it or verify `T1 == T2` and `R1 == R2`.
-- `./tersus test [--list] [--filter <substr> | --exact <id>] [--skip <substr>]... [--shard k/n] [--allow-empty] [paths...]`: list IDs or run `.tests` corpus suites and `.tersus` integration tests. See `tests/FORMAT.md` for selection rules.
+- `./tersus fmt [--check | --write] [--package <name>] <file|->`: format or check a Tersus source file or `package.tersus` marker (`python3 scripts/check_format.py ./tersus <base>` checks all changed `.tersus` files in a diff).
+- `./tersus test [--corpus | --unit | --integration | --all] [--list] [--bless] [--filter <substr> | --exact <id>] [--skip <substr>]... [--shard k/n] [--allow-empty] [-j N] [--format text|jsonl|json|junit] [--slowest N] [--failed] [--repeat N] [--shuffle SEED] [--weights FILE] [--timeout-ms MS] [paths...]`: list IDs or run `.tests` corpus suites, native `test`/`proof test`/`reject test` declarations, source fixtures, Markdown doctests, standalone `.tersus` tests, or integration suites. See `tests/FORMAT.md` and `tools/test/README.md`.
 
 ### Self-hosting rebuild
 ```sh
@@ -76,6 +80,10 @@ Global flags before the subcommand: `--std-root <dir>`, `--package-root <name=di
 ### Running tests
 ```sh
 ./tersus test tests/corpus
+./tersus --freestanding-checked test --unit
+./tersus test -j 4 --all
+python3 scripts/run_integration.py --compiler ./tersus --bucket integration-runtime-a
+python3 scripts/check_format.py ./tersus origin/master
 python3 tests/integration/clone_elision.py ./tersus
 python3 tests/integration/opt_replay.py ./tersus
 python3 tests/integration/thread_launch_ir.py ./tersus

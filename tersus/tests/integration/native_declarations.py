@@ -29,7 +29,7 @@ def seed_private_cache(root, original_cache):
 
 
 def run(*args, fail=False, env=None, stdin=None):
-    proc = subprocess.run([COMPILER, *args], cwd=REPO, input=stdin, capture_output=True, timeout=300, env=env)
+    proc = subprocess.run([COMPILER, *args], cwd=REPO, input=stdin, capture_output=True, timeout=600, env=env)
     output = (proc.stdout + proc.stderr).decode(errors='replace')
     if proc.returncode != int(fail):
         raise AssertionError(f'{args}: unexpected exit {proc.returncode}\n{output}')
@@ -260,7 +260,10 @@ def public_suites(root, base_env):
     flags = ['--repo-root', root, '--cache-dir', cache, 'test']
     env = dict(base_env, TERSUS_ROOT=str(root))
     env.pop('TERSUS_INTEGRATION_WORKER_ACTIVE', None)
-    unit = run(*flags, '--unit', '-j', '2', '--format', 'jsonl', fail=1, env=env)
+    # Two parallel compiler workers share the runner with sibling integration suites;
+    # keep each worker at one validation thread to avoid oversubscribing 2-core CI runners.
+    unit = run(*flags, '--unit', '-j', '2', '--format', 'jsonl', fail=1,
+               env=dict(env, TERSUS_VAL_WORKERS='1'))
     rows = [json.loads(line) for line in unit.splitlines()]
     assert len(rows) == 3, rows
     assert {r['name']: r['status'] for r in rows} == {

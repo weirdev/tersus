@@ -24,14 +24,27 @@ def exercise_ci_partitions(compiler, tmp, driver):
         return subprocess.check_output([sys.executable, 'scripts/ci_weights.py'], input=ids)
 
     heavy = b'tests/corpus/async_io.tests::first::case  \n'
+    outlier = b'tests/corpus/examples.tests::examples/hashmap.tersus\n'
+    plain_example = b'tests/corpus/examples.tests::examples/hello.tersus\n'
     new = b'tests/corpus/new.tests::another\n'
-    assert expand(heavy + new) == b'5\t' + heavy + b'1\t' + new
+    assert expand(heavy + outlier + plain_example + new) == (
+        b'6\t' + heavy + b'21\t' + outlier + b'1\t' + plain_example + b'1\t' + new
+    )
     inventory = subprocess.check_output([compiler, 'test', '--list', 'tests/corpus'])
     weights = tmp / 'ci.tsv'
     weights.write_bytes(expand(inventory))
     costs, ids = zip(*(row.split(b'\t', 1) for row in weights.read_bytes().splitlines()))
     assert list(ids) == inventory.splitlines()
     assert min(map(int, costs)) == 1 < max(map(int, costs))
+    # Fail loudly if a weighted case or file stem is renamed or removed.
+    sys.path.insert(0, str(Path.cwd() / 'scripts'))
+    import ci_weights
+    id_set = set(ids)
+    path_set = {item.partition(b'::')[0] for item in ids}
+    for case_id in ci_weights.CASE_COST:
+        assert case_id.encode() in id_set, f'missing CASE_COST ID: {case_id}'
+    for stem in ci_weights.COST:
+        assert f'tests/corpus/{stem}.tests'.encode() in path_set, f'missing COST stem: {stem}'
 
     # Use the actual supervisor, built once, rather than reimplementing its two heaps.
     selected = []
