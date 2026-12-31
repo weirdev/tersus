@@ -23,7 +23,7 @@ run_zero() {
     local output
     output=$("$@") || return
     printf '%s\n' "$output"
-    # The native launcher prints the Tersus Int result rather than exiting with it.
+    # The native launcher prints the Tersus I64 result rather than exiting with it.
     if [[ ${output##*$'\n'} != 0 ]]; then
         printf 'integration fixture did not return 0: %s\n' "${*: -1}" >&2
         return 1

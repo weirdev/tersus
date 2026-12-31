@@ -49,7 +49,7 @@ trait Producer {
 };
 trait Child where Self: Producer { };
 
-fn useIt<P: Child<Out = Int>>(p: &P) -> Int {
+fn useIt<P: Child<Out = I64>>(p: &P) -> I64 {
     return 1;
 };
 return 0;

@@ -23,12 +23,12 @@ import std::future::future { Future };
 import std::async::block { blockOn };
 
 struct OwnedLifecycleInput {
-    id: Int,
+    id: I64,
     drops: Arc<AtomicInt>,
 };
 
 impl Drop for OwnedLifecycleInput {
-    fn drop(self: Self) -> Int {
+    fn drop(self: Self) -> I64 {
         d = (*self.drops).fetchAdd(1, Ordering::AcqRel);
         return 0;
     };
@@ -36,7 +36,7 @@ impl Drop for OwnedLifecycleInput {
 
 enum OwnedLifecycleWork {
     Plain,
-    Gated { fd: SharedFd, started: MpmcChannel<Int>, gate: MpmcChannel<Int> },
+    Gated { fd: SharedFd, started: MpmcChannel<I64>, gate: MpmcChannel<I64> },
     Unclaimed { fd: SharedFd, calls: Arc<AtomicInt> },
 };
 
@@ -62,19 +62,19 @@ struct OwnedLifecycleFixture {
 };
 
 impl OwnedLifecycleFixture {
-    fn new(input: OwnedLifecycleInput, work: OwnedLifecycleWork) -> (Self, OwnedBlockingFuture<OwnedLifecycleInput, OwnedLifecycleWork, OwnedLifecycleInput>, ClosureOnce<fn() -> Int>) [{ }] [{ }] ~ {
+    fn new(input: OwnedLifecycleInput, work: OwnedLifecycleWork) -> (Self, OwnedBlockingFuture<OwnedLifecycleInput, OwnedLifecycleWork, OwnedLifecycleInput>, ClosureOnce<fn() -> I64>) [{ }] [{ }] ~ {
         inner = Arc::new(Mutex::new(OwnedBlockingState<OwnedLifecycleInput, OwnedLifecycleWork, OwnedLifecycleInput> {
             phase: OwnedBlockingPhase::Queued { job: OwnedBlockingJob<OwnedLifecycleInput, OwnedLifecycleWork> { input: input, work: work } },
             waker: Option::None,
         }));
         sender = OwnedBlockingSender<OwnedLifecycleInput, OwnedLifecycleWork, OwnedLifecycleInput> { inner: inner.clone() };
-        let task: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ { return sender.run(); };
+        let task: ClosureOnce<fn() -> I64> = move fn(self) -> I64 ~ { return sender.run(); };
         return (Self { inner: inner.clone() }, OwnedBlockingFuture<OwnedLifecycleInput, OwnedLifecycleWork, OwnedLifecycleInput> {
             inner: Option::Some { value: inner },
         }, task);
     };
 
-    fn reject(self: &Self) -> Int [{ }] [{ }] ~ {
+    fn reject(self: &Self) -> I64 [{ }] [{ }] ~ {
         return reconcileOwnedBlocking(&*self.inner, Result::Err { error: PoolError::SpawnFailed });
     };
 };
@@ -110,13 +110,13 @@ fn ownedLifecycleClaimWins() -> Bool [{ }] [{ }] ~ {
     sfd = sharedFdNew(fd);
     jobFd = sfd.share();
     file = AsyncFile { sfd: sfd };
-    let gate: MpmcChannel<Int> = MpmcChannel::bounded(1);
-    let started: MpmcChannel<Int> = MpmcChannel::bounded(1);
+    let gate: MpmcChannel<I64> = MpmcChannel::bounded(1);
+    let started: MpmcChannel<I64> = MpmcChannel::bounded(1);
     drops = Arc::new(AtomicInt::new(0));
     (fixture, future, task) = OwnedLifecycleFixture::new(OwnedLifecycleInput { id: 72, drops: drops.clone() },
         OwnedLifecycleWork::Gated { fd: jobFd, started: started.share(), gate: gate.share() });
-    let rejected: Result<Int, PoolError> = Result::Err { error: PoolError::SpawnFailed };
-    t = Thread::spawn(move fn(self) -> Int ~ { return task(); });
+    let rejected: Result<I64, PoolError> = Result::Err { error: PoolError::SpawnFailed };
+    t = Thread::spawn(move fn(self) -> I64 ~ { return task(); });
     e = started.recv();
     d = reconcileOwnedBlocking(&*fixture.inner, rejected);
     cx = Context::fromWaker(Waker::noop());
@@ -135,7 +135,7 @@ fn ownedLifecycleClaimWins() -> Bool [{ }] [{ }] ~ {
         && e is RecvResult::Value && released is SendResult::Sent && (*drops).load(Ordering::Acquire) = 1;
 };
 
-fn ownedLifecycleTryLock(addr: Int) -> Bool [{ }] [{ }] {
+fn ownedLifecycleTryLock(addr: I64) -> Bool [{ }] [{ }] {
     t = mutexTryLockAddr(addr, defaultBackend());
     return t.withAcquired(false, fn(token: MutexToken) -> Bool {
         d = unlockMutex(token);
@@ -144,12 +144,12 @@ fn ownedLifecycleTryLock(addr: Int) -> Bool [{ }] [{ }] {
 };
 
 struct OwnedLifecycleQueueProbe {
-    lockAddr: Int,
+    lockAddr: I64,
     entered: Arc<AtomicInt>,
 };
 
 impl Drop for OwnedLifecycleQueueProbe {
-    fn drop(self: Self) -> Int {
+    fn drop(self: Self) -> I64 {
         if ownedLifecycleTryLock(self.lockAddr) {
             return (*self.entered).store(1, Ordering::Release);
         };
@@ -182,11 +182,11 @@ fn ownedLifecycleRealRejection() -> Bool [{ }] [{ }] ~ {
         && (*drops).load(Ordering::Acquire) = 1;
 };
 
-fn ownedLifecycleNoop(p: Addr<Byte>) -> Int [{ }] [{ }] { return 0; };
-fn ownedLifecycleWakeA(p: Addr<Byte>) -> Int [{ }] [{ }] {
+fn ownedLifecycleNoop(p: Addr<U8>) -> I64 [{ }] [{ }] { return 0; };
+fn ownedLifecycleWakeA(p: Addr<U8>) -> I64 [{ }] [{ }] {
     return store64Ord(Addr::toInt(p), 1, Ordering::Release);
 };
-fn ownedLifecycleWakeB(p: Addr<Byte>) -> Int [{ }] [{ }] {
+fn ownedLifecycleWakeB(p: Addr<U8>) -> I64 [{ }] [{ }] {
     data = Addr::toInt(p);
     fd = load64Ord(data, Ordering::Acquire);
     bridge = load64Ord(data +% 8, Ordering::Acquire);
@@ -194,7 +194,7 @@ fn ownedLifecycleWakeB(p: Addr<Byte>) -> Int [{ }] [{ }] {
     unlocked = ownedLifecycleTryLock(bridge);
     return store64Ord(data +% 16, if closed && unlocked { 1 } else { 0 - 1 }, Ordering::Release);
 };
-fn ownedLifecycleWaker(data: Int, tag: Int, wakeOp: fn(Addr<Byte>) -> Int) -> Waker [{ }] [{ }] {
+fn ownedLifecycleWaker(data: I64, tag: I64, wakeOp: fn(Addr<U8>) -> I64) -> Waker [{ }] [{ }] {
     return Waker::fromRaw(RawWaker { data: Addr::fromInt(data), vtable: RawWakerVTable {
         tag: tag, cloneFn: ownedLifecycleNoop, wakeFn: wakeOp, wakeByRefFn: wakeOp, dropFn: ownedLifecycleNoop,
     } });
@@ -208,7 +208,7 @@ fn ownedLifecycleQueueDiscard() -> Bool [{ }] [{ }] ~ {
     calls = Arc::new(AtomicInt::new(0));
     (fixture, future, task) = OwnedLifecycleFixture::new(OwnedLifecycleInput { id: 73, drops: drops.clone() },
         OwnedLifecycleWork::Unclaimed { fd: sharedFdNew(fd), calls: calls.clone() });
-    let q: MpmcChannel<ClosureOnce<fn() -> Int>> = MpmcChannel::bounded(1);
+    let q: MpmcChannel<ClosureOnce<fn() -> I64>> = MpmcChannel::bounded(1);
     sent = q.send(task);
     if !(sent is SendResult::Sent) { return false; };
     hitsA = AtomicInt::new(0);
@@ -220,7 +220,7 @@ fn ownedLifecycleQueueDiscard() -> Bool [{ }] [{ }] ~ {
     cxB = Context::fromWaker(ownedLifecycleWaker(wakeData, 2, ownedLifecycleWakeB));
     pA = future.poll(&mut cxA) is Poll::Pending;
     pB = future.poll(&mut cxB) is Poll::Pending;
-    t = Thread::spawn(move fn(self) -> Int ~ { return releaseOwnedBlockingValue(q); });
+    t = Thread::spawn(move fn(self) -> I64 ~ { return releaseOwnedBlockingValue(q); });
     j = t.join();
     wakePassed = load64Ord(wakeData +% 16, Ordering::Acquire) = 1;
     dData = pageFree(wakeData, 4096);
@@ -275,7 +275,7 @@ fn bufferedLifecycleRealRejection() -> Bool [{ }] [{ }] ~ {
     fd = (opened as Result::Ok).value.intoRawFd();
     file = AsyncFile { sfd: sharedFdNew(fd) };
     with System {
-        let buf: List<Byte, System> = [toByte(33)];
+        let buf: List<U8, System> = [toByte(33)];
         addr = listByteSlicePtr(&buf, 0, 1);
         unpolled = asyncWriteAtBufOn(&pool, file.shareFd(), 0, buf, 0, 1);
         // Closing must not need to poll the rejected future to release its work.
@@ -291,7 +291,7 @@ fn bufferedLifecycleRealRejection() -> Bool [{ }] [{ }] ~ {
     };
 };
 
-fn ownedLifecycleChecks() -> Int [{ }] [{ }] ~ {
+fn ownedLifecycleChecks() -> I64 [{ }] [{ }] ~ {
     if !bufferedLifecycleRealRejection() { return 8; };
     if !ownedLifecycleRetainedRejection() { return 1; };
     if !ownedLifecycleClaimWins() { return 2; };

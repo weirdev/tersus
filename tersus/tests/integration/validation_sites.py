@@ -163,7 +163,7 @@ def exercise(tersus):
 
 def exercise_unicode_cli(tersus):
     root = Path(__file__).resolve().parents[2]
-    text = 'fn café() -> Int [{ }] [{ }] {\n    affirm 5 = 6;\n    return 5;\n};\nreturn 0;\n'
+    text = 'fn café() -> I64 [{ }] [{ }] {\n    affirm 5 = 6;\n    return 5;\n};\nreturn 0;\n'
     with tempfile.TemporaryDirectory(prefix='tersus-proof-unicode-') as directory:
         source = Path(directory) / 'proofs.tersus'
         source.write_text(text, encoding='utf-8')

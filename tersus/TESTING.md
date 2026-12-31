@@ -5,13 +5,13 @@ Import the helpers in a test program and call them as statements:
 ```tersus
 import std::testing { expect, expectEqual, expectNotEqual, expectOk, expectSome };
 
-fn sample() -> Int ~ {
+fn sample() -> I64 ~ {
     expect(3 > 2);
     expectEqual(42, 6 * 7);
     expectNotEqual(0, 42);
-    let result: Result<Int, Int> = Result::Ok { value: 42 };
+    let result: Result<I64, I64> = Result::Ok { value: 42 };
     expectOk(&result);
-    let item: Option<Int> = Option::Some { value: 42 };
+    let item: Option<I64> = Option::Some { value: 42 };
     expectSome(&item);
     return 0;
 };

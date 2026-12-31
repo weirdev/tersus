@@ -19,8 +19,8 @@ CORPUS = {
     'field': ('field_mutation.tests', 'field_mutation / nested struct 3 levels'),
     'tuple': ('field_mutation.tests', 'field_mutation / tuple owning list mutation'),
 }
-# Linux x86-64 C long matches Int. Keep the foreign call live to select hosting.
-HOSTED = b'''extern fn labs(x: Int) -> Int [{ }] [{ affirm return >= 0; }];
+# Linux x86-64 C long matches I64. Keep the foreign call live to select hosting.
+HOSTED = b'''extern fn labs(x: I64) -> I64 [{ }] [{ affirm return >= 0; }];
 if labs(0 - 3) != 3 { writeByte(33u8); };
 '''
 

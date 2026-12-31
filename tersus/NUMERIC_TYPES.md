@@ -159,6 +159,10 @@ Every phase targets `github.com/weirdev/tersus` alone, ships with unit/corpus te
 - **Scope**: `lib/mir/encode/`, `lib/mir/opt/arith.tersus`, `lib/mir/emit/`, `lib/std/`, `lib/data/`, `lib/parser/`, `lib/elaborate/`, `lib/mir/`, `lib/validation/`, `compiler/`, `examples/`, `tests/corpus/`, `tests/integration/`.
 - **Outcome**: Enable compile-time no-overflow proofs on `I64` checked `+`, `-`, `*`, `/`, unary `-`. Add bounds contracts or switch intentional wrap-around math (hashing, checksums, bit tricks) to `+%`/`-%`/`*%` across the compiler, stdlib, and corpus. Retire runtime `@tersus_overflow` trap emission and simplify `lib/mir/opt/arith.tersus`. Enforce the uniform bounded-integer rule across runtime, ghost, and proof calls (`proofCtor` checks field bounds and struct invariants, generic proof calls preserve unchecked return bounds and proof-sequence tracking, and erased ghost code cannot invoke aborting runtime sequence-growers or `intrinsic::trap` and proves the `2^48` sequence-length cap statically).
 
-### Phase 7: `USize` Sequence/Memory Indexing & Retire `Int` / `Byte`
+### Phase 7a (implemented): Retire `Int` and `Byte` Surface Aliases
+- Canonicalize all surface types, stdlib, compiler, tools, examples, tests, and docs to `I64` and `U8`; retire `Int` and `Byte` as builtin surface type names.
+- Re-export `I64` alongside `U8` and all fixed-width integer types in `std::prelude` so `I64::minValue()` / `I64::maxValue()` resolve without an explicit `std::word` import.
+
+### Phase 7b (remaining Phase 7 scope): `USize` Sequence/Memory Indexing & Retire `Int` / `Byte`
 - **Scope**: Full repository (`lib/`, `compiler/`, `examples/`, `tests/`, `LANGUAGE.md`, `MIR.md`, `POINTERS.md`, `DATA_MODEL.md`, `README.md`, `bootstrap/`).
 - **Outcome**: Switch `size()`, `get`/`set`, `Array<T, N>`, `Addr::alloc`/`offset`, `List.len`/`cap`, and `for` ranges to `USize`. Migrate all remaining `Int` → `I64`/`USize` and `Byte` → `U8` occurrences, remove the `Int` and `Byte` surface type names and legacy residue, reseed `tersus.ll` + `runtime.ll` with certified `T1 == T2` and `R1 == R2`, and bring all docs into sync.

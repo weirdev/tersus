@@ -22,14 +22,14 @@ trap 'rm -rf -- "$scratch"' EXIT
 cp -R lib/std "$scratch/std"
 printf '%s\n' \
     'import std::pool::pool { FixedThreadPool };' \
-    'fn ownedBlockingCloseQueue(pool: &mut FixedThreadPool) -> Int writes(pool) [{ }] [{ }] ~ {' \
+    'fn ownedBlockingCloseQueue(pool: &mut FixedThreadPool) -> I64 writes(pool) [{ }] [{ }] ~ {' \
     '    d = pool.queue.close();' \
     '    joined = mem::replace(&mut pool.workers, []);' \
     '    return pool.queue.ctrlAddr();' \
     '};' > "$scratch/std/pool/ownedBlockingProbePool.tersus"
 printf '%s\n' \
     'import std::sync::locks { Mutex };' \
-    'fn ownedBlockingMutexAddr<T>(state: &Mutex<T>) -> Int [{ }] [{ }] {' \
+    'fn ownedBlockingMutexAddr<T>(state: &Mutex<T>) -> I64 [{ }] [{ }] {' \
     '    return state.state.rawAddr();' \
     '};' > "$scratch/std/sync/ownedBlockingProbeMutex.tersus"
 cp tests/integration/fixtures/owned_blocking_lifecycle.inc "$scratch/std/async/ownedBlockingLifecycle.tersus"

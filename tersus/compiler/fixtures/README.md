@@ -6,9 +6,9 @@ For example, `type.tersus` checks a type error and its complete diagnostic:
 
 ```tersus
 // test: check-fail
-// error: expected Int, got Bool
+// error: expected I64, got Bool
 // stderr: snapshot
-fn wrong() -> Int { return true; };
+fn wrong() -> I64 { return true; };
 return wrong();
 ```
 

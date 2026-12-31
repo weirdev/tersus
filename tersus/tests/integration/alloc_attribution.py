@@ -63,7 +63,7 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as tmp:
         hosted = Path(tmp) / 'hosted.tersus'
         hosted.write_text(source.read_text().replace('return test();', '''
-extern fn abs(x: Int) -> Int [{ }] [{ affirm return >= 0; }];
+extern fn abs(x: I64) -> I64 [{ }] [{ affirm return >= 0; }];
 if abs(0 - 3) != 3 { return 14; };
 return test();'''))
         check(hosted, [], [('serial', na)])

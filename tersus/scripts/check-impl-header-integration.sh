@@ -38,8 +38,8 @@ check_zero "$tmp/codec" read < "$tmp/print.ast"
 
 mkdir -p "$tmp/app/lib"
 : > "$tmp/app/package.tersus"
-for arg in 'fn(Int) -> Int' '(fn(Int) -> Int, Int)'; do
-    printf 'pub struct Packet<T, n> { pub cells: Array<T, n> };\nimpl Packet<%s, 3> { fn pick() -> Int { return 7; }; };\n' "$arg" > "$tmp/app/lib/packet.tersus"
+for arg in 'fn(I64) -> I64' '(fn(I64) -> I64, I64)'; do
+    printf 'pub struct Packet<T, n> { pub cells: Array<T, n> };\nimpl Packet<%s, 3> { fn pick() -> I64 { return 7; }; };\n' "$arg" > "$tmp/app/lib/packet.tersus"
     printf 'import app::lib::packet { Packet };\nreturn Packet::pick();\n' > "$tmp/app/main.tersus"
     "$compiler" --package-root "app=$tmp/app" mir "$tmp/app/main.tersus" > "$tmp/imported.mir"
     grep -F 'call const fn "<app$lib$packet$Packet>::pick" 0 ' "$tmp/imported.mir"

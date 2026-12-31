@@ -16,15 +16,15 @@ fn packageJob<T: NoRef + Send>(x: T) -> SendClosureOnce<fn() -> T> {
 };
 first = packageJob(19);
 second = packageJob(true);
-let entryJob: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => 23;
+let entryJob: SendClosureOnce<fn() -> I64> = move fn(self) -> I64 => 23;
 extra = entryJob();
 if second() { return first() +| extra; };
 return first();
 """
 
 LATE_JOB = b"""\
-fn lateJob<T>(marker: &T, x: Int) -> SendClosureOnce<fn() -> Int> {
-    let task: SendClosureOnce<fn() -> Int> = move fn(self) -> Int => x;
+fn lateJob<T>(marker: &T, x: I64) -> SendClosureOnce<fn() -> I64> {
+    let task: SendClosureOnce<fn() -> I64> = move fn(self) -> I64 => x;
     return task;
 };
 """
@@ -33,7 +33,7 @@ a = lateJob(true, 19);
 b = lateJob(false, 23);
 return a() +| b();
 """
-COALESCED_SOURCE = b"ghost struct Note { value: Int };\n" + LATE_JOB + b"""\
+COALESCED_SOURCE = b"ghost struct Note { value: I64 };\n" + LATE_JOB + b"""\
 plain = (19,);
 annotated = (ghost Note { value: 5 }, 23);
 a = lateJob(&plain, 19);
@@ -53,13 +53,13 @@ return a() +| b();
 """
 
 BOUND_SOURCE = b"""\
-trait Tr<E> { fn w(self: &Self, k: E) -> Int [{ }] [{ affirm return >= 0; }] { return 3; }; }; impl Tr<Int> for Int { }; impl Tr<Bool> for Int { fn w(self: &Self, k: Bool) -> Int [{ }] [{ affirm return >= 0; }] { return 4; }; }; impl Tr<Int> for Bool { fn w(self: &Self, k: Int) -> Int [{ }] [{ affirm return >= 0; }] { return 5; }; }; impl Tr<Bool> for Bool { }; fn f<..T: Tr<Int> + Tr<Bool>>(args: &..T) -> Int { for i in 0..size(args) { define a = Tr::w(get(args, i), 0); define b = Tr::w(get(args, i), true); for c in args { affirm a >= 0; affirm b >= 0; }; }; t = 0; for x in args { t = t *| 100 +| Tr::w(x, 0) *| 10 +| Tr::w(x, true); }; return t; }; return f(5, true);
+trait Tr<E> { fn w(self: &Self, k: E) -> I64 [{ }] [{ affirm return >= 0; }] { return 3; }; }; impl Tr<I64> for I64 { }; impl Tr<Bool> for I64 { fn w(self: &Self, k: Bool) -> I64 [{ }] [{ affirm return >= 0; }] { return 4; }; }; impl Tr<I64> for Bool { fn w(self: &Self, k: I64) -> I64 [{ }] [{ affirm return >= 0; }] { return 5; }; }; impl Tr<Bool> for Bool { }; fn f<..T: Tr<I64> + Tr<Bool>>(args: &..T) -> I64 { for i in 0..size(args) { define a = Tr::w(get(args, i), 0); define b = Tr::w(get(args, i), true); for c in args { affirm a >= 0; affirm b >= 0; }; }; t = 0; for x in args { t = t *| 100 +| Tr::w(x, 0) *| 10 +| Tr::w(x, true); }; return t; }; return f(5, true);
 """
 
 PROOF_CALLEES = {
-    "a in iteration 0": "Tr::$default::w[Int, Int]",
-    "a in iteration 1": "Tr<Int> for Bool::w",
-    "b in iteration 0": "Tr<Bool> for Int::w",
+    "a in iteration 0": "Tr::$default::w[I64, I64]",
+    "a in iteration 1": "Tr<I64> for Bool::w",
+    "b in iteration 0": "Tr<Bool> for I64::w",
     "b in iteration 1": "Tr::$default::w[Bool, Bool]",
 }
 
@@ -79,7 +79,7 @@ def expected_origins(linked):
     # Read IDs from the linked definitions, and use the fixture's known local and pack shapes.
     root = only(r'^def (\d+) fn "packageJob" .*$', linked)[1]
     expected = []
-    for spelling, ty in (("Bool", "bool"), ("Int", "int")):
+    for spelling, ty in (("Bool", "bool"), ("I64", "int")):
         fn = f"packageJob[{spelling}]"
         name = re.escape(fn)
         leaf = only(rf'^def (\d+) fn "{name}" .* origin {root}$', linked)[1]
@@ -151,10 +151,10 @@ def check_late_origins(binary, mode):
         require(len(set(results)) == 1, f"mode {mode}: native paths disagree on origin: {results!r}")
         decisions.append(results[0])
     tuple_job = invoke(binary, mode, "1", "llvm", source=TUPLE_SOURCE)
-    only(r'^pack-origin-late lateJob<&\(Int,\)> linked-def \d+ .+\| function args \[ \(ref tuple 1 int\)\] \| thunk args \[\]$', tuple_job.stderr.decode())
+    only(r'^pack-origin-late lateJob<&\(I64,\)> linked-def \d+ .+\| function args \[ \(ref tuple 1 int\)\] \| thunk args \[\]$', tuple_job.stderr.decode())
     missing = invoke(binary, mode, "1", "llvm", source=UNTYPED_INT_SOURCE)
     require(tuple_job.returncode == missing.returncode == 0, f"mode {mode}: control fixture failed")
-    require(traces(missing) == ["pack-origin-unavailable lateJob<Int> block 0 target 4"], f"mode {mode}: lossy literal got an origin: {traces(missing)!r}")
+    require(traces(missing) == ["pack-origin-unavailable lateJob<I64> block 0 target 4"], f"mode {mode}: lossy literal got an origin: {traces(missing)!r}")
     decisions.extend(traces(tuple_job) + traces(missing))
     print(f"pack origins: mode {mode} late specialization, coalescence refusal, and unchanged CLI behavior")
     return [re.sub(r' linked-def \d+|(?<=\$closure\$)\d+', '', line) for line in decisions]
