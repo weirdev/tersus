@@ -61,10 +61,10 @@ class ProofHelperTest(unittest.TestCase):
     def test_deep_proof_does_not_admit_a_build(self):
         n = 230
         names = ["x", "y", *[f"a{i}" for i in range(n)], *[f"b{i}" for i in range(n)]]
-        params = ", ".join(f"{name}: Int" for name in names)
+        params = ", ".join(f"{name}: I64" for name in names)
         facts = ["x === y", *[f"x === a{i}" for i in range(n)], *[f"y === b{i}" for i in range(n)]]
         body = "".join(f"  affirm {fact};\n" for fact in facts)
-        text = f"fn hubs({params}) -> Int [{{\n{body}}}] [{{ }}] {{\n  affirm x === y;\n  return 0;\n}};\nreturn 0;\n"
+        text = f"fn hubs({params}) -> I64 [{{\n{body}}}] [{{ }}] {{\n  affirm x === y;\n  return 0;\n}};\nreturn 0;\n"
         self.source.write_text(text)
         flags = ("--no-prelude",)
         checked = self.run_cli(*flags, "check", self.source)
@@ -88,9 +88,9 @@ class ProofHelperTest(unittest.TestCase):
         import hashlib
 
         n = 20
-        params = ", ".join(f"a{i}: Int" for i in range(n + 1))
+        params = ", ".join(f"a{i}: I64" for i in range(n + 1))
         constraints = "".join(f"  affirm a{i} < a{i+1};\n" for i in range(n))
-        text = f"fn chain({params}) -> Int [{{\n{constraints}}}] [{{ }}] {{\n  affirm a0 < a{n};\n  return 0;\n}};\nreturn 0;\n"
+        text = f"fn chain({params}) -> I64 [{{\n{constraints}}}] [{{ }}] {{\n  affirm a0 < a{n};\n  return 0;\n}};\nreturn 0;\n"
         self.source.write_text(text)
         flags = ("--no-prelude",)
         before = self.run_cli(*flags, "check", self.source)
@@ -155,7 +155,7 @@ class ProofHelperTest(unittest.TestCase):
 
     def test_explain_spells_out_the_missing_non_overwrite_guard(self):
         self.source.write_text(
-            "fn firstAfterSet(xs: &List<Int>, idx: Int) -> Int [{\n"
+            "fn firstAfterSet(xs: &List<I64>, idx: I64) -> I64 [{\n"
             "    affirm size(xs) > 3; affirm idx >= 0; affirm idx < 3;\n"
             "}] [{ }] {\n"
             "    updated = clone(xs);\n"
@@ -180,7 +180,7 @@ class ProofHelperTest(unittest.TestCase):
         self.assertIn("x === 6", doc["message"])
 
     def test_probe_does_not_certify_a_goal_proved_on_only_one_path(self):
-        self.source.write_text("fn pick(flag: Bool) -> Int {\n    x = 6;\n    if flag { x = 5; };\n    return x;\n};\nreturn pick(false);\n")
+        self.source.write_text("fn pick(flag: Bool) -> I64 {\n    x = 6;\n    if flag { x = 5; };\n    return x;\n};\nreturn pick(false);\n")
         probe = self.run_cli("proof", "probe", self.source, "--at", "4:5", "--goal", "x === 5", "--json")
         self.assertEqual(probe.returncode, 0, probe.stderr)
         doc = json.loads(probe.stdout)
@@ -196,7 +196,7 @@ class ProofHelperTest(unittest.TestCase):
         self.assertIn("Ordinary validation refused this frame", explain.stdout)
 
     def test_continuation_positions_are_not_statement_boundaries(self):
-        self.source.write_text("fn pick(flag: Bool) -> Int {\n    x = if flag { 1 } else { 2 };\n    return x;\n};\nreturn pick(false);\n")
+        self.source.write_text("fn pick(flag: Bool) -> I64 {\n    x = if flag { 1 } else { 2 };\n    return x;\n};\nreturn pick(false);\n")
         doc = self.explain("--function", "pick", "--at", "2")
         columns = [site["column"] for site in doc["sites"] if site["note"] == "boundary"]
         self.assertIn(19, columns)

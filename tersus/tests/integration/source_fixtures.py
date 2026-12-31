@@ -87,7 +87,7 @@ def exercise_doctest_bless(compiler, root, original_cache):
     assert selected.read_bytes() == expected and skipped.read_bytes() == b'not selected'
 
     # Validate the whole inventory before --exact selects the first, writable case.
-    doc.write_text(block + '\n' + block.replace('expected Int, got Bool', 'Type error'))
+    doc.write_text(block + '\n' + block.replace('expected I64, got Bool', 'Type error'))
     for flag in ('--list', '--bless'):
         run('test', flag, '--exact', first, doc, failure='specific, nonempty EXPECT diagnostic')
         assert skipped.read_bytes() == b'not selected' and selected.read_bytes() == expected
@@ -145,7 +145,7 @@ def exercise_file_snapshots(compiler, root, original_cache):
     assert '+' + expected.decode() in diff and 'No newline at end of file' in diff, diff
     assert snapshot.read_bytes() == stale, 'comparison silently updated a snapshot'
     for bad, reason in ((wrong_stage, 'unexpected check-fail'),
-                        (original.replace('expected Int, got Bool', 'different message'), 'expected error containing')):
+                        (original.replace('expected I64, got Bool', 'different message'), 'expected error containing')):
         source.write_text(bad)
         run('test', '--bless', source, failure=reason)
         assert snapshot.read_bytes() == stale, 'failed expectation replaced a snapshot'

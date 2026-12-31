@@ -56,8 +56,8 @@ def main():
     fake = b'import std::testing { fail }; return fail("Evaluation failed: Checked allocator: leaked");'
     # F0 lowers the dependency unsuccessfully but still emits the main module.
     dep = b'''import std::future::future { ready };
-linear struct Token { id: Int };
-pub async fn badLinear() -> Int {
+linear struct Token { id: I64 };
+pub async fn badLinear() -> I64 {
     t = Token { id: 1 };
     x = await ready(2);
     Token { id: v } = t;
@@ -80,8 +80,8 @@ pub async fn badLinear() -> Int {
     noisy_trap = leak_trap.replace(b'return leak();', b'"Evaluation failed: Out of memory\\n".printError(); return leak();')
     joined_leak = leak_trap.replace(b'return leak();', b'"progress".printError(); return leak();')
     positives = [
-        case('internal-name', 'check-fail', b'fn internal(x: Int) -> Int { return x; }; return internal(true);',
-             b'argument 1 of internal: expected Int, got Bool'),
+        case('internal-name', 'check-fail', b'fn internal(x: I64) -> I64 { return x; }; return internal(true);',
+             b'argument 1 of internal: expected I64, got Bool'),
         case('internal-module', 'pkg-check-fail', None, b'import app::internal::missing',
              extra=blob('FILE app/package.tersus', b'') + blob('FILE app/main.tersus', b'import app::internal::missing; return 0;')),
         case('dependency-refusal', 'pkg-check-fail', None, b'linear value t cannot be held across await', extra=package),

@@ -14,27 +14,27 @@ from pathlib import Path
 
 
 SOURCE = '''\
-fn step(x: Int) -> Int [{ affirm x >= -1000000; affirm x <= 1000000; }] [{ affirm return >= -1000000000007; affirm return <= 1000000000007; }] {
+fn step(x: I64) -> I64 [{ affirm x >= -1000000; affirm x <= 1000000; }] [{ affirm return >= -1000000000007; affirm return <= 1000000000007; }] {
     y = x * x;
     return y + 7;
 };
 
 @inline(always)
-fn marker() -> Int [{ }] [{ affirm return = 0; }] {
+fn marker() -> I64 [{ }] [{ affirm return = 0; }] {
     first = letter(80u8);
     second = letter(81u8);
     return first + second;
 };
 
 @noinline
-fn scan(n: Int) -> Int [{ affirm n >= -1000000; affirm n <= 1000000; }] [{ }] {
+fn scan(n: I64) -> I64 [{ affirm n >= -1000000; affirm n <= 1000000; }] [{ }] {
     a = step(n);
     effect = marker();
     return a + 11 + effect;
 };
 
 @noinline
-fn letter(b: Byte) -> Int [{ }] [{ affirm return = 0; }] {
+fn letter(b: U8) -> I64 [{ }] [{ affirm return = 0; }] {
     writeByte(b);
     return 0;
 };
@@ -102,12 +102,12 @@ def check_package(compiler, tmp, profile):
     for branch, value in [('left', 1), ('right', 2)]:
         directory = pkg / branch / 'wire'
         directory.mkdir(parents=True)
-        (directory / 'wire.tersus').write_text(f'@noinline\nfn number() -> Int {{ return {value}; }};\n')
+        (directory / 'wire.tersus').write_text(f'@noinline\nfn number() -> I64 {{ return {value}; }};\n')
     (pkg / 'package.tersus').write_text('noPrelude = true;\n')
     dep = tmp / 'vendor' / 'actual'
     dep.mkdir(parents=True)
     (dep / 'package.tersus').write_text('noPrelude = true;\n')
-    (dep / 'origin.v1.tersus').write_text('@noinline\nfn probe(x: Int) -> Int {\n    return x +| 39;\n};\n')
+    (dep / 'origin.v1.tersus').write_text('@noinline\nfn probe(x: I64) -> I64 {\n    return x +| 39;\n};\n')
     (pkg / 'main.tersus').write_text('import app::left::wire as left;\n'
                                      'import app::right::wire as right;\n'
                                      'import dep::origin { probe };\n'

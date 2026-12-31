@@ -147,7 +147,7 @@ when master has moved on, since the newer commit's own run adopts its associatio
 - There are no generic enums (step 22), so no `Option` or `Result`: the emitter state holds an error flag and a message.
 - A map is not needed at first. The serializer can number the types and functions, and locals and blocks are numbered
   already, so a lookup is a list index.
-- Done and not a blocker: strings, `Byte`, standard input and output, arguments, files.
+- Done and not a blocker: strings, `U8`, standard input and output, arguments, files.
 
 ## Slices
 
@@ -173,7 +173,7 @@ Each slice is a PR, and nothing changes the default `build` until slice 8 adds a
      not an element of a list. The writer's functions are `~`; the parsers, which recurse on an index in the line, are not
      (`shrinks size(ts) - pos`). A parser that needs a position in the line and gives one after it is the shape that works: it asks for
      `0 <= pos < size(ts)`, promises `pos < return.pos <= size(ts)`, and a failure is `ok: false` with the position at the end of the line.
-   - An empty list `[]` as the argument of a generic function (`failed([], ts)`) is a `List<Int>` natively whatever the result is used for.
+   - An empty list `[]` as the argument of a generic function (`failed([], ts)`) is a `List<I64>` natively whatever the result is used for.
      The checker accepts it and the verifier of the native code refuses it (`is ill typed`); a function that returns the empty list
      gives it its type. Documented in LANGUAGE.md, not fixed: the type is not kept in the expression.
    - List literals now accept string, record and arbitrary element expressions; these tables no longer require `push` chains.
@@ -194,7 +194,7 @@ Each slice is a PR, and nothing changes the default `build` until slice 8 adds a
      from many pieces, so it uses `then`; a `String` method that is added in a program of its own works.
    - Output is a `List<String>` of lines that the caller prints at the end (the descriptors come before the code that decides which are needed), not a string that is
      appended to: a `push` is cheap, and a `concat` of the whole output would copy it every time.
-6. **Emitter part 2.** Done: `lib/mir/emit/emit.tersus bodies` writes the code of each function whose locals and statements are words (Int, Byte, Bool, a function):
+6. **Emitter part 2.** Done: `lib/mir/emit/emit.tersus bodies` writes the code of each function whose locals and statements are words (I64, U8, Bool, a function):
    operands, constants, `sharedType`, arithmetic with the checks for an overflow (`checked`, `binary` for `/` and `%`), the operations of the runtime that give a number,
    `store`, the terminators (`goto`, `switch`, `call` of a function and of a function value, `return`, with the entry's `%returned`) and `call`. A function that has
    anything else gives `; unsupported` (slice 7 adds it). `LlvmEmit.emitBody` (new, the lines of the blocks of a function with its globals, temps and types; `emitFunction`

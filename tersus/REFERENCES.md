@@ -131,11 +131,11 @@ new way to bypass `get`'s safety checks or encapsulated invariants.
 ### Parameters, locals and updates
 
 ```tersus
-fn count(xs: &List<Int>) -> Int {
+fn count(xs: &List<I64>) -> I64 {
     return size(*xs);
 };
 
-fn increment(n: &mut Int) -> Int
+fn increment(n: &mut I64) -> I64
     writes(n)
     [{ affirm *n < 9223372036854775807; }]
     [{ affirm *n = old(*n) + 1; affirm return = *n; }]
@@ -145,8 +145,8 @@ fn increment(n: &mut Int) -> Int
 };
 
 n = 4;
-r: &Int = &n;
-a = *r;                         // Int is Copy; a is an independent value
+r: &I64 = &n;
+a = *r;                         // I64 is Copy; a is an independent value
 increment(&mut n);             // allowed: r has no later use
 // affirm *r = 5;                // adding this would make the call conflict
 ```
@@ -213,8 +213,8 @@ fn first<T>(xs: &List<T>) -> &T from xs
     return &(*xs)[0];
 };
 
-fn choose(flag: Bool, a: &Int, b: &Int)
-    -> &Int from (a, b)
+fn choose(flag: Bool, a: &I64, b: &I64)
+    -> &I64 from (a, b)
 {
     if flag { return a; } else { return b; };
 };
@@ -246,7 +246,7 @@ source for a result containing references. With multiple reference parameters,
 require `from` explicitly, even if the body happens to select only one. With no
 reference input, borrowing a local cannot produce an escaping reference.
 Function types carry the same relationships, using named parameters, for example
-`fn(xs: &List<Int>) -> &Int from xs`. Implementations of a trait function
+`fn(xs: &List<I64>) -> &I64 from xs`. Implementations of a trait function
 must satisfy its declared origin and footprint bounds.
 
 This avoids lifetime variables for these cases, but is intentionally conservative.
@@ -410,7 +410,7 @@ of the last use decides, not which branch was taken.
 An update at a loop head:
 
 ```tersus
-fn inc(n: &mut Int) -> Int [{ }] [{ affirm *n = old(*n) + 1; }] { *n = *n + 1; return *n; };
+fn inc(n: &mut I64) -> I64 [{ }] [{ affirm *n = old(*n) + 1; }] { *n = *n + 1; return *n; };
 x = 0;
 while x < 3 [{ affirm x >= 0; affirm x <= 3; }] shrinks 3 - x {
     y = inc(&mut x);
@@ -717,16 +717,16 @@ Shared references (`&'a T`, `&'static T`), mutable references (`&'a mut T`), gen
 - **Syntax:**
   - Reference types: `&T` (scoped `'_`), `&'static T`, `&'a T`, `&mut T` (scoped `'_`), and `&'a mut T`. Mutable `'static` references (`&'static mut T`, `&mut 'static T`) are rejected; writing `&mut 'a T` errors with a hint to write `&'a mut T`.
   - Declarations: `<'a>`, `<'a, 'b>`, `<'a: 'b + 'c>`, `<'a, T: 'a>`, `<T: 'static>`, plus `where 'a: 'b, T: 'a + Clone` on functions, structs, enums, traits, trait methods, and impls. Neither `'static` nor `'_` may be declared as a lifetime parameter name; `'_` in type argument position means anonymous scoped lifetime `LScoped`.
-  - Trait lifetime parameters and impls: `trait View<'a> { fn get(self: &Self) -> &'a Int; }` and `impl<'a> View<'a> for MyType<'a>` (or `impl<'a> View<'a> for NonGenericStruct`).
+  - Trait lifetime parameters and impls: `trait View<'a> { fn get(self: &Self) -> &'a I64; }` and `impl<'a> View<'a> for MyType<'a>` (or `impl<'a> View<'a> for NonGenericStruct`).
   - Automatic `from` derivation: when a function returns a type containing only named lifetimes (and no scoped `'_`), the compiler automatically derives its `from` provenance from parameters carrying a lifetime that outlives the returned lifetime. Functions returning scoped references or mixed named/scoped lifetimes still require explicit `from` when ambiguous.
 - **Erasure and layout:** Lifetimes (`lref`, `lmutref`, `sref`, `lparam`, `lstatic`, `lscoped`) and borrowed ghost blocks (`&'a Block<T>`) are erased before codegen, so `Slice<'a, T>` and `Str<'a>` compile to a single monomorphic 16-byte `{ ptr, i64 }` fat pointer shared by `'static`, named, and scoped values.
 - **Soundness rules:**
   - **Outlives & transitivity:** `'static` outlives every lifetime; every named lifetime `'a` outlives scoped `'_`; `'a: 'b` is checked transitively with cycle-safe traversal (`'a: 'b` and `'b: 'c` implies `'a: 'c`; `'_` cannot chain). `T: 'a` holds when every lifetime appearing in `T` (including instantiated generic fields) outlives `'a`, or when `T` is bounded by `T: 'b` with `'b: 'a` or `T: NoRef`. Uninstantiated type variables and rigid associated projections fail closed unless bounded.
   - **Variance:** `&'a T` and structurally covariant read-only view structs (checked per lifetime parameter index) shorten along outlives (`'static -> 'a -> '_`, and `'a -> 'b` when `'a: 'b`) at top-level value positions; `&'a mut T` shortens its outer borrow lifetime along outlives while keeping its pointee `T` invariant. Containers (`List`, `Box`, `BoxSlice`, `HashMap`, `HashSet`), function types (`fn(&'a T) -> ...`), and structs with invariant/contravariant uses remain strictly invariant.
-  - **Interior mutability:** `&'static T` is refused for types with interior mutability (`@sharedMutable` types such as `AtomicU32`, `AtomicInt`, and `atomic_invariant`, `@lang("raw_cell")` `RawCell<T>`, `@localInvariant`, and structs/enums/references/containers transitively containing them), including when instantiated through generic types or normalized through associated types. Only the referent behind a `&'static` position is checked, wherever that position is (a generic field such as `(&'a T, Int)` or `Option<&'a T>` with `'a = 'static` included): an owned `AtomicInt` or `atomic_invariant` value beside a `&'static Int` is allowed. A type nested more than 64 levels deep is refused rather than passed unchecked, and an error met while normalizing an associated type during impl selection or a generic bound check (a depth limit, a cycle, or one of these rules) is reported rather than treated as an impl that does not apply.
+  - **Interior mutability:** `&'static T` is refused for types with interior mutability (`@sharedMutable` types such as `AtomicU32`, `AtomicInt`, and `atomic_invariant`, `@lang("raw_cell")` `RawCell<T>`, `@localInvariant`, and structs/enums/references/containers transitively containing them), including when instantiated through generic types or normalized through associated types. Only the referent behind a `&'static` position is checked, wherever that position is (a generic field such as `(&'a T, I64)` or `Option<&'a T>` with `'a = 'static` included): an owned `AtomicInt` or `atomic_invariant` value beside a `&'static I64` is allowed. A type nested more than 64 levels deep is refused rather than passed unchecked, and an error met while normalizing an associated type during impl selection or a generic bound check (a depth limit, a cycle, or one of these rules) is reported rather than treated as an impl that does not apply.
   - **Borrow chains and reborrows:** Taking `&(*r).f` or `&mut (*r).f` walks the dereference chain to compute the enclosing borrow lifetime, bounding mutable reborrows by every enclosing lifetime in the chain.
   - **Escape and `from`:** Returning `&'static T` or a `'static`-only view needs no `from` clause and may escape across `Thread::spawn`; scoped by-value reference-holding parameters may be named in `from` clauses (`fn sub(self: &Self, ...) -> Slice<'a, T> from self`).
-- **Migration from the old `Str` layout:** `Str<'a>` replaces the old 24-byte `struct Str { pub base: &String, pub start: Int, pub end: Int }` with `struct Str<'a> { pub bytes: Slice<'a, Byte> }`. Use `size()`, `isEmpty()`, `get(i)`, `sub(from, to)`, and `toString()` instead of `base`/`start`/`end`.
+- **Migration from the old `Str` layout:** `Str<'a>` replaces the old 24-byte `struct Str { pub base: &String, pub start: I64, pub end: I64 }` with `struct Str<'a> { pub bytes: Slice<'a, U8> }`. Use `size()`, `isEmpty()`, `get(i)`, `sub(from, to)`, and `toString()` instead of `base`/`start`/`end`.
 
 ---
 
@@ -734,6 +734,6 @@ Shared references (`&'a T`, `&'static T`), mutable references (`&'a mut T`), gen
 
 - **Non-borrowing associated types & GATs:** Plain associated types without lifetime parameters (`type Item = ...;`) and non-lifetime GATs (`type Wrap<T> = ...;`, `type Buf<n> = ...;`, `type Slab<a: Alloc> = ...;`) continue to enforce deep `NoRef` — borrowed types are rejected unless a lifetime parameter is declared.
 - **Lending GATs (Phase 11):** Associated types parameterized by lifetimes (`type Item<'a> where Self: 'a;`, `type ItemMut<'a> where Self: 'a;`, `type Win<'a, T> where Self: 'a;`) may resolve to borrowed types (`&'a T`, `&'a mut T`, `Slice<'a, T>`, `Str<'a>`, borrowed view structs) whose non-`'static` lifetimes are declared on the GAT or enclosing trait/impl (anonymous `'_` and `&'static mut` are refused). GAT `where` outlives predicates (`where Self: 'a`, `where 'a: 'b`, `where T: 'a`) are enforced at projection use sites; impl GAT `where` clauses cannot be stricter than the trait's; `holdsRef` and auto-`from` derivation recognize lifetime-carrying projections (`Option<Self::Item<'a>>` returned from `self: &'a mut Self` automatically derives `from self`); and MIR `copies`/`moves`/`prune`/`mono` normalize lending GATs completely before ownership and LLVM codegen.
-- **Borrowed returns from associated-type traits:** Trait methods themselves may return borrowed references to associated types using `from` provenance: `Deref::deref(self: &Self) -> &Self::Target from self`, `DerefMut::derefMut(self: &mut Self) -> &mut Self::Target from self`, and `Sequence::getRef(self: &Self, i: Int) -> &Self::Elem from self` (with postcondition `*return === Sequence::atSpec(self, i)` against `ghost fn atSpec`, keeping non-`Clone` containers borrowable in place).
+- **Borrowed returns from associated-type traits:** Trait methods themselves may return borrowed references to associated types using `from` provenance: `Deref::deref(self: &Self) -> &Self::Target from self`, `DerefMut::derefMut(self: &mut Self) -> &mut Self::Target from self`, and `Sequence::getRef(self: &Self, i: I64) -> &Self::Elem from self` (with postcondition `*return === Sequence::atSpec(self, i)` against `ghost fn atSpec`, keeping non-`Clone` containers borrowable in place).
 - **Proof-gated lifetime rebinding (Phase 12):** Just as `x as Enum::Variant` requires the validator to prove the enum's active variant, `affirm 'a: 'b;` / `affirm T: 'a;` (block-scoped or in function/trait `requires` preconditions, exported/imported across modules), `expr as &'b T` / `expr as &'b _` / `expr as &'b mut T` / `expr as &'b mut _` / `expr as 'b` / `expr as PairView<'c, 'd>` / `expr as <T as Tr>::Item<'b>`, and `affirm live(r);` call witnesses let shared references, borrowed views, and top-level mutable references (`&'a mut T`) narrow, rebind, or prove call-site disjointness whenever the validator's ghost lifetime epoch and exclusivity-token model proves the source outlives every target lifetime, remains live/unmutated, and holds exclusive ownership (for `&mut`) on every reachable path — with zero runtime cost and no relaxation of `&'static mut`, `&'static` interior mutability, or `NoRef`.
-- **Rebind slots follow physical field order:** the elaborator and the validator encoder walk a type the same way, to the same depth (12), and refuse the same layouts. Each `&'a T` field is one slot, and its pointee may not carry a lifetime of its own. A borrowed `@model(slice)` view such as `Slice<'a, T>` is one slot, read from its `blk: &'a Block<T>` field; `@model(slice)` structs must declare exactly `<'a, T>` with that field, and `Str<'a>` gets its slot from its `bytes` field. Integer and float fields of every width (including `I128`, `U128`, `RawF32`, and `RawF64`), `Bool`, and `Addr<T>` take no slot; an `Addr<T>` is a raw address, so neither side looks inside its `T` (`&'a Addr<&'static Int>` is one slot). Tuples, arrays, `List`s, `Box`es, and enums (whatever their variant count) take no slot when every element, argument, or variant field takes none; one that holds a reference, even `&'static`, a function, or a lifetime argument is not rebindable. A type parameter takes no slot only under a `T: NoRef` or `T: 'static` bound or affirm. A type with more than 4 slots is not rebindable either. A lifetime parameter of a struct or enum that no slot carries (for example `enum Tag<'a> { A, B }`, or a struct whose `'a` appears only inside an `Addr`) is intentionally not tracked: no reference with that lifetime is stored, so rebinding it moves no borrow. A type that uses such a lifetime as a brand should store it in a reference field (which makes it a checked slot) or in a function or nested `&mut` field (which makes the type unrebindable). The slot rule depends on the `@model(slice)` attribute, not the type's name, so a user `struct Str` or `struct Slice` (in a `noPrelude` file) and an owning `@lang("string_literal")` struct are laid out by their fields like any other struct.
+- **Rebind slots follow physical field order:** the elaborator and the validator encoder walk a type the same way, to the same depth (12), and refuse the same layouts. Each `&'a T` field is one slot, and its pointee may not carry a lifetime of its own. A borrowed `@model(slice)` view such as `Slice<'a, T>` is one slot, read from its `blk: &'a Block<T>` field; `@model(slice)` structs must declare exactly `<'a, T>` with that field, and `Str<'a>` gets its slot from its `bytes` field. Integer and float fields of every width (including `I128`, `U128`, `RawF32`, and `RawF64`), `Bool`, and `Addr<T>` take no slot; an `Addr<T>` is a raw address, so neither side looks inside its `T` (`&'a Addr<&'static I64>` is one slot). Tuples, arrays, `List`s, `Box`es, and enums (whatever their variant count) take no slot when every element, argument, or variant field takes none; one that holds a reference, even `&'static`, a function, or a lifetime argument is not rebindable. A type parameter takes no slot only under a `T: NoRef` or `T: 'static` bound or affirm. A type with more than 4 slots is not rebindable either. A lifetime parameter of a struct or enum that no slot carries (for example `enum Tag<'a> { A, B }`, or a struct whose `'a` appears only inside an `Addr`) is intentionally not tracked: no reference with that lifetime is stored, so rebinding it moves no borrow. A type that uses such a lifetime as a brand should store it in a reference field (which makes it a checked slot) or in a function or nested `&mut` field (which makes the type unrebindable). The slot rule depends on the `@model(slice)` attribute, not the type's name, so a user `struct Str` or `struct Slice` (in a `noPrelude` file) and an owning `@lang("string_literal")` struct are laid out by their fields like any other struct.

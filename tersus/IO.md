@@ -5,13 +5,13 @@
 ## Errors
 
 - `IoErrorKind`: `NotFound`, `PermissionDenied`, `AlreadyExists`, `WouldBlock`, `InvalidInput`, `Interrupted`, `BrokenPipe`, `UnexpectedEof`, `WriteZero`, `IsADirectory`, `NotADirectory`, `DirectoryNotEmpty`, `OutOfSpace`, `Other`.
-- `IoError { pub kind: IoErrorKind, pub osCode: Int }`: implements `Clone`, `Copy`, `Eq`, and `Format`; construct with `IoError::new(kind)` or `IoError::fromErrno(raw)`.
+- `IoError { pub kind: IoErrorKind, pub osCode: I64 }`: implements `Clone`, `Copy`, `Eq`, and `Format`; construct with `IoError::new(kind)` or `IoError::fromErrno(raw)`.
 
 ## Traits
 
-- `Read::read(&mut self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>`: appends `0..=maxBytes` bytes to `dst` and proves `size(*dst) >= old(size(*dst))` and `size(*dst) <= old(size(*dst)) + maxBytes`.
-- `Write::write<'a>(&mut self, src: Slice<'a, Byte>) -> Result<Int, IoError>` and `Write::flush(&mut self) -> Result<Int, IoError>`: writes `0..=src.len` bytes directly from the borrowed `Slice<'a, Byte>` (using `std::core::storage::sliceBytePtr` for zero-copy syscall-backed writers with no staging buffer).
-- `Seek::seek(&mut self, pos: SeekFrom) -> Result<Int, IoError>`: seeks with `SeekFrom::{Start, Current, End}`.
+- `Read::read(&mut self, dst: &mut List<U8>, maxBytes: I64) -> Result<I64, IoError>`: appends `0..=maxBytes` bytes to `dst` and proves `size(*dst) >= old(size(*dst))` and `size(*dst) <= old(size(*dst)) + maxBytes`.
+- `Write::write<'a>(&mut self, src: Slice<'a, U8>) -> Result<I64, IoError>` and `Write::flush(&mut self) -> Result<I64, IoError>`: writes `0..=src.len` bytes directly from the borrowed `Slice<'a, U8>` (using `std::core::storage::sliceBytePtr` for zero-copy syscall-backed writers with no staging buffer).
+- `Seek::seek(&mut self, pos: SeekFrom) -> Result<I64, IoError>`: seeks with `SeekFrom::{Start, Current, End}`.
 
 Trait declarations carry no `~`; syscall-backed implementations and generic loop helpers are openly `~`.
 
@@ -19,9 +19,9 @@ Trait declarations carry no `~`; syscall-backed implementations and generic loop
 
 - `readAll<R: Read>(r, limit)` (reads up to `limit` bytes)
 - `readExact<R: Read>(r, dst, n)` (`UnexpectedEof` on short stream)
-- `writeAll<'a, W: Write>(w, src: Slice<'a, Byte>)`, `writeSlice`, `writeStrView`, `writeStr` (`WriteZero` on `Ok(0)`)
+- `writeAll<'a, W: Write>(w, src: Slice<'a, U8>)`, `writeSlice`, `writeStrView`, `writeStr` (`WriteZero` on `Ok(0)`)
 - `copy<R: Read, W: Write>(src, dst, limit)` (copies up to `limit` bytes)
-- `Cursor`: in-memory `Read` + `Write` + `Seek` over `List<Byte>`
+- `Cursor`: in-memory `Read` + `Write` + `Seek` over `List<U8>`
 - `BufReader<R: Read>`: buffered `Read`, `readUntil(delim, out, limit)`, `readLine(limit)`
 - `BufWriter<W: Write>`: buffered `Write` with explicit `flush()` and checked `intoInner(self) -> Result<W, (W, IoError)>` (callers flush or call `intoInner` before dropping so buffered bytes and flush errors are handled explicitly).
 - `Stdin`, `Stdout`, `Stderr` (`stdin()`, `stdout()`, `stderr()`): zero-copy console handles backed by locked `std::sys::console::{rtReadStdinRange, rtWriteStdoutRange, rtWriteStderrRange}` and `std::core::storage::listByteFillFrom` (`Addr::fillRaw`) so output and input stay ordered with `print` and `String::readLine`.
@@ -32,7 +32,7 @@ Trait declarations carry no `~`; syscall-backed implementations and generic loop
 
 ## Handles
 
-- **Affine `File`**: closes its fd automatically on `Drop` (calling `close(2)` once without `EINTR` retry) or explicitly via `File::close(self) -> Result<Int, IoError>` (destructuring `self` to suppress `Drop` and return any `close(2)` error). Implements `Read`, `Write`, `Seek`, plus `readAt`, `writeAt`, `syncAll`, `syncData`, `setLen`, `metadata`, and `intoChecked`.
+- **Affine `File`**: closes its fd automatically on `Drop` (calling `close(2)` once without `EINTR` retry) or explicitly via `File::close(self) -> Result<I64, IoError>` (destructuring `self` to suppress `Drop` and return any `close(2)` error). Implements `Read`, `Write`, `Seek`, plus `readAt`, `writeAt`, `syncAll`, `syncData`, `setLen`, `metadata`, and `intoChecked`.
 - **Linear `CheckedFile`**: `linear struct CheckedFile` wrapping `File` (via `file.intoChecked()` / `CheckedFile::fromFile(file)`); compile-time linear checking guarantees every handle is consumed via `close(self)`, `syncAndClose(self)`, or `intoFile(self)`.
 - **`OpenOptions`**: builder for `read`, `write`, `append`, `truncate`, `create`, `createNew`, `mode`, `open(path: Str)`.
 
@@ -47,7 +47,7 @@ Trait declarations carry no `~`; syscall-backed implementations and generic loop
 
 ## `std::async::io`
 
-- Poll-based `trait AsyncRead` (`pollRead(self: &mut Self, cx: &mut Context, dst: &mut List<Byte>, maxBytes: Int)`) and `trait AsyncWrite` (`pollWrite<'a>(self: &mut Self, cx: &mut Context, src: Slice<'a, Byte>)`, `pollFlush`), with unconditional growth bounds on `pollRead` matching `std::io::Read`.
+- Poll-based `trait AsyncRead` (`pollRead(self: &mut Self, cx: &mut Context, dst: &mut List<U8>, maxBytes: I64)`) and `trait AsyncWrite` (`pollWrite<'a>(self: &mut Self, cx: &mut Context, src: Slice<'a, U8>)`, `pollFlush`), with unconditional growth bounds on `pollRead` matching `std::io::Read`.
 - Adapters: `AsyncCursor`, `AsyncBufReader<R: AsyncRead>`, `AsyncBufWriter<W: AsyncWrite>` (explicit `flushAsync` / `intoInner`, lifetime-annotated `getRef<'a>` / `getMut<'a>` `from self`).
 - Owned-stream `Future` combinators: `readChunkAsync`, `readExactAsync` (`UnexpectedEof`), `readAllAsync(r, limit)` (proves `size(out) <= limit`), `writeAllAsync`, `writeStrAsync`, `flushAsync`, `copyAsync(src, dst, limit)`.
 
@@ -58,9 +58,9 @@ Trait declarations carry no `~`; syscall-backed implementations and generic loop
   2. `sysClose(fd)` runs only once no other worker holds a ref (last decrement or `refs == 1` in `AsyncCloseFuture`).
   3. A failed `sysClose` marks `closed = 1` and is never retried.
 - **Positioned `AsyncFile`**: non-`Clone`, safe for concurrent `readAt`/`writeAt` via `join2`. These operations return `AsyncIoFuture<V>` and support the default `ioThreadPool()` or an explicit `*On<P: ThreadPool>` helper. The future does not borrow the pool.
-- **Positioned I/O with a reusable buffer**: `readAtBuf` and `writeAtBuf` return a `BufferedIoFuture`. Its output, `BufferedIoResult`, has a `buffer: List<Byte>` and an `outcome: Result<Int, IoError>`. A read appends the bytes transferred and preserves the initialized prefix, including after growth. If the request fits the spare capacity, the read keeps the allocation. EOF is `Ok(0)`; an error appends nothing. A write borrows the requested slice, returns the buffer unchanged, and reports the count actually written. A short transfer is success, not an all-or-nothing write.
+- **Positioned I/O with a reusable buffer**: `readAtBuf` and `writeAtBuf` return a `BufferedIoFuture`. Its output, `BufferedIoResult`, has a `buffer: List<U8>` and an `outcome: Result<I64, IoError>`. A read appends the bytes transferred and preserves the initialized prefix, including after growth. If the request fits the spare capacity, the read keeps the allocation. EOF is `Ok(0)`; an error appends nothing. A write borrows the requested slice, returns the buffer unchanged, and reports the count actually written. A short transfer is success, not an all-or-nothing write.
   - Scheduling failure returns the original buffer. An unpolled future does not keep the file open after the worker finishes or the pool rejects or discards the job. Dropping the future does not recover the buffer or interrupt a running syscall.
-  - The default methods use `ioThreadPool()`. `asyncReadAtBufOn` and `asyncWriteAtBufOn` take `&FixedThreadPool`; `asyncReadAtBufOnInline` and `asyncWriteAtBufOnInline` take `&InlinePool`. Other `ThreadPool` implementations are not accepted by these buffered paths. Use a `List<Byte, System>` so the worker can access and release the buffer independently of the submitting allocator context.
+  - The default methods use `ioThreadPool()`. `asyncReadAtBufOn` and `asyncWriteAtBufOn` take `&FixedThreadPool`; `asyncReadAtBufOnInline` and `asyncWriteAtBufOnInline` take `&InlinePool`. Other `ThreadPool` implementations are not accepted by these buffered paths. Use a `List<U8, System>` so the worker can access and release the buffer independently of the submitting allocator context.
 - **Cancellable `AsyncFile::close(self) -> AsyncCloseFuture`**: waits for in-flight workers (`refs == 1`) via `SharedFd`'s `Mutex<SharedFdCloseState>` (`WaitQueue`), then runs `sysClose` on the pool; if cancelled (`Drop`), releases the final `SharedFd` ref so the last worker (or `Drop`) still closes the fd without leaking.
 - **`AsyncFileStream`**: sequential `AsyncRead` + `AsyncWrite` over `AsyncFile`; advances `offset` only on `Poll::Ready(Ok(n))`, preserves leftover bytes if re-polled with a smaller `maxBytes`, uses `write(2)` in `appendMode`, and offers `seekEndAsync`.
 - **One-shot helpers** (default pool + `*On`): `read`, `readToString`, `write`, `writeString`, `writeAtomic`, `rename`, `removeFile`, `createDir`, `createDirAll`, `removeDir`, `removeDirAll`, `removeDirAllBounded`, `readDir`, `metadata`, `symlinkMetadata`, `exists`.

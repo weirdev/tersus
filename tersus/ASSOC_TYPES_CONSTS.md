@@ -92,19 +92,19 @@ Expr          ::= ...
 
 TraitRef      ::= Path [ "<" TraitArgList ">" ] ;
 TraitArg      ::= Type | SizeExpr | RegionExpr                         // positional input args
-                | UpperIdent "=" Type                                  // assoc type equality: Output = Int
+                | UpperIdent "=" Type                                  // assoc type equality: Output = I64
                 | UpperIdent ":" BoundList                             // assoc type bound: Elem: Clone + Eq
                 | Ident "=" Expr ;                                     // assoc const equality: WIRE_LEN = 16
 
 WhereClause   ::= "where" WherePred ( "," WherePred )* [ "," ] ;
 WherePred     ::= Type ":" BoundList                                   // F::Output: Clone
-                | Type "=" Type                                        // F::Output = Int
+                | Type "=" Type                                        // F::Output = I64
                 | Expr "=" Expr ;                                      // C::WIRE_LEN = 16 (const pred)
 ```
 
 **Parser disambiguation rules:**
 1. **`<Type as TraitRef>::Item` vs `<` comparison:** In type position, `<` unambiguously starts a qualified projection. In expression position, Tersus already parses `<Type as Trait>::method(...)` for qualified calls (`LANGUAGE.md:657`); extending it to `<Type as TraitRef>::Item` (with optional `(...)` for calls, or bare for `const`) reuses the same lookahead (`<` followed by a type + `as` + trait + `>::`).
-2. **Positional vs named `TraitArg` inside `Trait<...>`:** Named constraints (`Ident = ...`, `UpperIdent : ...`) must follow all positional input arguments (`Index<Int, Output = Byte>`, never `Index<Output = Byte, Int>`). Lookahead of 2 tokens (`Ident` followed by `=` or `:`) distinguishes named constraints from positional type/size/region arguments unambiguously.
+2. **Positional vs named `TraitArg` inside `Trait<...>`:** Named constraints (`Ident = ...`, `UpperIdent : ...`) must follow all positional input arguments (`Index<I64, Output = U8>`, never `Index<Output = U8, I64>`). Lookahead of 2 tokens (`Ident` followed by `=` or `:`) distinguishes named constraints from positional type/size/region arguments unambiguously.
 3. **`Self::Variant` vs `Self::Assoc`:** Inside an `impl` for an enum, an enum variant and an associated type cannot share a name (checked at impl registration, matching `LANGUAGE.md:651` for methods vs variants).
 4. **Static paths on type parameters (`T::method()`, `T::CONST`):** Extend `traitCall` (`lib/elaborate/expr.tersus:2355`) and variable path resolution (`expr.tersus:445`) to recognize `path` when `path` is in `st.typeScope` (mapping to `parameterOwner(&path)`) or is a rigid `TProj` with bounds, before falling through to `general`.
 
@@ -112,8 +112,8 @@ WherePred     ::= Type ":" BoundList                                   // F::Out
 
 Retire the `":Name"` prefix convention in `traitParams` (`lib/data/codec/codec.tersus:45-52`). Add:
 
-- `AstTraitRef { n: Int, args: Int }` (holding positional input args and associated constraints).
-- `supers: Int` (`AstTraitRefs`) on `AstStatement::TraitDef` (`lib/data/ast/ast.tersus:91`) and `AstEntry::TraitEntry` (`ast.tersus:222`).
+- `AstTraitRef { n: I64, args: I64 }` (holding positional input args and associated constraints).
+- `supers: I64` (`AstTraitRefs`) on `AstStatement::TraitDef` (`lib/data/ast/ast.tersus:91`) and `AstEntry::TraitEntry` (`ast.tersus:222`).
 
 Supertrait cycles (`trait A: B; trait B: A;`) are rejected by DFS at `checkTrait`. Supertrait associated-type/const items are visible through `Self::Item` and `T::Item` when unambiguous, and an impl of a subtrait must have a matching impl of every supertrait whose associated constraints agree.
 
@@ -138,7 +138,7 @@ If an impl or function leaves a parameter constrained only inside a bound or pro
 ```tersus
 impl<T, F: FnMut(&mut Context) -> Poll<T>> Future for PollFn<F> { type Output = T; ... }
 ```
-then `MirCopies`/`MirMono` matching `PollFn<F>` against `PollFn<Closure$1>` cannot recover `T`, crashing in `MirCopies` or silently monomorphizing `T = Int` in `MirMono`.
+then `MirCopies`/`MirMono` matching `PollFn<F>` against `PollFn<Closure$1>` cannot recover `T`, crashing in `MirCopies` or silently monomorphizing `T = I64` in `MirMono`.
 
 ### 3.2 Exact Constrainedness Rules (E0207 Equivalent)
 
@@ -154,8 +154,8 @@ Define `covered(ty)` as the set of type/size/region parameters appearing in `ty`
    - Call sites supply explicit type/size args in `Instance` (`lib/elaborate/traits.tersus:2845`) for bounded templates; unbounded generics (`MirMono`) recover all params by matching `A_i` and `R`.
 4. **Generic structs/enums (`struct S<P...> where ...`):**
    - Every parameter in `P...` must be explicitly passed at every type instantiation `S<Args...>`, so `covered(S<P...>) = P...`.
-   - Phantom parameters like `Pending<T>` remain valid because callers/annotations instantiate `Pending<Int>` explicitly.
-5. **Hard error in `MirMono`:** Replace `lib/mir/mono/functions.tersus:371`'s silent `word("int")` fallback with a hard error naming the function and unresolved parameter (after checking zero existing corpus tests rely on uninstantiated defaulted params — any test relying on `nil<T>() -> List<T>` defaulting to `Int` already resolves `T = Int` in the elaborator before MIR lowering, `LANGUAGE.md:2066`).
+   - Phantom parameters like `Pending<T>` remain valid because callers/annotations instantiate `Pending<I64>` explicitly.
+5. **Hard error in `MirMono`:** Replace `lib/mir/mono/functions.tersus:371`'s silent `word("int")` fallback with a hard error naming the function and unresolved parameter (after checking zero existing corpus tests rely on uninstantiated defaulted params — any test relying on `nil<T>() -> List<T>` defaulting to `I64` already resolves `T = I64` in the elaborator before MIR lowering, `LANGUAGE.md:2066`).
 
 ---
 
@@ -168,8 +168,8 @@ Add two `Ty` kinds to `lib/elaborate/state.tersus`:
 - `kind = 24` (`SAssoc`): `name = assoc`, `types = [traitName]`, `n = traitDefId`, `args = [selfTy, ...traitArgs]`.
 
 Add per-function/per-impl scope fields on `St`:
-- `projEqs: List<ProjEq>` (`{ lhs: Int, rhs: Int }`) — active equality assumptions from inline `Trait<Assoc = Ty>` and `where T::Assoc = Ty` (and `const` equalities `C::N = 16`).
-- `eqScopeId: Int` — monotonically incremented whenever `projEqs` changes (0 when empty).
+- `projEqs: List<ProjEq>` (`{ lhs: I64, rhs: I64 }`) — active equality assumptions from inline `Trait<Assoc = Ty>` and `where T::Assoc = Ty` (and `const` equalities `C::N = 16`).
+- `eqScopeId: I64` — monotonically incremented whenever `projEqs` changes (0 when empty).
 - `hasProjections: Bool` — fast-path flag; stays `false` when the module/function contains no `TProj`/`SAssoc` so `normalizeTy` returns in O(1).
 
 ### 4.2 Normalization Algorithm (`normalizeTy` / `normalizeSize`)
@@ -229,12 +229,12 @@ normalizeTy(st, ty, stack, fuel):
 
 ### 4.4 Inherited Defaults, Bounds on Projections, and Stub Instantiation
 
-- **Inherited defaults (`H1`):** When an `impl` omits a defaulted associated type (`type Output = DefaultTy;`) or constant (`const N: Int = defaultExpr;`), `checkImpl` substitutes `Self` and impl parameters into the default and runs the **exact same** `NoRef`, bound-satisfaction, and `const`-contract checks as an explicit override.
-- **Generalized `BoundInfo` (`M3`):** Generalize `BoundInfo.p` (`lib/elaborate/state.tersus:118`) from a bare parameter name `String` to a rigid type ID `subjectTy: Int` (`TParam` or `TProj`), with canonical owner key `ownerKey(ty)`:
+- **Inherited defaults (`H1`):** When an `impl` omits a defaulted associated type (`type Output = DefaultTy;`) or constant (`const N: I64 = defaultExpr;`), `checkImpl` substitutes `Self` and impl parameters into the default and runs the **exact same** `NoRef`, bound-satisfaction, and `const`-contract checks as an explicit override.
+- **Generalized `BoundInfo` (`M3`):** Generalize `BoundInfo.p` (`lib/elaborate/state.tersus:118`) from a bare parameter name `String` to a rigid type ID `subjectTy: I64` (`TParam` or `TProj`), with canonical owner key `ownerKey(ty)`:
   - `TParam("T")` → `"$param T"` (unchanged)
   - `TProj(self, Tr, args, Assoc)` → `"$proj <" + ownerKey(self) + " as " + Tr + args + ">::" + Assoc`
   `boundAsImpl` registers trait stubs under `ownerKey(subjectTy)` so `x: F::Output` with `where F::Output: Clone` resolves `x.clone()`, `Clone::clone(&x)`, and `=` (`Eq`) identically to bare `T: Clone`.
-- **Stub signature instantiation under `where` equalities (`M6`):** Inside a generic body with `where F::Output = Int`, calling `f.poll(&mut cx)` targets the bound stub `<$param F as Future>::poll` whose declared return type in `st.fns` is `Poll<F::Output>`. In `boundAsImpl`, every bound stub signature is normalized through `normalizeTy` under the function's active `st.projEqs` before registering in `st.fns` and `st.boundStubSigs`, AND the call's emitted MIR destination local takes the normalized type (`Poll<Int>`). In `MirEncode`, the validator sees the stub's instantiated contract with `F::Output` equated to `Int`, so MIR types and proof terms agree everywhere.
+- **Stub signature instantiation under `where` equalities (`M6`):** Inside a generic body with `where F::Output = I64`, calling `f.poll(&mut cx)` targets the bound stub `<$param F as Future>::poll` whose declared return type in `st.fns` is `Poll<F::Output>`. In `boundAsImpl`, every bound stub signature is normalized through `normalizeTy` under the function's active `st.projEqs` before registering in `st.fns` and `st.boundStubSigs`, AND the call's emitted MIR destination local takes the normalized type (`Poll<I64>`). In `MirEncode`, the validator sees the stub's instantiated contract with `F::Output` equated to `I64`, so MIR types and proof terms agree everywhere.
 
 ### 4.5 Instance Caches (`H2`) & Region Elision
 
@@ -243,7 +243,7 @@ normalizeTy(st, ty, stack, fuel):
   - When `st.eqScopeId > 0` and any field/variant of a generic struct/enum contains a `TProj`, compute normalized field types into a per-scope overlay map `st.scopedCtors` (keyed by `(eqScopeId, rawInstanceName)`) and skip writing to global `st.ctors`/`st.refCache`. Popping a function scope clears `st.scopedCtors`.
 - **Region elision on associated-type RHS (`H2`):**
   - `ALLOCATORS.md:58-59` specifies implicit `ctx` in functions and implicit owner region in structs, but `impl` blocks have no `ctx` region.
-  - **Rule:** In `type Assoc = Ty;` (outside a GAT with explicit region params), any omitted region on a region-bearing type in `Ty` defaults to `System` (matching `struct Cache { entries: List<Int, System> }` and `LANGUAGE.md:2519`). To vary the region, declare an explicit region parameter on the `impl` (`impl<a: Alloc> ... for Slab<T, a> { type Handle = Block<T, a>; }`) or on a GAT (`type SlabView<a: Alloc> = Slab<Self::Elem, a>;`, Phase 8).
+  - **Rule:** In `type Assoc = Ty;` (outside a GAT with explicit region params), any omitted region on a region-bearing type in `Ty` defaults to `System` (matching `struct Cache { entries: List<I64, System> }` and `LANGUAGE.md:2519`). To vary the region, declare an explicit region parameter on the `impl` (`impl<a: Alloc> ... for Slab<T, a> { type Handle = Block<T, a>; }`) or on a GAT (`type SlabView<a: Alloc> = Slab<Self::Elem, a>;`, Phase 8).
 - **Derived `Clone` / `Eq` (`M3`):** Update `lib/elaborate/derive.tersus:23-93` (`collectDeriveParams` / `deriveAutoBounds`) to walk normalized struct/enum field types and collect both bare `TParam`s and rigid `TProj` heads (`FA::Output` in `Join2<FA, FB>`), emitting `BoundInfo` entries for each so `impl<FA: Future, FB: Future> Clone for Join2<FA, FB> { };` automatically derives `where FA: Clone, FB: Clone, FA::Output: Clone, FB::Output: Clone`.
 
 ---
@@ -267,9 +267,9 @@ normalizeTy(st, ty, stack, fuel):
 | 2 | **`Link` & `Prune`** `lib/mir/reachability/prune.tersus:361-475` (`sizeText`, `typeText`, `listImage`, `groundTokens`) | `typeText` renders `param` as `'T`; `sizeText` renders `p`; `listImage` recurses into type children; `groundTokens` returns `false` on `param`/`var`/`forall`/`p`/`v`. | `typeText` returns `""` (corrupt instance keys); `groundTokens` returns `true` for `proj`/`sassoc` (premature concrete-type assumptions); `Link` drops `assoctype`/`assocconst` records. | Render `proj`/`sassoc` deterministically in `typeText`/`sizeText`; recurse into `proj` children in `listImage` and `typePositions`; mark `proj` and `sassoc` non-ground in `groundTokens`; merge & prune `assoctype`/`assocconst` tables in `lib/mir/link/merge.tersus`. |
 | 3 | **`MirCopies`** `lib/mir/copies/{types,calls,worklist,keys}.tersus` | `substituteType`/`substituteSize` substitute `param`/`p`; `resolveBound` looks up `<owner as trait>::method`; `MIR.md:203` empties trait tables after copies. | `proj`/`sassoc` never normalize when `F` is instantiated; bound calls on `F::Output` fail `copyLookup(&cx.types, &bv.param)`; `MirMono` loses assoc tables for generic structs. | Update `substituteType`/`substituteSize` to substitute inside `proj`/`sassoc` and immediately normalize when `selfTy` (and `traitArgs`) become concrete using `program.assocTypes`/`assocConsts`. Resolve bound calls whose `bv.param` is a projection owner by substituting and normalizing `bv.subjectTy`. Retain `assocTypes`/`assocConsts` in `FullProgram` past `MirCopies` (update `MIR.md:203`). Feed concrete `SAssoc` through `sizeOperand`/`extras` (`calls.tersus:378-441`). |
 | 4 | **`ValidationMono`** `lib/mir/validationmono/types.tersus:39-150` (`namedTypes`, `symbolic`, `typeMatch`, `matchSizes`) | `symbolic` returns `true` on `param` and size `p`; `typeMatch` binds `param`; `matchSizes` binds `p`. | `symbolic` returns `false` for `proj`/`sassoc` (tries to monomorphize unspecialized templates); `namedTypes` misses structs inside `proj` args. | Walk `proj` children in `namedTypes`; return `true` for `proj` and `sassoc` in `symbolic`; normalize concrete `proj`/`sassoc` during `ValidationMono` substitution on unbounded generics (Phase 2/5). |
-| 5 | **`MirEncode` (Validator Encoder)** `lib/mir/encode/types.tersus:390-430` (`mayBeVariant`, `mayBe`), `calls.tersus:538-575` (`mentionsParameter`), `composites.tersus:80-115` (`arraySizeInfo`) | `mayBe`/`mayBeVariant` return `true` on `param`/`var`/`forall`; `mentionsParameter` returns `true` on `param`/size `p`; `arraySizeInfo` decodes `c` (kind 1) and `p` (kind 2). | **SILENT UNSOUNDNESS:** `mayBe(proj, int)` returns `false`, letting single-pass generic validation assume `F::Output` never aliases `Int`; `mentionsParameter` misses `proj`/`sassoc`; `Array<T, T::N>` loses `size(a) = T::N` fact. | Add `proj` alongside `param` in `mayBeVariant` (`:391`), `mayBe` (`:411`), and `mentionsParameter` (`calls.tersus:544`, plus `sassoc` in `array`/`named` checks). Add `kind = 3` (`SAssoc`) to `arraySizeInfo` (`composites.tersus:100`) mapping to a dedicated symbolic constant term in `FnInfo`, with trait `const` contract clauses assumed at entry. |
+| 5 | **`MirEncode` (Validator Encoder)** `lib/mir/encode/types.tersus:390-430` (`mayBeVariant`, `mayBe`), `calls.tersus:538-575` (`mentionsParameter`), `composites.tersus:80-115` (`arraySizeInfo`) | `mayBe`/`mayBeVariant` return `true` on `param`/`var`/`forall`; `mentionsParameter` returns `true` on `param`/size `p`; `arraySizeInfo` decodes `c` (kind 1) and `p` (kind 2). | **SILENT UNSOUNDNESS:** `mayBe(proj, int)` returns `false`, letting single-pass generic validation assume `F::Output` never aliases `I64`; `mentionsParameter` misses `proj`/`sassoc`; `Array<T, T::N>` loses `size(a) = T::N` fact. | Add `proj` alongside `param` in `mayBeVariant` (`:391`), `mayBe` (`:411`), and `mentionsParameter` (`calls.tersus:544`, plus `sassoc` in `array`/`named` checks). Add `kind = 3` (`SAssoc`) to `arraySizeInfo` (`composites.tersus:100`) mapping to a dedicated symbolic constant term in `FnInfo`, with trait `const` contract clauses assumed at entry. |
 | 6 | **`MirLists`** `lib/mir/lists/functions.tersus:640-665` (`mentionsParameter`) | Returns `true` on `param` and size `p`. | Generic template containing `List<F::Output>` misclassified as concrete during storage lowering. | Return `true` on `tag = "proj"` and `sassoc` size tokens in `mentionsParameter`. |
-| 7 | **`MirMono`** `lib/mir/mono/{types,functions,tokens}.tersus` | `monoSymbolic` (`types.tersus:91-104`) checks `param`/`p`; `monoSubstitute` substitutes `param`/`p`; `monoCallMatchIn` (`functions.tersus:371`) defaults missing param to `int`. | Generic structs with projected fields (`Join2<FA, FB>`) fail to normalize `Option<FA::Output>` → `Option<Int>` in `monoInstantiateRecord`; unresolved params silently become `Int`. | Recognize `proj`/`sassoc` in `monoSymbolic`; normalize concrete `proj`/`sassoc` in `monoSubstitute` and `monoInstantiateRecord` using retained `program.assocTypes`/`assocConsts`; thread GAT `a: Alloc` regions post-normalization; replace `:371` `int` fallback with hard error; clear `assocTypes`/`assocConsts` after `MirMono`. |
+| 7 | **`MirMono`** `lib/mir/mono/{types,functions,tokens}.tersus` | `monoSymbolic` (`types.tersus:91-104`) checks `param`/`p`; `monoSubstitute` substitutes `param`/`p`; `monoCallMatchIn` (`functions.tersus:371`) defaults missing param to `int`. | Generic structs with projected fields (`Join2<FA, FB>`) fail to normalize `Option<FA::Output>` → `Option<I64>` in `monoInstantiateRecord`; unresolved params silently become `I64`. | Recognize `proj`/`sassoc` in `monoSymbolic`; normalize concrete `proj`/`sassoc` in `monoSubstitute` and `monoInstantiateRecord` using retained `program.assocTypes`/`assocConsts`; thread GAT `a: Alloc` regions post-normalization; replace `:371` `int` fallback with hard error; clear `assocTypes`/`assocConsts` after `MirMono`. |
 | 8 | **`MirVerify`** `lib/mir/verify/verify.tersus:337-385,503-540` (`subType`, `constantFits`) | `subType` and `constantFits` accept `Type::TParam` as opaque; `TArray` matches `SConst`/`SAny`/`SParam`/`SVar`. | Pre-mono verify rejects valid generic MIR with `TProj`/`SAssoc`; post-mono verify fails to catch leaked projections before `MirOwnership`/`MirEmit`. | In pre-mono mode, treat `Type::TProj` like `TParam` in `subType`/`constantFits` and compare `Size::SAssoc` structurally. In post-`MirMono` mode (`verifyProgram` in `pass mono-ownership-emit`), **reject any occurrence of `Type::TProj` or `Size::SAssoc` as a hard verifier error**. |
 
 **Exit invariant:** No pass in `lib/mir/ownership/`, `lib/mir/opt/`, or `lib/mir/emit/` adds any `TProj` or `SAssoc` branch, enforced mechanically by `MirVerify` in step 7.
@@ -300,16 +300,16 @@ A `const fn` is checked by `F0` and validated by `lib/validation/` under four ru
 ### 6.3 `ConstVal` Domain & Deterministic Limits (`lib/elaborate/consteval.tersus`)
 
 - **Supported value types:**
-  - `Int` (checked signed 64-bit arithmetic; overflow aborts evaluation with a spanned diagnostic)
-  - `Bool`, `Byte`, `I8`, `I16`, `I32`, `U16`, `U32` (with exact narrow/widen range checks)
-  - **String literals** (opaque literal byte slice — no `String::push`/`concat` builders, because `String` wraps `List<Byte>` over `Addr`/`Block` with an invariant, `lib/std/string/string.tersus:15-17`, `lib/std/core/types.tersus:19-31`)
+  - `I64` (checked signed 64-bit arithmetic; overflow aborts evaluation with a spanned diagnostic)
+  - `Bool`, `U8`, `I8`, `I16`, `I32`, `U16`, `U32` (with exact narrow/widen range checks)
+  - **String literals** (opaque literal byte slice — no `String::push`/`concat` builders, because `String` wraps `List<U8>` over `Addr`/`Block` with an invariant, `lib/std/string/string.tersus:15-17`, `lib/std/core/types.tersus:19-31`)
   - Tuples `(T0, T1, ...)`, fixed `Array<T, n>`, and **invariant-free** structs and enums (structs with `invariant [{ ... }]` are rejected in `const` values in Phase 5 so `consteval` never bypasses invariant proofs).
 - **Supported statements/expressions:** literals, `let`, local assignment, unary/binary arithmetic & bitwise ops, comparisons, short-circuit `&&`/`||`, `if`/`else`, `match`/`is`/`as`, `while`/`for` loops, struct/enum/tuple/array construction, field/tuple/array index reads & functional updates, calls to same-module `const fn`s, and references to visible `const` / concrete `T::CONST` items.
 - **Hard caps:**
   - Step budget: `100_000` evaluation steps per top-level `const` item.
   - Call-stack depth: `128`.
   - Aggregate size: `8_192` words (matching Tersus's inline array frame limit, `LANGUAGE.md:2045`).
-  - Cycle detection: active `const`-evaluation stack rejects `const A: Int = B; const B: Int = A;`.
+  - Cycle detection: active `const`-evaluation stack rejects `const A: I64 = B; const B: I64 = A;`.
 
 ### 6.4 Generic Constants & Cross-Module Export
 
@@ -317,7 +317,7 @@ A `const fn` is checked by `F0` and validated by `lib/validation/` under four ru
   1. A **closed expression** mentioning no type/size parameters (evaluated once in `F0`), or
   2. A **bare projection** or **size parameter** (`Self::A`, `T::WIRE_LEN`, `n`).
   Arithmetic on generic associated constants (`T::WIRE_LEN + 4`) is explicitly rejected in Phase 5 with a diagnostic noting that `Size` arithmetic is not yet supported.
-- **Lowering `Size::SAssoc`:** In generic bodies, `Array<T, C::WIRE_LEN>` carries `Size::SAssoc`. `MirEncode` lowers `C::WIRE_LEN` to a symbolic `Int` constant term and assumes any trait `const` contracts (e.g., `C::WIRE_LEN >= 0`) at function entry; `MirCopies`/`MirMono` resolves `SAssoc` to `Size::SConst` and passes concrete `Int` values via the existing `sizeOperand`/`extras` path (`lib/mir/copies/calls.tersus:378-441`).
+- **Lowering `Size::SAssoc`:** In generic bodies, `Array<T, C::WIRE_LEN>` carries `Size::SAssoc`. `MirEncode` lowers `C::WIRE_LEN` to a symbolic `I64` constant term and assumes any trait `const` contracts (e.g., `C::WIRE_LEN >= 0`) at function entry; `MirCopies`/`MirMono` resolves `SAssoc` to `Size::SConst` and passes concrete `I64` values via the existing `sizeOperand`/`extras` path (`lib/mir/copies/calls.tersus:378-441`).
 - **Cross-module `AstInterface` (`M5`):** Because compilation units see only their *direct* imports' interfaces (`MIR.md:178`), Phase 5 exports **evaluated concrete `ConstVal`s** in `AstInterface` (`ConstEntry { name, ty, val }`), not `const fn` AST bodies. Cross-module `const` values work everywhere; calling an imported `const fn` inside a `const` expression is rejected cleanly until transitive interface closure is added.
 
 ---
@@ -336,26 +336,26 @@ Today `lib/std/prelude/prelude.tersus:18-43` defines `Sequence<E>` (`size`, `get
 @lang("sequence")
 trait Sequence {
     type Elem;
-    fn size(self: &Self) -> Int [{ }] [{ affirm return >= 0; }];
-    ghost fn atSpec(self: &Self, i: Int) -> Self::Elem [{ affirm i >= 0; affirm i < self.size(); }] [{ }];
-    fn getRef(self: &Self, i: Int) -> &Self::Elem from self
+    fn size(self: &Self) -> I64 [{ }] [{ affirm return >= 0; }];
+    ghost fn atSpec(self: &Self, i: I64) -> Self::Elem [{ affirm i >= 0; affirm i < self.size(); }] [{ }];
+    fn getRef(self: &Self, i: I64) -> &Self::Elem from self
         [{ affirm i >= 0; affirm i < self.size(); }]
         [{ affirm *return = self.atSpec(i); }];
-    fn set(self: &mut Self, i: Int, x: Self::Elem) -> Int writes(self)
+    fn set(self: &mut Self, i: I64, x: Self::Elem) -> I64 writes(self)
         [{ affirm i >= 0; affirm i < (*self).size(); }]
         [{ affirm (*self).size() = old((*self).size()); affirm (*self).atSpec(i) = x; }];
 };
 
 @lang("growable")
 trait Growable: Sequence {
-    fn push(self: &mut Self, x: Self::Elem) -> Int writes(self) [{ }] [{
+    fn push(self: &mut Self, x: Self::Elem) -> I64 writes(self) [{ }] [{
         affirm (*self).size() = old((*self).size()) + 1;
         affirm (*self).atSpec(old((*self).size())) = x;
     }];
 };
 
 // Free helper for cloning an element out of any Sequence whose Elem is Clone:
-fn getClone<S: Sequence>(s: &S, i: Int) -> S::Elem
+fn getClone<S: Sequence>(s: &S, i: I64) -> S::Elem
     where S::Elem: Clone
     [{ affirm i >= 0; affirm i < s.size(); }]
     [{ affirm return = s.atSpec(i); }]
@@ -402,13 +402,13 @@ Because `T0` compiles the current stdlib while building `T1`, hard-wired roles c
 Replace all `pairKey(traitName, baseType)` lookups with a single canonical impl key:
 
 ```
-ImplId := (traitDefId: Int, normInputArgs: List<GenericArg<Type>>, selfPattern: Type)
+ImplId := (traitDefId: I64, normInputArgs: List<GenericArg<Type>>, selfPattern: Type)
 ```
 
 Canonical rendered symbol format (used identically across all 7 subsystems):
 - Impl method: `<SelfPat as Trait<In1, In2>>::method` (omitting `<...>` when `normInputArgs` is empty, preserving exact existing names for 0-input traits!)
 - Impl check wrapper: `Trait<In1, In2> for SelfPat::method`
-- Bound call: `<$param T as Trait<In1, In2>>::method` (eliminates `defBoundCallMap` `insertIfAbsent` collisions in `lib/data/defs/defs.tersus:484-495` and `boundAsImpl` overwrites in `traits.tersus:4413-4416` for `T: From<Int> + From<Bool>`)
+- Bound call: `<$param T as Trait<In1, In2>>::method` (eliminates `defBoundCallMap` `insertIfAbsent` collisions in `lib/data/defs/defs.tersus:484-495` and `boundAsImpl` overwrites in `traits.tersus:4413-4416` for `T: From<I64> + From<Bool>`)
 - Trait stub: `Trait for $Self::method` (still parameterized by the trait's input params `In...`, instantiated at bound call sites)
 
 All seven subsystems adopt `ImplId`:
@@ -422,7 +422,7 @@ All seven subsystems adopt `ImplId`:
 
 ### 8.2 Head-Indexed Impl Selection & Overlap Check (`M4`)
 
-- Index impls in a `HashMap<(String, String), List<ImplRecord>>` keyed by `(traitName, selfHead)` where `selfHead` is the outer type constructor (`"List"`, `"Array"`, `"Int"`, `"(_,_)"`, struct/enum canonical name, or `"*"` for blanket impls).
+- Index impls in a `HashMap<(String, String), List<ImplRecord>>` keyed by `(traitName, selfHead)` where `selfHead` is the outer type constructor (`"List"`, `"Array"`, `"I64"`, `"(_,_)"`, struct/enum canonical name, or `"*"` for blanket impls).
 - **Selection:** `selectImpl(st, trait, selfTy, partialInputArgs)` probes only `(trait, head(selfTy))` plus `(trait, "*")`, keeping single-impl and concrete lookups O(1) (protecting the <=5% perf budget).
 - **Overlap check:** When registering `I1 = impl<P1> Tr<In1> for Self1`, freshen `P1` and check against every existing impl `I2` in the same bucket (and `"*"`): if `(Self1, In1)` unifies with `(Self2, In2)`, reject with `"conflicting implementations of trait Tr<...> for ..."`.
 
@@ -430,13 +430,13 @@ All seven subsystems adopt `ImplId`:
 
 Today `orphanImpl` (`lib/elaborate/rewrite.tersus:1278-1299`; `LANGUAGE.md:141`) requires every `impl Trait for Type` to live in either the module defining `Trait` or the module defining `base(Type)`. Combined with Tersus's acyclic module import graph, per-module overlap checks are globally sound: any two potentially overlapping impls must both live in a module that either defines `Trait` or defines `Self`, and one imports the other (or they share a module).
 
-For multi-impl input arguments (`impl From<Local> for Int`), extend the orphan rule with Rust's **fundamental local-type rule**:
+For multi-impl input arguments (`impl From<Local> for I64`), extend the orphan rule with Rust's **fundamental local-type rule**:
 - An `impl Trait<In_1, ..., In_k> for SelfTy` is allowed in module `M` iff:
   1. `Trait` is defined in `M`, **or**
   2. `SelfTy` is local to `M` (its head type is defined in `M`), **or**
   3. `SelfTy` is a concrete non-param foreign type (no uncovered type parameters in `SelfTy`) **and** some `In_i` is local to `M`, with no uncovered type parameter appearing before the first local `In_i`.
 
-This admits `impl From<MyType> for Int` and `impl Add<MyVec> for Int` while rejecting `impl<T> From<MyType> for T` (which could collide with a downstream module's `impl From<OtherType> for OtherStruct`), preserving global coherence across acyclic modules.
+This admits `impl From<MyType> for I64` and `impl Add<MyVec> for I64` while rejecting `impl<T> From<MyType> for T` (which could collide with a downstream module's `impl From<OtherType> for OtherStruct`), preserving global coherence across acyclic modules.
 
 ---
 
@@ -445,7 +445,7 @@ This admits `impl From<MyType> for Int` and `impl Add<MyVec> for Int` while reje
 | Exit Criterion | Status | Resolution |
 |---|---|---|
 | Grammar & disambiguation (`type`, `const`, `const fn`, `where` vs `forall ... where`, `<T as Tr<In>>::Item`) | Resolved (Section 2) | Zero keyword collisions in `lib/`; proof-block delimiter separates `forall ... where` from declaration `where`; structured `supers` replaces `":Name"`. |
-| Constrainedness (E0207) & `MirMono` `Int` fallback | Resolved (Section 3) | Formal `covered(ty)` rule for `fn`/`impl`/`struct`; `mono/functions.tersus:371` becomes a hard error; `Pending<T>` and `PollFn<T, F>` documented. |
+| Constrainedness (E0207) & `MirMono` `I64` fallback | Resolved (Section 3) | Formal `covered(ty)` rule for `fn`/`impl`/`struct`; `mono/functions.tersus:371` becomes a hard error; `Pending<T>` and `PollFn<T, F>` documented. |
 | Normalization termination, pending vs rigid, `where` stubs, caches, regions | Resolved (Section 4) | Stack cycle check + depth 64; pending `<?v as Tr>::A` obligation queue; `inTrait` excludes `TProj`; stub normalization under `projEqs`; scoped `ensureInstance`/`refCache`; `System` default region on assoc RHS. |
 | Complete 8-pass `E0` `TProj`/`SAssoc` audit matrix | Resolved (Section 5) | Every `param`/`p` touchpoint in all 8 `E0` passes verified by `file:line`; no intractable `E0` conflict found — **Option 1B proceeds to Phase 1**. |
 | Validated `const` / `const fn` without TCB expansion | Resolved (Section 6) | Generated `$const_init$*` with `ensures return = <F0 value>` validated by `lib/validation/`; closed/bare-projection generic consts; string literals + invariant-free aggregates; value-only cross-module export. |
@@ -486,14 +486,14 @@ Phase 10 extends Tersus's 2-state `'static` / scoped `'_` lifetime representatio
 
 Phase 11 builds on Phase 10's named lifetimes and outlives bounds to support borrowing Generic Associated Types (`type Item<'a> where Self: 'a;`):
 
-- **Parser (`lib/parser/syntax/syntax.tersus`):** Parses lifetime parameters (with inline outlives bounds `'a: 'b` and `T: 'a`) on trait GAT declarations (`parseTraitTypeItem`), lifetime parameters on impl GAT definitions (`parseImplTypeItem`), and lifetime arguments in type projections (`parseProjectionArgs`, e.g. `Self::Item<'a>`, `Self::Win<'a, Int>`, `<T as LendingIter>::Item<'static>`). Rejects `'static` and `'_` as declared GAT lifetime parameter names.
+- **Parser (`lib/parser/syntax/syntax.tersus`):** Parses lifetime parameters (with inline outlives bounds `'a: 'b` and `T: 'a`) on trait GAT declarations (`parseTraitTypeItem`), lifetime parameters on impl GAT definitions (`parseImplTypeItem`), and lifetime arguments in type projections (`parseProjectionArgs`, e.g. `Self::Item<'a>`, `Self::Win<'a, I64>`, `<T as LendingIter>::Item<'static>`). Rejects `'static` and `'_` as declared GAT lifetime parameter names.
 - **Elaborator (`lib/elaborate/{state,core,out,traits}.tersus`):**
   - Allows borrowed RHS (`&'a T`, `&'a mut T`, `Slice<'a, T>`, `Str<'a>`, borrowed view structs) on associated types/GATs that declare lifetime parameters (or inherit them from their enclosing trait/impl), while rejecting anonymous `'_` lifetimes, undeclared lifetimes, `&'static mut`, and borrowed RHS on plain non-lifetime associated types (`NoRef` preserved).
   - Enforces trait GAT `where` outlives bounds (`where Self: 'a`, `where 'a: 'b`, `where T: 'a`) at projection use sites (`checkGatWhereOutlives`) and verifies impl GAT `where` clauses are no stricter than the trait's.
   - Normalizes lending GAT projections even when GAT arguments contain unresolved `LVar`s (`kind = 43`), supports rigid projection outlives well-formedness (`typeOutlivesGo`), and marks lifetime-carrying projections in `holdsRef` so `fn next<'a>(self: &'a mut Self) -> Option<Self::Item<'a>>` automatically derives `from self`.
   - Emits `lifetime` tokens properly in `out.tersus:typeTokenText` for `Type::TProj`.
 - **MIR Passes (`lib/mir/{copies,moves,reachability}/`):** Substitutes `lifetime` projection args in `copies/types.tersus:substituteArg`, renders `lifetime` projection args in `reachability/prune.tersus:typeText`, and tracks lifetime-carrying rigid `proj` values in `moves/base.tersus` (`referenceReach`, `referenceContentsBy`, `refQualsGo`).
-- **Corpus coverage:** `tests/corpus/lending_gat.tests` exercises lending iterators (`&'a Int`, `&'a mut Int`), borrowed view GATs (`Str<'a>`, `Slice<'a, T>`, custom `PairView<'a>` / `RefAnd<'a, T>`), multi-parameter lifetime+type GATs, bounded and unbounded generic callers, GAT `where` outlives enforcement (`where Self: 'a`, `where 'a: 'b`), default lending GATs, impl parameter renaming and `where Self: 'a` repetition, implied outlives well-formedness, and negative soundness checks (anonymous `'_`, undeclared lifetime, `&'static mut`, `&'static` interior mutability, stricter impl `where`, aliasing borrow rejection, non-borrowing `NoRef` preservation).
+- **Corpus coverage:** `tests/corpus/lending_gat.tests` exercises lending iterators (`&'a I64`, `&'a mut I64`), borrowed view GATs (`Str<'a>`, `Slice<'a, T>`, custom `PairView<'a>` / `RefAnd<'a, T>`), multi-parameter lifetime+type GATs, bounded and unbounded generic callers, GAT `where` outlives enforcement (`where Self: 'a`, `where 'a: 'b`), default lending GATs, impl parameter renaming and `where Self: 'a` repetition, implied outlives well-formedness, and negative soundness checks (anonymous `'_`, undeclared lifetime, `&'static mut`, `&'static` interior mutability, stricter impl `where`, aliasing borrow rejection, non-borrowing `NoRef` preservation).
 
 ## 13. Phase 12: Proof-Gated Lifetime Rebinding
 
@@ -501,7 +501,7 @@ Phase 12 (PR 1: Phases 12.1–12.3; PR 2: Phases 12.4–12.5) adds proof-gated l
 
 - **Surface syntax (zero new keywords):**
   - `affirm 'a: 'b;` and `affirm T: 'a;` inside function/block scopes (strictly scoped to the enclosing block/branch) and in function/trait-method `requires` preconditions (checked at every call site with caller-instantiated lifetimes/types, exported/imported across modules via `AstInterface`; impl methods cannot add stronger lifetime preconditions than their trait; functions with lifetime preconditions cannot be used as first-class function values; `ensures` postcondition outlives remain rejected).
-  - `expr as Type` (`r as &'b Int`, `r as &'b _`, `r as &'b mut Int`, `r as &'b mut _`, `p as PairView<'c, 'd>`, `v as <T as Tr>::Item<'b>`) and single-lifetime shorthand `expr as 'b` (for `&'a T`, `&'a mut T`, or single-lifetime views; rejects multi-lifetime types with a diagnostic asking for the full target type).
+  - `expr as Type` (`r as &'b I64`, `r as &'b _`, `r as &'b mut I64`, `r as &'b mut _`, `p as PairView<'c, 'd>`, `v as <T as Tr>::Item<'b>`) and single-lifetime shorthand `expr as 'b` (for `&'a T`, `&'a mut T`, or single-lifetime views; rejects multi-lifetime types with a diagnostic asking for the full target type).
   - `affirm live(r);` call/mutation liveness witnesses (defers conservative `MirMoves` loan conflicts on `r` for the immediately following statement/call while requiring `MirEncode` to prove `r` stays live and disjoint from every mutated place via path-sensitive `$lt_keep_if_neq` over symbolic root IDs).
 - **Elaborator & Lowering (`lib/elaborate/{state,check,expr,traits,elaborate,lower,lowerbuild,lowerexpr,refs}.tersus`):**
   - Validates target type well-formedness (`checkType`: rejects `&'static mut`, `&'static` interior mutability, and GAT `where` violations), structural type identity modulo lifetimes (`sameTypeIgnoringLifetimes`), covariance for shared/view targets and strict pointee invariance for top-level `&'a mut T` (still rejecting `&mut` inside compound types).

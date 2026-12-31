@@ -11,42 +11,42 @@ TERSUS = Path(sys.argv[1]).resolve()
 REPO = Path(__file__).resolve().parents[2]
 
 
-BROKEN_GHOST_FN = '''ghost fn badLemma(x: Int) -> Int [{ }] [{ affirm return > x; }] {
+BROKEN_GHOST_FN = '''ghost fn badLemma(x: I64) -> I64 [{ }] [{ affirm return > x; }] {
     return x;
 };
-fn main() -> Int [{ }] [{ }] {
+fn main() -> I64 [{ }] [{ }] {
     return 0;
 };
 return main();
 '''
 
-BROKEN_GENERIC_GHOST_FN = '''trait Tag { fn tag(self: &Self) -> Int [{ }] [{ affirm return >= 0; }]; };
-impl Tag for Int { fn tag(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] { return 1; }; };
-ghost fn badGenericLemma<T: Tag>(x: T) -> Int [{ }] [{ affirm return > 10; }] {
+BROKEN_GENERIC_GHOST_FN = '''trait Tag { fn tag(self: &Self) -> I64 [{ }] [{ affirm return >= 0; }]; };
+impl Tag for I64 { fn tag(self: &Self) -> I64 [{ }] [{ affirm return >= 0; }] { return 1; }; };
+ghost fn badGenericLemma<T: Tag>(x: T) -> I64 [{ }] [{ affirm return > 10; }] {
     return x.tag();
 };
-fn useIt(v: Int) -> Int [{ }] [{ }] {
+fn useIt(v: I64) -> I64 [{ }] [{ }] {
     affirm badGenericLemma(v) >= 0;
     return v;
 };
 return useIt(3);
 '''
 
-BROKEN_CONTRACT_WITH_GHOST = '''ghost fn doubleVal(x: Int) -> Int [{ affirm x >= -1000000; affirm x <= 1000000; }] [{ affirm return = x + x; }] {
+BROKEN_CONTRACT_WITH_GHOST = '''ghost fn doubleVal(x: I64) -> I64 [{ affirm x >= -1000000; affirm x <= 1000000; }] [{ affirm return = x + x; }] {
     return x + x;
 };
-fn broken(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000000; }] [{ affirm return = doubleVal(x) + 1; }] {
+fn broken(x: I64) -> I64 [{ affirm x >= 0; affirm x <= 1000000; }] [{ affirm return = doubleVal(x) + 1; }] {
     return x + x;
 };
 return broken(4);
 '''
 
-VALID_GHOST_AND_CONTRACT = '''trait Tag { fn tag(self: &Self) -> Int [{ }] [{ affirm return >= 0; }]; };
-impl Tag for Int { fn tag(self: &Self) -> Int [{ }] [{ affirm return >= 0; }] { return 2; }; };
-ghost fn goodLemma<T: Tag>(x: T) -> Int [{ }] [{ affirm return >= 0; }] {
+VALID_GHOST_AND_CONTRACT = '''trait Tag { fn tag(self: &Self) -> I64 [{ }] [{ affirm return >= 0; }]; };
+impl Tag for I64 { fn tag(self: &Self) -> I64 [{ }] [{ affirm return >= 0; }] { return 2; }; };
+ghost fn goodLemma<T: Tag>(x: T) -> I64 [{ }] [{ affirm return >= 0; }] {
     return x.tag();
 };
-fn doublePos(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000000; }] [{ affirm return >= x; }] {
+fn doublePos(x: I64) -> I64 [{ affirm x >= 0; affirm x <= 1000000; }] [{ affirm return >= x; }] {
     affirm goodLemma(x) >= 0;
     return x + x;
 };

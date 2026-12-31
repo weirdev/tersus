@@ -50,11 +50,11 @@ class CoverageTest(unittest.TestCase):
             source = Path(tmp) / 'branch.tersus'
             source.write_text('''import std::env { argCount };
 @noinline
-fn withArg() -> Int { writeByte(65u8); return 1; };
+fn withArg() -> I64 { writeByte(65u8); return 1; };
 @noinline
-fn withoutArg() -> Int { writeByte(66u8); return 2; };
+fn withoutArg() -> I64 { writeByte(66u8); return 2; };
 @noinline
-fn choose(n: Int) -> Int {
+fn choose(n: I64) -> I64 {
     if n = 0 { return withoutArg(); };
     return withArg();
 };

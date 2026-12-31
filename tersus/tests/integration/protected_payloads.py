@@ -11,17 +11,17 @@ import tempfile
 
 USE_HANDLES = """\
 import app::hidden::model { LocalKey, AtomicKey };
-fn inspect(a: &LocalKey, b: &AtomicKey) -> Int { return 42; };
+fn inspect(a: &LocalKey, b: &AtomicKey) -> I64 { return 42; };
 return 0;
 """
 
 DECLARE_HANDLES = """\
 @notSend
-struct LocalPayload { value: Int };
-local_invariant LocalKey(state: Int, ghost payload: LocalPayload) {
+struct LocalPayload { value: I64 };
+local_invariant LocalKey(state: I64, ghost payload: LocalPayload) {
     invariant [{ affirm state = 0; }];
 };
-atomic_invariant AtomicKey(state: Int, ghost payload: LocalPayload) {
+atomic_invariant AtomicKey(state: I64, ghost payload: LocalPayload) {
     invariant [{ affirm state = 0; }];
     step [{ affirm new = old; }];
 };
@@ -29,7 +29,7 @@ atomic_invariant AtomicKey(state: Int, ghost payload: LocalPayload) {
 
 SPAWN = """\
 import std::thread { Thread };
-t = Thread::spawn(move fn(self) -> Int => 42);
+t = Thread::spawn(move fn(self) -> I64 => 42);
 return t.join();
 """
 

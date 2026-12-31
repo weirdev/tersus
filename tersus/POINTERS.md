@@ -55,7 +55,7 @@ A slot holds a whole `T`, and is filled or empty as a whole. Writing the fields 
 
 ### Typed addresses
 
-`Addr<T>` carries a type, though it promises nothing about the memory. What says the memory holds `T`s is the `Block<T>`. The `T` gives a stride for `Addr::offset`, the types of what an operation reads and writes, and a static match: an operation needs a `Block<T>` for an `Addr<T>`, so using a `Block<Int>` with an `Addr<Node>` is a type error, found before any proof. An untyped address would be simpler, but it would lose that check and the types in the signatures of `extern fn`s. Casting an address is free; reinterpreting memory is a change of permission, `Block::cast`, and that is checked.
+`Addr<T>` carries a type, though it promises nothing about the memory. What says the memory holds `T`s is the `Block<T>`. The `T` gives a stride for `Addr::offset`, the types of what an operation reads and writes, and a static match: an operation needs a `Block<T>` for an `Addr<T>`, so using a `Block<I64>` with an `Addr<Node>` is a type error, found before any proof. An untyped address would be simpler, but it would lose that check and the types in the signatures of `extern fn`s. Casting an address is free; reinterpreting memory is a change of permission, `Block::cast`, and that is checked.
 
 ### Primitives, and a buffer over them
 
@@ -68,7 +68,7 @@ The builtins take the address and the permission apart, because that is the gene
 | Operation | Gives |
 |---|---|
 | `Addr::null()` | the null address |
-| `Addr::offset(p, i)` | the address `i` values of `T` past `p` (an `Int` `i`, negative allowed) |
+| `Addr::offset(p, i)` | the address `i` values of `T` past `p` (an `I64` `i`, negative allowed) |
 | `Addr::cast(p)` | the same address as an `Addr<U>`, with `U` decided by the use, as for `Array::empty()` |
 | `Addr::toInt(p)` and `Addr::fromInt(n)` | the address as a number and back (for hashing, alignment, and memory-mapped I/O) |
 
@@ -133,7 +133,7 @@ Every operation that gives a block back says the rest: the same `base`, `cap`, `
 - **A view does not outlive its block.** `get` is a view of `b`, as `get` of a list is a view of the list (MIR.md, Moves). Once `b` is given to an operation that changes it, the view is gone (`MirMoves` reports a use of it as a use of a moved value), which is what stops a read through a view after `resize` moved the memory or `take` emptied the slot. Moving the view out is refused (`cannot move x out of a Block, which still holds it: write clone(x), or Addr::take`).
 - **`dropValue` and `dropRange` call the `drop$T` function the emitter makes for `T`.** For a type that owns nothing they do nothing natively, and are there only for the proof.
 - **`resize` is `realloc`.** Moving a value in Tersus is copying its bytes, so a bitwise move of every filled slot is right. It needs the whole allocation, and the result is a new one.
-- **What fails at run time and not in a proof**: an allocation the system refuses, and a size whose bytes overflow an `Int`. The program ends with an error, as for an overflow. No contract can promise memory.
+- **What fails at run time and not in a proof**: an allocation the system refuses, and a size whose bytes overflow an `I64`. The program ends with an error, as for an overflow. No contract can promise memory.
 
 ### Splitting and joining
 
@@ -142,7 +142,7 @@ Every operation that gives a block back says the rest: the same `base`, `cap`, `
 | `Block::split(b, i)` | `0 <= i <= cap(b)` | `(ghost lo, ghost hi)`: slots `0..i` and `i..cap(b)`; `base(lo) = base(b)`, `base(hi) = Addr::offset(base(b), i)`, slot `j` of `hi` is slot `i + j` of `b`, the same origin, neither whole unless the other is empty |
 | `Block::join(lo, hi)` | `origin(lo) = origin(hi)`, `base(hi) = Addr::offset(base(lo), cap(lo))` | one block of `cap(lo) + cap(hi)` slots, whole when it covers its origin |
 
-Both are ghost: they erase to nothing. Splitting is how a function gets part of a buffer (`fn fill(p: Addr<Byte>, ghost b: Block<Byte>)` given the upper half) and how an address into the middle of a block is the base of a permission (to pass to C). Linearity guarantees the parts can be joined back for `free`.
+Both are ghost: they erase to nothing. Splitting is how a function gets part of a buffer (`fn fill(p: Addr<U8>, ghost b: Block<U8>)` given the upper half) and how an address into the middle of a block is the base of a permission (to pass to C). Linearity guarantees the parts can be joined back for `free`.
 
 ### Making blocks
 
@@ -164,7 +164,7 @@ Memory in a frame (the address of a local) is not in this list: Tersus has no ad
 
 ### Reinterpreting memory
 
-`Block::cast(b)` gives a `Block<U>` for the same memory, with the same base, origin and filled slots. It is allowed when `T` and `U` have the same layout (see Layout), and either no slot is filled or both `T` and `U` are *plain bits*: a type whose every bit pattern is a value and that owns nothing (the integers, `Byte`, and structs and arrays of them, with no ghost field). `Int` to a struct of two `I32`s is allowed; `I32` to `Bool` is not, since a `Bool` is 0 or 1. The source has to be plain bits too, because a value that owns something can have the layout of one that does not: a ghost field takes no room, so a one-word `Box<Int>` has the layout of an `Int`, and casting a filled slot of one to an `Int` would lose its allocation and its permission without dropping or consuming them. Anything else is an assumption.
+`Block::cast(b)` gives a `Block<U>` for the same memory, with the same base, origin and filled slots. It is allowed when `T` and `U` have the same layout (see Layout), and either no slot is filled or both `T` and `U` are *plain bits*: a type whose every bit pattern is a value and that owns nothing (the integers, `U8`, and structs and arrays of them, with no ghost field). `I64` to a struct of two `I32`s is allowed; `I32` to `Bool` is not, since a `Bool` is 0 or 1. The source has to be plain bits too, because a value that owns something can have the layout of one that does not: a ghost field takes no room, so a one-word `Box<I64>` has the layout of an `I64`, and casting a filled slot of one to an `I64` would lose its allocation and its permission without dropping or consuming them. Anything else is an assumption.
 
 ## Interaction with proofs
 
@@ -202,14 +202,14 @@ Tuples are useful well beyond pointers: `replace` (below), a function that retur
 
 ## Layout: bytes, not words
 
-Natively every value is held in 64-bit words today: an `Int`, a `Bool` and a `Byte` are a word each, and a struct, an enum or an array is its parts' words (`LlvmRuntime`, `slotsOf` in `lib/mir/emit/emit.tersus`). An address makes layout visible, because the stride of `Addr::offset`, the bytes `Block::cast` compares and the memory a C function reads all depend on it. A `String` also takes eight times the memory it needs. So layout changes to C's, before addresses are built:
+Natively every value is held in 64-bit words today: an `I64`, a `Bool` and a `U8` are a word each, and a struct, an enum or an array is its parts' words (`LlvmRuntime`, `slotsOf` in `lib/mir/emit/emit.tersus`). An address makes layout visible, because the stride of `Addr::offset`, the bytes `Block::cast` compares and the memory a C function reads all depend on it. A `String` also takes eight times the memory it needs. So layout changes to C's, before addresses are built:
 
-- **`Byte` is 8 bits**, and `Bool` is 8 bits (C's `_Bool`, 0 or 1).
-- **Fixed-width integers**: `I8`, `I16`, `I32`, `U16` and `U32` join `Byte` (which is `U8`) and `Int` (which is `I64`). Each is a type of its own, with its range known to the validator wherever a value comes from, as `Byte`'s is (LANGUAGE.md, Bytes). Arithmetic and order stay on `Int`: `toInt(x)` widens, and `I32::from(x)`, `U16::from(x)` and so on narrow, with the range proved at the call, as `toByte(x)` does now. A number written out where one is wanted is converted, as for `Byte`. There is no `U64`, since it does not fit in an `Int`; a C `size_t` is an `Int`, which holds every size a program can allocate.
+- **`U8` is 8 bits**, and `Bool` is 8 bits (C's `_Bool`, 0 or 1).
+- **Fixed-width integers**: `I8`, `I16`, `I32`, `U16` and `U32` join `U8` (which is `U8`) and `I64` (which is `I64`). Each is a type of its own, with its range known to the validator wherever a value comes from, as `U8`'s is (LANGUAGE.md, Bytes). Arithmetic and order stay on `I64`: `toInt(x)` widens, and `I32::from(x)`, `U16::from(x)` and so on narrow, with the range proved at the call, as `toByte(x)` does now. A number written out where one is wanted is converted, as for `U8`. There is no `U64`, since it does not fit in an `I64`; a C `size_t` is an `I64`, which holds every size a program can allocate.
 - **Structs use C's rules**: fields in the order they are declared, each at an offset that is a multiple of its alignment, and the size rounded up to the largest alignment. So every struct of fixed-width fields has the layout of the same C struct, and needs no annotation to be passed to C. Ghost fields take no room.
 - **Enums** keep a tag followed by the largest variant, with the tag a `U32`. C has no equivalent, so an enum is not passed to C by address.
 - **Arrays** are their elements, each `size(T)` bytes apart, as in C. The limit of an array held in a frame becomes 64 KB of bytes and not 8192 words.
-- **What does not change**: an `Int`, an address, a function and a `Box` are 8 bytes, and the validator sees values, not bytes, so no proof changes. `eval` holds values and is unaffected.
+- **What does not change**: an `I64`, an address, a function and a `Box` are 8 bytes, and the validator sees values, not bytes, so no proof changes. `eval` holds values and is unaffected.
 
 **What it costs.** The emitter, the runtime's descriptors and walks (`words` becomes a size in bytes and an alignment, and `tersus_drop`, `tersus_clone`, `tersus_equal` and `tersus_print` step by field offsets), the stride of a list's elements in `StdList`, `MirData`'s types, the bootstrap seed (`bootstrap/tersus.sha256`), and the builtins that move bytes in and out (`writeByte`, `readByte`, `fileByte`, which become 8-bit). The same tests are the check: `TestNative` against `eval`, the heap model, `TERSUS_CHECK` and valgrind. It is mechanical, but it touches every place that counts words.
 
@@ -230,7 +230,7 @@ What the validator cannot prove, a program says explicitly:
 ### Importing a table of shared references
 
 Use `Block::assumeShared(p, n)` once when foreign code transfers an initialized
-slot buffer to Tersus, for example after a C function returns an `Addr<&Int>`.
+slot buffer to Tersus, for example after a C function returns an `Addr<&I64>`.
 The caller verifies `n >= 0`. The assumption covers the rest: `p` has the layout
 and allocation ownership required for an ordinary `Block`, and each slot holds
 a non-null, aligned, dereferenceable reference to a value in the native layout
@@ -244,7 +244,7 @@ matches its allocator. To pass the emptied permission to a foreign deallocator,
 cast it and the address to a reference-free slot type with the same layout.
 There is no runtime check for any of these promises.
 
-This operation admits only shared references to scalars (`Int`, `Bool`, `Byte`
+This operation admits only shared references to scalars (`I64`, `Bool`, `U8`
 and fixed-width integers). There is no corresponding import operation for
 mutable, nested or abstract reference types. Use ordinary `Addr::get` and
 `Addr::take` afterwards; the usual bounds, initialization and permission checks
@@ -312,8 +312,8 @@ What the compiler does for `Box` by name today (looking through it for fields an
 ```tersus
 struct Vec<T> {
     addr: Addr<T>,
-    cap: Int,
-    len: Int,
+    cap: I64,
+    len: I64,
     ghost blk: Block<T>,
 } invariant [{
     affirm base(blk) = addr; affirm whole(blk); affirm cap(blk) = cap;
@@ -338,7 +338,7 @@ impl<T> Vec<T> {
         return Self { addr: a, cap: cap, len: self.len + 1, blk: Addr::write(a, self.len, x, b) };
     };
 
-    fn get(self: &Self, i: Int) -> T [{ affirm i >= 0; affirm i < self.len; }] [{ affirm return = at(self.blk, i); }] {
+    fn get(self: &Self, i: I64) -> T [{ affirm i >= 0; affirm i < self.len; }] [{ affirm return = at(self.blk, i); }] {
         return clone(Addr::get(self.addr, i, self.blk));
     };
 
@@ -348,7 +348,7 @@ impl<T> Vec<T> {
     };
 
     // Until step 26 gives Vec a Drop, a Vec is linear (it holds a permission), and the program frees it with this
-    fn free(self: Self) -> Int [{ }] [{ }] {
+    fn free(self: Self) -> I64 [{ }] [{ }] {
         return Addr::free(self.addr, Addr::dropRange(self.addr, 0, self.len, self.blk));
     };
 };
@@ -378,7 +378,7 @@ Not every collection needs addresses. `Uninit<T>` is room for one `T` that may h
 2. **Linear types** (DROPS.md, Part 2), which permissions rely on.
 3. **`Uninit<T>` and `replace`**, on the builtin `Box`: a proved `Vec` with no addresses, and a test of whether the invariant's foralls are cheap enough to prove at each operation.
 4. **Ghost values**: ghost locals, parameters, fields and tuple parts, the check that they do not flow into runtime values, the linear check over them, and the erasure pass.
-5. **Layout in bytes**: 8-bit `Byte` and `Bool`, the fixed-width integers, C's rules for structs, in both emitters and the runtime. This is independent of 1 to 4 and can be done at any point before 6.
+5. **Layout in bytes**: 8-bit `U8` and `Bool`, the fixed-width integers, C's rules for structs, in both emitters and the runtime. This is independent of 1 to 4 and can be done at any point before 6.
 6. **`Addr<T>` and `Block<T>`**: the types, the operations, the ghost functions and the two offset facts in the proof engine, split and join, the heap in `MirEval`, the emitters and runtime, `Buffer<T>`, `examples/addresses.tersus` (a buffer, a buffer split between two functions, and an arena-linked list, all proved), and a rejected program for each contract: read of an empty slot, write over a filled one, out of bounds, the permission of one block with the address of another, free of a part, join of blocks from two allocations, free with a slot filled, use after free, a view used after its block changed, a permission dropped.
 7. **Assumptions**: `assume`, `Block::assumeRaw`, `extern fn`, and `tersus assumptions`.
 8. **Drops (step 26)**, then `StdList` on an address, then `Box` in the library (step 29).
@@ -387,7 +387,7 @@ Not every collection needs addresses. `Uninit<T>` is room for one `T` that may h
 
 - `README.md`, step 25: `Addr<T>`, `Block<T>`, ghost values, tuples and assumptions in place of `*T`, the marker in signatures and the contracts on `valid(p)`. Step 29: `struct Box<T> { addr: Addr<T>, ghost blk: Block<T> }` in place of `ptr: *T`, and `*[T]` as a `Buffer<T>`. Step 30: `extern fn` as an assumption.
 - `DROPS.md`, Part 3: points here. Its owning pointer is now an address and a permission, and `Uninit` and `replace` cover what Part 1's section on containers needed. The order there changes: linear types come before pointers.
-- `LANGUAGE.md`, when it is built: sections on tuples, ghost values, addresses and permissions, and assumptions, with the list of what `tersus assumptions` reports. Bytes (a `Byte` is 8 bits natively) and a new section on the fixed-width integers and layout.
+- `LANGUAGE.md`, when it is built: sections on tuples, ghost values, addresses and permissions, and assumptions, with the list of what `tersus assumptions` reports. Bytes (a `U8` is 8 bits natively) and a new section on the fixed-width integers and layout.
 
 ## Decisions to make
 
@@ -398,30 +398,30 @@ Not every collection needs addresses. `Uninit<T>` is room for one `T` that may h
 5. **Permissions finer than a slot**: one per field of a struct in a slot, for building a value in place a field at a time and for an address of a field to give to C.
 6. **Scoped permissions**, for the address of a local in a frame: a ghost value that has to be given back before the function returns.
 7. **A shorthand for framing**, "this block is the one given except slots `i..j`", if the contracts of functions that take blocks turn out to repeat it.
-8. **Wrapping arithmetic** on the fixed-width integers (for hashes and checksums), or only arithmetic on `Int` with checked narrowing, as above.
+8. **Wrapping arithmetic** on the fixed-width integers (for hashes and checksums), or only arithmetic on `I64` with checked narrowing, as above.
 
 ## Status
 
 Built, as LANGUAGE.md (Tuples, Addresses and permissions, Linear types, Uninit, Assumptions, Fixed-width integers, Layout) describes it. Each step of the order of work above:
 
-1. **Tuples**: `(A, B)`, `(a, b)`, `t.0` and `(a, b) = e;`. Tuples are a first-class built-in product type (`Type::TTuple(List<Type>)`) with `MakeTuple`, `TupleIndex(Int)`, `TakeTupleIndex`, and `RefStep::TupleIndex` across the AST, elaborator, MIR, ghost erasure, validator encoder, ownership pass, and LLVM emitter (arbitrary arity, C-struct layout, no synthetic `TupleN` structs).
+1. **Tuples**: `(A, B)`, `(a, b)`, `t.0` and `(a, b) = e;`. Tuples are a first-class built-in product type (`Type::TTuple(List<Type>)`) with `MakeTuple`, `TupleIndex(I64)`, `TakeTupleIndex`, and `RefStep::TupleIndex` across the AST, elaborator, MIR, ghost erasure, validator encoder, ownership pass, and LLVM emitter (arbitrary arity, C-struct layout, no synthetic `TupleN` structs).
 2. **Linear types**: `linear struct` and `linear enum`, and every permission, struct or tuple that holds one, and `Uninit` of a value that owns something. `MirMoves` follows the places that hold a linear value along every path and reports one that is still held at a return or when its local is given another value. A linear value is used by giving it on, or by a function of its own impl that takes it apart (reads a field, or matches it); a linear type has no `Clone` or `Copy`, and is in no list, array, Box, function value or type parameter.
 3. **`Uninit<T>` and `replace`**: `Uninit::empty`, `new`, `get`, `take` and `discard`, `filled(u)` and `at(u)` in proofs, `Array::uninit(n)`, and `replace(a, i, x)` on a list or an array (the element is copied out, then `set`). Natively an `Uninit<T>` is a `T` (the ghost erasure makes it one, before native code), an empty one its bytes cleared.
 4. **Ghost values**, by type: a value is ghost when its type is `Block<T>` (or a struct made only of them, as the tuple `Block::split` gives). `ghost` before a parameter, a field or a part of a tuple is checked to be before such a type. The ghost erasure (`lib/mir/erase/erase.tersus`, dispatched via `lib/mir/emit/emit.tersus`) runs after validation and before ownership/emission, as written above, and also checks that `Block::cast` is between slots laid out alike.
-5. **Layout in bytes**: `Byte` and `Bool` are 8 bits, the fixed-width integers `I8`, `I16`, `I32`, `U16` and `U32` exist (with `I32::from` and the others, and `toInt` to widen), structs use C's rules, an enum is a `U32` tag and its variant, and arrays are their elements (`Mir.layoutOf`, `Mir.fieldOffsets`). In both emitters a number is an `i64` in a register and its own width in memory; the runtime's descriptors hold a size in bytes and each field's offset, and `tersus_drop`, `tersus_clone`, `tersus_equal` and `tersus_print` walk values by them. The array that a frame can hold is still counted in words (8192), not in bytes.
+5. **Layout in bytes**: `U8` and `Bool` are 8 bits, the fixed-width integers `I8`, `I16`, `I32`, `U16` and `U32` exist (with `I32::from` and the others, and `toInt` to widen), structs use C's rules, an enum is a `U32` tag and its variant, and arrays are their elements (`Mir.layoutOf`, `Mir.fieldOffsets`). In both emitters a number is an `i64` in a register and its own width in memory; the runtime's descriptors hold a size in bytes and each field's offset, and `tersus_drop`, `tersus_clone`, `tersus_equal` and `tersus_print` walk values by them. The array that a frame can hold is still counted in words (8192), not in bytes.
 6. **`Addr<T>` and `Block<T>`**: the types, every operation of the tables above, the ghost functions, `Block::split`, `join`, `cast` and `assume`, the heap in `MirEval`, both emitters (an address is an `i64`) and the runtime (`tersus_addr_alloc`, `tersus_addr_resize`, `tersus_addr_free`, `tersus_drop_slots`), and `examples/addresses.tersus` with a buffer, a `Vec<T>` (`examples/vec.tersus` on an address), a buffer split between two functions and an arena-linked list, all proved; `TestPointers` has a rejected program for each contract.
 7. **Assumptions**: `assume e;`, `Block::assumeRaw`, `extern fn` (a function of C with no body: native code declares and calls it, `eval` refuses to, and its contract is assumed) and `tersus assumptions`.
 
 Where the built form differs from the text above:
 
-- **`count(b)`**, the number of filled slots, is a ghost function that every operation keeps (a write adds one, a take or a drop takes one away, a split divides it and a join adds the parts), and `free` and `Block::cast` ask for `count(b) = 0` instead of a `forall` over the slots. A proof that every slot is empty after a split, two calls and a join needs the facts of four blocks chained through index arithmetic, which the proof engine does not instantiate (it instantiates a `forall` at indexes of a low generation), while a count is a sum. This settles decision 2: `free` finds every slot empty, by a count. A `Vec` says `count(blk) = len` in its invariant. Every block is known to have `0 <= count(b) <= cap(b)` and `cap(b) >= 0`, as a `Byte` is known to be in its range.
+- **`count(b)`**, the number of filled slots, is a ghost function that every operation keeps (a write adds one, a take or a drop takes one away, a split divides it and a join adds the parts), and `free` and `Block::cast` ask for `count(b) = 0` instead of a `forall` over the slots. A proof that every slot is empty after a split, two calls and a join needs the facts of four blocks chained through index arithmetic, which the proof engine does not instantiate (it instantiates a `forall` at indexes of a low generation), while a count is a sum. This settles decision 2: `free` finds every slot empty, by a count. A `Vec` says `count(blk) = len` in its invariant. Every block is known to have `0 <= count(b) <= cap(b)` and `cap(b) >= 0`, as a `U8` is known to be in its range.
 - **`whole(b)`** is two facts, `start(b) = 0` and `cap(b) = extent(origin(b))`, where `start(b)` is where the block starts in its allocation and `extent(o)` the size of the allocation `o`. A split gives the parts their starts, and a join needs `start(hi) = start(lo) + cap(lo)` and the same origin, which is what "next to each other in one allocation" is; `affirm whole(b);` is a statement of its own.
 - **The operations that give two things** are each two operations of the MIR and a tuple: `Addr::alloc(n)` is `p = AddrAlloc(n)` and `b = BlockNew(p, n)`, `Addr::take` is `AddrTake` (which lends the permission) and `BlockTaken`, `Addr::resize` is `AddrResize` and `BlockResized`, `Block::split` is `BlockSplitLo` and `BlockSplitHi`. The `Block` operations are ghost and erased; an operation that runs and gives a permission (`AddrWrite`, `AddrDropValue`, `AddrDropRange`) gives `0` once it is erased.
 - **The two offset facts are not given** (`offset(p, 0) = p` and `offset(offset(p, i), j) = offset(p, i + j)`): an address of an offset is the term `Addr::offset(p, i)`, which is what the upper part of a split is based at, so a program passes that term (or a local that holds it) where the upper part's address is wanted.
 - **Addresses in `eval`** are numbers (allocation `k` starts at `k * 2^32`, and a slot is one more than the slot before), so `Addr::toInt` gives another number than native code does.
 - **The view of a slot** (`Addr::get`, `Uninit::get`) is a view of the permission or the `Uninit` in `MirMoves` (`cannot move x out of the memory of a permission or an Uninit, which still holds it`), and a read of it after the permission changed is a use of a moved value, as designed.
 - **Facts with a `forall` are not kept where two paths meet**, so a function that changes a block in one branch of an `if` returns there (as `Vec::push` does), and a loop that changes a block names what it keeps of the first one with `define` (`define o = origin(b);`), which can read what the validator knows of a permission.
-- **An `extern fn`** takes and gives an `Int`, a `Byte`, a `Bool`, an address and permissions (which are not given to C), as 64-bit words: what the C function is given and gives must fit that.
+- **An `extern fn`** takes and gives an `I64`, a `U8`, a `Bool`, an address and permissions (which are not given to C), as 64-bit words: what the C function is given and gives must fit that.
 
 The storage helpers live in `std::core::storage` (`lib/std/core/storage.tersus`) alongside the `List<T, A>` and `Box<T, A>` structs, physical invariants, and `Drop` impls in `std::core::types` (`lib/std/core/types.tersus`). List literals and container operations lower directly during elaboration via `@lang(...)` and `@model(...)` attributes (see item 12 below and [MIR.md](MIR.md#canonical-names-and-linking-packages)).
 
@@ -432,7 +432,7 @@ Set and pop drop their removed element, and a full push resizes the allocation.
 The native Drop impl frees live elements and memory. A helper that reuses a
 List's memory takes it apart so its old Drop impl does not free that memory.
 
-9. **Drops (step 26)**: `impl Drop for T { fn drop(self: Self) -> Int ... }` (the trait is `Drop` of `lib/std/core/ownership.tersus`), which settles decision 1: the drop takes `Self`, so it can use the permission, and the fields are freed by the runtime after it, which frees only what they own (an `Addr` owns nothing). A type with a drop is not linear (`MirMoves`), a value is taken apart without its drop by `T { f: x, ... } = v;` (`GhostDissolve` in the MIR, which clears the value's bytes in native code), a permission is not moved out of a value with a drop by a field read, and a drop is not called by the program. Only the value a drop is given has permissions to use up, each once: a permission in any other value that is lent (`&T`) is lent on, never used up. Any non-`Copy`, non-`linear` struct or enum may implement `Drop` (it need not hold a permission): the ownership pass drops a local only where the flow of the program leaves it holding a value, under a flag local where the paths differ, and a value that was taken apart is dissolved with no drop emitted. `MirMono` makes the drop of each instance of a generic type (`<Vec<Int> as Drop>::drop`), `needsDrop` is true for a type with a drop, and the descriptor of a struct or an enum has the address of its drop, which `tersus_drop` calls before it walks the fields (both emitters). `examples/drops.tersus` is a `Vec<T>` with a drop, in a struct and in a list.
+9. **Drops (step 26)**: `impl Drop for T { fn drop(self: Self) -> I64 ... }` (the trait is `Drop` of `lib/std/core/ownership.tersus`), which settles decision 1: the drop takes `Self`, so it can use the permission, and the fields are freed by the runtime after it, which frees only what they own (an `Addr` owns nothing). A type with a drop is not linear (`MirMoves`), a value is taken apart without its drop by `T { f: x, ... } = v;` (`GhostDissolve` in the MIR, which clears the value's bytes in native code), a permission is not moved out of a value with a drop by a field read, and a drop is not called by the program. Only the value a drop is given has permissions to use up, each once: a permission in any other value that is lent (`&T`) is lent on, never used up. Any non-`Copy`, non-`linear` struct or enum may implement `Drop` (it need not hold a permission): the ownership pass drops a local only where the flow of the program leaves it holding a value, under a flag local where the paths differ, and a value that was taken apart is dissolved with no drop emitted. `MirMono` makes the drop of each instance of a generic type (`<Vec<I64> as Drop>::drop`), `needsDrop` is true for a type with a drop, and the descriptor of a struct or an enum has the address of its drop, which `tersus_drop` calls before it walks the fields (both emitters). `examples/drops.tersus` is a `Vec<T>` with a drop, in a struct and in a list.
 
 10. **Box storage on an address**: `lib/std/core/types.tersus` owns `Box<T, A>`, its
 layout, invariant, `Drop` impl, and `@model(boxNew)`/`@model(boxUnbox)` (`Box::new` and `Box::unbox`),

@@ -26,8 +26,8 @@ return y.num;
 def program(decls, body, diverges=False, drop='return 0;', entry=DEFAULT_ENTRY):
     mode = '~' if diverges else ''
     return f'''{decls}
-struct Payload {{ num: Int }};
-impl Drop for Payload {{ fn drop(self: Self) -> Int {{ {drop} }}; }};
+struct Payload {{ num: I64 }};
+impl Drop for Payload {{ fn drop(self: Self) -> I64 {{ {drop} }}; }};
 impl Clone for Payload {{
     @noinline
     fn clone(self: &Self) -> Self [{{ }}] [{{ affirm return === self; }}] {mode} {{
@@ -57,8 +57,8 @@ def main(dir_):
         return file
 
     n = 48
-    chain = '\n'.join(f'@noinline\nfn link{i:03d}() -> Int {{ return link{i + 1:03d}(); }};' for i in range(n))
-    chain += f'\n@noinline\nfn link{n:03d}() -> Int {{ writeByte(88u8); return 0; }};'
+    chain = '\n'.join(f'@noinline\nfn link{i:03d}() -> I64 {{ return link{i + 1:03d}(); }};' for i in range(n))
+    chain += f'\n@noinline\nfn link{n:03d}() -> I64 {{ writeByte(88u8); return 0; }};'
     effect = source('effect', program(chain, 'ignored = link000();'))
     assert tersus('--freestanding-checked', 'run', effect) == 'X3\n', 'long chain lost its write'
 
@@ -77,35 +77,35 @@ def main(dir_):
         tersus('replay-pass', 'em', req)
 
     loop = source('loop', program(
-        '@noinline\nfn spin(n: Int) -> Int ~ { while n > 0 ~ { }; return 0; };',
+        '@noinline\nfn spin(n: I64) -> I64 ~ { while n > 0 ~ { }; return 0; };',
         'ignored = spin(self.num);', True,
     ))
     recursive = source('recursive', program(
-        '@noinline\nfn spin() -> Int ~ { return spin(); };', 'ignored = spin();', True,
+        '@noinline\nfn spin() -> I64 ~ { return spin(); };', 'ignored = spin();', True,
     ))
     drop = source('drop', program(
-        '@noinline\nfn boom(n: Int) -> Int { return intrinsic::trap(n); };',
+        '@noinline\nfn boom(n: I64) -> I64 { return intrinsic::trap(n); };',
         '', drop='return boom(self.num);',
     ))
     indirect = source('indirect', program(
-        '@noinline\nfn leaf() -> Int { return 0; };\n'
-        '@noinline\nfn invoke(f: fn() -> Int) -> Int { return f(); };', 'ignored = invoke(leaf);',
+        '@noinline\nfn leaf() -> I64 { return 0; };\n'
+        '@noinline\nfn invoke(f: fn() -> I64) -> I64 { return f(); };', 'ignored = invoke(leaf);',
     ))
     for case in (loop, recursive, drop, indirect):
         assert ir_has_clone(tersus('llvm', case)), f'{case.name}: Clone disappeared'
 
-    noisy_drop = source('noisy_drop', program('''struct Guard { num: Int };
+    noisy_drop = source('noisy_drop', program('''struct Guard { num: I64 };
 impl Drop for Guard {
-    fn drop(self: Self) -> Int { writeByte(88u8); return 0; };
+    fn drop(self: Self) -> I64 { writeByte(88u8); return 0; };
 };
 @noinline
-fn withGuard() -> Int { guard = Guard { num: 0 }; return 0; };''', 'ignored = withGuard();'))
+fn withGuard() -> I64 { guard = Guard { num: 0 }; return 0; };''', 'ignored = withGuard();'))
     assert tersus('--freestanding-checked', 'run', noisy_drop) == 'X3\n', 'Clone skipped a nested destructor'
 
     pure = source('pure', program(
-        '@noinline\nfn leaf() -> Int { return 0; };\n'
-        '@noinline\nfn left() -> Int { return leaf(); };\n'
-        '@noinline\nfn right() -> Int { return leaf(); };',
+        '@noinline\nfn leaf() -> I64 { return 0; };\n'
+        '@noinline\nfn left() -> I64 { return leaf(); };\n'
+        '@noinline\nfn right() -> I64 { return leaf(); };',
         'a = left(); b = right(); c = left();',
     ))
     assert main_mir_has_clone(tersus('owned', pure)), 'positive fixture did not contain a Clone'

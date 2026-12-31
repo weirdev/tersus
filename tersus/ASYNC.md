@@ -79,17 +79,17 @@ A `Waker` is a type-erased, clonable, droppable handle that notifies an executor
 // `cloneFn` registers another handle (for example, increments a refcount) while
 // preserving the same `data` address.
 struct RawWakerVTable {
-    cloneFn: fn(Addr<Byte>) -> Int,
-    wakeFn: fn(Addr<Byte>) -> Int,
-    wakeByRefFn: fn(Addr<Byte>) -> Int,
-    dropFn: fn(Addr<Byte>) -> Int,
+    cloneFn: fn(Addr<U8>) -> I64,
+    wakeFn: fn(Addr<U8>) -> I64,
+    wakeByRefFn: fn(Addr<U8>) -> I64,
+    dropFn: fn(Addr<U8>) -> I64,
 };
 impl Clone for RawWakerVTable { };
 impl Copy for RawWakerVTable { };
 
 // Inline vtable (32 bytes, Copy) avoids needing `&'static` references.
 struct RawWaker {
-    data: Addr<Byte>,
+    data: Addr<U8>,
     vtable: RawWakerVTable,
 };
 impl Clone for RawWaker { };
@@ -122,14 +122,14 @@ impl Waker {
     };
 
     // Consumes the waker and notifies the task without also running `dropFn`.
-    fn wake(self: Self) -> Int {
+    fn wake(self: Self) -> I64 {
         Waker { raw: r } = self;   // dissolves self, suppressing Waker::drop
         f = r.vtable.wakeFn;
         return f(r.data);
     };
 
     // Notifies the task without consuming the waker.
-    fn wakeByRef(self: &Self) -> Int {
+    fn wakeByRef(self: &Self) -> I64 {
         f = self.raw.vtable.wakeByRefFn;
         return f(self.raw.data);
     };
@@ -144,16 +144,16 @@ impl Clone for Waker {
 };
 
 impl Drop for Waker {
-    fn drop(self: Self) -> Int {
+    fn drop(self: Self) -> I64 {
         f = self.raw.vtable.dropFn;
         return f(self.raw.data);
     };
 };
 
-fn noopWakerOp(data: Addr<Byte>) -> Int { return 0; };
+fn noopWakerOp(data: Addr<U8>) -> I64 { return 0; };
 ```
 
-*(Void-like methods return `Int` (`0`), matching `Drop::drop`, `Addr::free`, and `std::sync`. If empty tuples `()` are adopted later, these signatures can switch to `-> ()`.)*
+*(Void-like methods return `I64` (`0`), matching `Drop::drop`, `Addr::free`, and `std::sync`. If empty tuples `()` are adopted later, these signatures can switch to `-> ()`.)*
 
 #### `Context`
 
@@ -222,7 +222,7 @@ In Tersus today, a Rust-style `Pin<P>` library wrapper hits four structural gaps
 
 Meanwhile, Tersus has cleaner paths for borrows across `.await`:
 
-- **External borrows** (for example `async fn sum(xs: &List<Int>) -> Int`) point outside the future frame and are **not** self-referential. Moving the future struct never moves `xs`, so Tersus's existing reference-bearing structs and `from` provenance handle them soundly without `Pin`.
+- **External borrows** (for example `async fn sum(xs: &List<I64>) -> I64`) point outside the future frame and are **not** self-referential. Moving the future struct never moves `xs`, so Tersus's existing reference-bearing structs and `from` provenance handle them soundly without `Pin`.
 - **Internal self-borrows** (borrowing a local created inside an `async fn` across an `.await`) can be lowered later by placing only the self-borrowed local in a `Box<T>` (whose heap `Addr<T>` stays stable when the `Box` handle moves), keeping every future movable.
 - **Intrusive stack waiters** already have no `&local -> Addr<T>` conversion in Tersus (`POINTERS.md`); waiter nodes naturally live in a `Box` or slab (`Addr<Node>` + `Block<Node>`).
 
@@ -242,11 +242,11 @@ Owning `waker: Waker` inside `Context` makes `Context` completely reference-free
 
 *(Alternative: if `Context { waker: &Waker }` is preferred, `Future::poll` can take `cx: &Context` read-only instead of `&mut Context`, which also avoids the `MirMoves` `&mut` holder check.)*
 
-### 3. Handle-preserving `RawWakerVTable` and why not `Closure<fn() -> Int>`
+### 3. Handle-preserving `RawWakerVTable` and why not `Closure<fn() -> I64>`
 
-- **Why `RawWakerVTable` over `Closure<fn() -> Int>`**: boxed `Closure` in Tersus is neither `Clone` nor `Copy` and always heap-allocates (`LANGUAGE.md`, Boxed closures). A `Waker` must be clonable so futures can store it in timers, channels, and reactors, and a noop waker should not allocate.
-- **Why `cloneFn: fn(Addr<Byte>) -> Int` instead of `-> RawWaker`**: Tersus's `Clone` trait requires proving `affirm return = self;`. Real waker implementations (refcounted `Arc`-like task handles, task IDs, and noop wakers) keep the same `data` handle on clone and only bump a refcount or do nothing. Returning `Self { raw: self.raw }` after calling `cloneFn(self.raw.data)` proves `return = self` automatically without `assume` and avoids any type recursion between `RawWakerVTable` and `RawWaker`.
-- **Why `Addr<Byte>` instead of `Addr<Opaque>`**: `Opaque` is documented in `POINTERS.md` as design-only and is not yet a concrete type. `Addr<Byte>` is Tersus's implemented untyped address word; `Waker` can switch to `Addr<Opaque>` if `Opaque` is added later.
+- **Why `RawWakerVTable` over `Closure<fn() -> I64>`**: boxed `Closure` in Tersus is neither `Clone` nor `Copy` and always heap-allocates (`LANGUAGE.md`, Boxed closures). A `Waker` must be clonable so futures can store it in timers, channels, and reactors, and a noop waker should not allocate.
+- **Why `cloneFn: fn(Addr<U8>) -> I64` instead of `-> RawWaker`**: Tersus's `Clone` trait requires proving `affirm return = self;`. Real waker implementations (refcounted `Arc`-like task handles, task IDs, and noop wakers) keep the same `data` handle on clone and only bump a refcount or do nothing. Returning `Self { raw: self.raw }` after calling `cloneFn(self.raw.data)` proves `return = self` automatically without `assume` and avoids any type recursion between `RawWakerVTable` and `RawWaker`.
+- **Why `Addr<U8>` instead of `Addr<Opaque>`**: `Opaque` is documented in `POINTERS.md` as design-only and is not yet a concrete type. `Addr<U8>` is Tersus's implemented untyped address word; `Waker` can switch to `Addr<Opaque>` if `Opaque` is added later.
 - **Why `Waker { raw: r } = self;` in `wake`**: Tersus's dissolve statement consumes `self` into its fields without running `Waker::drop`, giving Rust's `ManuallyDrop` behavior natively so `wakeFn` is not followed by a duplicate `dropFn`.
 - **Indirect-call cycles**: Tersus refuses potential recursion cycles through `fn` pointers (`LANGUAGE.md`, Function values). Because waker vtable callbacks only enqueue a task ID or signal a ready flag and never call back into `Future::poll`, they form no cycle.
 
@@ -295,7 +295,7 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 
 1. **No `Pin` in `Future::poll` (`fn poll(self: &mut Self, cx: &mut Context) -> Poll<Self::Output>`)**: box only self-borrowed locals later if needed; revisit immovable types only if zero-allocation self-referential stack futures become a requirement.
 2. **`Waker::fromRaw` trust boundary**: ordinary function (runtime unsafe ops already surface in `tersus assumptions`); `Waker.raw` is private so callers go through `fromRaw`.
-3. **Void return convention**: keep `-> Int` (`0`) on `wake` / `wakeByRef` / vtable callbacks for consistency with `Drop::drop` and `std::sync`.
+3. **Void return convention**: keep `-> I64` (`0`) on `wake` / `wakeByRef` / vtable callbacks for consistency with `Drop::drop` and `std::sync`.
 4. **Post-completion polling**: total (`Done -> Poll::Pending`), since Tersus has no `panic!`.
 
 ---
@@ -313,14 +313,14 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 - **Forms (phased)**:
   1. `async fn` (top-level functions, inherent `impl` methods, and generic `async fn<T, ...>`), with contracts, `writes(...)`, and optional `~`.
   2. `async { ... }` / `async move { ... }` blocks (phase 2, reusing closure capture analysis).
-  - Trait support: every `async fn m(...) -> R` on a `trait Tr` desugars to a hidden compiler-managed associated type `type $m$Future: Future<Output = R>` (defaulting to `Tr::$default::m$Future<Self, ...>` when `Tr` provides an `async fn` default body, bound to `<S as Tr>::m$Future<...>` for explicit impls, and exported across body-free `AstInterface` module boundaries). Generic `async fn`s, `async fn` trait defaults, and sync generic callers (`fn run<T: Tr>(x: &T) -> Int ~ { return blockOn(x.m(...)); }` or helpers `<F: Future<Output = R>>`) lower directly in `F0` to polymorphic `generic <fn>$Future<...>` / `genericenum <fn>$State<...>` / `generic <fn>$Spec<...>` declarations and `BoundedDef`s (`ctor`, `<$Future as Future>::poll`, `Future for $Future::poll`), instantiated via `MirCopies` with zero `tersus-mir 4` wire-format changes and zero duplicate-symbol link collisions across modules. Cross-module `async fn` default inheritance, overrides, and private-helper calls work seamlessly across packages. Input (`requires`) contracts are enforced at call sites and preserved into `poll` across `.await` via contract-referenced `<fn>$Spec<...>` ghost snapshots (capturing only parameters referenced by `requires`/`ensures` or non-linear, interior-mutability-free concrete outer parameters forwarded into an awaited callee's `$Spec` (a forwarded `@sharedMutable` type such as an `atomic_invariant` handle, `RawCell`/`local_invariant`, `CellPerm`, or thread handle is never snapshotted), with post-monomorphization `check-spawns` rejecting any instantiated `$Spec` field that may hold a `linear` value, `Cell`/`Perm`/guard, `ThreadHandle`, or `&mut`) on concrete `async fn`s, generic `async fn`s, inherent generic `async fn`s, `async fn` trait defaults, and bounded/generic `async fn` trait impls. Output (`ensures`) contracts on concrete `async fn`s, generic `async fn`s, inherent generic `async fn`s, `async fn` trait defaults (including `Self::Item` projections), and bounded/generic `async fn` trait impls (including awaited polymorphic callees and cross-module callers) propagate generically through `std::future::SpecPred<Out>`, `Future::Spec` (default `TrivialSpec<Self::Output>`), polymorphic `ghost fn Future::spec(&self) -> Option<Self::Spec>` and `ghost fn SpecPred::holds(&self, out: Out) -> Bool`, `Future::poll`'s variant-guarded postcondition, and `blockOn`—with zero `Future`-specific compiler or validator axioms. Generic `<T: Tr>` callers propagate trait `async fn` postconditions both through `blockOn(t.m(...))` and across nested `await t.m(...)` (same-module and cross-module, for arbitrary return types including `Int`, `Bool`, `String`, `Option<T>` equality/identity `===`/`=`, `Self::Item`, and generic `U`, as well as compound `&&` and implication `=>` postconditions) via synthesized `TraitStub` `Forall` postconditions, `BoundCall` await-frame invariants, and general guard-directed `ValidatorFn::Symbol` e-matching in `lib/validation/saturation.tersus` (`return is Variant` via `ForallTemplate` / `stepRequireVariant` remains out of scope while `Option<T>` equality/identity `===`/`=` works). Out of v1: `async` closures, size-parameterized `async fn`, `forall`/`old(...)` inside `async fn` postconditions, and unboxed direct recursion in `async fn`.
+  - Trait support: every `async fn m(...) -> R` on a `trait Tr` desugars to a hidden compiler-managed associated type `type $m$Future: Future<Output = R>` (defaulting to `Tr::$default::m$Future<Self, ...>` when `Tr` provides an `async fn` default body, bound to `<S as Tr>::m$Future<...>` for explicit impls, and exported across body-free `AstInterface` module boundaries). Generic `async fn`s, `async fn` trait defaults, and sync generic callers (`fn run<T: Tr>(x: &T) -> I64 ~ { return blockOn(x.m(...)); }` or helpers `<F: Future<Output = R>>`) lower directly in `F0` to polymorphic `generic <fn>$Future<...>` / `genericenum <fn>$State<...>` / `generic <fn>$Spec<...>` declarations and `BoundedDef`s (`ctor`, `<$Future as Future>::poll`, `Future for $Future::poll`), instantiated via `MirCopies` with zero `tersus-mir 4` wire-format changes and zero duplicate-symbol link collisions across modules. Cross-module `async fn` default inheritance, overrides, and private-helper calls work seamlessly across packages. Input (`requires`) contracts are enforced at call sites and preserved into `poll` across `.await` via contract-referenced `<fn>$Spec<...>` ghost snapshots (capturing only parameters referenced by `requires`/`ensures` or non-linear, interior-mutability-free concrete outer parameters forwarded into an awaited callee's `$Spec` (a forwarded `@sharedMutable` type such as an `atomic_invariant` handle, `RawCell`/`local_invariant`, `CellPerm`, or thread handle is never snapshotted), with post-monomorphization `check-spawns` rejecting any instantiated `$Spec` field that may hold a `linear` value, `Cell`/`Perm`/guard, `ThreadHandle`, or `&mut`) on concrete `async fn`s, generic `async fn`s, inherent generic `async fn`s, `async fn` trait defaults, and bounded/generic `async fn` trait impls. Output (`ensures`) contracts on concrete `async fn`s, generic `async fn`s, inherent generic `async fn`s, `async fn` trait defaults (including `Self::Item` projections), and bounded/generic `async fn` trait impls (including awaited polymorphic callees and cross-module callers) propagate generically through `std::future::SpecPred<Out>`, `Future::Spec` (default `TrivialSpec<Self::Output>`), polymorphic `ghost fn Future::spec(&self) -> Option<Self::Spec>` and `ghost fn SpecPred::holds(&self, out: Out) -> Bool`, `Future::poll`'s variant-guarded postcondition, and `blockOn`—with zero `Future`-specific compiler or validator axioms. Generic `<T: Tr>` callers propagate trait `async fn` postconditions both through `blockOn(t.m(...))` and across nested `await t.m(...)` (same-module and cross-module, for arbitrary return types including `I64`, `Bool`, `String`, `Option<T>` equality/identity `===`/`=`, `Self::Item`, and generic `U`, as well as compound `&&` and implication `=>` postconditions) via synthesized `TraitStub` `Forall` postconditions, `BoundCall` await-frame invariants, and general guard-directed `ValidatorFn::Symbol` e-matching in `lib/validation/saturation.tersus` (`return is Variant` via `ForallTemplate` / `stepRequireVariant` remains out of scope while `Option<T>` equality/identity `===`/`=` works). Out of v1: `async` closures, size-parameterized `async fn`, `forall`/`old(...)` inside `async fn` postconditions, and unboxed direct recursion in `async fn`.
 
 ### 2. Return type & module boundary
 
 - Every `async fn foo<...>(params...) -> T` synthesizes a sealed nominal struct `foo$Future<...>` (private `state` field) and an `impl<...> Future for foo$Future<...>` with `type Output = T;`.
 - `foo` lowers to `fn foo<...>(params...) -> foo$Future<...>` (lazy: calling `foo` stores arguments in `Start` and runs no body code until first `poll`).
 - Cross-module interfaces export `foo$Future` as a sealed type (public name, private fields) plus `impl Future for foo$Future` (`type Output = T;`), avoiding any `impl Trait` prerequisite.
-- External borrowed parameters (`xs: &List<Int>`) automatically infer `-> foo$Future from xs` via Tersus's existing reference-holding structs and `from` provenance.
+- External borrowed parameters (`xs: &List<I64>`) automatically infer `-> foo$Future from xs` via Tersus's existing reference-holding structs and `from` provenance.
 
 ### 3. Pipeline placement: purely valid existing `tersus-mir 4`
 
@@ -336,7 +336,7 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 - **Self-borrows across `await`**: rejected in v1 with a diagnostic; follow-up boxes self-borrowed locals into `Box<T>` inside the frame (still zero `Pin`).
 - **Owned `Drop` locals across `await`**: coroutine lowering (`lib/elaborate/lowercoroutine.tersus`) tracks 3-state ownership (`Empty`, `Owned`, `MaybeOwned`, plus fail-closed `Partial`) for owned `Drop`-bearing locals and temporaries across `await` points and loop headers (straight-line code, branches, `while`, `for`, `while let`, and `let ... else`). Definitely-owned `Drop` locals are saved directly in `$State::AwaitK`/`LoopI`; conditionally initialized or moved (`MaybeOwned`) locals are lowered to mutually exclusive `Option<T>` slots on `Empty`/`Owned -> MaybeOwned` edges with LIFO drop ordering preserved at `scopeend`, overwrites, and `return`. `$State` variants declare fields in reverse creation-order RPO (`p_n..p_1` in `Start`, active inner `fut` first followed by saved locals in descending RPO order in `AwaitK`), so dropping a suspended `<fn>$Future` runs the compiler-generated structural `drop.<fn>$State` helper and drops every live `Drop` value exactly once in LIFO order on cancellation with zero double-drops on `Ready` and zero premature drops on `Pending`.
 - **Linear values & cyclic recursion across `await`**: rejected in v1 because ordinary `Future` values are affine (cancellable by `Drop`) and inline coroutine frames must be finite-sized. Concrete `async fn`s check both directly during `F0` coroutine lowering, and `pass check-spawns` (`lib/mir/moves/moves.tersus`) enforces the concrete post-`MirCopies` `$State` / `$Future` check after monomorphization (using merged cross-module `linear` trailer metadata) so instantiated generic `async fn`s holding a `linear` value across `.await` (`generic_async<LinearType>`) and mutual/generic cyclic async recursion are rejected cleanly. Linear values created and consumed between `await` points work normally; `linear async fn` / cancellation protocols remain a purely additive follow-up (step 28c).
-- **Contracts & proof facts**: input contracts check at call sites and attach to `foo$Future`'s `invariant` (both concrete and polymorphic `<fn>$Future<...>`), using a contract-referenced `ghost struct foo$Spec<...>` that captures only parameters mentioned in `requires`/`ensures` (plus non-linear concrete outer parameters forwarded into an awaited callee's `$Spec`); unmentioned linear or interior-mutable parameters (such as `tag: T` instantiated with `Tok` or `Cell<Int>`, or any `@sharedMutable` type) are never captured in `$Spec`, while any concrete `$Spec` field that may hold a linear or interior-mutable value is rejected post-monomorphization by `pass check-spawns`. Output contracts on concrete and polymorphic `async fn`s (generic `async fn`s, inherent generic `async fn`s, `async fn` trait defaults, and bounded/generic `async fn` trait impls) become `poll`'s conditional postcondition `(return is Poll::Ready) => SpecPred::holds((*self).spec, (return as Poll::Ready).value) = true` (erased before codegen by `MirErase`), with the `Some` variant taken from the named type the `@lang("future")` trait's `spec` returns (a `spec` returning anything else is refused when a contract needs it); per-state `invariant` clauses preserve active facts across `await` points (including awaited polymorphic callees and non-`$Future` `Future::spec(return)` constructors such as `ready`, `join2`, `select2`, `timeout`, `readAllAsync`, `readExactAsync`, and `copyAsync`, both same-module and cross-module, with nested combinator arg substitution and scoped `resB -> polB` unification preserving `Result`-returning VGI bounds) for `lib/validation/`. The elaborator tags each `foo$Spec` with DefTable metadata (`$coroSpec`, naming `foo$Future`, and `$coroSpecPred`, the full `SpecPred<Out>` spec): coroutine lowering resolves `holds` by the exact `<foo$Spec as SpecPred<Out>>::holds` key, and `check-spawns` recognizes spec types by `$coroSpec` rather than by name, so a user type named `Spec` or `Future` is an ordinary type.
+- **Contracts & proof facts**: input contracts check at call sites and attach to `foo$Future`'s `invariant` (both concrete and polymorphic `<fn>$Future<...>`), using a contract-referenced `ghost struct foo$Spec<...>` that captures only parameters mentioned in `requires`/`ensures` (plus non-linear concrete outer parameters forwarded into an awaited callee's `$Spec`); unmentioned linear or interior-mutable parameters (such as `tag: T` instantiated with `Tok` or `Cell<I64>`, or any `@sharedMutable` type) are never captured in `$Spec`, while any concrete `$Spec` field that may hold a linear or interior-mutable value is rejected post-monomorphization by `pass check-spawns`. Output contracts on concrete and polymorphic `async fn`s (generic `async fn`s, inherent generic `async fn`s, `async fn` trait defaults, and bounded/generic `async fn` trait impls) become `poll`'s conditional postcondition `(return is Poll::Ready) => SpecPred::holds((*self).spec, (return as Poll::Ready).value) = true` (erased before codegen by `MirErase`), with the `Some` variant taken from the named type the `@lang("future")` trait's `spec` returns (a `spec` returning anything else is refused when a contract needs it); per-state `invariant` clauses preserve active facts across `await` points (including awaited polymorphic callees and non-`$Future` `Future::spec(return)` constructors such as `ready`, `join2`, `select2`, `timeout`, `readAllAsync`, `readExactAsync`, and `copyAsync`, both same-module and cross-module, with nested combinator arg substitution and scoped `resB -> polB` unification preserving `Result`-returning VGI bounds) for `lib/validation/`. The elaborator tags each `foo$Spec` with DefTable metadata (`$coroSpec`, naming `foo$Future`, and `$coroSpecPred`, the full `SpecPred<Out>` spec): coroutine lowering resolves `holds` by the exact `<foo$Spec as SpecPred<Out>>::holds` key, and `check-spawns` recognizes spec types by `$coroSpec` rather than by name, so a user type named `Spec` or `Future` is an ordinary type.
 - **Termination**: acyclic / `shrinks`-bounded non-`~` `async fn` lowers to a terminating `poll`; `async fn ... ~` lowers to a `~` `poll` (`traitCheckWrapper` + `divergingCopies`).
 
 ### 5. Phased delivery
@@ -350,5 +350,5 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 
 `std::async::timer` provides non-blocking `Sleep` and `Timeout<F>` futures backed by a single lazily-started futex timer daemon thread (torn down cleanly before leak checking at process exit in `std::sys::exit`):
 
-- `sleep(dur: Duration) -> Sleep` and `sleepUntil(deadline: Instant) -> Sleep`: affine `Future<Output = Int>` with `Drop` cancellation, `deadline()`, `isElapsed()`, and `reset(newDeadline)`. Zero-duration sleeps resolve immediately without spawning the timer daemon.
+- `sleep(dur: Duration) -> Sleep` and `sleepUntil(deadline: Instant) -> Sleep`: affine `Future<Output = I64>` with `Drop` cancellation, `deadline()`, `isElapsed()`, and `reset(newDeadline)`. Zero-duration sleeps resolve immediately without spawning the timer daemon.
 - `timeout<F: Future>(dur: Duration, fut: F) -> Timeout<F>` and `timeoutAt<F: Future>(deadline: Instant, fut: F) -> Timeout<F>`: `Future<Output = Result<F::Output, Elapsed>>` with `type Spec = TimeoutSpec<F::Spec>` (`SpecPred<Result<F::Output, Elapsed>>`, propagating `F::Spec` on `Result::Ok` and allowing `Result::Err(Elapsed)`) that polls `fut` first (so an already-ready future succeeds even with `Duration::zero()`), drops `fut` promptly on `Elapsed`, and cancels `Sleep` on `Ok`.

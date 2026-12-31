@@ -10,8 +10,8 @@ import tempfile
 from pathlib import Path
 
 
-PROGRAM = '''a = Thread::spawn(move fn(self) -> Int => 41);
-b = Thread::spawn(move fn(self) -> List<Int> => [1, 2]);
+PROGRAM = '''a = Thread::spawn(move fn(self) -> I64 => 41);
+b = Thread::spawn(move fn(self) -> List<I64> => [1, 2]);
 ra = a.join();
 rb = b.join();
 return ra +| size(&rb);
@@ -89,8 +89,8 @@ def main(tersus):
     assert len(spawns) == 2, len(spawns)
     for body in spawns:
         check_spawn(body)
-    check_join(functions(ir, 'Thread>::join<Int>')[0], r'load i64, ptr %{slot}$')
-    check_join(functions(ir, 'Thread>::join<std$core$types$List<Int>>')[0], r'@llvm\.memcpy[^\n]*, ptr %{slot}, ')
+    check_join(functions(ir, 'Thread>::join<I64>')[0], r'load i64, ptr %{slot}$')
+    check_join(functions(ir, 'Thread>::join<std$core$types$List<I64>>')[0], r'@llvm\.memcpy[^\n]*, ptr %{slot}, ')
     print('PASS thread launch IR: (0, null) on failure; scalar and aggregate joins guarded')
 
 
