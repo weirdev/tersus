@@ -2,6 +2,17 @@ import std::core::types { Option };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 
+import data::ast::ast {
+    AstExpression,
+    AstNode,
+    AstOptTermination,
+    AstProof,
+    AstRule,
+    AstStatement,
+    AstStatements,
+    AstTermination,
+    AstValidation
+};
 import data::codec::codec {
     closureModeConsumes,
     ClosureMode,
@@ -11,17 +22,24 @@ import data::codec::codec {
     dynTypeTag
 };
 import data::defs::defs { LangItem };
-import data::meta::meta { LocalKind, mirModelAttr };
+import data::meta::meta { FnKind, LocalKind, mirModelAttr };
 
 import mir::analysis::fninfo {
     StorageInfo,
     FnInfo,
     FnTable,
     LocalInfo,
+    SplitEnv,
     emptyFnInfo,
+    emptySplitEnv,
+    fnTableContains,
     fnTableIndex,
+    isFnConstTokens,
     noStorage,
-    protocolStorageOf
+    ownSeenBefore,
+    protocolStorageOf,
+    sourceSuffix,
+    splitEnvOf
 };
 import mir::analysis::rows {
     ParsedCall, blockTermLine, parseCallTerm, operandLocalAt, operandLocalTok, rvalueOperands,
@@ -42,8 +60,10 @@ import mir::analysis::types {
 };
 import mir::copies::keys { sameTokens, copyFind };
 import mir::encode::analysis { intListHas, pushUniqueInt, swapRefRootTok };
-import mir::encode::wire { constItemEnd };
+import mir::encode::types { SharedEnvData, SuffixFnEntry, splitEnvLookup };
+import mir::encode::wire { constItemEnd, splitNameValue, splitTermItems, validatorSymbol };
 import mir::full::full { FullProgram, FullBlock };
+import mir::full::records { EnvEntry, entryAt, nodeRef };
 import mir::full::tokens {
     isClosureTypeTag,
     isSharedRefAt,
@@ -61,6 +81,7 @@ import mir::full::tokens {
     fnReturnEnd
 };
 import mir::instances::names { instanceNameAt, renderCopyType };
+import mir::pack::proofs { ghostValidationAt };
 
 // Structural pre-checks, function conversion discovery, indirect-call cycle
 // detection, and call-graph reachability matching SelfHostedMir.hs.
@@ -1276,7 +1297,7 @@ fn buildDropByOwner(prog: &FullProgram) -> HashMap<String, String> ~ {
     };
     return out;
 };
-fn collectDeclOwnershipFns(table: &TypeTable, byOwner: &HashMap<String, String>, ownerKey: &String, seenTys: &mut HashSet<String>, seenFns: &mut HashSet<String>, out: &mut List<String>) -> Int ~ {
+fn collectDeclOwnershipFns(table: &TypeTable, byOwner: &HashMap<String, String>, stopOnMatch: Bool, ownerKey: &String, seenTys: &mut HashSet<String>, seenFns: &mut HashSet<String>, out: &mut List<String>) -> Int ~ {
     di = table.decls.lookupIndex(ownerKey);
     if di < 0 || di >= table.decls.size() { return 0; };
     decl = table.decls.valueRefAt(di);
@@ -1284,7 +1305,7 @@ fn collectDeclOwnershipFns(table: &TypeTable, byOwner: &HashMap<String, String>,
         for fi in 0..size(&(*decl).structFields) {
             if fi < size(&(*decl).structFields) {
                 sf = &get((*decl).structFields, fi);
-                d2 = collectOwnershipFnsInType(table, byOwner, &(*sf).ty, seenTys, seenFns, out);
+                d2 = collectOwnershipFnsInType(table, byOwner, stopOnMatch, &(*sf).ty, seenTys, seenFns, out);
             };
         };
     } else {
@@ -1294,7 +1315,7 @@ fn collectDeclOwnershipFns(table: &TypeTable, byOwner: &HashMap<String, String>,
                 for fi in 0..size(&(*ev).fields) {
                     if fi < size(&(*ev).fields) {
                         sf = &get((*ev).fields, fi);
-                        d3 = collectOwnershipFnsInType(table, byOwner, &(*sf).ty, seenTys, seenFns, out);
+                        d3 = collectOwnershipFnsInType(table, byOwner, stopOnMatch, &(*sf).ty, seenTys, seenFns, out);
                     };
                 };
             };
@@ -1302,7 +1323,7 @@ fn collectDeclOwnershipFns(table: &TypeTable, byOwner: &HashMap<String, String>,
     };
     return 0;
 };
-fn collectOwnershipFnsInType(table: &TypeTable, byOwner: &HashMap<String, String>, ty: &List<Token>, seenTys: &mut HashSet<String>, seenFns: &mut HashSet<String>, out: &mut List<String>) -> Int ~ {
+fn collectOwnershipFnsInType(table: &TypeTable, byOwner: &HashMap<String, String>, stopOnMatch: Bool, ty: &List<Token>, seenTys: &mut HashSet<String>, seenFns: &mut HashSet<String>, out: &mut List<String>) -> Int ~ {
     if size(ty) = 0 { return 0; };
     if wordIs(ty, 0, "ref") || wordIs(ty, 0, "mutref") || wordIs(ty, 0, "sref") || wordIs(ty, 0, "lref") || wordIs(ty, 0, "addr") || wordIs(ty, 0, "block") || wordIs(ty, 0, "blockr") || wordIs(ty, 0, "fn") || wordIs(ty, 0, "fnc") {
         return 0;
@@ -1315,7 +1336,7 @@ fn collectOwnershipFnsInType(table: &TypeTable, byOwner: &HashMap<String, String
                 end = typeEnd(ty, at);
                 if end > at {
                     et = sliceTokens(ty, at, end);
-                    d0 = collectOwnershipFnsInType(table, byOwner, &et, seenTys, seenFns, out);
+                    d0 = collectOwnershipFnsInType(table, byOwner, stopOnMatch, &et, seenTys, seenFns, out);
                     at = end;
                 };
             };
@@ -1326,7 +1347,7 @@ fn collectOwnershipFnsInType(table: &TypeTable, byOwner: &HashMap<String, String
         end = typeEnd(ty, 1);
         if end > 1 {
             et = sliceTokens(ty, 1, end);
-            d0 = collectOwnershipFnsInType(table, byOwner, &et, seenTys, seenFns, out);
+            d0 = collectOwnershipFnsInType(table, byOwner, stopOnMatch, &et, seenTys, seenFns, out);
         };
         return 0;
     };
@@ -1339,6 +1360,10 @@ fn collectOwnershipFnsInType(table: &TypeTable, byOwner: &HashMap<String, String
             if size(&(*cfRef).bytes) > 0 && seenFns.insertBorrowed(cfRef) {
                 out.push(clone(*cfRef));
             };
+            // For Clone, cloning `ownerKey` dispatches to `cfRef`, whose own graph edges record
+            // the fields it actually clones; recursing into fields would fabricate edges for
+            // manual/derived element loops that never call container `Clone`.
+            if stopOnMatch { return 0; };
         };
         n = numberAt(ty, 2);
         at = 3;
@@ -1348,33 +1373,33 @@ fn collectOwnershipFnsInType(table: &TypeTable, byOwner: &HashMap<String, String
                     end = typeEnd(ty, at +| 1);
                     if end > at +| 1 {
                         et = sliceTokens(ty, at +| 1, end);
-                        d1 = collectOwnershipFnsInType(table, byOwner, &et, seenTys, seenFns, out);
+                        d1 = collectOwnershipFnsInType(table, byOwner, stopOnMatch, &et, seenTys, seenFns, out);
                     };
                 };
                 at = argEnd(ty, at);
             };
         };
-        return collectDeclOwnershipFns(table, byOwner, &ownerKey, seenTys, seenFns, out);
+        return collectDeclOwnershipFns(table, byOwner, stopOnMatch, &ownerKey, seenTys, seenFns, out);
     };
     return 0;
 };
-fn callNamesWithClonesAndDrops(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, cloneByOwner: &HashMap<String, String>, dropByOwner: &HashMap<String, String>, fnInfo: &FnInfo) -> List<String> ~ {
+fn callNamesWithClonesAndDropsEx(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, cloneByOwner: &HashMap<String, String>, dropByOwner: &HashMap<String, String>, includeDerefClones: Bool, fnInfo: &FnInfo) -> List<String> ~ {
     out = callNamesOf(fnInfo);
     let seen: HashSet<String> = HashSet::new();
     for nm in &out { seen.insert(clone(nm)); };
     for blk in &fnInfo.blocks {
         n = size(&blk.lines);
         if n > 0 {
-            if n > 1 && (cloneByOwner.size() > 0 || dropByOwner.size() > 0) {
+            if n > 1 && ((includeDerefClones && cloneByOwner.size() > 0) || dropByOwner.size() > 0) {
                 for si in 0..n - 1 {
                     sline = get(&blk.lines, si);
-                    if cloneByOwner.size() > 0 && wordIs(sline, 0, "assign") && wordIs(sline, 2, "deref") {
+                    if includeDerefClones && cloneByOwner.size() > 0 && wordIs(sline, 0, "assign") && wordIs(sline, 2, "deref") {
                         dLoc = integerAt(sline, 1).unwrapOr(0 - 1);
                         dtyD = localTypeOf(fnInfo, dLoc);
                         if dtyD is Option::Some {
                             dtyDv = (dtyD as Option::Some).value;
                             let seenDc: HashSet<String> = HashSet::new();
-                            dDc = collectOwnershipFnsInType(table, cloneByOwner, &dtyDv, &mut seenDc, &mut seen, &mut out);
+                            dDc = collectOwnershipFnsInType(table, cloneByOwner, true, &dtyDv, &mut seenDc, &mut seen, &mut out);
                         };
                     } else if dropByOwner.size() > 0 && wordIs(sline, 0, "assign") && wordIs(sline, 2, "listop") && (wordIs(sline, 3, "addrDropValue") || wordIs(sline, 3, "addrDropRange")) {
                         a0LocO = operandLocalAt(sline, 5);
@@ -1385,7 +1410,7 @@ fn callNamesWithClonesAndDrops(storage: &StorageInfo, table: &TypeTable, fns: &F
                                 if wordIs(&a0Ty, 0, "addr") && size(&a0Ty) > 1 {
                                     elemTy = sliceTokens(&a0Ty, 1, size(&a0Ty));
                                     let seenAd: HashSet<String> = HashSet::new();
-                                    dAd = collectOwnershipFnsInType(table, dropByOwner, &elemTy, &mut seenAd, &mut seen, &mut out);
+                                    dAd = collectOwnershipFnsInType(table, dropByOwner, false, &elemTy, &mut seenAd, &mut seen, &mut out);
                                 };
                             };
                         };
@@ -1406,7 +1431,7 @@ fn callNamesWithClonesAndDrops(storage: &StorageInfo, table: &TypeTable, fns: &F
                             if elemOpt is Option::Some {
                                 elem = (elemOpt as Option::Some).value;
                                 let seenC: HashSet<String> = HashSet::new();
-                                d0 = collectOwnershipFnsInType(table, cloneByOwner, &elem, &mut seenC, &mut seen, &mut out);
+                                d0 = collectOwnershipFnsInType(table, cloneByOwner, true, &elem, &mut seenC, &mut seen, &mut out);
                             };
                         };
                     } else if mtag.eqStr("seqGet") || mtag.eqStr("seqFirst") || mtag.eqStr("seqLast") || mtag.eqStr("sliceGet") {
@@ -1414,7 +1439,7 @@ fn callNamesWithClonesAndDrops(storage: &StorageInfo, table: &TypeTable, fns: &F
                         if dtyOpt is Option::Some {
                             dty = (dtyOpt as Option::Some).value;
                             let seenC2: HashSet<String> = HashSet::new();
-                            d1 = collectOwnershipFnsInType(table, cloneByOwner, &dty, &mut seenC2, &mut seen, &mut out);
+                            d1 = collectOwnershipFnsInType(table, cloneByOwner, true, &dty, &mut seenC2, &mut seen, &mut out);
                         };
                     };
                 };
@@ -1427,29 +1452,965 @@ fn callNamesWithClonesAndDrops(storage: &StorageInfo, table: &TypeTable, fns: &F
             if li < size(&fnInfo.locals) {
                 locOpt = &get(fnInfo.locals, li);
                 if locOpt is Option::Some {
-                    d2 = collectOwnershipFnsInType(table, dropByOwner, &(locOpt as Option::Some).value.ty, &mut seenD, &mut seen, &mut out);
+                    d2 = collectOwnershipFnsInType(table, dropByOwner, false, &(locOpt as Option::Some).value.ty, &mut seenD, &mut seen, &mut out);
                 };
             };
         };
     };
     return out;
 };
-fn callNamesWithClones(storage: &StorageInfo, fns: &FnTable, cloneByOwner: &HashMap<String, String>, fnInfo: &FnInfo) -> List<String> ~ {
-    emptyTbl = emptyTypeTable();
-    let emptyDrops: HashMap<String, String> = HashMap::new();
-    return callNamesWithClonesAndDrops(storage, &emptyTbl, fns, cloneByOwner, &emptyDrops, fnInfo);
+fn callNamesWithClonesAndDrops(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, cloneByOwner: &HashMap<String, String>, dropByOwner: &HashMap<String, String>, fnInfo: &FnInfo) -> List<String> ~ {
+    return callNamesWithClonesAndDropsEx(storage, table, fns, cloneByOwner, dropByOwner, true, fnInfo);
 };
-fn buildCallGraph(prog: &FullProgram, fns: &FnTable, fnNames: &List<String>) -> HashMap<String, List<String>> ~ {
+fn buildGenericBaseMap(fnNames: &List<String>) -> HashMap<String, List<String>> ~ {
+    let out: HashMap<String, List<String>> = HashMap::new();
+    for k in fnNames {
+        if copyFind(k, String::fromStr("<"), 0) >= 0 {
+            bn = baseNameOf(k);
+            d = pushStringMapEntry(&mut out, bn, clone(k));
+        };
+    };
+    return out;
+};
+fn graphRealSizeParamCount(sp: &List<String>) -> Int ~ {
+    n = 0;
+    for s in sp {
+        if !(size(&s.bytes) > 1 && get(&s.bytes, 0) = toByte(64)) { n = n +| 1; };
+    };
+    return n;
+};
+fn graphFnAcceptsArgCount(fns: &FnTable, name: &String, argCount: Int) -> Bool ~ {
+    fi = fnTableIndex(fns, name);
+    if fi < 0 || fi >= size(&fns.items) { return false; };
+    info = &get(fns.items, fi);
+    nParams = size(&(*info).params);
+    paramCount = nParams -| graphRealSizeParamCount(&(*info).sizeParams);
+    return (paramCount = argCount || nParams = argCount) && paramCount >= 0;
+};
+fn resolveProofCalleeFast(
+    fns: &FnTable,
+    genericBaseMap: &HashMap<String, List<String>>,
+    isGeneric: Bool,
+    named: &String,
+    argCount: Int
+) -> Option<String> ~ {
+    if isGeneric || copyFind(named, String::fromStr("<"), 0) >= 0 {
+        return Option::Some { value: clone(named) };
+    };
+    idx = genericBaseMap.lookupIndex(named);
+    if idx < 0 { return Option::Some { value: clone(named) }; };
+    cands = genericBaseMap.valueRefAt(idx);
+    if size(cands) = 1 {
+        single = &get(*cands, 0);
+        if graphFnAcceptsArgCount(fns, single, argCount) || !fnTableContains(fns, named) {
+            return Option::Some { value: clone(*single) };
+        };
+        return Option::Some { value: clone(named) };
+    };
+    if fnTableContains(fns, named) { return Option::Some { value: clone(named) }; };
+    return Option::None;
+};
+fn graphIsStub(fns: &FnTable, name: &String) -> Bool ~ {
+    fi = fnTableIndex(fns, name);
+    return fi >= 0 && fi < size(&fns.items) && get(fns.items, fi).meta.kind = FnKind::TraitStub;
+};
+fn graphUniqueSuffixFn(
+    fns: &FnTable,
+    sharedData: &List<SharedEnvData>,
+    env: &SplitEnv,
+    name: &String
+) -> Option<String> ~ {
+    matches = 0;
+    foundTarget = String::new();
+    nOwn = size(&env.own);
+    for i in 0..nOwn {
+        e = get(&env.own, i);
+        if !ownSeenBefore(&env.own, i, &e.name) {
+            if isFnConstTokens(&e.value) {
+                target = textAt(&e.value, 2);
+                if sourceSuffix(&e.name) = name && !graphIsStub(fns, &target) {
+                    matches = matches +| 1;
+                    foundTarget = target;
+                };
+            };
+        };
+    };
+    if env.sharedIdx >= 0 && env.sharedIdx < size(sharedData) {
+        sd = &get(*sharedData, env.sharedIdx);
+        sIdx = (*sd).suffixFns.lookupIndex(name);
+        if sIdx >= 0 {
+            bucket = (*sd).suffixFns.valueRefAt(sIdx);
+            for bi in 0..size(bucket) {
+                if bi < size(bucket) {
+                    item = &get(*bucket, bi);
+                    if entryAt(&env.own, &(*item).name) < 0 && !graphIsStub(fns, &(*item).target) {
+                        matches = matches +| 1;
+                        foundTarget = clone((*item).target);
+                    };
+                };
+            };
+        };
+    };
+    if matches = 1 { return Option::Some { value: foundTarget }; };
+    return Option::None;
+};
+fn isGraphProofBuiltinName(name: &String, argCount: Int) -> Bool ~ {
+    if name.eqStr("toByte") || name.eqStr("toInt") { return argCount = 1; };
+    return name.eqStr("size") || name.eqStr("get") || name.eqStr("first") || name.eqStr("last")
+        || name.eqStr("pop") || name.eqStr("push") || name.eqStr("newArray") || name.eqStr("set");
+};
+fn resolveProofHeadForGraph(
+    fns: &FnTable,
+    sharedData: &List<SharedEnvData>,
+    instanceTargets: &HashMap<String, String>,
+    genericBaseMap: &HashMap<String, List<String>>,
+    checkToImpl: &HashMap<String, String>,
+    env: &SplitEnv,
+    isGeneric: Bool,
+    name: &String,
+    argCount: Int
+) -> Option<String> ~ {
+    let rawOpt: Option<String> = Option::None;
+    lu = splitEnvLookup(sharedData, env, name);
+    if lu.found {
+        if isFnConstTokens(&lu.value) {
+            target = textAt(&lu.value, 2);
+            rawOpt = resolveProofCalleeFast(fns, genericBaseMap, isGeneric, &target, argCount);
+        } else {
+            return Option::None;
+        };
+    } else {
+        itIdx = instanceTargets.lookupIndex(name);
+        if itIdx >= 0 {
+            tRef = instanceTargets.valueRefAt(itIdx);
+            ilu = splitEnvLookup(sharedData, env, tRef);
+            if ilu.found && isFnConstTokens(&ilu.value) {
+                itarget = textAt(&ilu.value, 2);
+                rawOpt = resolveProofCalleeFast(fns, genericBaseMap, isGeneric, &itarget, argCount);
+            } else {
+                rawOpt = resolveProofCalleeFast(fns, genericBaseMap, isGeneric, tRef, argCount);
+            };
+        } else if fnTableContains(fns, name) {
+            rawOpt = resolveProofCalleeFast(fns, genericBaseMap, isGeneric, name, argCount);
+        } else if !isGraphProofBuiltinName(name, argCount) && !name.contains("$") && !name.contains("::") {
+            uf = graphUniqueSuffixFn(fns, sharedData, env, name);
+            if uf is Option::Some {
+                uv = (uf as Option::Some).value;
+                rawOpt = resolveProofCalleeFast(fns, genericBaseMap, isGeneric, &uv, argCount);
+            };
+        };
+    };
+    if rawOpt is Option::None { return Option::None; };
+    raw = (rawOpt as Option::Some).value;
+    return Option::Some { value: validatorSymbol(checkToImpl, &raw) };
+};
+fn collectProofCallsFromNode(
+    arena: &List<AstNode>,
+    fns: &FnTable,
+    sharedData: &List<SharedEnvData>,
+    instanceTargets: &HashMap<String, String>,
+    genericBaseMap: &HashMap<String, List<String>>,
+    checkToImpl: &HashMap<String, String>,
+    env: &SplitEnv,
+    isGeneric: Bool,
+    rootId: Int,
+    seen: &mut HashSet<String>,
+    out: &mut List<String>
+) -> Int ~ {
+    if rootId < 0 || rootId >= size(arena) { return 0; };
+    let emptyExtra: List<AstNode> = [];
+    let visited: HashSet<Int> = HashSet::new();
+    let work: List<Int> = [rootId];
+    while size(&work) > 0 ~ {
+        id = get(&work, size(&work) - 1);
+        work.pop();
+        if id >= 0 && id < size(arena) && visited.insert(id) {
+            nd = &get(*arena, id);
+            if (*nd) is AstNode::Proof {
+                pv = &(((*nd) as AstNode::Proof).value);
+                if (*pv) is AstProof::FApp {
+                    fa = (*pv) as AstProof::FApp;
+                    args = splitTermItems(arena, &emptyExtra, fa.xs);
+                    handledHead = false;
+                    if fa.f >= 0 && fa.f < size(arena) {
+                        fnd = &get(*arena, fa.f);
+                        if (*fnd) is AstNode::Proof && (((*fnd) as AstNode::Proof).value is AstProof::ATerm) {
+                            handledHead = true;
+                            hname = splitNameValue(arena, &emptyExtra, (((*fnd) as AstNode::Proof).value as AstProof::ATerm).n);
+                            res = resolveProofHeadForGraph(fns, sharedData, instanceTargets, genericBaseMap, checkToImpl, env, isGeneric, &hname, size(&args));
+                            if res is Option::Some {
+                                tgt = (res as Option::Some).value;
+                                if (*seen).insertBorrowed(&tgt) { (*out).push(tgt); };
+                            };
+                        };
+                    };
+                    if !handledHead { work.push(fa.f); };
+                    for a in &args { work.push(a); };
+                } else if (*pv) is AstProof::Forall {
+                    fq = (*pv) as AstProof::Forall;
+                    for g in splitTermItems(arena, &emptyExtra, fq.gs) { work.push(g); };
+                    work.push(fq.b);
+                } else if (*pv) is AstProof::Implies {
+                    fi = (*pv) as AstProof::Implies;
+                    work.push(fi.lhs);
+                    work.push(fi.rhs);
+                } else if (*pv) is AstProof::TupleIndex {
+                    work.push(((*pv) as AstProof::TupleIndex).target);
+                };
+            } else if (*nd) is AstNode::Expression {
+                ev = &(((*nd) as AstNode::Expression).value);
+                if (*ev) is AstExpression::F {
+                    fe = (*ev) as AstExpression::F;
+                    args = splitTermItems(arena, &emptyExtra, fe.xs);
+                    handledHeadE = false;
+                    if fe.f >= 0 && fe.f < size(arena) {
+                        fndE = &get(*arena, fe.f);
+                        if (*fndE) is AstNode::Expression && (((*fndE) as AstNode::Expression).value is AstExpression::Var) {
+                            handledHeadE = true;
+                            hnameE = splitNameValue(arena, &emptyExtra, (((*fndE) as AstNode::Expression).value as AstExpression::Var).n);
+                            resE = resolveProofHeadForGraph(fns, sharedData, instanceTargets, genericBaseMap, checkToImpl, env, isGeneric, &hnameE, size(&args));
+                            if resE is Option::Some {
+                                tgtE = (resE as Option::Some).value;
+                                if (*seen).insertBorrowed(&tgtE) { (*out).push(tgtE); };
+                            };
+                        };
+                    };
+                    if !handledHeadE { work.push(fe.f); };
+                    for a in &args { work.push(a); };
+                } else if (*ev) is AstExpression::Ascribed {
+                    work.push(((*ev) as AstExpression::Ascribed).e);
+                } else if (*ev) is AstExpression::Rebind {
+                    work.push(((*ev) as AstExpression::Rebind).e);
+                } else if (*ev) is AstExpression::TupleIndex {
+                    work.push(((*ev) as AstExpression::TupleIndex).target);
+                };
+            } else if (*nd) is AstNode::Statement {
+                sv = &(((*nd) as AstNode::Statement).value);
+                if (*sv) is AstStatement::Block {
+                    cur = ((*sv) as AstStatement::Block).xs;
+                    while cur >= 0 && cur < size(arena) ~ {
+                        sNd = &get(*arena, cur);
+                        if !((*sNd) is AstNode::Statements) { cur = 0 - 1; }
+                        else {
+                            ss = &(((*sNd) as AstNode::Statements).value);
+                            if (*ss) is AstStatements::Cons {
+                                cell = (*ss) as AstStatements::Cons;
+                                work.push(cell.head);
+                                cur = cell.tail;
+                            } else {
+                                cur = 0 - 1;
+                            };
+                        };
+                    };
+                } else if (*sv) is AstStatement::ValidationStatement {
+                    work.push(((*sv) as AstStatement::ValidationStatement).v);
+                } else if (*sv) is AstStatement::While {
+                    optT = ((*sv) as AstStatement::While).t;
+                    if optT >= 0 && optT < size(arena) {
+                        otNd = &get(*arena, optT);
+                        if (*otNd) is AstNode::OptTermination && (((*otNd) as AstNode::OptTermination).value is AstOptTermination::SomeTermination) {
+                            tId = (((*otNd) as AstNode::OptTermination).value as AstOptTermination::SomeTermination).t;
+                            if tId >= 0 && tId < size(arena) {
+                                tNd = &get(*arena, tId);
+                                if (*tNd) is AstNode::Termination {
+                                    tv = &(((*tNd) as AstNode::Termination).value);
+                                    if (*tv) is AstTermination::Counting { work.push(((*tv) as AstTermination::Counting).e); }
+                                    else if (*tv) is AstTermination::Parts { work.push(((*tv) as AstTermination::Parts).e); };
+                                };
+                            };
+                        };
+                    };
+                };
+            } else if (*nd) is AstNode::Validation {
+                vv = &(((*nd) as AstNode::Validation).value);
+                if (*vv) is AstValidation::ProofAssert {
+                    work.push(((*vv) as AstValidation::ProofAssert).p);
+                } else if (*vv) is AstValidation::Assume {
+                    work.push(((*vv) as AstValidation::Assume).p);
+                } else if (*vv) is AstValidation::AssignProofVar {
+                    work.push(((*vv) as AstValidation::AssignProofVar).e);
+                } else if (*vv) is AstValidation::Rewrite {
+                    rId = ((*vv) as AstValidation::Rewrite).r;
+                    if rId >= 0 && rId < size(arena) {
+                        rNd = &get(*arena, rId);
+                        if (*rNd) is AstNode::Rule {
+                            rv = &(((*rNd) as AstNode::Rule).value);
+                            if (*rv) is AstRule::UserRewrite {
+                                for a in splitTermItems(arena, &emptyExtra, ((*rv) as AstRule::UserRewrite).xs) {
+                                    work.push(a);
+                                };
+                            } else if (*rv) is AstRule::Refl {
+                                work.push(((*rv) as AstRule::Refl).p);
+                            } else if (*rv) is AstRule::CheckGtZero {
+                                work.push(((*rv) as AstRule::CheckGtZero).p);
+                            } else if (*rv) is AstRule::CheckRel {
+                                work.push(((*rv) as AstRule::CheckRel).p);
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn buildInvCallsMap(
+    prog: &FullProgram,
+    fns: &FnTable,
+    sharedData: &List<SharedEnvData>,
+    instanceTargets: &HashMap<String, String>,
+    genericBaseMap: &HashMap<String, List<String>>,
+    checkToImpl: &HashMap<String, String>
+) -> HashMap<String, List<String>> ~ {
+    let out: HashMap<String, List<String>> = HashMap::new();
+    if size(&prog.invariants) = 0 { return out; };
+    for rec in &prog.invariants {
+        idOpt = integerAt(&rec.tokens, 2);
+        if idOpt is Option::Some {
+            let seen: HashSet<String> = HashSet::new();
+            let calls: List<String> = [];
+            rootId = (idOpt as Option::Some).value;
+            if size(sharedData) = 0 {
+                emptyInvEnv = emptySplitEnv();
+                d0 = collectProofCallsFromNode(&prog.arena, fns, sharedData, instanceTargets, genericBaseMap, checkToImpl, &emptyInvEnv, false, rootId, &mut seen, &mut calls);
+            } else {
+                for si in 0..size(sharedData) {
+                    invEnv = SplitEnv { own: [], oldOwn: [], sharedIdx: si, onlyFnShared: true };
+                    dS = collectProofCallsFromNode(&prog.arena, fns, sharedData, instanceTargets, genericBaseMap, checkToImpl, &invEnv, false, rootId, &mut seen, &mut calls);
+                };
+            };
+            if size(&calls) > 0 {
+                out.insert(clone(rec.name), calls);
+            };
+        };
+    };
+    return out;
+};
+fn addInvCallsForKey(
+    invCallsMap: &HashMap<String, List<String>>,
+    inst: &String,
+    base: &String,
+    seenFns: &mut HashSet<String>,
+    out: &mut List<String>
+) -> Int ~ {
+    ii = invCallsMap.lookupIndex(inst);
+    if ii >= 0 {
+        xs = invCallsMap.valueRefAt(ii);
+        for i in 0..size(xs) {
+            if i < size(xs) {
+                nm = &get(*xs, i);
+                if (*seenFns).insertBorrowed(nm) { (*out).push(clone(*nm)); };
+            };
+        };
+        return 0;
+    };
+    ilen = size(&inst.bytes);
+    if ilen > 1 && toInt(get(&inst.bytes, ilen - 1)) = 62 {
+        instHead = inst.sub(0, ilen - 1);
+        for ki in 0..invCallsMap.size() {
+            if ki < invCallsMap.size() {
+                ent = invCallsMap.entryRef(ki);
+                k = &(*ent).key;
+                klen = size(&(*k).bytes);
+                if klen - 1 > ilen && toInt(get(&(*k).bytes, klen - 1)) = 62
+                    && toInt(get(&(*k).bytes, ilen - 1)) = 44
+                    && toInt(get(&(*k).bytes, ilen)) = 32
+                    && (*k).startsWith(instHead)
+                {
+                    tail = (*k).sub(ilen + 1, klen - 1);
+                    if !tail.contains(",") && !tail.contains("<") {
+                        xs2 = &(*ent).value;
+                        for i in 0..size(xs2) {
+                            if i < size(xs2) {
+                                nm = &get(*xs2, i);
+                                if (*seenFns).insertBorrowed(nm) { (*out).push(clone(*nm)); };
+                            };
+                        };
+                        return 0;
+                    };
+                };
+            };
+        };
+    };
+    bi = invCallsMap.lookupIndex(base);
+    if bi >= 0 {
+        xs3 = invCallsMap.valueRefAt(bi);
+        for i in 0..size(xs3) {
+            if i < size(xs3) {
+                nm = &get(*xs3, i);
+                if (*seenFns).insertBorrowed(nm) { (*out).push(clone(*nm)); };
+            };
+        };
+    };
+    return 0;
+};
+fn collectTypeInvCallsInDecl(
+    table: &TypeTable,
+    invCallsMap: &HashMap<String, List<String>>,
+    ownerKey: &String,
+    seenTys: &mut HashSet<String>,
+    seenFns: &mut HashSet<String>,
+    out: &mut List<String>
+) -> Int ~ {
+    di = table.decls.lookupIndex(ownerKey);
+    if di < 0 || di >= table.decls.size() { return 0; };
+    decl = table.decls.valueRefAt(di);
+    if (*decl).isStruct {
+        for fi in 0..size(&(*decl).structFields) {
+            if fi < size(&(*decl).structFields) {
+                sf = &get((*decl).structFields, fi);
+                d0 = collectTypeInvCalls(table, invCallsMap, &(*sf).ty, seenTys, seenFns, out);
+            };
+        };
+    } else {
+        for vi in 0..size(&(*decl).enumVariants) {
+            if vi < size(&(*decl).enumVariants) {
+                ev = &get((*decl).enumVariants, vi);
+                for fi in 0..size(&(*ev).fields) {
+                    if fi < size(&(*ev).fields) {
+                        sf = &get((*ev).fields, fi);
+                        d1 = collectTypeInvCalls(table, invCallsMap, &(*sf).ty, seenTys, seenFns, out);
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn collectTypeInvCalls(
+    table: &TypeTable,
+    invCallsMap: &HashMap<String, List<String>>,
+    ty: &List<Token>,
+    seenTys: &mut HashSet<String>,
+    seenFns: &mut HashSet<String>,
+    out: &mut List<String>
+) -> Int ~ {
+    if size(ty) = 0 || invCallsMap.size() = 0 { return 0; };
+    if wordIs(ty, 0, "ref") || wordIs(ty, 0, "mutref") || wordIs(ty, 0, "sref") || wordIs(ty, 0, "addr") || wordIs(ty, 0, "block") || wordIs(ty, 0, "uninit") {
+        if size(ty) > 1 {
+            inner = sliceTokens(ty, 1, size(ty));
+            return collectTypeInvCalls(table, invCallsMap, &inner, seenTys, seenFns, out);
+        };
+        return 0;
+    };
+    if wordIs(ty, 0, "lref") || wordIs(ty, 0, "lmutref") {
+        if size(ty) > 2 {
+            inner = sliceTokens(ty, 2, size(ty));
+            return collectTypeInvCalls(table, invCallsMap, &inner, seenTys, seenFns, out);
+        };
+        return 0;
+    };
+    if wordIs(ty, 0, "blockr") || wordIs(ty, 0, "array") {
+        end = typeEnd(ty, 1);
+        if end > 1 {
+            et = sliceTokens(ty, 1, end);
+            return collectTypeInvCalls(table, invCallsMap, &et, seenTys, seenFns, out);
+        };
+        return 0;
+    };
+    if wordIs(ty, 0, "tuple") {
+        n = numberAt(ty, 1);
+        at = 2;
+        if n > 0 {
+            for i in 0..n {
+                end = typeEnd(ty, at);
+                if end > at {
+                    et = sliceTokens(ty, at, end);
+                    d0 = collectTypeInvCalls(table, invCallsMap, &et, seenTys, seenFns, out);
+                    at = end;
+                };
+            };
+        };
+        return 0;
+    };
+    if wordIs(ty, 0, "named") {
+        inst = instanceNameAt(ty, 0);
+        base = textAt(ty, 1);
+        if !(*seenTys).insertBorrowed(&inst) { return 0; };
+        dA = addInvCallsForKey(invCallsMap, &inst, &base, seenFns, out);
+        n = numberAt(ty, 2);
+        at = 3;
+        if n > 0 {
+            for i in 0..n {
+                if wordIs(ty, at, "type") {
+                    end = typeEnd(ty, at +| 1);
+                    if end > at +| 1 {
+                        et = sliceTokens(ty, at +| 1, end);
+                        d1 = collectTypeInvCalls(table, invCallsMap, &et, seenTys, seenFns, out);
+                    };
+                };
+                at = argEnd(ty, at);
+            };
+        };
+        if table.decls.contains(&inst) {
+            return collectTypeInvCallsInDecl(table, invCallsMap, &inst, seenTys, seenFns, out);
+        };
+        return collectTypeInvCallsInDecl(table, invCallsMap, &base, seenTys, seenFns, out);
+    };
+    if wordIs(ty, 0, "variant") && size(ty) > 1 {
+        vname = textAt(ty, 1);
+        fam = variantFamily(&vname);
+        if !(*seenTys).insertBorrowed(&fam) { return 0; };
+        bfam = baseNameOf(&fam);
+        dAv = addInvCallsForKey(invCallsMap, &fam, &bfam, seenFns, out);
+        if table.decls.contains(&fam) {
+            return collectTypeInvCallsInDecl(table, invCallsMap, &fam, seenTys, seenFns, out);
+        };
+        return collectTypeInvCallsInDecl(table, invCallsMap, &bfam, seenTys, seenFns, out);
+    };
+    return 0;
+};
+fn collectFnProofCalls(
+    arena: &List<AstNode>,
+    table: &TypeTable,
+    fns: &FnTable,
+    sharedData: &List<SharedEnvData>,
+    instanceTargets: &HashMap<String, String>,
+    genericBaseMap: &HashMap<String, List<String>>,
+    checkToImpl: &HashMap<String, String>,
+    invCallsMap: &HashMap<String, List<String>>,
+    fnInfo: &FnInfo,
+    seen: &mut HashSet<String>,
+    out: &mut List<String>
+) -> Int ~ {
+    isGen = fnInfo.meta.isGeneric;
+    dReq = collectProofCallsFromNode(arena, fns, sharedData, instanceTargets, genericBaseMap, checkToImpl, &fnInfo.env, isGen, fnInfo.requiresNode, seen, out);
+    dEns = collectProofCallsFromNode(arena, fns, sharedData, instanceTargets, genericBaseMap, checkToImpl, &fnInfo.env, isGen, fnInfo.ensuresNode, seen, out);
+    if fnInfo.hasTerm {
+        dTerm = collectProofCallsFromNode(arena, fns, sharedData, instanceTargets, genericBaseMap, checkToImpl, &fnInfo.env, isGen, fnInfo.termNode, seen, out);
+    };
+    for lp in &fnInfo.loops {
+        dInv = collectProofCallsFromNode(arena, fns, sharedData, instanceTargets, genericBaseMap, checkToImpl, &lp.env, isGen, lp.invariantNode, seen, out);
+        if lp.hasTerm {
+            dLt = collectProofCallsFromNode(arena, fns, sharedData, instanceTargets, genericBaseMap, checkToImpl, &lp.env, isGen, lp.termNode, seen, out);
+        };
+    };
+    if fnInfo.meta.kind != FnKind::TraitStub {
+        for blk in &fnInfo.blocks {
+            n = size(&blk.lines);
+            for si in 0..n {
+                row = get(&blk.lines, si);
+                if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
+                    gEnv = splitEnvOf(row);
+                    dGv = collectProofCallsFromNode(arena, fns, sharedData, instanceTargets, genericBaseMap, checkToImpl, &gEnv, isGen, ghostValidationAt(row), seen, out);
+                };
+            };
+        };
+    };
+    if invCallsMap.size() > 0 {
+        let seenTys: HashSet<String> = HashSet::new();
+        for lid in &fnInfo.localIds {
+            li = fnInfo.locals.lookupIndex(&lid);
+            if li >= 0 {
+                dLt2 = collectTypeInvCalls(table, invCallsMap, &(*fnInfo.locals.valueRefAt(li)).ty, &mut seenTys, seen, out);
+            };
+        };
+        if fnInfo.hasReturn {
+            dRt = collectTypeInvCalls(table, invCallsMap, &fnInfo.retType, &mut seenTys, seen, out);
+        };
+        if fnInfo.meta.kind != FnKind::TraitStub {
+            for blk in &fnInfo.blocks {
+                for row in &blk.lines {
+                    if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") {
+                        if wordIs(row, 2, "makedata") && size(row) > 3 {
+                            sn = textAt(row, 3);
+                            if seenTys.insertBorrowed(&sn) {
+                                bn1 = baseNameOf(&sn);
+                                dM = addInvCallsForKey(invCallsMap, &sn, &bn1, seen, out);
+                            };
+                        } else if wordIs(row, 2, "readfield") {
+                            oe = operandEnd(row, 3);
+                            if oe >= 0 && oe < size(row) {
+                                sn2 = textAt(row, oe);
+                                if seenTys.insertBorrowed(&sn2) {
+                                    bn2 = baseNameOf(&sn2);
+                                    dR = addInvCallsForKey(invCallsMap, &sn2, &bn2, seen, out);
+                                };
+                            };
+                        } else if wordIs(row, 2, "takefield") && size(row) > 4 {
+                            sn3 = textAt(row, 4);
+                            if seenTys.insertBorrowed(&sn3) {
+                                bn3 = baseNameOf(&sn3);
+                                dT = addInvCallsForKey(invCallsMap, &sn3, &bn3, seen, out);
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn defaultMethodStubName(name: &String) -> Option<String> ~ {
+    defPos = copyFind(name, String::fromStr("::$default::"), 0);
+    nBytes = size(&name.bytes);
+    if defPos <= 0 || defPos >= nBytes - 12 { return Option::None; };
+    trPart = name.slice(0, defPos);
+    mPart = name.slice(defPos + 12, nBytes);
+    return Option::Some { value: trPart.concatStr(" for $Self::").concat(&mPart) };
+};
+fn traitStubDefaultName(stubName: &String) -> Option<String> ~ {
+    pos = copyFind(stubName, String::fromStr(" for $Self::"), 0);
+    nBytes = size(&stubName.bytes);
+    if pos <= 0 || pos >= nBytes - 12 { return Option::None; };
+    trPart = stubName.slice(0, pos);
+    mPart = stubName.slice(pos + 12, nBytes);
+    return Option::Some { value: trPart.concatStr("::$default::").concat(&mPart) };
+};
+fn buildFullCallGraph(
+    prog: &FullProgram,
+    table: &TypeTable,
+    fns: &FnTable,
+    fnNames: &List<String>,
+    sharedData: &List<SharedEnvData>,
+    instanceTargets: &HashMap<String, String>,
+    checkToImpl: &HashMap<String, String>
+) -> HashMap<String, List<String>> ~ {
     storage = protocolStorageOf(prog);
     cloneByOwner = buildCloneByOwner(prog);
+    let noDrops: HashMap<String, String> = HashMap::new();
+    genericBaseMap = buildGenericBaseMap(fnNames);
+    invCallsMap = buildInvCallsMap(prog, fns, sharedData, instanceTargets, &genericBaseMap, checkToImpl);
     let graph: HashMap<String, List<String>> = HashMap::new();
     for name in fnNames {
         fi = fnTableIndex(fns, name);
         if fi >= 0 && fi < size(&fns.items) {
-            graph.insert(clone(name), callNamesWithClones(&storage, fns, &cloneByOwner, &get(fns.items, fi)));
+            fnInfo = &get(fns.items, fi);
+            canonSelf = validatorSymbol(checkToImpl, name);
+            let seen: HashSet<String> = HashSet::new();
+            let edges: List<String> = [];
+            gIdx = graph.lookupIndex(&canonSelf);
+            if gIdx >= 0 {
+                prev = graph.valueRefAt(gIdx);
+                for pi in 0..size(prev) {
+                    if pi < size(prev) {
+                        pe = &get(*prev, pi);
+                        if seen.insertBorrowed(pe) { edges.push(clone(*pe)); };
+                    };
+                };
+            };
+            if (*fnInfo).meta.kind != FnKind::TraitStub {
+                codeCalls = callNamesWithClonesAndDropsEx(&storage, table, fns, &cloneByOwner, &noDrops, false, fnInfo);
+                for c in &codeCalls {
+                    cc = validatorSymbol(checkToImpl, c);
+                    if !((*fnInfo).meta.kind = FnKind::TraitCheck && cc = canonSelf) {
+                        if seen.insertBorrowed(&cc) { edges.push(cc); };
+                    };
+                };
+            };
+            dP = collectFnProofCalls(&prog.arena, table, fns, sharedData, instanceTargets, &genericBaseMap, checkToImpl, &invCallsMap, fnInfo, &mut seen, &mut edges);
+            graph.insert(canonSelf, edges);
+        };
+    };
+    // A default method `<Trait>::$default::<m>` that reaches its own stub `<Trait> for $Self::<m>`
+    // (directly or via helpers) is self-recursive because an impl inheriting `m` cannot override `m`.
+    // Compute self-reaching defaults on the pre-stub-edge graph so distinct mutual defaults `a`/`b`
+    // (where an impl may override one) are never falsely linked.
+    let selfDefaultStubs: List<String> = [];
+    let selfDefaultTargets: List<String> = [];
+    for name in fnNames {
+        stubOpt = defaultMethodStubName(name);
+        if stubOpt is Option::Some {
+            stubName = (stubOpt as Option::Some).value;
+            canonDef = validatorSymbol(checkToImpl, name);
+            if reachesInGraph(&graph, &canonDef, &stubName) {
+                selfDefaultStubs.push(stubName);
+                selfDefaultTargets.push(canonDef);
+            };
+        };
+    };
+    for si in 0..size(&selfDefaultStubs) {
+        if si < size(&selfDefaultStubs) && si < size(&selfDefaultTargets) {
+            sn = clone(get(&selfDefaultStubs, si));
+            dt = clone(get(&selfDefaultTargets, si));
+            sIdx = graph.lookupIndex(&sn);
+            if sIdx >= 0 {
+                cur = graph.valueMutAt(sIdx);
+                hasIt = false;
+                for ci in 0..size(cur) {
+                    if ci < size(cur) && get(*cur, ci) = dt { hasIt = true; };
+                };
+                if !hasIt { (*cur).push(dt); };
+            } else {
+                graph.insert(sn, [dt]);
+            };
         };
     };
     return graph;
+};
+fn reachesInGraph(graph: &HashMap<String, List<String>>, start: &String, target: &String) -> Bool ~ {
+    if *start = *target { return true; };
+    sIdx = graph.lookupIndex(start);
+    if sIdx < 0 || size(graph.valueRefAt(sIdx)) = 0 { return false; };
+    seen = HashSet::new();
+    work = [clone(start)];
+    while size(&work) > 0 ~ {
+        cur = clone(get(&work, size(&work) - 1));
+        work.pop();
+        if cur = target { return true; };
+        if seen.insertBorrowed(&cur) {
+            gIdx = graph.lookupIndex(&cur);
+            if gIdx >= 0 {
+                work = pushGraphNeighbors(graph.valueRefAt(gIdx), work);
+            };
+        };
+    };
+    return false;
+};
+fn reachesCanonical(graph: &HashMap<String, List<String>>, checkToImpl: &HashMap<String, String>, start: &String, target: &String) -> Bool ~ {
+    cs = validatorSymbol(checkToImpl, start);
+    ct = validatorSymbol(checkToImpl, target);
+    return reachesInGraph(graph, &cs, &ct);
+};
+fn copyGenericBaseName(name: &String) -> String ~ {
+    n = size(&name.bytes);
+    if n = 0 { return String::new(); };
+    bPos = copyFind(name, String::fromStr("["), 0);
+    if bPos > 0 && bPos < n { return name.slice(0, bPos); };
+    if toInt(get(&name.bytes, 0)) != 60 {
+        aPos = copyFind(name, String::fromStr("<"), 0);
+        if aPos > 0 && aPos < n { return name.slice(0, aPos); };
+    };
+    return clone(name);
+};
+fn nameIsInCallCycle(graph: &HashMap<String, List<String>>, canon: &String) -> Bool ~ {
+    gIdx = graph.lookupIndex(canon);
+    if gIdx < 0 { return false; };
+    nbrs = graph.valueRefAt(gIdx);
+    for i in 0..size(nbrs) {
+        if i < size(nbrs) && reachesInGraph(graph, &get(*nbrs, i), canon) { return true; };
+    };
+    return false;
+};
+fn fnIsInCallCycle(graph: &HashMap<String, List<String>>, checkToImpl: &HashMap<String, String>, fnInfo: &FnInfo) -> Bool ~ {
+    canon = validatorSymbol(checkToImpl, &fnInfo.name);
+    return nameIsInCallCycle(graph, &canon);
+};
+fn isElidedCoveredFn(fnInfo: &FnInfo) -> Bool ~ {
+    nb = size(&fnInfo.blocks);
+    if nb = 0 { return false; };
+    last = &get(fnInfo.blocks, nb - 1);
+    if !(size(&(*last).lines) = 1 && wordIs(get(&(*last).lines, 0), 0, "unreachable")) {
+        return false;
+    };
+    for bi in 0..nb - 1 {
+        if bi < nb - 1 {
+            blk = &get(fnInfo.blocks, bi);
+            if size(&(*blk).lines) != 1 { return false; };
+            ln = get(&(*blk).lines, 0);
+            if !(wordIs(ln, 0, "call") && wordIs(ln, 1, "const") && wordIs(ln, 2, "fn") && size(ln) = 7 && numberAt(ln, 4) = 0) {
+                return false;
+            };
+        };
+    };
+    return true;
+};
+fn graphHasEdge(graph: &HashMap<String, List<String>>, from: &String, to: &String) -> Bool ~ {
+    gIdx = graph.lookupIndex(from);
+    if gIdx < 0 { return false; };
+    nbrs = graph.valueRefAt(gIdx);
+    for i in 0..size(nbrs) {
+        if i < size(nbrs) && get(*nbrs, i) = *to { return true; };
+    };
+    return false;
+};
+struct SccFrame { pub node: String, pub idx: Int };
+fn computeSccIds(graph: &HashMap<String, List<String>>) -> HashMap<String, Int> ~ {
+    let visited: HashSet<String> = HashSet::new();
+    let order: List<String> = [];
+    let stack: List<SccFrame> = [];
+    keys = graph.keys();
+    for ki in 0..size(&keys) {
+        if ki < size(&keys) {
+            k = &get(keys, ki);
+            if visited.insertBorrowed(k) {
+                stack.push(SccFrame { node: clone(*k), idx: 0 });
+                while size(&stack) > 0 ~ {
+                    nSt = size(&stack);
+                    top = nSt - 1;
+                    if top >= 0 && top < size(&stack) {
+                        u = clone(get(&stack, top).node);
+                        ni = get(&stack, top).idx;
+                        uIdx = graph.lookupIndex(&u);
+                        if uIdx >= 0 && uIdx < graph.size() && ni >= 0 && ni < size(graph.valueRefAt(uIdx)) {
+                            uNbrs = graph.valueRefAt(uIdx);
+                            v = clone(get(*uNbrs, ni));
+                            stack.pop();
+                            stack.push(SccFrame { node: u, idx: ni +| 1 });
+                            if visited.insertBorrowed(&v) {
+                                stack.push(SccFrame { node: v, idx: 0 });
+                            };
+                        } else {
+                            stack.pop();
+                            order.push(u);
+                        };
+                    } else {
+                        stack.pop();
+                    };
+                };
+            };
+        };
+    };
+    let revGraph: HashMap<String, List<String>> = HashMap::new();
+    for ki in 0..size(&keys) {
+        if ki < size(&keys) {
+            u = &get(keys, ki);
+            uIdx = graph.lookupIndex(u);
+            if uIdx >= 0 && uIdx < graph.size() {
+                uNbrs = graph.valueRefAt(uIdx);
+                for ni in 0..size(uNbrs) {
+                    if ni < size(uNbrs) {
+                        v = &get(*uNbrs, ni);
+                        rIdx = revGraph.lookupIndex(v);
+                        if rIdx >= 0 && rIdx < revGraph.size() {
+                            revGraph.valueMutAt(rIdx).push(clone(*u));
+                        } else {
+                            revGraph.insert(clone(*v), [clone(*u)]);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    let sccIds: HashMap<String, Int> = HashMap::new();
+    nextId = 0;
+    oi = size(&order);
+    while oi > 0 ~ {
+        oi = oi - 1;
+        if oi >= 0 && oi < size(&order) {
+            root = &get(order, oi);
+            if !sccIds.contains(root) {
+                sccIds.insert(clone(*root), nextId);
+                let work: List<String> = [clone(*root)];
+                while size(&work) > 0 ~ {
+                    wn = size(&work);
+                    if wn > 0 {
+                        cur = clone(get(&work, wn - 1));
+                        work.pop();
+                        rIdx = revGraph.lookupIndex(&cur);
+                        if rIdx >= 0 && rIdx < revGraph.size() {
+                            rNbrs = revGraph.valueRefAt(rIdx);
+                            for ni in 0..size(rNbrs) {
+                                if ni < size(rNbrs) {
+                                    p = &get(*rNbrs, ni);
+                                    if !sccIds.contains(p) {
+                                        sccIds.insert(clone(*p), nextId);
+                                        work.push(clone(*p));
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+                nextId = nextId +| 1;
+            };
+        };
+    };
+    return sccIds;
+};
+fn sccIdOf(sccIds: &HashMap<String, Int>, name: &String) -> Int ~ {
+    idx = sccIds.lookupIndex(name);
+    if idx < 0 { return 0 - 1; };
+    return *sccIds.valueRefAt(idx);
+};
+fn nameInCycleScc(graph: &HashMap<String, List<String>>, sccIds: &HashMap<String, Int>, name: &String) -> Bool ~ {
+    uScc = sccIdOf(sccIds, name);
+    if uScc < 0 { return false; };
+    gIdx = graph.lookupIndex(name);
+    if gIdx < 0 { return false; };
+    nbrs = graph.valueRefAt(gIdx);
+    for i in 0..size(nbrs) {
+        if i < size(nbrs) && sccIdOf(sccIds, &get(*nbrs, i)) = uScc { return true; };
+    };
+    return false;
+};
+fn traitStubMatchesNeighbor(stubName: &String, nb: &String) -> Bool ~ {
+    pos = copyFind(stubName, String::fromStr(" for $Self::"), 0);
+    nBytes = size(&stubName.bytes);
+    if pos <= 0 || pos >= nBytes - 12 { return false; };
+    trFull = stubName.slice(0, pos);
+    trLt = copyFind(&trFull, String::fromStr("<"), 0);
+    trBase = if trLt > 0 && trLt < size(&trFull.bytes) { trFull.slice(0, trLt) } else { trFull };
+    mPart = stubName.slice(pos + 12, nBytes);
+    nbBase = copyGenericBaseName(nb);
+    // A TraitStub `<Tr> for $Self::<m>` specializes either to an impl `<Owner as <Tr>...>::<m>`
+    // or to `<Tr>::$default::<m>`.
+    if nbBase = clone(trBase).concatStr("::$default::").concat(&mPart) { return true; };
+    asPos = copyFind(&nbBase, String::fromStr(" as ").concat(&trBase), 0);
+    if asPos < 0 { return false; };
+    mSuffix = String::fromStr(">::").concat(&mPart);
+    msLen = size(&mSuffix.bytes);
+    nbLen = size(&nbBase.bytes);
+    if nbLen < msLen { return false; };
+    return nbBase.slice(nbLen - msLen, nbLen) = mSuffix;
+};
+fn baseHasUncheckedCopyEdge(fns: &FnTable, graph: &HashMap<String, List<String>>, sccIds: &HashMap<String, Int>, baseSelf: &String, baseScc: Int, canon: &String, nb: &String) -> Bool ~ {
+    bIdx = graph.lookupIndex(baseSelf);
+    if bIdx < 0 { return false; };
+    bNbrs = graph.valueRefAt(bIdx);
+    for i in 0..size(bNbrs) {
+        if i < size(bNbrs) {
+            e = &get(*bNbrs, i);
+            eReachesBase = baseScc >= 0 && sccIdOf(sccIds, e) = baseScc;
+            if !eReachesBase && reachesInGraph(graph, e, canon) { return true; };
+            // A TraitStub edge can specialize into a cyclic impl `nb` in `canon`:
+            // - if `!eReachesBase`, generic validation skipped its `shrinks` check entirely;
+            // - even if `eReachesBase` (via a default method), an overriding impl (`nb` not
+            //   the trait's own `::$default::` method) may declare a different `shrinks` measure.
+            ei = fnTableIndex(fns, e);
+            if ei >= 0 && ei < size(&fns.items) && get(fns.items, ei).meta.kind = FnKind::TraitStub && traitStubMatchesNeighbor(e, nb) {
+                if !eReachesBase || copyFind(nb, String::fromStr("::$default::"), 0) < 0 {
+                    return true;
+                };
+            };
+        };
+    };
+    return false;
+};
+fn copyIntroducesCycle(fns: &FnTable, graph: &HashMap<String, List<String>>, sccIds: &HashMap<String, Int>, checkToImpl: &HashMap<String, String>, fnInfo: &FnInfo) -> Bool ~ {
+    if isElidedCoveredFn(fnInfo) { return false; };
+    canon = validatorSymbol(checkToImpl, &fnInfo.name);
+    canonScc = sccIdOf(sccIds, &canon);
+    if canonScc < 0 { return false; };
+    gIdx = graph.lookupIndex(&canon);
+    if gIdx < 0 { return false; };
+    nbrs = graph.valueRefAt(gIdx);
+    checkedBase = false;
+    baseSelf = String::new();
+    baseInGraph = false;
+    baseScc = 0 - 1;
+    for i in 0..size(nbrs) {
+        if i < size(nbrs) {
+            nb = &get(*nbrs, i);
+            // Given edge `canon -> nb`, `nb` reaches `canon` iff both share the same SCC.
+            if sccIdOf(sccIds, nb) = canonScc {
+                if !checkedBase {
+                    checkedBase = true;
+                    baseSelf = copyGenericBaseName(&canon);
+                    baseInGraph = graph.contains(&baseSelf);
+                    baseScc = sccIdOf(sccIds, &baseSelf);
+                };
+                if baseSelf != canon && baseHasUncheckedCopyEdge(fns, graph, sccIds, &baseSelf, baseScc, &canon, nb) {
+                    return true;
+                };
+                baseNb = copyGenericBaseName(nb);
+                // Only treat `nb` as already covered by generic validation of `baseSelf` when
+                // `baseSelf` itself has a direct edge to `baseNb` that participates in `baseSelf`'s
+                // cycle (not e.g. a TraitStub edge later specialized to a blanket/generic impl).
+                coveredByBase = baseSelf != canon && (
+                    if !baseInGraph {
+                        baseNb = baseSelf
+                    } else if baseNb = baseSelf {
+                        graphHasEdge(graph, &baseSelf, &baseSelf) && nameInCycleScc(graph, sccIds, &baseSelf)
+                    } else {
+                        graphHasEdge(graph, &baseSelf, &baseNb) && baseScc >= 0 && sccIdOf(sccIds, &baseNb) = baseScc
+                    }
+                );
+                if !coveredByBase { return true; };
+            };
+        };
+    };
+    return false;
 };
 fn reachesNameGraph(graph: &HashMap<String, List<String>>, caller: &FnInfo, start: &String, target: &String) -> Bool ~ {
     seen = HashSet::new();
@@ -2402,8 +3363,20 @@ fn checkProgramDynSlotCalls(allFns: &FnTable, mainInfo: &FnInfo, fnNames: &List<
 };
 
 // Returns the name of a function in an indirect cycle, or "" if none.
-fn indirectCycleWithMainClones(storage: &StorageInfo, table: &TypeTable, cloneByOwner: &HashMap<String, String>, dropByOwner: &HashMap<String, String>, allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnNames: &List<String>, conversions: &List<FnConversion>) -> String ~ {
-    return indirectCycleWithMainCore(true, storage, table, cloneByOwner, dropByOwner, allFns, hasMain, mainInfo, fnNames, conversions);
+fn indirectCycleWithMainFull(
+    storage: &StorageInfo,
+    table: &TypeTable,
+    cloneByOwner: &HashMap<String, String>,
+    dropByOwner: &HashMap<String, String>,
+    proofCallGraph: &HashMap<String, List<String>>,
+    checkToImpl: &HashMap<String, String>,
+    allFns: &FnTable,
+    hasMain: Bool,
+    mainInfo: &FnInfo,
+    fnNames: &List<String>,
+    conversions: &List<FnConversion>
+) -> String ~ {
+    return indirectCycleWithMainCore(true, storage, table, cloneByOwner, dropByOwner, proofCallGraph, checkToImpl, allFns, hasMain, mainInfo, fnNames, conversions);
 };
 fn pushStringMapEntry(m: &mut HashMap<String, List<String>>, k: String, v: String) -> Int ~ {
     idx = m.lookupIndex(&k);
@@ -2414,7 +3387,46 @@ fn pushStringMapEntry(m: &mut HashMap<String, List<String>>, k: String, v: Strin
     };
     return 0;
 };
-fn indirectCycleWithMainCore(withClones: Bool, storage: &StorageInfo, table: &TypeTable, cloneByOwner: &HashMap<String, String>, dropByOwner: &HashMap<String, String>, allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnNames: &List<String>, conversions: &List<FnConversion>) -> String ~ {
+fn appendProofGraphEdges(
+    proofCallGraph: &HashMap<String, List<String>>,
+    checkToImpl: &HashMap<String, String>,
+    name: &String,
+    dEdges: List<String>
+) -> List<String> ~ {
+    if proofCallGraph.size() = 0 { return dEdges; };
+    canon = validatorSymbol(checkToImpl, name);
+    pgIdx = proofCallGraph.lookupIndex(&canon);
+    if pgIdx < 0 && canon = *name { return dEdges; };
+    let seen: HashSet<String> = HashSet::new();
+    for e in &dEdges { seen.insertBorrowed(e); };
+    if canon != *name && seen.insertBorrowed(&canon) {
+        dEdges.push(clone(canon));
+    };
+    if pgIdx >= 0 {
+        nbrs = proofCallGraph.valueRefAt(pgIdx);
+        for i in 0..size(nbrs) {
+            if i < size(nbrs) {
+                nb = &get(*nbrs, i);
+                if seen.insertBorrowed(nb) { dEdges.push(clone(*nb)); };
+            };
+        };
+    };
+    return dEdges;
+};
+fn indirectCycleWithMainCore(
+    withClones: Bool,
+    storage: &StorageInfo,
+    table: &TypeTable,
+    cloneByOwner: &HashMap<String, String>,
+    dropByOwner: &HashMap<String, String>,
+    proofCallGraph: &HashMap<String, List<String>>,
+    checkToImpl: &HashMap<String, String>,
+    allFns: &FnTable,
+    hasMain: Bool,
+    mainInfo: &FnInfo,
+    fnNames: &List<String>,
+    conversions: &List<FnConversion>
+) -> String ~ {
     let addrTaken: HashMap<String, List<String>> = HashMap::new();
     let boxedTaken: HashMap<String, List<String>> = HashMap::new();
     let dropTaken: HashMap<String, List<String>> = HashMap::new();
@@ -2467,12 +3479,14 @@ fn indirectCycleWithMainCore(withClones: Bool, storage: &StorageInfo, table: &Ty
     for name in fnNames {
         if hasMain && name = mainInfo.name {
             dEdges = if withClones { callNamesWithClonesAndDrops(storage, table, allFns, cloneByOwner, dropByOwner, mainInfo) } else { callNamesOf(mainInfo) };
+            dEdges = appendProofGraphEdges(proofCallGraph, checkToImpl, name, dEdges);
             directMap.insert(clone(name), dEdges);
             indirectMap.insert(clone(name), indirectTargetsOfFn(allFns, fnNames, &boxedTaken, &addrTaken, &dropTaken, &slotTaken, mainInfo));
         } else {
             fi = fnTableIndex(allFns, name);
             if fi >= 0 && fi < size(&allFns.items) {
                 dEdges = if withClones { callNamesWithClonesAndDrops(storage, table, allFns, cloneByOwner, dropByOwner, &get(allFns.items, fi)) } else { callNamesOf(&get(allFns.items, fi)) };
+                dEdges = appendProofGraphEdges(proofCallGraph, checkToImpl, name, dEdges);
                 directMap.insert(clone(name), dEdges);
                 indirectMap.insert(clone(name), indirectTargetsOfFn(allFns, fnNames, &boxedTaken, &addrTaken, &dropTaken, &slotTaken, &get(allFns.items, fi)));
             } else {
@@ -2497,7 +3511,9 @@ fn indirectCycleWithMain(allFns: &FnTable, hasMain: Bool, mainInfo: &FnInfo, fnN
     emptyTbl = emptyTypeTable();
     let emptyCl: HashMap<String, String> = HashMap::new();
     let emptyDr: HashMap<String, String> = HashMap::new();
-    return indirectCycleWithMainCore(false, &emptySt, &emptyTbl, &emptyCl, &emptyDr, allFns, hasMain, mainInfo, fnNames, conversions);
+    let emptyPg: HashMap<String, List<String>> = HashMap::new();
+    let emptyCti: HashMap<String, String> = HashMap::new();
+    return indirectCycleWithMainCore(false, &emptySt, &emptyTbl, &emptyCl, &emptyDr, &emptyPg, &emptyCti, allFns, hasMain, mainInfo, fnNames, conversions);
 };
 fn anyTargetReaches(directMap: &HashMap<String, List<String>>, indirectMap: &HashMap<String, List<String>>, inds: &List<String>, name: &String) -> Bool ~ {
     for target in inds {

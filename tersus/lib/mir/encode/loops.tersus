@@ -52,7 +52,10 @@ import mir::encode::calls {
     checkProofArgBounds,
     markProofCallReturn,
     markStored,
+    proofCallEarlyTermCheck,
     proofCallFnAdmitted,
+    proofCallNeedsTermCheck,
+    proofCallVariantSteps,
     proofCalleeAdmitted,
     proofFnInfoPure,
     proofSingleCalleePure,
@@ -227,28 +230,23 @@ fn remapProofCallEnv(penv: &ProgramEnv, baseEnv: &SplitEnv, bindings: &HashMap<I
     };
     return bindSplitLocal(SplitEnv { own: own, oldOwn: clone(baseEnv.oldOwn), sharedIdx: 0 - 1, onlyFnShared: false }, String::fromStr("return"), resultLocal);
 };
-fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState
-    [{}]
-    [{
-        affirm return.ok === true => proofFnInfoPure(penv, callee, fnInfo) === true;
-        affirm return.ok === true => proofCalleeAdmitted(penv, callee) === true;
-        affirm return.ok === true => size(fnInfo.specWrites) = 0;
-        affirm return.ok === true => size(fnInfo.specMutParams) = 0;
-        affirm return.ok === true => size(fnInfo.mutBorrowed) = 0;
-        affirm return.ok === true => fnInfo.meta.kind != FnKind::ExternFn;
-        affirm return.ok === true => HashSet::contains(penv.inputReaders, callee) === false;
-        affirm return.ok === true => HashSet::contains(penv.mutRefParamFns, callee) === false;
-        affirm return.ok === true => mayDivergeInBase(penv.baseArena, fnInfo) === false;
-    }] ~ {
-    if !proofCallFnAdmitted(penv, callee, fnInfo) {
-        return factsResult(false, extra, [], state);
-    };
+fn exprProofCallFactsForAdmitted(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState ~ {
     if fnInfo.hasTerm {
         term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
         if term is Option::Some && (term as Option::Some).value is AstTermination::MayDiverge {
             return factsResult(false, extra, [], state);
         };
     };
+    earlyTerm = proofCallEarlyTermCheck(penv, callee, fnInfo, extra, state);
+    if !earlyTerm.ok {
+        return factsResult(false, earlyTerm.extra, [], earlyTerm.state);
+    };
+    if earlyTerm.skipPost {
+        return factsResult(true, earlyTerm.extra, earlyTerm.steps, earlyTerm.state);
+    };
+    extra = earlyTerm.extra;
+    state = earlyTerm.state;
+    needsTerm = proofCallNeedsTermCheck(penv, callee, &state);
     tags = requireNarrowedProofArgs(fnInfo, refs, state);
     tagSteps = tags.steps;
     state = tags.state;
@@ -268,7 +266,7 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
     if !reqClauses.ok {
         return factsResult(false, extra, [], state);
     };
-    hasMandatoryPre = size(&reqClauses.items) > 0;
+    hasMandatoryPre = size(&reqClauses.items) > 0 || needsTerm;
     argOps = [];
     for r in refs {
         tok = refOperandTokens(&state, r);
@@ -312,19 +310,26 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
         reqRs.state.hasProofCallPre = true;
         if fnInfo.isSelected { reqRs.state.hasSelectedCallPre = true; };
     };
-    if omitPost {
-        return factsResult(true, reqRs.extra, reqRs.steps, withInlineDepth(reqRs.state, savedDepth));
+    termRes = proofCallVariantSteps(penv, callee, fnInfo, &argOps, &env, resultLocal, savedDepth, reqRs.extra, reqRs.state);
+    if !termRes.ok {
+        return factsResult(false, termRes.extra, [], withInlineDepth(termRes.state, savedDepth));
     };
-    withRet = if reqRs.state.symbols.skipIntRangeChecks {
-        StepsResult { ok: true, steps: reqRs.steps, state: reqRs.state }
+    preExtra = termRes.extra;
+    preSteps = appendSteps(reqRs.steps, &termRes.steps);
+    preState = termRes.state;
+    if omitPost || termRes.skipPost {
+        return factsResult(true, preExtra, preSteps, withInlineDepth(preState, savedDepth));
+    };
+    withRet = if preState.symbols.skipIntRangeChecks {
+        StepsResult { ok: true, steps: preSteps, state: preState }
     } else {
-        assumeReturnIntBounds(penv, fnInfo, resultLocal, reqRs.steps, markProofCallReturn(fnInfo, refs, resultLocal, reqRs.state))
+        assumeReturnIntBounds(penv, fnInfo, resultLocal, preSteps, markProofCallReturn(fnInfo, refs, resultLocal, preState))
     };
     if !withRet.ok {
-        return factsResult(false, reqRs.extra, [], withInlineDepth(withRet.state, savedDepth));
+        return factsResult(false, preExtra, [], withInlineDepth(withRet.state, savedDepth));
     };
     savedEns = mem::replace(&mut withRet.state.inCalleeEnsures, true);
-    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: reqRs.extra, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
+    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: preExtra, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
     promRs = promised.ruleState;
     dEns = mem::replace(&mut promRs.state.inCalleeEnsures, savedEns);
     if !promRs.ok {
@@ -340,6 +345,24 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
         return factsResult(true, implFacts.extra, appendSteps(pSteps, &implFacts.steps), withInlineDepth(implFacts.state, savedDepth));
     };
     return factsResult(true, pExtra, pSteps, withInlineDepth(pState, savedDepth));
+};
+fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState
+    [{}]
+    [{
+        affirm return.ok === true => proofFnInfoPure(penv, callee, fnInfo) === true;
+        affirm return.ok === true => proofCalleeAdmitted(penv, callee) === true;
+        affirm return.ok === true => size(fnInfo.specWrites) = 0;
+        affirm return.ok === true => size(fnInfo.specMutParams) = 0;
+        affirm return.ok === true => size(fnInfo.mutBorrowed) = 0;
+        affirm return.ok === true => fnInfo.meta.kind != FnKind::ExternFn;
+        affirm return.ok === true => HashSet::contains(penv.inputReaders, callee) === false;
+        affirm return.ok === true => HashSet::contains(penv.mutRefParamFns, callee) === false;
+        affirm return.ok === true => mayDivergeInBase(penv.baseArena, fnInfo) === false;
+    }] ~ {
+    if !proofCallFnAdmitted(penv, callee, fnInfo) {
+        return factsResult(false, extra, [], state);
+    };
+    return exprProofCallFactsForAdmitted(penv, callee, fnInfo, refs, resultLocal, extra, state);
 };
 fn exprProofCallFacts(penv: &ProgramEnv, callee: &String, refs: &List<ValueRef>, resultLocal: Int, extra: List<AstNode>, state: BuildState) -> RuleState
     [{}]
