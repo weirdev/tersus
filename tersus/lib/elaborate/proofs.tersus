@@ -16,13 +16,18 @@ import data::codec::codec {
     catSStr,
     IntKind,
     catStrings,
-    decimalInIntKindRange,
     floatKindBits,
     floatKindIsRaw
 };
-import data::intrinsics::intrinsics { AstPrim, astRelIsEq, astRelIsOrd, astPrimWord };
+import data::intrinsics::intrinsics {
+    AstPrim,
+    astPrimCastTarget,
+    astRelIsEq,
+    astRelIsOrd,
+    astPrimWord
+};
 
-import elaborate::arithkind { intCommonKind, intWidenOK, intCastPrim, primitiveIntKind };
+import elaborate::arithkind { intWidenOK, intCastPrim, primitiveIntKind };
 import elaborate::builtins {
     builtinAt,
     builtinOfIndex,
@@ -44,6 +49,7 @@ import elaborate::calls {
     inScope,
     lookupProofVar,
     lookupVar,
+    scopeIsDefine,
     popScope,
     pushScope,
     teHead,
@@ -72,7 +78,6 @@ import elaborate::core {
 import elaborate::dyn { isDynBoxTy, isDynRefMutTy, isDynRefTy, proofDynIs, tryProofDynQuery };
 import elaborate::expr {
     stringLiteralTarget,
-    zonkNorm,
     elementTypeNamed,
     freshElementType,
     Folded,
@@ -96,8 +101,13 @@ import elaborate::expr {
     unwrapVariantOwnerTy,
     cellPermPrimFor
 };
-import elaborate::exprnumeric { checkedArithmetic };
-import elaborate::integerlimits { inferFitsBound, integerLimitProof, isIntegerLimitPath };
+import elaborate::exprnumeric { checkedArithmetic, mathIntKind, mathLiteralFits };
+import elaborate::integerlimits {
+    inferFitsBound,
+    inferIntegerTerm,
+    integerLimitProof,
+    isIntegerLimitPath
+};
 import elaborate::out { emit, emitName, emitProofs, emitVal, emitValidations };
 import elaborate::records { exprOf, listItems, nameStr, nameText, namesText, nodeIn, varName };
 import elaborate::refs { CallView, callViewOf };
@@ -600,16 +610,6 @@ fn proofIntKind(st: &St, t: Int) -> Option<IntKind> ~ {
     if tx is Option::Some { return intKindOfTy((tx as Option::Some).value); };
     return Option::None;
 };
-fn proofLiteralFits(st: &St, node: Int, dst: IntKind) -> Bool ~ {
-    term = proofOf(st, node);
-    if !(term is AstProof::CTerm) { return false; };
-    v = nodeIn(&st.nodes, (term as AstProof::CTerm).v);
-    if !(v is AstNode::Value) { return false; };
-    lit = (v as AstNode::Value).value;
-    if !(lit is AstValue::VInt) { return false; };
-    text = nameText(&st.nodes, (lit as AstValue::VInt).n);
-    return decimalInIntKindRange(&text, dst);
-};
 // A widened proof term still denotes the same mathematical value. Only a bounded
 // consumer (e.g. a function parameter) needs to check its range.
 fn proofArgTy(st: &St, pt: Int, at: Int, node: Int) -> Int ~ {
@@ -619,7 +619,7 @@ fn proofArgTy(st: &St, pt: Int, at: Int, node: Int) -> Int ~ {
     src = proofIntKind(st, at);
     if src is Option::None { return at; };
     k = (dst as Option::Some).value;
-    if intWidenOK((src as Option::Some).value, k) || proofLiteralFits(st, node, k) { return pt; };
+    if intWidenOK((src as Option::Some).value, k) || mathLiteralFits(st, node, k) { return pt; };
     return at;
 };
 fn proofArgTypes(st: &St, pts: &List<Int>, ats: &List<Int>, nodes: &List<Int>) -> List<Int> ~ {
@@ -641,6 +641,13 @@ fn proofIntCast(st: St, arg: Int, dst: IntKind) -> St ~ {
     st = emitFApp(st, st.nid, &args);
     return intKindTy(st, dst);
 };
+fn integerCastError(st: St) -> St ~ {
+    base = unrefOf(&st, st.ty);
+    if isDynRefTy(&st, base) || isDynRefMutTy(&st, base) || isDynBoxTy(&st, base) {
+        return typeErrorStr(st, "dynamic concrete cast 'as' is an expression operation; use 'is' in proofs");
+    };
+    return typeError(st, catStrS("integer cast expects an integer, got ", render(&st, st.ty)));
+};
 fn proofVariantCall(st: St, p: Int, funct: Int, rec: AstBuiltin, arg: Int) -> St ~ {
     key = if rec is AstBuiltin::Is { "Is" } else if rec is AstBuiltin::Cast { "Cast" } else { "Project" };
     vname = String::new();
@@ -650,6 +657,13 @@ fn proofVariantCall(st: St, p: Int, funct: Int, rec: AstBuiltin, arg: Int) -> St
     if rec is AstBuiltin::Project { pr = rec as AstBuiltin::Project; vname = nameText(&st.nodes, pr.n); fname = nameText(&st.nodes, pr.f); };
     vparts = splitVariantName(&vname);
     if size(vparts) != 2 {
+        if rec is AstBuiltin::Cast && indexIn(&st.typeScope, &vname) < 0 {
+            if let Option::Some { value: dst } = primitiveIntKind(&vname) {
+                st = inferIntegerTerm(st, arg, true);
+                if st.status != 0 { return st; };
+                return proofIntCast(st, st.nid, dst);
+            };
+        };
         if rec is AstBuiltin::Is || rec is AstBuiltin::Cast {
             savedNextP = st.next;
             st = beginTry(st);
@@ -665,18 +679,6 @@ fn proofVariantCall(st: St, p: Int, funct: Int, rec: AstBuiltin, arg: Int) -> St
                         return typeErrorStr(st, "dynamic concrete cast 'as' is an expression operation; use 'is' in proofs");
                     };
                     return proofDynIs(st, pArgN, pArgT, &vname);
-                };
-                if rec is AstBuiltin::Cast && indexIn(&st.typeScope, &vname) < 0 {
-                    dst = primitiveIntKind(&vname);
-                    if dst is Option::Some {
-                        st = endTry(st);
-                        st = zonkNorm(st, pArgT);
-                        if st.status != 0 { return st; };
-                        if proofIntKind(&st, st.ty) is Option::None {
-                            return typeError(st, catStrS("integer cast expects an integer, got ", render(&st, st.ty)));
-                        };
-                        return proofIntCast(st, pArgN, (dst as Option::Some).value);
-                    };
                 };
             };
             st = undoTry(st, savedNextP);
@@ -952,6 +954,13 @@ fn intrinsicProof(st: St, name: String, index: Int, args: &List<Int>) -> St ~ {
     bVal = (bOpt as Option::Some).value;
     if !isPureBuiltin(&bVal) {
         return typeErrorSStr(st, name, " is an effectful intrinsic and cannot be used in a proof");
+    };
+    if bVal is AstBuiltin::Primitive && size(args) = 1 {
+        if let Option::Some { value: dst } = astPrimCastTarget((bVal as AstBuiltin::Primitive).op) {
+            st = inferIntegerTerm(st, nth(args, 0), true);
+            if st.status != 0 { return st; };
+            return proofIntCast(st, st.nid, dst);
+        };
     };
     let sized: Option<AstPrim> = Option::None;
     st = inferProofs(st, args);
@@ -1568,6 +1577,7 @@ fn needsProofKindHint(st: &St, node: Int, at: Int, dst: IntKind) -> Bool ~ {
     if src is Option::Some && (src as Option::Some).value != dst { return true; };
     if dst is IntKind::I64 { return false; };
     term = proofOf(st, node);
+    if term is AstProof::ATerm { return scopeIsDefine(st, nameText(&st.nodes, (term as AstProof::ATerm).n)); };
     if !(term is AstProof::FApp) { return false; };
     op = builtinPrimAt(st, proofBuiltin(st, (term as AstProof::FApp).f));
     return op is Option::Some && checkedArithmetic((op as Option::Some).value);
@@ -1959,12 +1969,9 @@ fn checkProofBuiltinCall(st: St, funct: Int, ft: Int, ats: &List<Int>, nodes: &L
                     a = (k0 as Option::Some).value;
                     bKind = (k1 as Option::Some).value;
                     if a = bKind { return withTy(st, t0); };
-                    if a is IntKind::I64 && proofLiteralFits(&st, nth(nodes, 0), bKind) { return withTy(st, t1); };
-                    if bKind is IntKind::I64 && proofLiteralFits(&st, nth(nodes, 1), a) { return withTy(st, t0); };
-                    common = intCommonKind(a, bKind);
-                    if common is Option::Some { return intKindTy(st, (common as Option::Some).value); };
+                    common = mathIntKind(&st, a, bKind, nth(nodes, 0), nth(nodes, 1));
+                    return intKindTy(st, common);
                 };
-                // Even signed + U128 is defined in mathematical arithmetic.
                 return simpleTy(st, TyKind::Int);
             };
         };
