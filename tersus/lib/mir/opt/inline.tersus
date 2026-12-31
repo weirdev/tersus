@@ -14,6 +14,8 @@ import mir::opt::common {
     OptIndex,
     typePureDropFast,
     isRawAddrOrSyncForOpt,
+    rvalueMutBorrowRoot,
+    rvalueIsMemWrite,
     isExternFn,
     emptyIntList
 };
@@ -238,26 +240,252 @@ fn updateCallerForPromoted(p: &Program, ix: &OptIndex, f: Function, promoted: &H
     for nbBlock in &newBlocks { outBlocks.push(clone(nbBlock)); };
     return Function { blocks: sortBlocks(&outBlocks), ..f };
 };
-fn collectBorrowedPromotions(p: &Program, ix: &OptIndex, addrTaken: &HashSet<String>, work: &mut BorrowWork) -> HashMap<String, List<Bool>> ~ {
-    promoted = HashMap::new();
-    for f in &p.functions {
-        if !isExternFn(f) && !hasMirAttr(&f.meta.attrs, "export") && size(&f.blocks) > 0 && size(&f.params) > 0
-            && !HashSet::contains(addrTaken, &f.name) && !isDropFunction(p, &f.name) && !HashSet::contains(&ix.cloneFns, &f.name) {
-            span = localSpan(&f.locals);
-            lpos = localPosMap(&f.locals, span);
+fn typeMayAliasMutWith(p: &Program, typeMutTbl: &List<Bool>, t: &Type, depth: Int) -> Bool ~ {
+    if depth <= 0 { return true; };
+    match t {
+        Type::TInt | Type::TByte | Type::TBool | Type::TWord { kind: _ } | Type::TFloat { kind: _ } | Type::TBlock { inner: _, region: _ } => {
+            return false;
+        },
+        Type::TMutRef { inner: _, lt: _ }
+        | Type::TAddr { inner: _ }
+        | Type::TBoxedClosure { mode: _, signature: _, key: _ }
+        | Type::TFn { args: _, ret: _ }
+        | Type::TFnContract { args: _, ret: _, contract: _ }
+        | Type::TVar { n: _ }
+        | Type::TParam { name: _, kind: _ }
+        | Type::TForall { sizes: _, types: _, body: _ }
+        | Type::TProj { selfTy: _, traitDef: _, traitName: _, traitArgs: _, assoc: _, assocArgs: _ } => {
+            return true;
+        },
+        Type::TRef { inner: inner, lt: _ } => { return typeMayAliasMutWith(p, typeMutTbl, Box::unbox(inner), depth - 1); },
+        Type::TUninit { inner: inner } => { return typeMayAliasMutWith(p, typeMutTbl, Box::unbox(inner), depth - 1); },
+        Type::TArray { elem: elem, size: _ } => { return typeMayAliasMutWith(p, typeMutTbl, Box::unbox(elem), depth - 1); },
+        Type::TTuple { elems: elems } => {
+            for e in elems { if typeMayAliasMutWith(p, typeMutTbl, e, depth - 1) { return true; }; };
+            return false;
+        },
+        Type::TNamed { defId: _, base: _, args: _ } | Type::TVariant { name: _ } => {
+            n = declaredName(&p.types, t);
+            if !n.ok { return true; };
+            di = declIndex(p, &n.text);
+            if di < 0 || di >= size(typeMutTbl) { return true; };
+            return get(typeMutTbl, di);
+        },
+    };
+};
+fn computeTypeMayAliasMut(p: &Program, ix: &OptIndex) -> List<Bool>
+    [{}]
+    [{ affirm size(return) = size(p.types); }] ~ {
+    nt = size(&p.types);
+    out = makeBools(nt, false);
+    for di in 0..nt [{ affirm size(out) = nt; }] {
+        if boolAt(&ix.own.typeInteriorMut, di) { out.set(di, true); };
+    };
+    changed = true;
+    round = 0;
+    while changed && round < nt [{ affirm round >= 0; affirm size(out) = nt; }] ~ {
+        changed = false;
+        for di in 0..nt [{ affirm size(out) = nt; }] {
+            if !get(&out, di) {
+                td = &get(p.types, di);
+                may = false;
+                if (*td) is TypeDecl::DStruct {
+                    ds = (*td) as TypeDecl::DStruct;
+                    for fld in &ds.fields {
+                        if !may && typeMayAliasMutWith(p, &out, &fld.ty, 16) { may = true; };
+                    };
+                } else {
+                    ed = (*td) as TypeDecl::DEnum;
+                    for v in &ed.variants {
+                        for fld in &v.fields {
+                            if !may && typeMayAliasMutWith(p, &out, &fld.ty, 16) { may = true; };
+                        };
+                    };
+                };
+                if may { out.set(di, true); changed = true; };
+            };
+        };
+        round = round + 1;
+    };
+    return out;
+};
+struct MutCallerEdge { pub caller: Int, pub next: Int };
+fn fnLocallyCanMutateCallerStorage(p: &Program, ix: &OptIndex, typeMutTbl: &List<Bool>, f: &Function) -> Bool ~ {
+    if isExternFn(f) || size(&f.mutBorrowed) > 0 { return true; };
+    span = localSpan(&f.locals);
+    lpos = localPosMap(&f.locals, span);
+    for pid in &f.params {
+        lp = intAtDef(&lpos, pid, 0 - 1);
+        if lp < 0 || lp >= size(&f.locals) { return true; };
+        if typeMayAliasMutWith(p, typeMutTbl, &get(f.locals, lp).ty, 16) { return true; };
+    };
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::AssignRef || swapRefRoot(st) >= 0 { return true; };
+            if st is Statement::Assign {
+                rv = &(st as Statement::Assign).rv;
+                if rvalueIsMemWrite(rv) || rvalueMutBorrowRoot(rv) >= 0 { return true; };
+            } else if st is Statement::Peek {
+                rv = &(st as Statement::Peek).rv;
+                if rvalueIsMemWrite(rv) || rvalueMutBorrowRoot(rv) >= 0 { return true; };
+            };
+        };
+        if b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            if !(c.callee is Operand::Const) || !((c.callee as Operand::Const).value is Constant::CFn) { return true; };
+            cn = ((c.callee as Operand::Const).value as Constant::CFn).name;
+            ci = HashMap::lookup(&ix.own.fnIdx, &cn, 0 - 1);
+            if ci < 0 || ci >= size(&p.functions) || isExternFn(&get(p.functions, ci)) { return true; };
+        };
+    };
+    return false;
+};
+// Transitive call-graph propagation of mutability: if `f` can reach any function that
+// may mutate caller storage (directly or through a helper), `mutFn[f]` is `true`.
+fn computeFnCanMutate(p: &Program, ix: &OptIndex, typeMutTbl: &List<Bool>) -> List<Bool>
+    [{}]
+    [{ affirm size(return) = size(p.functions); }] ~ {
+    nf = size(&p.functions);
+    mutFn = makeBools(nf, false);
+    head = makeInts(nf, 0 - 1);
+    let edges: List<MutCallerEdge> = [];
+    let worklist: List<Int> = [];
+    for fi in 0..nf [{ affirm size(mutFn) = nf; affirm size(head) = nf; }] {
+        f = &get(p.functions, fi);
+        if fnLocallyCanMutateCallerStorage(p, ix, typeMutTbl, f) {
+            mutFn.set(fi, true);
+            worklist.push(fi);
+        } else {
+            for b in &(*f).blocks [{ affirm size(head) = nf; }] {
+                if b.term is Terminator::Call {
+                    c = b.term as Terminator::Call;
+                    if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
+                        cn = ((c.callee as Operand::Const).value as Constant::CFn).name;
+                        ci = HashMap::lookup(&ix.own.fnIdx, &cn, 0 - 1);
+                        if ci >= 0 && ci < nf {
+                            old = get(&head, ci);
+                            edgeIdx = size(&edges);
+                            edges.push(MutCallerEdge { caller: fi, next: old });
+                            head.set(ci, edgeIdx);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    at = 0;
+    while at < size(&worklist)
+        [{ affirm at >= 0; affirm size(mutFn) = nf; affirm size(head) = nf; }] ~ {
+        callee = get(&worklist, at);
+        at = at + 1;
+        if callee >= 0 && callee < nf {
+            edge = get(&head, callee);
+            while edge >= 0 && edge < size(&edges) [{ affirm size(mutFn) = nf; }] ~ {
+                e = &get(edges, edge);
+                caller = (*e).caller;
+                if caller >= 0 && caller < nf && !get(&mutFn, caller) {
+                    mutFn.set(caller, true);
+                    worklist.push(caller);
+                };
+                edge = (*e).next;
+            };
+        };
+    };
+    return mutFn;
+};
+fn disqualifyAliasedCallerArgs(
+    p: &Program,
+    ix: &OptIndex,
+    caller: &Function,
+    mutatingCandidates: &HashSet<String>,
+    promoted: &mut HashMap<String, List<Bool>>
+) -> Int writes(promoted) ~ {
+    if isExternFn(caller) || size(&caller.blocks) = 0 { return 0; };
+    callsCandidate = false;
+    for b in &caller.blocks {
+        if !callsCandidate && b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
+                nm = ((c.callee as Operand::Const).value as Constant::CFn).name;
+                if HashSet::contains(mutatingCandidates, &nm) { callsCandidate = true; };
+            };
+        };
+    };
+    if !callsCandidate { return 0; };
+    span = localSpan(&caller.locals);
+    lpos = localPosMap(&caller.locals, span);
+    lf = analyzeLocalFlags(p, ix, caller, span, &lpos);
+    for b in &caller.blocks {
+        if b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
+                nm = ((c.callee as Operand::Const).value as Constant::CFn).name;
+                if HashSet::contains(mutatingCandidates, &nm) {
+                    flagIndex = (*promoted).lookupIndex(&nm);
+                    if flagIndex >= 0 {
+                        flags = clone(*(*promoted).valueRefAt(flagIndex));
+                        changed = false;
+                        for ai in 0..size(&c.args) {
+                            if ai < size(&flags) && get(&flags, ai) {
+                                arg = get(&c.args, ai);
+                                l = operandLocal(arg);
+                                if l >= 0 {
+                                    aliased = l = c.dest
+                                        || boolAt(&lf.isBorrowed, l)
+                                        || boolAt(&lf.isMutBorrowRoot, l)
+                                        || boolAt(&lf.isMutBorrowed, l)
+                                        || boolAt(&lf.isAssignRefRoot, l)
+                                        || boolAt(&lf.isBorrowRoot, l)
+                                        || boolAt(&lf.isPeek, l);
+                                    if !aliased {
+                                        for aj in 0..size(&c.args) {
+                                            if aj != ai && operandLocal(get(&c.args, aj)) = l { aliased = true; };
+                                        };
+                                    };
+                                    if aliased {
+                                        flags.set(ai, false);
+                                        changed = true;
+                                    };
+                                };
+                            };
+                        };
+                        if changed { (*promoted).insert(clone(nm), flags); };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn collectBorrowedPromotions(
+    p: &Program,
+    ix: &OptIndex,
+    addrTaken: &HashSet<String>,
+    typeMutTbl: &List<Bool>,
+    work: &mut BorrowWork
+) -> HashMap<String, List<Bool>> ~ {
+    candidates = HashMap::new();
+    let candIndices: List<Int> = [];
+    nf = size(&p.functions);
+    for fi in 0..nf {
+        f = &get(p.functions, fi);
+        if !isExternFn(f) && !hasMirAttr(&(*f).meta.attrs, "export") && size(&(*f).blocks) > 0 && size(&(*f).params) > 0
+            && !HashSet::contains(addrTaken, &(*f).name) && !isDropFunction(p, &(*f).name) && !HashSet::contains(&ix.cloneFns, &(*f).name) {
+            span = localSpan(&(*f).locals);
+            lpos = localPosMap(&(*f).locals, span);
             lf = analyzeLocalFlags(p, ix, f, span, &lpos);
             paramFlags = [];
             count = 0;
-            for pid in &f.params {
+            for pid in &(*f).params {
                 canPromote = false;
                 if pid > 0 && pid < span && !boolAt(&lf.isBorrowed, pid) && !boolAt(&lf.isMutBorrowed, pid)
-                    && !intSetHas(&f.from, pid)
+                    && !intSetHas(&(*f).from, pid) && !intSetHas(&(*f).fromThrough, pid)
                     && intAtDef(&lf.defCount, pid, 0) = 1 && boolAt(&lf.readOnly, pid)
                     && !boolAt(&lf.isMoved, pid) && !boolAt(&lf.isBorrowRoot, pid)
                     && !boolAt(&lf.isAssignRefRoot, pid) && !boolAt(&lf.nonReturnDrop, pid) {
                     lp = intAtDef(&lpos, pid, 0 - 1);
-                    if lp >= 0 && lp < size(f.locals) {
-                        ty = get(&f.locals, lp).ty;
+                    if lp >= 0 && lp < size(&(*f).locals) {
+                        ty = get(&(*f).locals, lp).ty;
                         // A borrowed parameter must not move callee cleanup into its caller.
                         if isAggregate(&ty) && intAtDef(&lf.dropCount, pid, 0) = 0
                             && !needsDropFast(p, &ix.own, &ty) && typePureDropFast(p, ix, &ty) {
@@ -269,8 +497,37 @@ fn collectBorrowedPromotions(p: &Program, ix: &OptIndex, addrTaken: &HashSet<Str
                 if canPromote { count = count +| 1; };
             };
             if count > 0 {
-                promoted.insert(clone(f.name), paramFlags);
-                total = (*work).promotedParams +| count;
+                candidates.insert(clone((*f).name), paramFlags);
+                candIndices.push(fi);
+            };
+        };
+    };
+    if size(&candIndices) = 0 { return HashMap::new(); };
+    fnMut = computeFnCanMutate(p, ix, typeMutTbl);
+    mutatingCandidates = HashSet::new();
+    for fi in &candIndices {
+        if fi >= 0 && fi < nf && boolAt(&fnMut, fi) {
+            mutatingCandidates.insert(clone(get(&p.functions, fi).name));
+        };
+    };
+    if mutatingCandidates.size() > 0 {
+        d0 = disqualifyAliasedCallerArgs(p, ix, &p.entry, &mutatingCandidates, &mut candidates);
+        for f in &p.functions {
+            d1 = disqualifyAliasedCallerArgs(p, ix, f, &mutatingCandidates, &mut candidates);
+        };
+    };
+    promoted = HashMap::new();
+    candKeys = candidates.keys();
+    for ki in 0..size(&candKeys) {
+        nm = &get(candKeys, ki);
+        fi = candidates.lookupIndex(nm);
+        if fi >= 0 {
+            flags = candidates.valueRefAt(fi);
+            kept = 0;
+            for fl in flags { if fl { kept = kept +| 1; }; };
+            if kept > 0 {
+                promoted.insert(clone(*nm), clone(*flags));
+                total = (*work).promotedParams +| kept;
                 (*work).promotedParams = total;
             };
         };
@@ -317,12 +574,13 @@ fn applyBorrowedPromotions(p: Program, ix: &OptIndex, promoted: &HashMap<String,
 };
 fn inferBorrowedParams(p: Program, ix: &OptIndex, work: &mut BorrowWork) -> Program ~ {
     addrTaken = collectAddressTaken(&p);
+    typeMutTbl = computeTypeMayAliasMut(&p, ix);
     cur = p;
     round = 0;
     while round < 3 [{ affirm round >= 0; }] ~ {
         round = round + 1;
         (*work).rounds = round;
-        promoted = collectBorrowedPromotions(&cur, ix, &addrTaken, work);
+        promoted = collectBorrowedPromotions(&cur, ix, &addrTaken, &typeMutTbl, work);
         // Caller rewriting depends only on this round's promotions. An empty plan is already a fixpoint.
         if promoted.size() = 0 { return cur; };
         (*work).changedRounds = round;
@@ -338,8 +596,11 @@ fn typeHasNonZeroBytesWith(p: &Program, nonEmptyDecl: &List<Bool>, t: &Type, dep
     if depth <= 0 { return false; };
     if t is Type::TBlock { return false; };
     if t is Type::TUninit { return typeHasNonZeroBytesWith(p, nonEmptyDecl, Box::unbox((t as Type::TUninit).inner), depth - 1); };
-    arr = sizedArray(t);
-    if arr.ok { return arr.length > 0 && typeHasNonZeroBytesWith(p, nonEmptyDecl, &arr.elem, depth - 1); };
+    if t is Type::TArray {
+        arr = sizedArray(t);
+        if !arr.ok { return false; };
+        return arr.length > 0 && typeHasNonZeroBytesWith(p, nonEmptyDecl, &arr.elem, depth - 1);
+    };
     if t is Type::TTuple {
         for e in &(t as Type::TTuple).elems {
             if typeHasNonZeroBytesWith(p, nonEmptyDecl, e, depth - 1) { return true; };
@@ -398,7 +659,15 @@ fn isUnsafeInlineIntrinsic(op: MirIntrinsic) -> Bool [{}] [{}] {
         || op is MirIntrinsic::CellBorrow || op is MirIntrinsic::CellBorrowMut {
         return false;
     };
-    if op is MirIntrinsic::DynRefToAddr || op is MirIntrinsic::DynMutToAddr { return true; };
+    if op is MirIntrinsic::DynRefToAddr
+        || op is MirIntrinsic::DynMutToAddr
+        || op is MirIntrinsic::DynOwnFromAddr
+        || op is MirIntrinsic::DynAsShared
+        || op is MirIntrinsic::DynOwnToAddr
+        || op is MirIntrinsic::DynCheckMut
+        || op is MirIntrinsic::DynAsMut {
+        return true;
+    };
     return isRawAddrOrSyncForOpt(op);
 };
 fn isCustomAllocName(allocs: &HashSet<String>, nm: &String) -> Bool ~ {
@@ -558,6 +827,36 @@ fn localHasAllocTag(name: &String) -> Bool ~ {
     };
     return false;
 };
+fn termHasNegativeTarget(t: &Terminator) -> Bool [{}] [{}] {
+    match t {
+        Terminator::Goto { block: b } => { return b < 0; },
+        Terminator::Switch { cond: _, yes: y, no: n } => { return y < 0 || n < 0; },
+        Terminator::Call { callee: _, args: _, dest: _, next: n } => { return n < 0; },
+        Terminator::Return => { return false; },
+        Terminator::Unreachable => { return false; },
+    };
+};
+fn maxBlockSpanFast(blocks: &List<MirBlock>) -> Int [{}] [{ affirm return >= 1; }] ~ {
+    n = 1;
+    for b in blocks [{ affirm n >= 1; }] {
+        if b.id >= n && b.id < 9223372036854775807 { n = b.id + 1; };
+        match &b.term {
+            Terminator::Goto { block: t } => {
+                if t >= n && t < 9223372036854775807 { n = t + 1; };
+            },
+            Terminator::Switch { cond: _, yes: y, no: noB } => {
+                if y >= n && y < 9223372036854775807 { n = y + 1; };
+                if noB >= n && noB < 9223372036854775807 { n = noB + 1; };
+            },
+            Terminator::Call { callee: _, args: _, dest: _, next: nxt } => {
+                if nxt >= n && nxt < 9223372036854775807 { n = nxt + 1; };
+            },
+            Terminator::Return => { },
+            Terminator::Unreachable => { },
+        };
+    };
+    return n;
+};
 fn borrowRootOfStmt(st: &Statement) -> Int [{}] [{}] {
     if st is Statement::Assign {
         if (st as Statement::Assign).rv is Rvalue::Borrow {
@@ -592,7 +891,9 @@ fn isInlineCandidate(p: &Program, ix: &OptIndex, nonEmptyDecl: &List<Bool>, cust
     hasBorrowOfBorrowed = false;
     hasCallArgOfBorrowed = false;
     for b in &f.blocks {
+        if b.id < 0 { return false; };
         if b.id = 0 { hasZeroBlock = true; };
+        if termHasNegativeTarget(&b.term) { return false; };
         for st in &b.stmts {
             if st is Statement::Source { continue; };
             totalStmts = totalStmts +| 1;
@@ -646,6 +947,7 @@ fn isInlineCandidate(p: &Program, ix: &OptIndex, nonEmptyDecl: &List<Bool>, cust
     // `@region`/`~clone` local tags: inlineIntoFunction strips local names, which would
     // break emit's resolveAllocLocalWith across nested `with alloc` scopes.
     for d in &f.locals {
+        if d.id < 0 { return false; };
         if d.named && localHasAllocTag(&d.name) { return false; };
         if typeUsesCustomAllocatorWith(p, customAllocDecl, &d.ty, 16) { return false; };
     };
@@ -708,21 +1010,37 @@ fn isInlineCandidate(p: &Program, ix: &OptIndex, nonEmptyDecl: &List<Bool>, cust
     };
     return true;
 };
-fn shiftOperand(o: &Operand, loff: Int) -> Operand [{}] [{}] {
+fn shiftOperand(o: &Operand, loff: Int) -> Operand
+    [{}]
+    [{
+        affirm (o is Operand::Copy) => (return is Operand::Copy);
+        affirm (o is Operand::Move) => (return is Operand::Move);
+        affirm (o is Operand::Const) => (return is Operand::Const);
+    }]
+{
     match o {
         Operand::Copy { local: l } => { return Operand::Copy { local: l +| loff }; },
         Operand::Move { local: l } => { return Operand::Move { local: l +| loff }; },
         Operand::Const { value: c } => { return Operand::Const { value: clone(c) }; },
     };
 };
-fn shiftOperands(os: &List<Operand>, loff: Int) -> List<Operand> ~ {
+fn shiftOperands(os: &List<Operand>, loff: Int) -> List<Operand>
+    [{}]
+    [{ affirm size(return) = size(os); }] ~ {
     out = [];
-    for o in os { out.push(shiftOperand(o, loff)); };
+    n = size(os);
+    for i in 0..n [{ affirm size(out) = i; affirm n = size(os); }] {
+        out.push(shiftOperand(get(os, i), loff));
+    };
     return out;
 };
-fn shiftSteps(steps: &List<RefStep>, loff: Int) -> List<RefStep> ~ {
+fn shiftSteps(steps: &List<RefStep>, loff: Int) -> List<RefStep>
+    [{}]
+    [{ affirm size(return) = size(steps); }] ~ {
     out = [];
-    for s in steps {
+    n = size(steps);
+    for i in 0..n [{ affirm size(out) = i; affirm n = size(steps); }] {
+        s = get(steps, i);
         if s is RefStep::Index { out.push(RefStep::Index { o: shiftOperand((s as RefStep::Index).o, loff) }); }
         else { out.push(clone(s)); };
     };
@@ -759,6 +1077,23 @@ fn shiftRvalue(rv: &Rvalue, loff: Int, callee: &Function) -> Rvalue ~ {
         },
     };
 };
+fn shiftOptionalLocal(g: Int, loff: Int) -> Int
+    [{}]
+    [{
+        affirm g < 0 => return = g;
+        affirm g >= 0
+            => loff >= 1
+            => g < 1000000000000
+            => loff < 1000000000000
+            => return = g + loff;
+    }]
+{
+    if g >= 0 {
+        if loff >= 0 && g < 1000000000000 && loff < 1000000000000 { return g + loff; };
+        return g +| loff;
+    };
+    return g;
+};
 fn shiftStmt(st: &Statement, loff: Int, callee: &Function) -> Statement ~ {
     match st {
         Statement::Assign { local: d, rv: rv } => { return Statement::Assign { local: d +| loff, rv: shiftRvalue(rv, loff, callee) }; },
@@ -768,10 +1103,9 @@ fn shiftStmt(st: &Statement, loff: Int, callee: &Function) -> Statement ~ {
         Statement::Ghost { id: id } => { return Statement::Ghost { id: id }; },
         Statement::Dissolve { local: l } => { return Statement::Dissolve { local: l +| loff }; },
         Statement::ScopeEnd { guard: g, locals: ls } => {
-            ng = g;
-            if ng >= 0 { ng = ng +| loff; };
+            ng = shiftOptionalLocal(g, loff);
             nls = [];
-            for x in ls { nls.push(x +| loff); };
+            for x in ls { nls.push(shiftOptionalLocal(x, loff)); };
             return Statement::ScopeEnd { guard: ng, locals: nls };
         },
         Statement::AssignRef { local: l, steps: steps, rv: rv } => { return Statement::AssignRef { local: l +| loff, steps: shiftSteps(steps, loff), rv: shiftRvalue(rv, loff, callee) }; },
@@ -803,7 +1137,14 @@ fn sameTypeFast(a: &Type, b: &Type) -> Bool ~ {
     return sameType(a, b);
 };
 // 0 = incompatible, 1 = direct value (`Peek Use`), 2 = reference arg (`Peek Deref`)
-fn borrowedArgMatchKind(aty: &Type, pty: &Type, isMutParam: Bool) -> Int ~ {
+fn borrowedArgMatchKind(aty: &Type, pty: &Type, isMutParam: Bool) -> Int
+    [{}]
+    [{
+        affirm return >= 0;
+        affirm return <= 2;
+        affirm isMutParam => return != 1;
+        affirm isMutParam => return != 0 => (aty is Type::TMutRef);
+    }] ~ {
     if isMutParam {
         if aty is Type::TMutRef && sameTypeFast(Box::unbox((aty as Type::TMutRef).inner), pty) { return 2; };
         return 0;
@@ -869,8 +1210,8 @@ fn inlineIntoFunction(p: &Program, ix: &OptIndex, caller: Function, candidates: 
     if !hasCand { return caller; };
     span = localSpan(&caller.locals);
     callerLpos = localPosMap(&caller.locals, span);
-    nLocal = nextLocal(&caller.locals);
-    nBlock = nextBlock(&caller.blocks);
+    nLocal = span;
+    nBlock = maxBlockSpanFast(&caller.blocks);
     locals = clone(caller.locals);
     blocks = [];
     inlinedCount = 0;
@@ -889,7 +1230,7 @@ fn inlineIntoFunction(p: &Program, ix: &OptIndex, caller: Function, candidates: 
                         cspan = localSpan(&(*callee).locals);
                         nLocal = loff +| cspan;
                         boff = nBlock;
-                        cbspan = blockSpan(&(*callee).blocks);
+                        cbspan = maxBlockSpanFast(&(*callee).blocks);
                         nBlock = boff +| cbspan;
 
                         // Add shifted callee locals (unnamed so early-drop can clean them too!)
@@ -970,7 +1311,9 @@ fn inlineIntoFunction(p: &Program, ix: &OptIndex, caller: Function, candidates: 
     };
 
     if inlinedCount = 0 { return caller; };
-    return Function { locals: locals, blocks: sortBlocks(&blocks), ..caller };
+    caller.locals = locals;
+    caller.blocks = sortBlocks(&blocks);
+    return caller;
 };
 fn inlineSmallFunctions(p: Program, ix: &OptIndex, profile: Bool) -> Program ~ {
     if size(&p.functions) = 0 { return p; };
@@ -989,5 +1332,71 @@ fn inlineSmallFunctions(p: Program, ix: &OptIndex, profile: Bool) -> Program ~ {
         newFns.push(inlineIntoFunction(&p, ix, clone(f), &candidates, profile));
     };
     newEntry = inlineIntoFunction(&p, ix, clone(p.entry), &candidates, profile);
-    return Program { functions: newFns, entry: newEntry, ..p };
+    p.functions = newFns;
+    p.entry = newEntry;
+    return p;
+};
+
+ghost fn ghostShiftRemapInjective(a: Int, b: Int, off: Int, span: Int) -> Int
+    [{
+        affirm a >= 0;
+        affirm b >= 0;
+        affirm off >= 1;
+        affirm span >= 1;
+        affirm a < span;
+        affirm b < span;
+        affirm off < 1000000000000;
+        affirm span < 1000000000000;
+        affirm shiftOptionalLocal(a, off) = shiftOptionalLocal(b, off);
+    }]
+    [{
+        affirm a = b;
+        affirm shiftOptionalLocal(a, off) >= off;
+        affirm shiftOptionalLocal(a, off) < off + span;
+    }]
+{
+    sa = shiftOptionalLocal(a, off);
+    sb = shiftOptionalLocal(b, off);
+    affirm sa = a + off;
+    affirm sb = b + off;
+    affirm a = b;
+    return 0;
+};
+ghost fn ghostInlineRegionsDisjoint(callerSpan: Int, loff: Int, cspan: Int, callerId: Int, calleeId: Int) -> Int
+    [{
+        affirm callerSpan >= 1;
+        affirm loff >= callerSpan;
+        affirm cspan >= 1;
+        affirm callerId >= 0;
+        affirm callerId < callerSpan;
+        affirm calleeId >= 0;
+        affirm calleeId < cspan;
+        affirm loff < 1000000000000;
+        affirm cspan < 1000000000000;
+    }]
+    [{
+        affirm shiftOptionalLocal(calleeId, loff) >= loff;
+        affirm shiftOptionalLocal(calleeId, loff) != callerId;
+        affirm shiftOptionalLocal(calleeId, loff) < loff + cspan;
+    }]
+{
+    sc = shiftOptionalLocal(calleeId, loff);
+    affirm sc = calleeId + loff;
+    affirm sc != callerId;
+    return 0;
+};
+ghost fn ghostShiftScopeEndGuardPreserved(g: Int, loff: Int) -> Int
+    [{
+        affirm loff >= 1;
+        affirm loff < 1000000000000;
+        affirm g < 1000000000000;
+    }]
+    [{
+        affirm g < 0 => shiftOptionalLocal(g, loff) = g;
+        affirm g >= 0 => shiftOptionalLocal(g, loff) >= loff;
+    }]
+{
+    r = shiftOptionalLocal(g, loff);
+    if g < 0 { affirm r = g; } else { affirm r >= loff; };
+    return 0;
 };

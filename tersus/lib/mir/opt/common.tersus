@@ -13,6 +13,7 @@ import mir::ownership::common { OwnIndex, buildOwnIndex };
 import mir::reader::reader {
     Program,
     Function,
+    MirBlock,
     Statement,
     Terminator,
     Operand,
@@ -45,22 +46,310 @@ struct OptIndex {
     pub cloneFns: HashSet<String>,
     pub elidableCloneFns: HashSet<String>,
 };
-fn rvalueIsPure(rv: &Rvalue) -> Bool [{}] [{}] {
-    if rv is Rvalue::Use { return true; };
-    if rv is Rvalue::BinaryOp { return isPureBinOp((rv as Rvalue::BinaryOp).op); };
-    if rv is Rvalue::ListOp { return isPureIntrinsic((rv as Rvalue::ListOp).op); };
-    if rv is Rvalue::MakeData { return true; };
-    if rv is Rvalue::MakeTuple { return true; };
-    if rv is Rvalue::ReadField { return true; };
-    if rv is Rvalue::TupleIndex { return true; };
-    if rv is Rvalue::IsVariant { return true; };
-    if rv is Rvalue::AsVariant { return true; };
-    if rv is Rvalue::Borrow { return true; };
-    if rv is Rvalue::Deref { return true; };
+fn rvalueIsPure(rv: &Rvalue) -> Bool
+    [{}]
+    [{
+        affirm return => !(rv is Rvalue::Copy);
+        affirm return => !(rv is Rvalue::PackClosure);
+        affirm return => !(rv is Rvalue::TakeField);
+        affirm return => !(rv is Rvalue::TakeTupleIndex);
+        affirm return
+            => (rv is Rvalue::ListOp)
+            => !((rv as Rvalue::ListOp).op is MirIntrinsic::StaticList);
+    }]
+{
+    if rv is Rvalue::Copy { return false; };
+    if rv is Rvalue::PackClosure { return false; };
+    if rv is Rvalue::TakeField { return false; };
+    if rv is Rvalue::TakeTupleIndex { return false; };
+    if rv is Rvalue::ListOp {
+        op = (rv as Rvalue::ListOp).op;
+        if op is MirIntrinsic::StaticList { return false; };
+        return isPureIntrinsic(op);
+    };
+    match rv {
+        Rvalue::Use { o: _ } => { return true; },
+        Rvalue::BinaryOp { op: op, a: _, b: _ } => { return isPureBinOp(op); },
+        Rvalue::ListOp { op: _, args: _ } => { return false; },
+        Rvalue::MakeData { defId: _, name: _, fields: _, values: _ } => { return true; },
+        Rvalue::MakeTuple { values: _ } => { return true; },
+        Rvalue::ReadField { o: _, defId: _, name: _, field: _ } => { return true; },
+        Rvalue::TupleIndex { o: _, index: _ } => { return true; },
+        Rvalue::IsVariant { o: _, defId: _, name: _ } => { return true; },
+        Rvalue::AsVariant { o: _, defId: _, name: _ } => { return true; },
+        Rvalue::Borrow { root: _, steps: _, mutable: _ } => { return true; },
+        Rvalue::Deref { o: _ } => { return true; },
+        Rvalue::PackClosure { env: _, defId: _, thunk: _ } => { return false; },
+        Rvalue::Copy { o: _ } => { return false; },
+        Rvalue::TakeField { local: _, defId: _, name: _, field: _ } => { return false; },
+        Rvalue::TakeTupleIndex { local: _, index: _ } => { return false; },
+    };
+};
+// Canonical disjoint intrinsic classification for optimizer passes:
+// 0 = read-only safe, 1 = addr/mut-borrow, 2 = mem-write / sync barrier, 3 = addr/mut-borrow + mem-write, 4 = other consuming
+fn intrinsicOptClass(op: MirIntrinsic) -> Int
+    [{}]
+    [{ affirm return >= 0; affirm return <= 4; }]
+{
+    out = 4;
+    match op {
+        MirIntrinsic::SwapRef | MirIntrinsic::CellReplace => { out = 3; },
+        MirIntrinsic::RefAddr
+        | MirIntrinsic::CellBorrow
+        | MirIntrinsic::CellBorrowMut
+        | MirIntrinsic::AddrGetRef
+        | MirIntrinsic::AddrGetRefAt
+        | MirIntrinsic::DynRefToAddr
+        | MirIntrinsic::DynOwnFromAddr
+        | MirIntrinsic::DynOwnToAddr
+        | MirIntrinsic::DynMutToAddr
+        | MirIntrinsic::DynCheckMut
+        | MirIntrinsic::DynMutReborrow
+        | MirIntrinsic::DynOwnBorrowMut
+        | MirIntrinsic::DynAsMut => { out = 1; },
+        MirIntrinsic::AddrWrite
+        | MirIntrinsic::AddrDropValue
+        | MirIntrinsic::AddrDropRange
+        | MirIntrinsic::AddrResize
+        | MirIntrinsic::AddrFree
+        | MirIntrinsic::Syscall0
+        | MirIntrinsic::Syscall1
+        | MirIntrinsic::Syscall2
+        | MirIntrinsic::Syscall3
+        | MirIntrinsic::Syscall4
+        | MirIntrinsic::Syscall5
+        | MirIntrinsic::Syscall6
+        | MirIntrinsic::RawStoreInt
+        | MirIntrinsic::RawStoreByte
+        | MirIntrinsic::AddrCopy
+        | MirIntrinsic::SetMut
+        | MirIntrinsic::AtomicLoad32
+        | MirIntrinsic::AtomicStore32
+        | MirIntrinsic::AtomicRmw32
+        | MirIntrinsic::AtomicCmpXchg32
+        | MirIntrinsic::AtomicLoad64
+        | MirIntrinsic::AtomicStore64
+        | MirIntrinsic::AtomicRmw64
+        | MirIntrinsic::AtomicCmpXchg64
+        | MirIntrinsic::AtomicFence
+        | MirIntrinsic::Replace
+        | MirIntrinsic::ThreadSpawn
+        | MirIntrinsic::ThreadJoin
+        | MirIntrinsic::SpawnTask
+        | MirIntrinsic::JoinTask
+        | MirIntrinsic::AddrFillRaw
+        | MirIntrinsic::DynDropOwned => { out = 2; },
+        MirIntrinsic::Length
+        | MirIntrinsic::First
+        | MirIntrinsic::Last
+        | MirIntrinsic::Get
+        | MirIntrinsic::WriteByte
+        | MirIntrinsic::WriteError
+        | MirIntrinsic::ArgCount
+        | MirIntrinsic::ArgByte
+        | MirIntrinsic::ToByte
+        | MirIntrinsic::FromByte
+        | MirIntrinsic::AddrNull
+        | MirIntrinsic::AddrOffset
+        | MirIntrinsic::AddrCast
+        | MirIntrinsic::AddrGet
+        | MirIntrinsic::UninitEmpty
+        | MirIntrinsic::UninitGet
+        | MirIntrinsic::NarrowI8
+        | MirIntrinsic::NarrowI16
+        | MirIntrinsic::NarrowI32
+        | MirIntrinsic::NarrowU16
+        | MirIntrinsic::NarrowU32
+        | MirIntrinsic::BitAnd
+        | MirIntrinsic::BitOr
+        | MirIntrinsic::BitXor
+        | MirIntrinsic::Shl
+        | MirIntrinsic::Lshr
+        | MirIntrinsic::RuntimeState
+        | MirIntrinsic::SpinHint
+        | MirIntrinsic::SlotSize
+        | MirIntrinsic::SlotAlign
+        | MirIntrinsic::WriteBytes
+        | MirIntrinsic::WriteErrorBytes
+        | MirIntrinsic::IntCast
+        | MirIntrinsic::IntBitCast
+        | MirIntrinsic::StaticList
+        | MirIntrinsic::WrapAdd
+        | MirIntrinsic::WrapSub
+        | MirIntrinsic::WrapMul
+        | MirIntrinsic::WrapNeg
+        | MirIntrinsic::SatAdd
+        | MirIntrinsic::SatSub
+        | MirIntrinsic::SatMul
+        | MirIntrinsic::BitNot
+        | MirIntrinsic::Shr
+        | MirIntrinsic::Ctlz
+        | MirIntrinsic::Cttz
+        | MirIntrinsic::Ctpop
+        | MirIntrinsic::Bswap
+        | MirIntrinsic::Rotl
+        | MirIntrinsic::Rotr
+        | MirIntrinsic::AddrGetAt
+        | MirIntrinsic::FloatNeg
+        | MirIntrinsic::FloatToBits
+        | MirIntrinsic::FloatFromBits
+        | MirIntrinsic::FloatToRaw
+        | MirIntrinsic::FloatFromRaw
+        | MirIntrinsic::FloatIsNan
+        | MirIntrinsic::FloatIsInf
+        | MirIntrinsic::FloatIsFinite
+        | MirIntrinsic::FloatAbs
+        | MirIntrinsic::FloatSqrt
+        | MirIntrinsic::FloatCast
+        | MirIntrinsic::StaticBytes
+        | MirIntrinsic::StaticRef
+        | MirIntrinsic::WitnessAddr
+        | MirIntrinsic::WitnessTable
+        | MirIntrinsic::Trap
+        | MirIntrinsic::WitnessType
+        | MirIntrinsic::WitnessState
+        | MirIntrinsic::DynQuery => { out = 0; },
+        _ => { out = 4; },
+    };
+    return out;
+};
+fn isReadOnlySafeIntrinsic(op: MirIntrinsic) -> Bool
+    [{}]
+    [{
+        affirm return => intrinsicOptClass(op) = 0;
+        affirm intrinsicOptClass(op) = 0 => return;
+        affirm intrinsicOptClass(op) != 0 => !return;
+    }]
+{
+    c = intrinsicOptClass(op);
+    if c = 0 { return true; };
+    return false;
+};
+fn isAddrOrMutIntrinsic(op: MirIntrinsic) -> Bool
+    [{}]
+    [{ affirm return => intrinsicOptClass(op) != 0; affirm intrinsicOptClass(op) = 0 => !return; }]
+{
+    c = intrinsicOptClass(op);
+    if c = 1 { return true; };
+    if c = 3 { return true; };
+    return false;
+};
+fn isMemWriteIntrinsic(op: MirIntrinsic) -> Bool
+    [{}]
+    [{ affirm return => intrinsicOptClass(op) != 0; affirm intrinsicOptClass(op) = 0 => !return; }]
+{
+    c = intrinsicOptClass(op);
+    if c = 2 { return true; };
+    if c = 3 { return true; };
     return false;
 };
 fn operandIsMove(o: &Operand) -> Bool [{}] [{}] {
     return o is Operand::Move;
+};
+fn operandMovesLocal(o: &Operand, l: Int) -> Bool [{}] [{}] {
+    return o is Operand::Move && (o as Operand::Move).local = l;
+};
+fn rvalueMovesLocal(rv: &Rvalue, l: Int) -> Bool ~ {
+    match rv {
+        Rvalue::Use { o: o } => { return operandMovesLocal(o, l); },
+        Rvalue::BinaryOp { op: _, a: a, b: b } => { return operandMovesLocal(a, l) || operandMovesLocal(b, l); },
+        Rvalue::ListOp { op: _, args: args } => {
+            for a in args { if operandMovesLocal(a, l) { return true; }; };
+            return false;
+        },
+        Rvalue::PackClosure { env: env, defId: _, thunk: _ } => { return operandMovesLocal(env, l); },
+        Rvalue::MakeData { defId: _, name: _, fields: _, values: values } => {
+            for a in values { if operandMovesLocal(a, l) { return true; }; };
+            return false;
+        },
+        Rvalue::MakeTuple { values: values } => {
+            for a in values { if operandMovesLocal(a, l) { return true; }; };
+            return false;
+        },
+        Rvalue::ReadField { o: o, defId: _, name: _, field: _ } => { return operandMovesLocal(o, l); },
+        Rvalue::TupleIndex { o: o, index: _ } => { return operandMovesLocal(o, l); },
+        Rvalue::IsVariant { o: o, defId: _, name: _ } => { return operandMovesLocal(o, l); },
+        Rvalue::AsVariant { o: o, defId: _, name: _ } => { return operandMovesLocal(o, l); },
+        Rvalue::Copy { o: o } => { return operandMovesLocal(o, l); },
+        Rvalue::TakeField { local: loc, defId: _, name: _, field: _ } => { return loc = l; },
+        Rvalue::TakeTupleIndex { local: loc, index: _ } => { return loc = l; },
+        Rvalue::Borrow { root: _, steps: steps, mutable: _ } => {
+            for s in steps {
+                if s is RefStep::Index && operandMovesLocal((s as RefStep::Index).o, l) { return true; };
+            };
+            return false;
+        },
+        Rvalue::Deref { o: o } => { return operandMovesLocal(o, l); },
+    };
+};
+fn rvalueMutBorrowRoot(rv: &Rvalue) -> Int [{}] [{}] {
+    match rv {
+        Rvalue::Borrow { root: root, steps: _, mutable: m } => {
+            if m { return root; };
+            return 0 - 1;
+        },
+        Rvalue::ListOp { op: op, args: args } => {
+            if isAddrOrMutIntrinsic(op) && size(args) > 0 {
+                return operandLocal(get(args, 0));
+            };
+            return 0 - 1;
+        },
+        _ => { return 0 - 1; },
+    };
+};
+fn rvalueIsMemWrite(rv: &Rvalue) -> Bool [{}] [{}] {
+    if rv is Rvalue::ListOp { return isMemWriteIntrinsic((rv as Rvalue::ListOp).op); };
+    return false;
+};
+fn computeBlocksInCycle(blocks: &List<MirBlock>, bspan: Int) -> List<Bool>
+    [{ affirm bspan >= 1; }]
+    [{ affirm size(return) = bspan; }] ~ {
+    n = size(blocks);
+    if n = 0 { return makeBools(bspan, false); };
+    pos = blockPosMap(blocks, bspan);
+    incoming = makeInts(n, 0);
+    for b in blocks [{ affirm size(incoming) = n; affirm size(pos) = bspan; }] {
+        for succ in successors(&b.term) [{ affirm size(incoming) = n; affirm size(pos) = bspan; }] {
+            j = intAtDef(&pos, succ, 0 - 1);
+            if j >= 0 && j < n {
+                c = get(&incoming, j) +| 1;
+                incoming.set(j, c);
+            };
+        };
+    };
+    let ready: List<Int> = [];
+    for i in 0..n [{ affirm size(incoming) = n; }] {
+        if get(&incoming, i) = 0 { ready.push(i); };
+    };
+    at = 0;
+    while at < size(&ready)
+        [{ affirm at >= 0; affirm size(incoming) = n; affirm size(pos) = bspan; }] ~ {
+        bi = get(&ready, at);
+        at = at + 1;
+        if bi >= 0 && bi < n {
+            b = &get(blocks, bi);
+            for succ in successors(&(*b).term)
+                [{ affirm size(incoming) = n; affirm size(pos) = bspan; }]
+            {
+                j = intAtDef(&pos, succ, 0 - 1);
+                if j >= 0 && j < n {
+                    left = get(&incoming, j) -| 1;
+                    incoming.set(j, left);
+                    if left = 0 { ready.push(j); };
+                };
+            };
+        };
+    };
+    inCycle = makeBools(bspan, true);
+    nr = size(&ready);
+    for k in 0..nr [{ affirm size(inCycle) = bspan; affirm nr = size(ready); }] {
+        bi = get(&ready, k);
+        if bi >= 0 && bi < n {
+            bid = get(blocks, bi).id;
+            if bid >= 0 && bid < bspan { inCycle.set(bid, false); };
+        };
+    };
+    return inCycle;
 };
 fn rvalueHasMove(rv: &Rvalue) -> Bool ~ {
     match rv {
@@ -486,7 +775,26 @@ fn buildOptIndex(p: &Program) -> OptIndex ~ {
     };
     return OptIndex { own: own, typePureDrop: pureDrop, cloneFns: cloneFns, elidableCloneFns: elidableCloneFns };
 };
-fn replaceOperandLocal(o: &Operand, from: Int, to: Int) -> Operand [{}] [{}] {
+fn replaceOperandLocal(o: &Operand, from: Int, to: Int) -> Operand
+    [{}]
+    [{
+        affirm (o is Operand::Copy) => (return is Operand::Copy);
+        affirm (o is Operand::Move) => (return is Operand::Move);
+        affirm (o is Operand::Const) => (return is Operand::Const);
+        affirm (o is Operand::Copy)
+            => (o as Operand::Copy).local = from
+            => (return as Operand::Copy).local = to;
+        affirm (o is Operand::Copy)
+            => (o as Operand::Copy).local != from
+            => (return as Operand::Copy).local = (o as Operand::Copy).local;
+        affirm (o is Operand::Move)
+            => (o as Operand::Move).local = from
+            => (return as Operand::Move).local = to;
+        affirm (o is Operand::Move)
+            => (o as Operand::Move).local != from
+            => (return as Operand::Move).local = (o as Operand::Move).local;
+    }]
+{
     match o {
         Operand::Copy { local: l } => {
             if l = from { return Operand::Copy { local: to }; };
@@ -499,14 +807,23 @@ fn replaceOperandLocal(o: &Operand, from: Int, to: Int) -> Operand [{}] [{}] {
         Operand::Const { value: c } => { return Operand::Const { value: clone(c) }; },
     };
 };
-fn replaceOperandsLocal(os: &List<Operand>, from: Int, to: Int) -> List<Operand> ~ {
+fn replaceOperandsLocal(os: &List<Operand>, from: Int, to: Int) -> List<Operand>
+    [{}]
+    [{ affirm size(return) = size(os); }] ~ {
     out = [];
-    for o in os { out.push(replaceOperandLocal(o, from, to)); };
+    n = size(os);
+    for i in 0..n [{ affirm size(out) = i; affirm n = size(os); }] {
+        out.push(replaceOperandLocal(get(os, i), from, to));
+    };
     return out;
 };
-fn replaceStepsLocal(steps: &List<RefStep>, from: Int, to: Int) -> List<RefStep> ~ {
+fn replaceStepsLocal(steps: &List<RefStep>, from: Int, to: Int) -> List<RefStep>
+    [{}]
+    [{ affirm size(return) = size(steps); }] ~ {
     out = [];
-    for s in steps {
+    n = size(steps);
+    for i in 0..n [{ affirm size(out) = i; affirm n = size(steps); }] {
+        s = get(steps, i);
         if s is RefStep::Index {
             out.push(RefStep::Index { o: replaceOperandLocal((s as RefStep::Index).o, from, to) });
         } else {
@@ -589,3 +906,42 @@ fn isExternFn(f: &Function) -> Bool [{}] [{}] {
     return f.meta.kind = FnKind::ExternFn;
 };
 fn emptyIntList() -> List<Int> [{}] [{}] { return []; };
+
+ghost fn ghostIntrinsicReadOnlyExcludesMemWrite(op: MirIntrinsic) -> Int
+    [{}]
+    [{
+        affirm isMemWriteIntrinsic(op) => !isReadOnlySafeIntrinsic(op);
+        affirm isAddrOrMutIntrinsic(op) => !isReadOnlySafeIntrinsic(op);
+    }]
+{
+    c = intrinsicOptClass(op);
+    ro = isReadOnlySafeIntrinsic(op);
+    mw = isMemWriteIntrinsic(op);
+    am = isAddrOrMutIntrinsic(op);
+    if mw {
+        affirm c != 0;
+        affirm !ro;
+    };
+    if am {
+        affirm c != 0;
+        affirm !ro;
+    };
+    return 0;
+};
+ghost fn ghostRvaluePureExcludesImpure(rv: &Rvalue) -> Int
+    [{ affirm rvalueIsPure(rv); }]
+    [{
+        affirm !(rv is Rvalue::Copy);
+        affirm !(rv is Rvalue::PackClosure);
+        affirm !(rv is Rvalue::TakeField);
+        affirm !(rv is Rvalue::TakeTupleIndex);
+        affirm (rv is Rvalue::ListOp) => !((rv as Rvalue::ListOp).op is MirIntrinsic::StaticList);
+    }]
+{
+    pure = rvalueIsPure(rv);
+    affirm pure;
+    if rv is Rvalue::ListOp {
+        affirm !((rv as Rvalue::ListOp).op is MirIntrinsic::StaticList);
+    };
+    return 0;
+};
