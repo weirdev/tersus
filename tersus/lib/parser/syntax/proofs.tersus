@@ -28,6 +28,11 @@ import data::codec::codec {
     GenericArg,
     FnContract,
     IntKind,
+    intKindMinDecimal,
+    intKindMaxDecimal,
+    intKindOf,
+    primitiveFromSurfaceName,
+    primitiveToType,
     catStrings,
     Lifetime,
     FloatKind
@@ -68,6 +73,8 @@ import parser::syntax::syntax {
     fail,
     failStr,
     hasDupStrings,
+    hasTypeNamed,
+    splitPath,
     indexOfName,
     isCastTargetNode,
     litHead,
@@ -389,10 +396,7 @@ fn forallProof(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         bn = nodeAt(s, body);
         if bn is AstNode::Proof && (bn as AstNode::Proof).value is AstProof::Implies {
             bi = (bn as AstNode::Proof).value as AstProof::Implies;
-            cs = conjunctsOf(s, bi.lhs); Res { st: csState, out: csOk } = cs;
-            if csOk is Option::None { return Res<Int> { st: csState, out: Option::None }; };
-            s = csState;
-            for g in (csOk as Option::Some).value { guards.push(g); };
+            guards.push(bi.lhs);
             body = bi.rhs;
         } else {
             peelingImplies = false;
@@ -402,10 +406,13 @@ fn forallProof(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     for g in guards { if proofHasForall(s, g) { return failStr(s, "forall does not nest"); }; };
     boundGuards = [];
     for g in guards {
-        bg = bindIndex(s, g, index);
-        s = bg;
-        boundGuards.push(g);
-        // bindIndex mutates nodes in place; the id is unchanged
+        Res { st: gs, out: parts } = conjunctsOf(s, g);
+        let Option::Some { value: ids } = parts else { return Res<Int> { st: gs, out: Option::None }; };
+        s = gs;
+        for id in ids {
+            s = bindIndex(s, id, index);
+            boundGuards.push(id);
+        };
     };
     s2 = bindIndex(s, body, index);
     n = putName(s2, index); Res { st: resultPartsnState, out: resultPartsnOk } = n;
@@ -415,7 +422,23 @@ fn forallProof(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     gl = proofsList(s, boundGuards); Res { st: resultPartsglState, out: resultPartsglOk } = gl;
     if resultPartsglOk is Option::None { return Res<Int> { st: resultPartsglState, out: resultPartsglOk }; };
     resultPartsglValue = (resultPartsglOk as Option::Some).value;
-    return proofNode(resultPartsglState, AstProof::Forall { n: resultPartsnValue, gs: resultPartsglValue, b: body });
+    return quantifyConjuncts(resultPartsglState, resultPartsnValue, resultPartsglValue, body);
+};
+
+// A forall template has one conclusion. Distribute a conjunction without sharing mutable guard nodes.
+fn quantifyConjuncts(st: St, name: Int, guards: Int, body: Int) -> Res<Int> ~ {
+    Res { st: s, out: parts } = conjunctsOf(st, body);
+    let Option::Some { value: ids } = parts else { return Res<Int> { st: s, out: Option::None }; };
+    if size(ids) = 0 { return failStr(s, "expected a forall conclusion"); };
+    result = proofNode(s, AstProof::Forall { n: name, gs: guards, b: get(ids, 0) });
+    for i in 1..size(ids) {
+        Res { st: leftState, out: left } = result;
+        let Option::Some { value: lhs } = left else { return Res<Int> { st: leftState, out: Option::None }; };
+        Res { st: rightState, out: right } = copyForall(leftState, name, guards, get(ids, i));
+        let Option::Some { value: rhs } = right else { return Res<Int> { st: rightState, out: Option::None }; };
+        result = primProof(rightState, AstPrim::And, [lhs, rhs]);
+    };
+    return result;
 };
 fn relProofOf(st: St, r: AstRel, l: Int, rr: Int) -> Res<Int> ~ {
     bv = relValue(st, r); Res { st: resultPartsbvState, out: resultPartsbvOk } = bv;
@@ -578,6 +601,40 @@ fn stringLiteralProof(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     resultPartslvValue = (resultPartslvOk as Option::Some).value;
     return proofNode(resultPartslvState, AstProof::StringLit { v: resultPartslvValue });
 };
+fn fitsTarget(st: &St, name: &String) -> Option<IntKind> ~ {
+    if !containsText(name, "::") { return Option::None; };
+    path = splitPath(name);
+    if size(path) != 2 || !get(path, 1).eqStr("fits") { return Option::None; };
+    owner = &get(path, 0);
+    if containsName(&st.typeParams, owner) || containsName(&st.moduleAliases, owner) || hasTypeNamed(st, owner) { return Option::None; };
+    let Option::Some { value: prim } = primitiveFromSurfaceName(owner) else { return Option::None; };
+    return intKindOf(primitiveToType(prim));
+};
+
+fn fitsBound(st: St, kind: IntKind, term: Int, lower: Bool) -> Res<Int> ~ {
+    digits = if lower { intKindMinDecimal(kind) } else { intKindMaxDecimal(kind) };
+    Res { st: ns, out: name } = putName(st, digits.toString());
+    let Option::Some { value: n } = name else { return Res<Int> { st: ns, out: Option::None }; };
+    Res { st: vs, out: val } = emit(ns, AstNode::Value { value: AstValue::VTypedInt { n: n, kind: kind } });
+    Res { st: ps, out: bound } = ctermProof(vs, (val as Option::Some).value);
+    let Option::Some { value: limit } = bound else { return Res<Int> { st: ps, out: Option::None }; };
+    return relProofOf(ps, if lower { AstRel::GtEq } else { AstRel::LtEq }, term, limit);
+};
+
+fn fitsProof(st: St, kind: IntKind, args: &List<Int>) -> Res<Int> ~ {
+    if size(args) != 1 { return failStr(st, "fits expects one integer proof expression"); };
+    term = get(args, 0);
+    if mentionsConnective(&st, term) || proofHasForall(&st, term) { return failStr(st, "fits expects an integer proof expression"); };
+    // The two obligations are rewritten independently, including the names under a binder.
+    Res { st: cs, out: copied } = copyProof(st, term);
+    let Option::Some { value: other } = copied else { return Res<Int> { st: cs, out: Option::None }; };
+    Res { st: ls, out: lo } = fitsBound(cs, kind, term, true);
+    let Option::Some { value: lower } = lo else { return Res<Int> { st: ls, out: Option::None }; };
+    Res { st: hs, out: hi } = fitsBound(ls, kind, other, false);
+    let Option::Some { value: upper } = hi else { return Res<Int> { st: hs, out: Option::None }; };
+    return primProof(hs, AstPrim::And, [lower, upper]);
+};
+
 fn proofBase(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
     s = st;
     if atKind(sourceText, s, lex::TokenKind::LParen) {
@@ -648,6 +705,7 @@ fn proofBase(sourceText: &lex::LexedSource, st: St) -> Res<Int> ~ {
         };
         if !atKind(sourceText, s, lex::TokenKind::RParen) { return failStr(s, "expected )"); };
         s.pos = s.pos +| 1;
+        if let Option::Some { value: kind } = fitsTarget(&s, &resultPartsqValue) { return fitsProof(s, kind, &args); };
         prim = astPrimProofName(resultPartsqValue);
         funct = 0;
         if prim is Option::Some {
