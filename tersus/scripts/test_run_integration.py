@@ -151,7 +151,7 @@ class ManifestTest(unittest.TestCase):
             ['cache_and_seed_refusal:checked', 'failure_workers:checked', 'test_supervisor'],
             ['failure_stages', 'direct_loop_guards', 'clone_elision', 'worker_wire', 'repr_c',
              'source_fixtures', 'test_reports', 'test_schedule:checked', 'test_weights', 'test_integration_worker',
-             'layout_offsets_step1', 'layout_reorder_step5', 'layout_narrow_tags_step6', 'layout_niche_tags_step9'],
+             'layout_offsets_step1', 'layout_reorder_step5', 'layout_narrow_tags_step6', 'layout_niche_tags_step9', 'layout_invariant_box_step10'],
         ])
         self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-1:]], ['native_interfaces:fast'])
         self.assertEqual(runtime_b.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])

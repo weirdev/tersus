@@ -13,7 +13,13 @@ import data::codec::codec {
     intKindLlvmType,
     typeNamedKey
 };
-import data::defs::defs { DefEntry, defBaseHasAttr, defBaseHasAttrIdent, defIsLocalCell };
+import data::defs::defs {
+    DefEntry,
+    defBaseHasAttr,
+    defBaseHasAttrIdent,
+    defBaseHasAttrStr,
+    defIsLocalCell
+};
 
 import mir::reader::reader {
     Field,
@@ -48,6 +54,22 @@ fn declForbidsNiche(defs: &List<DefEntry>, decl: &TypeDecl) -> Bool [{}] [{}] {
     return defBaseHasAttr(defs, id, "sharedMutable") || defBaseHasAttr(defs, id, "$atomicInvariant");
 };
 
+// Per-field flags for direct `Type::TAddr` fields proved non-null by a top-level struct invariant
+// (`@$nonNullField("<field>")` on the struct's base DefEntry). Empty when none apply.
+fn declNonNullFieldFlags(defs: &List<DefEntry>, decl: &TypeDecl) -> List<Bool> ~ {
+    if !(decl is TypeDecl::DStruct) { return []; };
+    id = (decl as TypeDecl::DStruct).defId;
+    if !defBaseHasAttr(defs, id, "$nonNullField") { return []; };
+    fs = (decl as TypeDecl::DStruct).fields;
+    n = size(&fs);
+    let out: List<Bool> = List::withCapacity(n);
+    for fi in 0..n {
+        f = &get(fs, fi);
+        out.push((*f).ty is Type::TAddr && defBaseHasAttrStr(defs, id, "$nonNullField", (*f).name.asStr()));
+    };
+    return out;
+};
+
 struct AbiLayout { pub layout: Layout, pub pointers: Bool, pub niche: Int };
 impl Clone for AbiLayout { };
 enum LayoutVisit { Active, Done { shape: AbiLayout } };
@@ -58,6 +80,7 @@ struct LayoutGraph {
     pub index: HashMap<String, Int>,
     pub reprC: List<Bool>,
     pub forbidsNiche: List<Bool>,
+    pub nonNullFields: List<List<Bool>>,
     pub headerKind: List<Int>,
     pub variantOwners: HashMap<String, Int>,
     pub visited: HashMap<Int, LayoutVisit>,
@@ -70,15 +93,18 @@ fn layoutGraph(defs: &List<DefEntry>, types: &List<TypeDecl>) -> LayoutGraph ~ {
     let index: HashMap<String, Int> = HashMap::withCapacity(n);
     let reprC: List<Bool> = List::withCapacity(n);
     let forbidsNiche: List<Bool> = List::withCapacity(n);
+    let nonNullFields: List<List<Bool>> = List::withCapacity(n);
     let headerKind: List<Int> = List::withCapacity(n);
     for i in 0..n {
         td = get(types, i);
         index.insertIfAbsent(declName(td), i);
         reprC.push(declIsReprC(defs, td));
-        forbidsNiche.push(declForbidsNiche(defs, td));
+        forbid = declForbidsNiche(defs, td);
+        forbidsNiche.push(forbid);
+        nonNullFields.push(if forbid { [] } else { declNonNullFieldFlags(defs, td) });
         headerKind.push(declStorageHeaderKind(defs, td));
     };
-    return LayoutGraph { bounded: false, index: index, reprC: reprC, forbidsNiche: forbidsNiche, headerKind: headerKind, variantOwners: HashMap::new(), visited: HashMap::new(), pending: [], error: String::new() };
+    return LayoutGraph { bounded: false, index: index, reprC: reprC, forbidsNiche: forbidsNiche, nonNullFields: nonNullFields, headerKind: headerKind, variantOwners: HashMap::new(), visited: HashMap::new(), pending: [], error: String::new() };
 };
 
 // Reusable across queries: only completed layouts are memoized, so a failed walk leaves no entry behind.
@@ -216,7 +242,14 @@ fn nominalLayout(types: &List<TypeDecl>, declIdx: Int, decl: &TypeDecl, g: &mut 
                 return Option::None;
             };
         };
-        niche = if forbid || size(&p.decl.variantOffsets) = 0 { 0 - 1 } else { firstFieldNicheOffset(&get(p.decl.variantOffsets, 0), &fa.niches) };
+        niche = 0 - 1;
+        if !forbid && size(&p.decl.variantOffsets) > 0 {
+            if declIdx >= 0 && declIdx < size(&g.nonNullFields) {
+                niche = firstFieldNicheOffsetWith(&get(p.decl.variantOffsets, 0), &fa.niches, &get(g.nonNullFields, declIdx));
+            } else {
+                niche = firstFieldNicheOffset(&get(p.decl.variantOffsets, 0), &fa.niches);
+            };
+        };
         return Option::Some { value: AbiLayout { layout: p.layout, pointers: pointers, niche: niche } };
     };
     variants = (decl as TypeDecl::DEnum).variants;
@@ -542,11 +575,13 @@ fn packFieldLayouts(layouts: &List<Layout>) -> Option<TupleLayout> ~ {
 };
 
 // First guaranteed non-null pointer byte offset in declaration order, or -1 if none.
-fn firstFieldNicheOffset(offsets: &List<Int>, niches: &List<Int>) -> Int ~ {
+fn firstFieldNicheOffsetWith(offsets: &List<Int>, niches: &List<Int>, nonNullFlags: &List<Bool>) -> Int ~ {
     n = size(offsets);
     if size(niches) < n { n = size(niches); };
+    nFlags = size(nonNullFlags);
     for i in 0..n {
         ni = get(*niches, i);
+        if ni < 0 && i < nFlags && get(*nonNullFlags, i) { ni = 0; };
         if ni >= 0 {
             off = get(*offsets, i);
             if off < 0 || ni > 9223372036854775807 -| off { return 0 - 1; };
@@ -554,6 +589,11 @@ fn firstFieldNicheOffset(offsets: &List<Int>, niches: &List<Int>) -> Int ~ {
         };
     };
     return 0 - 1;
+};
+
+fn firstFieldNicheOffset(offsets: &List<Int>, niches: &List<Int>) -> Int ~ {
+    let empty: List<Bool> = [];
+    return firstFieldNicheOffsetWith(offsets, niches, &empty);
 };
 
 // Single struct packing rule shared by FrameLayouts, LayoutGraph (verifier/native ABI), and Block::cast.
@@ -919,7 +959,8 @@ fn frameDeclSettled(defs: &List<DefEntry>, types: &List<TypeDecl>, index: &HashM
                     hdrErr = declStorageHeaderOrderError(defs, decl, &get(p.decl.variantOffsets, 0));
                     if size(&hdrErr.bytes) > 0 { return SettledDecl::Failed { error: hdrErr }; };
                 };
-                niche = if forbid || size(&p.decl.variantOffsets) = 0 { 0 - 1 } else { firstFieldNicheOffset(&get(p.decl.variantOffsets, 0), &niches) };
+                nnFlags = if forbid { [] } else { declNonNullFieldFlags(defs, decl) };
+                niche = if forbid || size(&p.decl.variantOffsets) = 0 { 0 - 1 } else { firstFieldNicheOffsetWith(&get(p.decl.variantOffsets, 0), &niches, &nnFlags) };
                 return SettledDecl::Ready { layout: p.layout, decl: p.decl, niche: niche };
             },
         };

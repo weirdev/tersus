@@ -162,6 +162,7 @@ def manifest(compiler):
                 python('layout_reorder_step5'),
                 python('layout_narrow_tags_step6'),
                 python('layout_niche_tags_step9'),
+                python('layout_invariant_box_step10'),
             ]),
         ]),
         Bucket('integration-runtime-b', [

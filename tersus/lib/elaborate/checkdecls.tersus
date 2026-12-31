@@ -11,6 +11,8 @@ import data::ast::ast {
     AstFields,
     AstNode,
     AstOptTermination,
+    AstProof,
+    AstRel,
     AstStatement,
     AstStatements,
     AstTermination,
@@ -34,8 +36,10 @@ import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { stripLocalPrefix, isRuntimeExportOwner, isRuntimeProvidedSymbol };
 import data::patternkeys::patternkeys { flatCoverageIdentity };
 
+import elaborate::builtins { builtinPrimAt, builtinRelAt };
 import elaborate::calls { bindInner, coerce, head, popScope, scopeLookup };
-import elaborate::checkfn { checkInvariant };
+import elaborate::checkfn { checkInvariant, validationOf };
+import elaborate::checkghost { isGhostTy };
 import elaborate::common::common { DeclAttr, TyKind };
 import elaborate::core {
     baseNameOf,
@@ -76,6 +80,7 @@ import elaborate::out {
     emitVar,
     emitPrimCall
 };
+import elaborate::proofs { proofBuiltin, proofOf };
 import elaborate::records {
     exprOf,
     fieldCodecTypes,
@@ -567,6 +572,67 @@ fn checkGenericStructInvariant(st: St, params: &List<String>, fieldNamesList: &L
     st.lifetimeScope = outerLifetimes; st.lifetimeOutlives = outerLtOut; st.typeOutlives = outerTyOut;
     return st;
 };
+// Strictly recognize top-level `affirm <field> != Addr::null();` clauses in a struct's checked invariant.
+fn isProofAddrNull(st: &St, p: Int) -> Bool ~ {
+    pr = proofOf(st, p);
+    if !(pr is AstProof::FApp) { return false; };
+    fa = pr as AstProof::FApp;
+    if size(listItems(&(*st).nodes, fa.xs)) != 0 { return false; };
+    opOpt = builtinPrimAt(st, proofBuiltin(st, fa.f));
+    if opOpt is Option::Some { return (opOpt as Option::Some).value is AstPrim::AddrNull; };
+    return false;
+};
+fn nonNullFieldOfValidation(st: &St, val: &AstValidation) -> String ~ {
+    if !((*val) is AstValidation::ProofAssert) { return String::new(); };
+    pr = proofOf(st, ((*val) as AstValidation::ProofAssert).p);
+    if !(pr is AstProof::FApp) { return String::new(); };
+    fa = pr as AstProof::FApp;
+    relOpt = builtinRelAt(st, proofBuiltin(st, fa.f));
+    if !(relOpt is Option::Some) || !((relOpt as Option::Some).value is AstRel::NotEq) { return String::new(); };
+    args = listItems(&(*st).nodes, fa.xs);
+    if size(&args) != 2 { return String::new(); };
+    a0 = get(&args, 0);
+    a1 = get(&args, 1);
+    p0 = proofOf(st, a0);
+    if p0 is AstProof::ATerm && isProofAddrNull(st, a1) {
+        return nameText(&(*st).nodes, (p0 as AstProof::ATerm).n);
+    };
+    p1 = proofOf(st, a1);
+    if p1 is AstProof::ATerm && isProofAddrNull(st, a0) {
+        return nameText(&(*st).nodes, (p1 as AstProof::ATerm).n);
+    };
+    return String::new();
+};
+fn recordStructNonNullFields(st: &mut St, structName: &String, fieldNamesList: &List<String>, fieldTys: &List<Int>, vs: Int) -> Int writes(st) ~ {
+    if HashSet::contains(&(*st).ghostTypes, structName) { return 0; };
+    items = listItems(&(*st).nodes, vs);
+    if size(&items) = 0 { return 0; };
+    let shadowed: HashSet<String> = HashSet::new();
+    let seen: HashSet<String> = HashSet::new();
+    let attrs: List<DeclAttr> = [];
+    for v in &items {
+        val = validationOf(st, v);
+        if val is AstValidation::AssignProofVar {
+            shadowed.insert(nameText(&(*st).nodes, (val as AstValidation::AssignProofVar).n));
+        } else {
+            fname = nonNullFieldOfValidation(st, &val);
+            if size(&fname.bytes) > 0 && !HashSet::contains(&shadowed, &fname) && !HashSet::contains(&seen, &fname) {
+                fi = indexIn(fieldNamesList, &fname);
+                if fi >= 0 && fi < size(fieldTys) {
+                    fty = resolve(st, get(fieldTys, fi));
+                    if tyAt(st, fty).kind = TyKind::Addr && !isGhostTy(st, fty) {
+                        seen.insertBorrowed(&fname);
+                        attrs.push(DeclAttr { name: String::fromStr("$nonNullField"), argKind: 1, arg: fname });
+                    };
+                };
+            };
+        };
+    };
+    if size(&attrs) > 0 {
+        return mapExtendDeclAttrs(&mut (*st).declAttrs, structName, attrs);
+    };
+    return 0;
+};
 fn finishDeferredStructInv(st: St, s: Int) -> St ~ {
     stmt = stmtOf(st, s);
     if stmt is AstStatement::AttrDef {
@@ -588,6 +654,7 @@ fn finishDeferredStructInv(st: St, s: Int) -> St ~ {
                     st = checkGenericStructInvariant(st, &g.params, &g.names, &g.types, &g.bounds, &g.projEqs, g.whereNode, sd.vs);
                     if st.status != 0 { return st; };
                     newVs = st.nid;
+                    dNn = recordStructNonNullFields(&mut st, &name, &g.names, &g.types, newVs);
                     dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::StructDef { n: sd.n, ps: sd.ps, fs: sd.fs, vs: newVs } });
                     return st;
                 };
@@ -614,6 +681,7 @@ fn checkStatementStructDef(st: St, top: Bool, n: Int, ps: Int, fs: Int, vs: Int)
     fieldTys = fromCodecs(&mut st, &tycs);
     st.currentRegion = outerDefReg; dTrDef = truncateSizeScope(&mut st, outerDefSizeLen);
     outFs = fs;
+    deferredInv = false;
     if size(params) > 0 {
         st = declareGeneric(st, &name, &params, &fieldNamesList, &fieldTys);
         if st.status != 0 { return st; };
@@ -623,6 +691,7 @@ fn checkStatementStructDef(st: St, top: Bool, n: Int, ps: Int, fs: Int, vs: Int)
             outFs = st.nid;
         };
         if top && size(&st.activeBounds) > 0 && size(listItems(&st.nodes, vs)) > 0 {
+            deferredInv = true;
             st.nid = vs;
         } else {
             invBs = clone(st.activeBounds);
@@ -647,6 +716,9 @@ fn checkStatementStructDef(st: St, top: Bool, n: Int, ps: Int, fs: Int, vs: Int)
     };
     if st.status != 0 { return st; };
     vsOut = st.nid;
+    if !deferredInv {
+        dNn = recordStructNonNullFields(&mut st, &name, &fieldNamesList, &fieldTys, vsOut);
+    };
     if top && typeHasDeclAttr(&st, &name, "repr") {
         dRepr = checkReprCFields(&mut st, &name, &fieldNamesList, &fieldTys);
         if st.status != 0 { return st; };
