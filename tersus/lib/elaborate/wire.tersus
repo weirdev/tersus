@@ -10,7 +10,8 @@ import data::ast::ast {
     AstOptName,
     AstStatement,
     AstExpression,
-    AstProgram
+    AstProgram,
+    AstWherePred
 };
 import data::codec::codec {
     Lifetime,
@@ -61,7 +62,7 @@ import elaborate::out {
     typeTokenText,
     emitNameS
 };
-import elaborate::records { codecTypeAt, listItems, nameText, nodeIn };
+import elaborate::records { codecTypeAt, listItems, nameText, namesText, nodeIn };
 import elaborate::state {
     StrPair,
     TemplateFacts,
@@ -392,6 +393,101 @@ fn checkDynLangStructDecl(st: St, li: LangItem, target: &String, sdPs: Int, sdFs
     return st;
 };
 
+fn linearPollTypeIsParam(ty: &Type, pName: &String) -> Bool ~ {
+    if *ty is Type::TParam {
+        return ((*ty) as Type::TParam).name = *pName;
+    };
+    if *ty is Type::TNamed {
+        tn = (*ty) as Type::TNamed;
+        return tn.base = *pName && size(&tn.args) = 0;
+    };
+    return false;
+};
+
+fn checkLinearPollDecl(st: St, gedPs: Int, gedVs: Int, whNode: Int) -> St ~ {
+    lpPs = namesText(&st.nodes, gedPs);
+    lpVs = listItems(&st.nodes, gedVs);
+    if size(&lpPs) != 2 || size(&lpVs) != 2 {
+        return typeErrorStr(st, "@lang(\"linear_poll\") must be a 2-parameter generic enum LinearPoll<T: ?Drop, F: ?Drop> with variants Ready { value: T } and Pending { next: F }");
+    };
+    p0 = clone(get(&lpPs, 0));
+    p1 = clone(get(&lpPs, 1));
+    if p0 = p1 || isLifetimeParamName(&p0) || isRegionParamName(&p0) || isInterfaceParamName(&p0) || isLifetimeParamName(&p1) || isRegionParamName(&p1) || isInterfaceParamName(&p1) {
+        return typeErrorStr(st, "@lang(\"linear_poll\") must declare two distinct type parameters <T: ?Drop, F: ?Drop>");
+    };
+    p0Relaxed = false;
+    p1Relaxed = false;
+    whOk = whNode >= 0;
+    if whOk {
+        for wid in listItems(&st.nodes, whNode) {
+            if whOk {
+                wnd = nodeIn(&st.nodes, wid);
+                if wnd is AstNode::WherePred && (wnd as AstNode::WherePred).value is AstWherePred::TypeBound {
+                    tb = (wnd as AstNode::WherePred).value as AstWherePred::TypeBound;
+                    tbTy = codecTypeAt(&st.nodes, tb.ty);
+                    isP0 = linearPollTypeIsParam(&tbTy, &p0);
+                    isP1 = linearPollTypeIsParam(&tbTy, &p1);
+                    if !isP0 && !isP1 {
+                        whOk = false;
+                    } else {
+                        for bid in listItems(&st.nodes, tb.bs) {
+                            if whOk {
+                                bnd = nodeIn(&st.nodes, bid);
+                                if bnd is AstNode::Bound {
+                                    bv = (bnd as AstNode::Bound).value;
+                                    bnm = nameText(&st.nodes, bv.n);
+                                    if bnm.startsWith("?") {
+                                        if isP0 { p0Relaxed = true; };
+                                        if isP1 { p1Relaxed = true; };
+                                    } else {
+                                        whOk = false;
+                                    };
+                                } else {
+                                    whOk = false;
+                                };
+                            };
+                        };
+                    };
+                } else {
+                    whOk = false;
+                };
+            };
+        };
+    };
+    if !whOk || !p0Relaxed || !p1Relaxed {
+        return typeErrorStr(st, "@lang(\"linear_poll\") type parameters must both be relaxed with : ?Drop (LinearPoll<T: ?Drop, F: ?Drop>)");
+    };
+    hasReadyV = false;
+    hasPendV = false;
+    for viLp in 0..size(&lpVs) {
+        vnd = nodeIn(&st.nodes, get(&lpVs, viLp));
+        if vnd is AstNode::Variant {
+            vv = (vnd as AstNode::Variant).value;
+            vnm = nameText(&st.nodes, vv.n);
+            vfs = listItems(&st.nodes, vv.fs);
+            if vnm.endsWith("::Ready") && size(&vfs) = 1 {
+                fnd0 = nodeIn(&st.nodes, get(&vfs, 0));
+                if fnd0 is AstNode::Field {
+                    fv0 = (fnd0 as AstNode::Field).value;
+                    ft0 = codecTypeAt(&st.nodes, fv0.ty);
+                    if nameText(&st.nodes, fv0.n).eqStr("value") && linearPollTypeIsParam(&ft0, &p0) { hasReadyV = true; };
+                };
+            } else if vnm.endsWith("::Pending") && size(&vfs) = 1 {
+                fnd1 = nodeIn(&st.nodes, get(&vfs, 0));
+                if fnd1 is AstNode::Field {
+                    fv1 = (fnd1 as AstNode::Field).value;
+                    ft1 = codecTypeAt(&st.nodes, fv1.ty);
+                    if nameText(&st.nodes, fv1.n).eqStr("next") && linearPollTypeIsParam(&ft1, &p1) { hasPendV = true; };
+                };
+            };
+        };
+    };
+    if !hasReadyV || !hasPendV {
+        return typeErrorStr(st, "@lang(\"linear_poll\") must be a 2-parameter generic enum LinearPoll<T: ?Drop, F: ?Drop> with exact variants Ready { value: T } and Pending { next: F }");
+    };
+    return st;
+};
+
 fn wireOwnLangBindings(st: St, stmts: &List<Int>) -> St ~ {
     for s in stmts {
         cur = s;
@@ -404,8 +500,11 @@ fn wireOwnLangBindings(st: St, stmts: &List<Int>) -> St ~ {
                 cur = ad.s;
                 stmt = stmtOf(&st, cur);
             };
+            declWhNode = 0 - 1;
             if stmt is AstStatement::WhereDef {
-                cur = (stmt as AstStatement::WhereDef).s;
+                wd = stmt as AstStatement::WhereDef;
+                declWhNode = wd.wh;
+                cur = wd.s;
                 stmt = stmtOf(&st, cur);
             };
             langCount = 0;
@@ -429,9 +528,17 @@ fn wireOwnLangBindings(st: St, stmts: &List<Int>) -> St ~ {
                     target = String::new();
                     if langItemIsEnum(li) {
                         if stmt is AstStatement::EnumDef {
+                            if li = LangItem::LinearPoll {
+                                return typeErrorStr(st, "@lang(\"linear_poll\") must be a generic enum LinearPoll<T: ?Drop, F: ?Drop> with variants Ready { value: T } and Pending { next: F }");
+                            };
                             target = nameText(&st.nodes, (stmt as AstStatement::EnumDef).n);
                         } else if stmt is AstStatement::GenericEnumDef {
-                            target = nameText(&st.nodes, (stmt as AstStatement::GenericEnumDef).n);
+                            ged = stmt as AstStatement::GenericEnumDef;
+                            target = nameText(&st.nodes, ged.n);
+                            if li = LangItem::LinearPoll {
+                                st = checkLinearPollDecl(st, ged.ps, ged.vs, declWhNode);
+                                if st.status != 0 { return st; };
+                            };
                         } else {
                             return typeErrorSStr(st, catStrS("@lang(\"", &a.arg), "\") can only be applied to an enum");
                         };
@@ -441,6 +548,9 @@ fn wireOwnLangBindings(st: St, stmts: &List<Int>) -> St ~ {
                         };
                         sd = stmt as AstStatement::StructDef;
                         target = nameText(&st.nodes, sd.n);
+                        if li = LangItem::Context && size(namesText(&st.nodes, sd.ps)) > 0 {
+                            return typeErrorStr(st, "@lang(\"context\") struct cannot have type parameters");
+                        };
                         if li = LangItem::DynSharedWitness || li = LangItem::DynVTable || li = LangItem::DynRef
                             || li = LangItem::DynExclusiveWitness || li = LangItem::DynRefMut
                             || li = LangItem::DynOwnedWitness || li = LangItem::DynBox {

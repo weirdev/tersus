@@ -90,7 +90,7 @@ pub import elaborate::closures {
 };
 import elaborate::common::common { BoundCallInfo, DeclAttr, NativeFn, TyKind };
 import elaborate::consteval { ConstVal, evalConstExpr };
-import elaborate::core { assocLinearError, baseNameOf, checkType, holdsGhost, unrefOf };
+import elaborate::core { assocLinearError, baseNameOf, checkType, holdsGhost, isDroppable, unrefOf };
 import elaborate::dyn { tyMayHoldMutDyn };
 import elaborate::expr { inferAll, typesHeads };
 import elaborate::out {
@@ -168,9 +168,11 @@ import elaborate::state { boundCallInsert, boundCallPos, copyBoundCallTable, emp
     addTy,
     addTyIn,
     argAt,
+    assocBoundsRelaxedDrop,
     dropCapabilityName,
     findAssocTraitInSuper,
     findConstTraitInSuper,
+    futureBridgeEligible,
     cloneScopedCtors,
     cloneScopedInsts,
     cloneConstEqs,
@@ -183,12 +185,14 @@ import elaborate::state { boundCallInsert, boundCallPos, copyBoundCallTable, emp
     isRegion,
     isSize,
     isStaticRefTy,
+    isSyntheticOwnerKey,
     joinWith,
     kindOf,
     lParam,
     lifetimeOutlives,
     lifetimeText,
     loadImpliedParamOutlives,
+    modulePrefixOf,
     namedTy,
     normalizeTy,
     nth,
@@ -268,6 +272,7 @@ pub import elaborate::traitimpls {
     recordImplHeaderWithKey,
     sameImplPattern,
     selfOf,
+    validateCrossRoleFutureOverlap,
     verifyImplWitnesses
 };
 import elaborate::traitimpls {
@@ -1767,7 +1772,35 @@ fn checkTraitOneAssocType(st: St, name: &String, params: &List<String>, ta: &Tra
         };
     };
     if ta.whereNode >= 0 { st = loadOutlivesFromWhere(st, ta.whereNode); };
-    if ta.hasDefault && !isHiddenAsyncAssocName(&ta.name) {
+    let taRel: List<String> = [];
+    if st.status = 0 {
+        st = boundsOf(st, ta.boundsNode);
+        if st.status = 0 {
+            rawTaBs = takeBoundsOut(&mut st);
+            for ab in &rawTaBs {
+                if st.status = 0 && ab.p != ta.name {
+                    st = typeError3S(st, catStrS("trait ", clone(*name)), "::", catSStr(ta.name, ": bounds on generic associated type parameters are not yet supported"));
+                };
+            };
+            if st.status = 0 {
+                taParams = [clone(ta.name)];
+                taCtx = catStrS(" of associated type ", clone(ta.name));
+                (normTaBs, taRel0) = normalizeRelaxedDropBounds(&mut st, &taParams, &rawTaBs, false, taCtx);
+                taRel = taRel0;
+                if st.status = 0 && size(&ta.gatParams) > 0 && size(&taRel) > 0 {
+                    st = typeError3S(st, catStrS("trait ", clone(*name)), "::", catSStr(ta.name, ": ?Drop on generic associated types (GATs) is not yet supported"));
+                };
+                if st.status = 0 {
+                    for ab in &normTaBs {
+                        if st.status = 0 && !isDropBoundName(&st, &ab.n) {
+                            st = checkBoundTrait(st, ab, catStrS(" of associated type ", ta.name), catStrS(" of associated type ", ta.name), catStrS(" of associated type ", ta.name));
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if st.status = 0 && ta.hasDefault && !isHiddenAsyncAssocName(&ta.name) {
         dc = codecTypeAt(&st.nodes, ta.defaultTyNode);
         defTy = fromCodec(&mut st, &dc);
         st = checkType(st, defTy);
@@ -1776,22 +1809,11 @@ fn checkTraitOneAssocType(st: St, name: &String, params: &List<String>, ta: &Tra
             if size(&borrErr.bytes) > 0 {
                 st = typeError(st, borrErr);
             } else {
-                st = holdsGhost(st, defTy);
-                if st.ok {
-                    st = assocLinearError(st, catStrS("associated type ", cat3S(clone(*name), "::", ta.name)), defTy);
-                };
-            };
-        };
-    };
-    if st.status = 0 {
-        st = boundsOf(st, ta.boundsNode);
-        if st.status = 0 {
-            for ab in takeBoundsOut(&mut st) {
-                if st.status = 0 {
-                    if ab.p != ta.name {
-                        st = typeError3S(st, catStrS("trait ", clone(*name)), "::", catSStr(ta.name, ": bounds on generic associated type parameters are not yet supported"));
-                    } else {
-                        st = checkBoundTrait(st, &ab, catStrS(" of associated type ", ta.name), catStrS(" of associated type ", ta.name), catStrS(" of associated type ", ta.name));
+                dropCapDef = protocolName(&st, "Drop");
+                if size(&taRel) = 0 && size(&dropCapDef.bytes) > 0 {
+                    st = isDroppable(st, defTy);
+                    if !st.ok {
+                        st = typeError(st, catStrings(catSStr(catStrS("trait ", clone(*name)), "::"), catStrings(clone(ta.name), catStrS(" default type ", catSStr(render(st, defTy), " does not satisfy Drop (add : ?Drop to the associated type declaration if linear types are intended)")))));
                     };
                 };
             };
@@ -1850,6 +1872,22 @@ fn checkTraitOneMethod(st: St, name: &String, params: &List<String>, f: Int, sel
             st = substSelfAsS(st, "Self", selfParamTy, pt);
             ptysSelf.push(st.ty);
         };
+        if traitMethodIsAsync(&st, name, &tfName) {
+            for api in 0..size(&ptysSelf) {
+                if st.status = 0 && api < size(&fs.params) {
+                    apTy = get(&ptysSelf, api);
+                    apK = kindOf(&st, apTy);
+                    if apK != TyKind::Ref && apK != TyKind::MutRef {
+                        st = isDroppable(st, apTy);
+                        if !st.ok {
+                            apNm = clone(get(&fs.params, api));
+                            st = typeError(st, catStrings(catSStr(catStrS("affine async fn ", clone(fname)), " parameter "), catStrings(apNm, catStrS(" of type ", catSStr(render(st, apTy), " does not satisfy Drop (add where Self: Drop / T: Drop, borrow the parameter, or use linear async fn)")))));
+                        };
+                    };
+                };
+            };
+        };
+        if st.status = 0 {
         st = expandSelfConstEqs(st, selfParamTy);
         paramScope = oneScope();
         readOnly = [];
@@ -1939,6 +1977,7 @@ fn checkTraitOneMethod(st: St, name: &String, params: &List<String>, f: Int, sel
         };
         st.contractParams.mutHolders = savedMutHolders;
         st.paramLifetimes = savedTmParamLts;
+        };
     };
     st.lifetimeOutlives = savedTmLtOut;
     st.typeOutlives = savedTmTyOut;
@@ -2313,6 +2352,66 @@ fn checkTrait(st: St, name: String, params: List<String>, supers: List<TraitSupe
     let assocConsts: List<TraitAssocConst> = [];
     st = collectTraitAssocItems(st, &name, &params, &fns, &items, &mut assocTypes, &mut assocConsts);
     if st.status != 0 { return st; };
+    if protocolIs(&st, "LinearFuture", &name) {
+        if !(fnKind is Option::None) || size(&params) > 0 || size(&supers) > 0 || (whNode >= 0 && size(listItems(&st.nodes, whNode)) > 0) {
+            return typeError(st, catStrS("@lang(\"linear_future\") trait ", catSStr(clone(name), " must have no generic parameters, supertraits, or where clauses")));
+        };
+        if size(&fns) != 1 || size(&assocTypes) != 1 || size(&assocConsts) > 0 {
+            return typeError(st, catStrS("@lang(\"linear_future\") trait ", catSStr(clone(name), " must declare exactly one associated type (Output: ?Drop) and one method (pollLinear)")));
+        };
+        lfTa0 = get(&assocTypes, 0);
+        if !lfTa0.name.eqStr("Output") || size(&lfTa0.gatParams) > 0 || lfTa0.hasDefault || (lfTa0.whereNode >= 0 && size(listItems(&st.nodes, lfTa0.whereNode)) > 0) {
+            return typeError(st, catStrS("@lang(\"linear_future\") trait ", catSStr(clone(name), " must declare non-GAT associated type Output: ?Drop without default or where clause")));
+        };
+        st = boundsOf(st, lfTa0.boundsNode);
+        if st.status != 0 { return st; };
+        lfOutBs = takeBoundsOut(&mut st);
+        lfOutOk = false;
+        if size(&lfOutBs) = 1 {
+            lfOutB0 = get(&lfOutBs, 0);
+            if lfOutB0.n.startsWith("?") {
+                lfOutDropN = lfOutB0.n.asStr();
+                lfOutOk = lfOutDropN = catStrS("?", dropCapabilityName(&st)).asStr();
+            };
+        };
+        if !lfOutOk {
+            return typeError(st, catStrS("@lang(\"linear_future\") trait ", catSStr(clone(name), "::Output must have exact bound : ?Drop")));
+        };
+        lfTf0 = traitFnOf(&st, get(&fns, 0));
+        lfTfName = nameText(&st.nodes, lfTf0.n);
+        if !lfTfName.eqStr("pollLinear") || lfTf0.isGhost || traitMethodIsAsync(&st, &name, &lfTfName) || lfTf0.hasDefault {
+            return typeError(st, catStrS("@lang(\"linear_future\") trait ", catSStr(clone(name), "::pollLinear must be a non-ghost, non-async method without a default body")));
+        };
+        lfSig0 = signatureOf(&st.nodes, lfTf0.sig);
+        if size(listItems(&st.nodes, lfSig0.ps)) > 0 || size(listItems(&st.nodes, lfSig0.ss)) > 0 || size(listItems(&st.nodes, lfTf0.wh)) > 0 || size(listItems(&st.nodes, lfTf0.ins)) > 0 || size(listItems(&st.nodes, lfTf0.outs)) > 0 || size(listItems(&st.nodes, lfSig0.ws)) > 0 || size(listItems(&st.nodes, lfSig0.fs)) > 0 {
+            return typeError(st, catStrS("@lang(\"linear_future\") trait ", catSStr(clone(name), "::pollLinear cannot have generic parameters, where clauses, contracts, writes, or from clauses")));
+        };
+        lfPTys = codecTypesAt(&st.nodes, lfSig0.ts);
+        if size(&lfPTys) != 2 {
+            return typeError(st, catStrS("@lang(\"linear_future\") trait ", catSStr(clone(name), "::pollLinear must take (self: Self, cx: &Context)")));
+        };
+        lfPt0 = get(&lfPTys, 0);
+        lfSelfOk = (lfPt0 is Type::TNamed && (lfPt0 as Type::TNamed).base.eqStr("Self") && size(&(lfPt0 as Type::TNamed).args) = 0) || (lfPt0 is Type::TParam && (lfPt0 as Type::TParam).name.eqStr("Self"));
+        lfPt1 = get(&lfPTys, 1);
+        if !lfSelfOk || !(lfPt1 is Type::TRef) {
+            return typeError(st, catStrS("@lang(\"linear_future\") trait ", catSStr(clone(name), "::pollLinear must take (self: Self, cx: &Context)")));
+        };
+        if st.checkedAsyncFnSeen {
+            return typeErrorStr(st, "@lang(\"linear_future\") trait must be declared before any impl Future or async fn in the same module");
+        };
+        fProtoOrd = protocolName(&st, "Future");
+        if size(&fProtoOrd.bytes) > 0 && modulePrefixOf(&fProtoOrd) = modulePrefixOf(&name) {
+            lfModP = modulePrefixOf(&name);
+            for iiOrd in 0..st.implSpecs.size() {
+                if iiOrd < st.implSpecs.size() {
+                    eOrd = st.implSpecs.entryRef(iiOrd);
+                    if (*eOrd).key.0 = fProtoOrd && !isSyntheticOwnerKey((*eOrd).key.1) && modulePrefixOf(&(*eOrd).key.1) = lfModP {
+                        return typeErrorStr(st, "@lang(\"linear_future\") trait must be declared before any impl Future or async fn in the same module");
+                    };
+                };
+            };
+        };
+    };
     if size(&assocTypes) > 0 { st.traitAssocTypes.insert(clone(name), clone(assocTypes)); };
     if size(&assocConsts) > 0 { st.traitAssocConsts.insert(clone(name), clone(assocConsts)); };
     st.traitSupers.insert(clone(name), clone(supers));
@@ -3777,7 +3876,12 @@ fn declareTemplate(st: St, name: String, bounds: List<BoundInfo>, tm: Template) 
         hasSpecD = hasInsD || hasPostD;
         spPredD = if hasPostD { asyncSpecPredSpec(&st, fs.rty) } else { String::new() };
         st.hasGenericAsync = true;
+        savedRelDecl = clone(st.relaxedDropParams);
+        for drA in &declRelaxed {
+            if indexIn(&st.relaxedDropParams, &drA) < 0 { st.relaxedDropParams.push(clone(drA)); };
+        };
         st = preRegisterAsyncFnWithBounds(st, clone(name), &fs, &bounds, tm.boundsNode, tm.whereNode, &tm.projEqs, &tm.constEqs, isMayDiverge(&st, tm.term), true, hasSpecD, hasPostD, spPredD, tm.ins, tm.outs, tm.body);
+        st.relaxedDropParams = savedRelDecl;
         if st.status != 0 { return st; };
         st.genericOut.push(st.nid);
         futTyD = st.ty;
@@ -4263,7 +4367,7 @@ fn collectImpliedProjEqs(st: St, p: &String, pty: Int, tname: &String, args: &Li
             };
             for sbiC in 0..size(&subBoundsC) {
                 sbC = &get(subBoundsC, sbiC);
-                if (*sbC).p = anameC {
+                if (*sbC).p = anameC && !(*sbC).n.startsWith("?") {
                     let sbArgsC: List<Int> = [];
                     for sbaiC in 0..size(&(*sbC).ts) {
                         st = if colQual { substWithPlanWithQual(st, pty, &colPlan, tname, args, get(&(*sbC).ts, sbaiC)) } else { substWithPlan(st, pty, &colPlan, get(&(*sbC).ts, sbaiC)) };
@@ -4393,9 +4497,12 @@ fn expandImpliedBound(st: St, p: &String, pty: Int, tname: &String, args: &List<
             st = boundsWithEqsOf(st, bsNodeE);
             if st.status != 0 { return st; };
             subBoundsE = takeBoundsOut(&mut st);
+            taRelE = assocBoundsRelaxedDrop(&st.nodes, bsNodeE);
+            hasDropImpE = false;
             for sbiE in 0..size(&subBoundsE) {
                 sbE = &get(subBoundsE, sbiE);
-                if (*sbE).p = anameE {
+                if (*sbE).p = anameE && !(*sbE).n.startsWith("?") {
+                    if traitImpliesDropInState(&st, &(*sbE).n, 16) { hasDropImpE = true; };
                     let sbArgsE: List<Int> = [];
                     for sbaiE in 0..size(&(*sbE).ts) {
                         st = if expQual { substWithPlanWithQual(st, pty, &expPlan, tname, args, get(&(*sbE).ts, sbaiE)) } else { substWithPlan(st, pty, &expPlan, get(&(*sbE).ts, sbaiE)) };
@@ -4407,6 +4514,32 @@ fn expandImpliedBound(st: St, p: &String, pty: Int, tname: &String, args: &List<
                     st = expandImpliedBound(st, &projKeyE, projTE, &(*sbE).n, &sbArgsE, visited, nextDepthE);
                     if st.status != 0 { return st; };
                 };
+            };
+            if !taRelE && !hasDropImpE {
+                dropCapE = dropCapabilityName(&st);
+                st.activeBounds.push(BoundInfo { p: clone(projKeyE), n: dropCapE, ts: [], fnKind: Option::None });
+            };
+        };
+    };
+    if protocolIs(&st, "Future", tname) && size(args) = 0 && futureBridgeEligible(&st) {
+        lfProtoE = protocolName(&st, "LinearFuture");
+        if size(&lfProtoE.bytes) > 0 {
+            let emptyLfArgs: List<Int> = [];
+            st = boundAsImpl(st, p, pty, &lfProtoE, &emptyLfArgs);
+            st.activeBounds.push(BoundInfo { p: clone(*p), n: clone(lfProtoE), ts: [], fnKind: Option::None });
+            st = projTy(st, pty, clone(lfProtoE), 0 - 1, [], String::fromStr("Output"), []);
+            lfOutTy = st.ty;
+            st = projTy(st, pty, clone(*tname), 0 - 1, [], String::fromStr("Output"), []);
+            fOutTy = st.ty;
+            st.projEqs.push(ProjEq { lhs: lfOutTy, rhs: fOutTy });
+            st.hasProjections = true;
+            sSpec = String::fromStr("Spec");
+            if traitDeclaresAssoc(&st, &lfProtoE, &sSpec, 1) && traitDeclaresAssoc(&st, tname, &sSpec, 1) {
+                st = projTy(st, pty, clone(lfProtoE), 0 - 1, [], String::fromStr("Spec"), []);
+                lfSpecTy = st.ty;
+                st = projTy(st, pty, clone(*tname), 0 - 1, [], String::fromStr("Spec"), []);
+                fSpecTy = st.ty;
+                st.projEqs.push(ProjEq { lhs: lfSpecTy, rhs: fSpecTy });
             };
         };
     };
