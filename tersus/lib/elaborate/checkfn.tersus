@@ -13,6 +13,7 @@ import data::ast::ast {
     AstStatement,
     AstTermination,
     AstValidation,
+    AstValidations,
     AstValue
 };
 import data::codec::codec {
@@ -71,9 +72,11 @@ import elaborate::records {
     fromCodecs,
     isVar,
     listItems,
+    nameStr,
     nameText,
     namesText,
     nodeIn,
+    nodeRef,
     signatureOf,
     varName,
     flatArms
@@ -139,6 +142,7 @@ import elaborate::state {
     resolve,
     argAt,
     simpleTy,
+    simpleTyIn,
     storageShape,
     tyAt,
     tyHasScopedLifetime,
@@ -268,7 +272,7 @@ fn emitConstInitFn(st: St, initName: String, cty: Int, exprNode: Int, exprTypes:
     dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: emptyNames, ins: emptyIns, outs: outsNode, body: bodyRef, exports: emptyExports } });
     pr4a18 = st.nid; dP4v19 = emitVal(&mut st, pr4a18);
     fnExpr = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: fnNameNode, e: fnExpr } });
+    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: fnNameNode, e: fnExpr, isGhost: false } });
     assignNode = st.nid;
     st = fnTy(st, [], cty);
     fnTyId = st.ty;
@@ -313,6 +317,10 @@ fn checkConstDefItem(st: St, top: Bool, n: Int, tyNode: Int, eNode: Int, isPub: 
     st.consts.insert(clone(cname), ConstInfo { ty: cty, tyNode: tyNode, valNode: valNode, hasInt: hasI, intVal: iv, isPub: isPub });
     if hasI && iv >= 0 { st.hasProjections = true; };
     if size(&st.constEvalStack) > 0 { st.constEvalStack.pop(); };
+    if st.defState.stripProofs {
+        p9v6s = []; st.outs = p9v6s; stuCs = TE { node: 0 - 1, types: [] }; st.te = stuCs;
+        return st;
+    };
     initName = catStrS("$const_init$", cname);
     noEns = [];
     st = emitConstInitFn(st, initName, cty, texpr.node, &texpr.types, &ev.val, &noEns);
@@ -697,6 +705,10 @@ fn resolveTermination(st: St, t: Int) -> St ~ {
     if !(termNode is AstNode::Termination) { st.nid = t; return st; };
     term = (termNode as AstNode::Termination).value;
     if !(term is AstTermination::Shrinks) { st.nid = t; return st; };
+    if st.defState.stripProofs {
+        dNt = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+        return st;
+    };
     variant = (term as AstTermination::Shrinks).e;
     if !proofExpression(st, variant) { return typeErrorStr(st, "a termination measure cannot contain expression control flow"); };
     st = inferExpr(st, variant);
@@ -721,22 +733,63 @@ fn resolveTermination(st: St, t: Int) -> St ~ {
     ndEm9 = AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
     return st;
 };
+fn validationNeededWhenStripping(st: &St, v: Int, allowLiveRef: Bool) -> Bool ~ {
+    nr = nodeRef(&st.nodes, v);
+    if !(nr is Option::Some) { return false; };
+    nd = (nr as Option::Some).value;
+    if !(*nd is AstNode::Validation) { return false; };
+    vv = &((*nd) as AstNode::Validation).value;
+    if allowLiveRef && *vv is AstValidation::AssignProofVar { return true; };
+    if !(*vv is AstValidation::ProofAssert) { return false; };
+    opKind = proofLifetimeOpKind(&st.nodes, ((*vv) as AstValidation::ProofAssert).p);
+    if opKind = 1 || opKind = 2 { return true; };
+    if allowLiveRef {
+        if opKind = 3 { return true; };
+        if opKind = 4 {
+            liveNm = String::fromStr("live");
+            return !inScope(st, &liveNm) && !HashMap::contains(&st.fns, &liveNm) && !HashMap::contains(&st.templates, &liveNm) && !HashSet::contains(&st.ghostFns, &liveNm);
+        };
+    };
+    return false;
+};
 fn checkValidations(st: St, vs: Int) -> St ~ {
     savedIgn = st.ignoreRegions;
     st.ignoreRegions = true;
-    out = [];
-    for v in listItems(&st.nodes, vs) {
+    items = listItems(&st.nodes, vs);
+    if size(&items) = 0 { st.ignoreRegions = savedIgn; st.nid = vs; return st; };
+    if st.defState.stripProofs {
+        let kept: List<Int> = [];
+        for v in &items {
+            if validationNeededWhenStripping(&st, v, false) {
+                st = checkValidation(st, v);
+                if st.status != 0 { st.ignoreRegions = savedIgn; return st; };
+                kept.push(st.nid);
+            };
+        };
+        st.ignoreRegions = savedIgn;
+        dPs = emitValidations(&mut st, &kept);
+        return st;
+    };
+    out = List::withCapacity(size(&items));
+    changed = false;
+    for v in &items {
         st = checkValidation(st, v);
         if st.status != 0 { st.ignoreRegions = savedIgn; return st; };
+        if st.nid != v { changed = true; };
         out.push(st.nid);
     };
     st.ignoreRegions = savedIgn;
+    if !changed { st.nid = vs; return st; };
     dP4v50 = emitValidations(&mut st, &out);
     return st;
 };
 
 // The invariant of a struct is written with the names of its fields (checkInvariant); st.nid the checked invariant
 fn checkInvariant(st: St, names: &List<String>, types: &List<Int>, vs: Int) -> St ~ {
+    if st.defState.stripProofs {
+        dEis = emitIn(&mut st, AstNode::Validations { value: AstValidations::End });
+        return st;
+    };
     if listIsEmpty(&st.nodes, vs) { st.nid = vs; return st; };
     scope = oneScope();
     i = 0;
@@ -754,21 +807,49 @@ fn checkInvariant(st: St, names: &List<String>, types: &List<Int>, vs: Int) -> S
     return st;
 };
 fn validationOf(st: &St, v: Int) -> AstValidation ~ {
-    node = nodeIn(&st.nodes, v);
-    if node is AstNode::Validation { return clone((node as AstNode::Validation).value); };
+    nr = nodeRef(&st.nodes, v);
+    if nr is Option::Some {
+        node = (nr as Option::Some).value;
+        if *node is AstNode::Validation { return clone(((*node) as AstNode::Validation).value); };
+    };
     return AstValidation::Assume { p: 0 - 1 };
 };
 
+fn proofLifetimeOpKind(nodes: &List<AstNode>, p: Int) -> Int ~ {
+    nr = nodeRef(nodes, p);
+    if !(nr is Option::Some) { return 0; };
+    nd = (nr as Option::Some).value;
+    if !(*nd is AstNode::Proof) { return 0; };
+    pv = &((*nd) as AstNode::Proof).value;
+    if !(*pv is AstProof::FApp) { return 0; };
+    fnr = nodeRef(nodes, ((*pv) as AstProof::FApp).f);
+    if !(fnr is Option::Some) { return 0; };
+    fnNd = (fnr as Option::Some).value;
+    if !(*fnNd is AstNode::Proof) { return 0; };
+    fpv = &((*fnNd) as AstNode::Proof).value;
+    if !(*fpv is AstProof::ATerm) { return 0; };
+    nm = nameStr(nodes, ((*fpv) as AstProof::ATerm).n);
+    nv = nm.asStr();
+    if nv.same("$outlives") { return 1; };
+    if nv.same("$ty_outlives") { return 2; };
+    if nv.same("$live_ref") { return 3; };
+    if nv.same("live") { return 4; };
+    return 0;
+};
 fn proofLifetimeOpName(nodes: &List<AstNode>, p: Int) -> String ~ {
-    nd = nodeIn(nodes, p);
-    if !(nd is AstNode::Proof) { return String::new(); };
-    pv = (nd as AstNode::Proof).value;
-    if !(pv is AstProof::FApp) { return String::new(); };
-    fnNd = nodeIn(nodes, (pv as AstProof::FApp).f);
-    if !(fnNd is AstNode::Proof) { return String::new(); };
-    fpv = (fnNd as AstNode::Proof).value;
-    if !(fpv is AstProof::ATerm) { return String::new(); };
-    return nameText(nodes, (fpv as AstProof::ATerm).n);
+    nr = nodeRef(nodes, p);
+    if !(nr is Option::Some) { return String::new(); };
+    nd = (nr as Option::Some).value;
+    if !(*nd is AstNode::Proof) { return String::new(); };
+    pv = &((*nd) as AstNode::Proof).value;
+    if !(*pv is AstProof::FApp) { return String::new(); };
+    fnr = nodeRef(nodes, ((*pv) as AstProof::FApp).f);
+    if !(fnr is Option::Some) { return String::new(); };
+    fnNd = (fnr as Option::Some).value;
+    if !(*fnNd is AstNode::Proof) { return String::new(); };
+    fpv = &((*fnNd) as AstNode::Proof).value;
+    if !(*fpv is AstProof::ATerm) { return String::new(); };
+    return nameText(nodes, ((*fpv) as AstProof::ATerm).n);
 };
 fn proofStringArgsOf(nodes: &List<AstNode>, p: Int) -> List<String> ~ {
     let out: List<String> = [];
@@ -1640,8 +1721,8 @@ fn checkValidation(st: St, v: Int) -> St ~ {
     scrutinee = validationOf(st, v);
     match scrutinee {
         AstValidation::ProofAssert { p: p } => {
-            opName = proofLifetimeOpName(&st.nodes, p);
-            if opName.eqStr("$outlives") {
+            opKind = proofLifetimeOpKind(&st.nodes, p);
+            if opKind = 1 {
                 args = proofStringArgsOf(&st.nodes, p);
                 if size(&args) != 2 { return typeErrorStr(st, "malformed lifetime outlives assertion"); };
                 lhsL = clone(get(&args, 0));
@@ -1656,10 +1737,10 @@ fn checkValidation(st: St, v: Int) -> St ~ {
                     return typeErrorStrS(st, "undeclared lifetime in affirm outlives: ", rhsL);
                 };
                 st.lifetimeOutlives.push(LifetimeOutlivesBound { lhs: lhsL, rhs: rhsL });
-                dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: p } });
+                st.nid = v;
                 return st;
             };
-            if opName.eqStr("$ty_outlives") {
+            if opKind = 2 {
                 args = proofStringArgsOf(&st.nodes, p);
                 if size(&args) != 2 { return typeErrorStr(st, "malformed type outlives assertion"); };
                 tyNm = clone(get(&args, 0));
@@ -1699,10 +1780,15 @@ fn checkValidation(st: St, v: Int) -> St ~ {
                 if isStaticConcrete {
                     return emitProofAssertPair(st, String::fromStr("$ty_outlives"), String::fromStr("$static_concrete"), rhsLT);
                 };
-                dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: p } });
+                st.nid = v;
                 return st;
             };
-            if opName.eqStr("$live_ref") || (opName.eqStr("live") && !inScope(&st, &opName) && !HashMap::contains(&st.fns, &opName) && !HashMap::contains(&st.templates, &opName) && !HashSet::contains(&st.ghostFns, &opName)) {
+            isLiveRefOp = opKind = 3;
+            if opKind = 4 {
+                liveNm = String::fromStr("live");
+                isLiveRefOp = !inScope(&st, &liveNm) && !HashMap::contains(&st.fns, &liveNm) && !HashMap::contains(&st.templates, &liveNm) && !HashSet::contains(&st.ghostFns, &liveNm);
+            };
+            if isLiveRefOp {
                 argsL = proofStringArgsOf(&st.nodes, p);
                 if size(&argsL) != 1 { return typeErrorStr(st, "affirm live(r) expects a single reference or view variable name"); };
                 varNmL = clone(get(&argsL, 0));
@@ -1743,8 +1829,9 @@ fn checkValidation(st: St, v: Int) -> St ~ {
             if st.status != 0 { return st; };
             checked = st.nid;
             t = st.ty;
-            dIn102 = simpleTyIn(&mut st, TyKind::Bool);
-            st = expectStr(st, "affirmed proof", st.ty, t);
+            boolTyA = simpleTyIn(&mut st, TyKind::Bool);
+            if t != boolTyA { st = expectStr(st, "affirmed proof", boolTyA, t); };
+            if checked = p { st.nid = v; return st; };
             dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: checked } });
             return st;
         },
@@ -1753,8 +1840,9 @@ fn checkValidation(st: St, v: Int) -> St ~ {
             if st.status != 0 { return st; };
             checked = st.nid;
             t = st.ty;
-            dIn103 = simpleTyIn(&mut st, TyKind::Bool);
-            st = expectStr(st, "assumed proof", st.ty, t);
+            boolTyAs = simpleTyIn(&mut st, TyKind::Bool);
+            if t != boolTyAs { st = expectStr(st, "assumed proof", boolTyAs, t); };
+            if checked = p { st.nid = v; return st; };
             dEm9 = emitIn(&mut st, AstNode::Validation { value: AstValidation::Assume { p: checked } });
             return st;
         },

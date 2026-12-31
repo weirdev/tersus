@@ -138,7 +138,7 @@ class ManifestTest(unittest.TestCase):
             'direct_loop_guards', 'clone_elision', 'owned_row_keys', 'worker_wire',
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in proof_cache.lanes], [
-            ['proof_program_cache', 'ghost_validation_modes', 'validation_state_local_laws',
+            ['proof_program_cache', 'ghost_validation_modes', 'ghost_erasure_regression', 'validation_state_local_laws',
              'parallel_passes_regression:checked', 'property_models:checked',
              'inproc_workers:checked', 'inproc_workers:fast',
              'os_linux_freestanding:checked', 'os_linux_freestanding:fast',

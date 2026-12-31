@@ -36,6 +36,7 @@ import data::patternkeys::patternkeys { flatCoverageIdentity };
 
 import elaborate::calls { popScopeIn, bindInner, coerce, head, popScope, scopeLookup };
 import elaborate::checkfn { checkInvariant };
+import elaborate::checkghost { checkGhostPureExpr, isGhostTy, tyContainsNonGhostMutRef };
 import elaborate::common::common { DeclAttr, TyKind };
 import elaborate::core {
     baseNameOf,
@@ -322,15 +323,21 @@ fn recordWithLocal(st: St, name: &String) -> St ~ {
     st.withLocals.set(topIdx, cur);
     return st;
 };
-fn checkStatementLet(st: St, n: Int, e: Int) -> St ~ {
+fn checkStatementLetWithGhost(st: St, n: Int, e: Int, isGhost: Bool) -> St ~ {
     name = nameText(&st.nodes, n);
     st = notSize(st, &name);
     st = inferExpr(st, e);
     if st.status != 0 { return st; };
     texpr = takeTE(&mut st);
-    return bindCheckedLet(st, n, name, texpr);
+    return bindCheckedLetWithGhost(st, n, name, texpr, isGhost);
+};
+fn checkStatementLet(st: St, n: Int, e: Int) -> St ~ {
+    return checkStatementLetWithGhost(st, n, e, false);
 };
 fn bindCheckedLet(st: St, n: Int, name: String, texpr: TE) -> St ~ {
+    return bindCheckedLetWithGhost(st, n, name, texpr, false);
+};
+fn bindCheckedLetWithGhost(st: St, n: Int, name: String, texpr: TE, isGhost: Bool) -> St ~ {
     letTy = head(&texpr.types);
     if st.hasProjections {
         dIn101 = normalizeTyIn(&mut st, letTy);
@@ -345,7 +352,19 @@ fn bindCheckedLet(st: St, n: Int, name: String, texpr: TE) -> St ~ {
     ctxReg = st.ty;
     st = defaultRegions(st, letTy, ctxReg);
     st = recordWithLocal(st, &name);
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Let { n: n, e: texpr.node } });
+    if isGhost { st.defState.hasGhostBinding = true; };
+    letIsGhostTy = isGhostTy(&st, letTy);
+    if isGhost && !letIsGhostTy && !st.defState.stripProofs {
+        if tyContainsNonGhostMutRef(&st, letTy, 0) {
+            return typeErrorStr(st, "a ghost binding cannot hold a mutable reference to runtime state");
+        };
+        let emptyRV: HashSet<String> = HashSet::new();
+        pe = checkGhostPureExpr(&st, texpr.node, &emptyRV);
+        if size(&pe.bytes) > 0 { return typeError(st, pe); };
+    };
+    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Let { n: n, e: texpr.node, isGhost: isGhost } });
+    if letIsGhostTy { st.defState.rtGhostNodes.insert(0 -| st.nid -| 1); }
+    else if isGhost { st.defState.rtGhostNodes.insert(st.nid); };
     p9v9 = TE { node: st.nid, types: texpr.types }; st.te = p9v9;
     return st;
 };
@@ -498,6 +517,10 @@ fn rewriteVariantsWithNormalizedTypes(st: St, vs: Int, variantFieldTypes: &List<
     return st;
 };
 fn checkGenericStructInvariant(st: St, params: &List<String>, fieldNamesList: &List<String>, fieldTys: &List<Int>, invBounds: &List<BoundInfo>, invProjEqs: &List<ProjEq>, whereNode: Int, vs: Int) -> St ~ {
+    if st.defState.stripProofs {
+        dEgs = emitIn(&mut st, AstNode::Validations { value: AstValidations::End });
+        return st;
+    };
     if listIsEmpty(&st.nodes, vs) { st.nid = vs; return st; };
     sizes = [];
     types = [];
@@ -566,6 +589,7 @@ fn checkGenericStructInvariant(st: St, params: &List<String>, fieldNamesList: &L
     return st;
 };
 fn finishDeferredStructInv(st: St, s: Int) -> St ~ {
+    if st.defState.stripProofs { st.nid = s; return st; };
     stmt = stmtOf(st, s);
     if stmt is AstStatement::AttrDef {
         ad = stmt as AstStatement::AttrDef;
@@ -620,7 +644,9 @@ fn checkStatementStructDef(st: St, top: Bool, n: Int, ps: Int, fs: Int, vs: Int)
             if st.status != 0 { return st; };
             outFs = st.nid;
         };
-        if top && size(&st.activeBounds) > 0 && !listIsEmpty(&st.nodes, vs) {
+        if st.defState.stripProofs {
+            dEss = emitIn(&mut st, AstNode::Validations { value: AstValidations::End });
+        } else if top && size(&st.activeBounds) > 0 && !listIsEmpty(&st.nodes, vs) {
             st.nid = vs;
         } else {
             invBs = clone(st.activeBounds);
@@ -1064,7 +1090,7 @@ fn flatBinderLets(st: St, pattern: Int, subject: &String, actual: &String) -> St
             field = nameText(&st.nodes, pf.field);
             key = String::fromStr("Project");
             st = flatPatternExpr(st, &key, subject, actual, field);
-            ndLet = AstNode::Statement { value: AstStatement::Let { n: (sub as AstNode::PatBind).name, e: st.nid } };
+            ndLet = AstNode::Statement { value: AstStatement::Let { n: (sub as AstNode::PatBind).name, e: st.nid, isGhost: false } };
             d = emitIn(&mut st, ndLet);
             out.push(st.nid);
         };
@@ -1076,7 +1102,7 @@ fn flatBinderLets(st: St, pattern: Int, subject: &String, actual: &String) -> St
             field = nameText(&st.nodes, b.field);
             key = String::fromStr("Project");
             st = flatPatternExpr(st, &key, subject, actual, field);
-            nd = AstNode::Statement { value: AstStatement::Let { n: b.binder, e: st.nid } };
+            nd = AstNode::Statement { value: AstStatement::Let { n: b.binder, e: st.nid, isGhost: false } };
             d = emitIn(&mut st, nd);
             out.push(st.nid);
         };
@@ -1464,13 +1490,13 @@ fn stmtNodeHaveDecl(nodes: &List<AstNode>, s: Int) -> Bool ~ {
     if !((*snd) is AstNode::Statement) { return false; };
     stmt = ((*snd) as AstNode::Statement).value;
     match stmt {
-        AstStatement::Assign { n: an, e: ae } => {
+        AstStatement::Assign { n: an, e: ae, isGhost: ig } => {
             return exprHaveDecl(nodes, ae);
         },
         AstStatement::AssignDeref { a: aa, b: ab } => {
             return exprHaveDecl(nodes, aa) || exprHaveDecl(nodes, ab);
         },
-        AstStatement::Let { n: ln, e: le } => {
+        AstStatement::Let { n: ln, e: le, isGhost: ig } => {
             return exprHaveDecl(nodes, le);
         },
         AstStatement::Return { e: re } => {

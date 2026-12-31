@@ -174,28 +174,36 @@ fn replaceEnvMerged(ts: &List<Token>, a: &List<EnvEntry>, b: &List<EnvEntry>) ->
     };
     return out;
 };
-fn materializeCopyEnv(row: &List<Token>, shared: &List<List<EnvEntry>>) -> List<Token> ~ {
-    id = baseIndex(row);
-    if id < 0 { return clone(row); };
-    at = envStart(row);
-    own = envEntriesFast(row, at);
-    if id < size(shared) { return replaceEnvMerged(row, &own, &get(*shared, id)); };
-    return replaceEnv(row, &own);
+fn materializeCopyEnvOwned(row: List<Token>, shared: &List<List<EnvEntry>>) -> List<Token> ~ {
+    id = baseIndex(&row);
+    if id < 0 { return row; };
+    at = envStart(&row);
+    if id >= size(shared) || size(get(*shared, id)) = 0 {
+        if at >= 0 && at < size(&row) { row.set(at, word(String::fromStr("none"))); };
+        return row;
+    };
+    own = envEntriesFast(&row, at);
+    return replaceEnvMerged(&row, &own, &get(*shared, id));
 };
 fn blockHasBase(b: &FullBlock) -> Bool ~ {
     for row in &b.lines { if baseIndex(row) >= 0 { return true; }; };
     return false;
 };
 fn loopHasBase(l: &FullRecord) -> Bool ~ { return baseIndex(&l.tokens) >= 0; };
-fn materializeCopyLoop(l: &FullRecord, shared: &List<List<EnvEntry>>) -> FullRecord ~ {
-    return FullRecord { name: clone(l.name), defId: 0 - 1, tokens: materializeCopyEnv(&l.tokens, shared) };
+fn materializeCopyLoopOwned(l: FullRecord, shared: &List<List<EnvEntry>>) -> FullRecord ~ {
+    toks = mem::replace(&mut l.tokens, []);
+    l.tokens = materializeCopyEnvOwned(toks, shared);
+    l.defId = 0 - 1;
+    return l;
 };
 fn materializeCopyBlockInPlace(b: FullBlock, shared: &List<List<EnvEntry>>) -> FullBlock ~ {
     lines = mem::replace(&mut b.lines, []);
     nLines = size(&lines);
     for i in 0..nLines [{ affirm size(lines) = nLines; }] {
         if baseIndex(get(&lines, i)) >= 0 {
-            updated = materializeCopyEnv(get(&lines, i), shared);
+            (lines2, row) = listReplace(lines, i, []);
+            lines = lines2;
+            updated = materializeCopyEnvOwned(row, shared);
             lines.set(i, updated);
         };
     };
@@ -204,12 +212,14 @@ fn materializeCopyBlockInPlace(b: FullBlock, shared: &List<List<EnvEntry>>) -> F
 };
 fn prepareCopyFunction(fun: FullFunction, shared: &List<List<EnvEntry>>) -> FullFunction ~ {
     env = mem::replace(&mut fun.env, []);
-    if baseIndex(&env) >= 0 { env = materializeCopyEnv(&env, shared); };
+    if baseIndex(&env) >= 0 { env = materializeCopyEnvOwned(env, shared); };
     loops = mem::replace(&mut fun.loops, []);
     nLoops = size(&loops);
     for i in 0..nLoops [{ affirm size(loops) = nLoops; }] {
         if loopHasBase(get(&loops, i)) {
-            updated = materializeCopyLoop(get(&loops, i), shared);
+            (loops2, lp) = listReplace(loops, i, FullRecord { name: String::new(), defId: 0 - 1, tokens: [] });
+            loops = loops2;
+            updated = materializeCopyLoopOwned(lp, shared);
             loops.set(i, updated);
         };
     };
@@ -318,38 +328,48 @@ fn collectRowNeededNames(payRow: &List<Token>, arena: &List<AstNode>, fnLifted: 
     };
     return out;
 };
-fn materializeCopyEnvFiltered(row: &List<Token>, rootBases: &List<List<EnvEntry>>, extraTables: &BoundedBaseTables, needed: &HashSet<String>) -> List<Token> ~ {
-    id = baseIndex(row);
-    if id < 0 { return clone(row); };
-    at = envStart(row);
-    own = envEntriesFast(row, at);
+fn materializeCopyEnvFilteredOwned(row: List<Token>, rootBases: &List<List<EnvEntry>>, extraTables: &BoundedBaseTables, needed: &HashSet<String>) -> List<Token> ~ {
+    id = baseIndex(&row);
+    if id < 0 { return row; };
+    at = envStart(&row);
     if id >= size(rootBases) || id >= size(&extraTables.extra) || id >= size(&extraTables.extraIdx) {
-        return replaceEnv(row, &own);
+        if at >= 0 && at < size(&row) { row.set(at, word(String::fromStr("none"))); };
+        return row;
     };
     rb = &get(*rootBases, id);
     extList = &get(extraTables.extra, id);
     extIdx = &get(extraTables.extraIdx, id);
     let extraPick: List<EnvEntry> = [];
-    for ni in 0..needed.size() {
-        if ni < needed.size() {
-            nm = needed.elementRef(ni);
-            ei = extIdx.lookupIndex(nm);
-            if ei >= 0 {
-                pos = *extIdx.valueRefAt(ei);
-                if pos >= 0 && pos < size(extList) {
-                    extraPick.push(clone(get(extList, pos)));
+    if size(extList) > 0 {
+        for ni in 0..needed.size() {
+            if ni < needed.size() {
+                nm = needed.elementRef(ni);
+                ei = extIdx.lookupIndex(nm);
+                if ei >= 0 {
+                    pos = *extIdx.valueRefAt(ei);
+                    if pos >= 0 && pos < size(extList) {
+                        extraPick.push(clone(get(extList, pos)));
+                    };
                 };
             };
         };
     };
     if size(&extraPick) = 0 {
-        return replaceEnvMerged(row, &own, rb);
+        if size(rb) = 0 {
+            if at >= 0 && at < size(&row) { row.set(at, word(String::fromStr("none"))); };
+            return row;
+        };
+        own0 = envEntriesFast(&row, at);
+        return replaceEnvMerged(&row, &own0, rb);
     };
-    let basePick: List<EnvEntry> = List::withCapacity(size(rb) + size(&extraPick));
+    own = envEntriesFast(&row, at);
+    bpCap = size(rb) +| size(&extraPick);
+    if bpCap < 0 { bpCap = 0; };
+    let basePick: List<EnvEntry> = List::withCapacity(bpCap);
     for ri in 0..size(rb) { basePick.push(clone(get(rb, ri))); };
     for xi in 0..size(&extraPick) { basePick.push(clone(get(&extraPick, xi))); };
     orderedBase = orderEntries(basePick);
-    return replaceEnvMerged(row, &own, &orderedBase);
+    return replaceEnvMerged(&row, &own, &orderedBase);
 };
 fn isVariadicCopyFn(fun: &FullFunction) -> Bool ~ {
     ps = copyTypeParams(fun);
@@ -358,17 +378,29 @@ fn isVariadicCopyFn(fun: &FullFunction) -> Bool ~ {
     };
     return false;
 };
+fn baseIsEmptyFiltered(id: Int, rootBases: &List<List<EnvEntry>>, extraTables: &BoundedBaseTables) -> Bool ~ {
+    if id < 0 || id >= size(rootBases) || id >= size(&extraTables.extra) { return true; };
+    return size(get(*rootBases, id)) = 0 && size(get(&extraTables.extra, id)) = 0;
+};
 fn materializeCopyBlockFilteredInPlace(b: FullBlock, arena: &List<AstNode>, rootBases: &List<List<EnvEntry>>, boundedBases: &List<List<EnvEntry>>, extraTables: &BoundedBaseTables, fnLifted: &HashSet<String>) -> FullBlock ~ {
     lines = mem::replace(&mut b.lines, []);
     nLines = size(&lines);
     for i in 0..nLines [{ affirm size(lines) = nLines; }] {
-        row = get(&lines, i);
-        if baseIndex(row) >= 0 {
-            updated = if wordIs(row, 0, "ghost") && wordIs(row, 1, "validation") {
-                needed = collectRowNeededNames(row, arena, fnLifted);
-                materializeCopyEnvFiltered(row, rootBases, extraTables, &needed)
+        bid = baseIndex(get(&lines, i));
+        if bid >= 0 {
+            (lines2, row) = listReplace(lines, i, []);
+            lines = lines2;
+            updated = if wordIs(&row, 0, "ghost") && wordIs(&row, 1, "validation") {
+                if baseIsEmptyFiltered(bid, rootBases, extraTables) {
+                    at = envStart(&row);
+                    if at >= 0 && at < size(&row) { row.set(at, word(String::fromStr("none"))); };
+                    row
+                } else {
+                    needed = collectRowNeededNames(&row, arena, fnLifted);
+                    materializeCopyEnvFilteredOwned(row, rootBases, extraTables, &needed)
+                }
             } else {
-                materializeCopyEnv(row, boundedBases)
+                materializeCopyEnvOwned(row, boundedBases)
             };
             lines.set(i, updated);
         };
@@ -379,18 +411,34 @@ fn materializeCopyBlockFilteredInPlace(b: FullBlock, arena: &List<AstNode>, root
 fn prepareCopyFunctionBounded(fun: FullFunction, arena: &List<AstNode>, rootBases: &List<List<EnvEntry>>, boundedBases: &List<List<EnvEntry>>, extraTables: &BoundedBaseTables, fnLifted: &HashSet<String>) -> FullFunction ~ {
     if isVariadicCopyFn(&fun) { return prepareCopyFunction(fun, boundedBases); };
     env = mem::replace(&mut fun.env, []);
-    if baseIndex(&env) >= 0 {
-        neededEnv = collectRowNeededNames(&fun.spec, arena, fnLifted);
-        env = materializeCopyEnvFiltered(&env, rootBases, extraTables, &neededEnv);
+    envBid = baseIndex(&env);
+    if envBid >= 0 {
+        if baseIsEmptyFiltered(envBid, rootBases, extraTables) {
+            at = envStart(&env);
+            if at >= 0 && at < size(&env) { env.set(at, word(String::fromStr("none"))); };
+        } else {
+            neededEnv = collectRowNeededNames(&fun.spec, arena, fnLifted);
+            env = materializeCopyEnvFilteredOwned(env, rootBases, extraTables, &neededEnv);
+        };
     };
     loops = mem::replace(&mut fun.loops, []);
     nLoops = size(&loops);
     for i in 0..nLoops [{ affirm size(loops) = nLoops; }] {
-        if loopHasBase(&get(loops, i)) {
-            lp = &get(loops, i);
-            neededLp = collectRowNeededNames(&(*lp).tokens, arena, fnLifted);
-            updated = FullRecord { name: clone((*lp).name), defId: 0 - 1, tokens: materializeCopyEnvFiltered(&(*lp).tokens, rootBases, extraTables, &neededLp) };
-            loops.set(i, updated);
+        lpBid = baseIndex(&get(loops, i).tokens);
+        if lpBid >= 0 {
+            (loops2, lp) = listReplace(loops, i, FullRecord { name: String::new(), defId: 0 - 1, tokens: [] });
+            loops = loops2;
+            toks = mem::replace(&mut lp.tokens, []);
+            if baseIsEmptyFiltered(lpBid, rootBases, extraTables) {
+                at = envStart(&toks);
+                if at >= 0 && at < size(&toks) { toks.set(at, word(String::fromStr("none"))); };
+                lp.tokens = toks;
+            } else {
+                neededLp = collectRowNeededNames(&toks, arena, fnLifted);
+                lp.tokens = materializeCopyEnvFilteredOwned(toks, rootBases, extraTables, &neededLp);
+            };
+            lp.defId = 0 - 1;
+            loops.set(i, lp);
         };
     };
     blocks = mem::replace(&mut fun.blocks, []);
