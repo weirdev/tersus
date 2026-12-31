@@ -1,16 +1,20 @@
-import data::ast::ast { AstNode, AstRel };
+import data::ast::ast { AstBuiltin, AstName, AstNode, AstProof, AstRel, AstValidation, AstValue };
 import data::intrinsics::intrinsics { AstPrim, astPrimFromAnyWord };
 
 import mir::encode::proofbuilders {
     mkInt,
-    mkBool,
-    mkAtomStr,
-    mkBVarStr,
-    mkPrimOp,
+    mkApp,
+    mkBuiltinProof,
+    mkProofList,
     mkRel,
-    mkImplies,
-    mkForallStr,
     mkAssert
+};
+import mir::encode::wire {
+    SplitPayload,
+    ghostSnapExtra,
+    ghostSnapInts,
+    splitAddName,
+    splitAddPayload
 };
 
 // Exact port of BuiltinRegistry.hs pointer/block/uninit primitive contracts
@@ -27,137 +31,687 @@ struct BuiltinSpec {
 };
 struct ClausesAcc { pub extra: List<AstNode>, pub clauses: List<Int> };
 
-fn sInt(base: &List<AstNode>, extra: &mut List<AstNode>, n: Int) -> Int ~ {
-    cur = mem::replace(extra, []);
-    r = mkInt(base, cur, n);
-    *extra = r.extra;
-    return r.id;
+ghost fn ghostIsAssertAtEnd(e0: &List<AstNode>, extra: &List<AstNode>) -> Bool
+    [{ affirm size(e0) < size(extra); }]
+    [{ affirm return === isAssertNode(get(extra, size(e0))); }]
+{
+    return isAssertNode(&get(*extra, size(e0)));
 };
-fn sBool(base: &List<AstNode>, extra: &mut List<AstNode>, b: Bool) -> Int ~ {
-    cur = mem::replace(extra, []);
-    r = mkBool(base, cur, b);
-    *extra = r.extra;
-    return r.id;
+
+ghost fn isAssertNode(nd: &AstNode) -> Bool
+    [{}]
+    [{
+        affirm return === true => (*nd) is AstNode::Validation;
+        affirm return === true
+            => ((*nd) as AstNode::Validation).value is AstValidation::ProofAssert;
+        affirm (*nd) is AstNode::Validation
+            => ((*nd) as AstNode::Validation).value is AstValidation::ProofAssert
+            => return === true;
+    }]
+{
+    if !((*nd) is AstNode::Validation) { return false; };
+    if ((*nd) as AstNode::Validation).value is AstValidation::ProofAssert { return true; };
+    return false;
 };
-fn sAtom<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, name: Str<'a>) -> Int ~ {
-    cur = mem::replace(extra, []);
-    r = mkAtomStr(base, cur, name);
-    *extra = r.extra;
-    return r.id;
+
+ghost fn keepsAssertNode(a: &AstNode, b: &AstNode) -> Bool
+    [{}]
+    [{
+        affirm return === true => isAssertNode(a) === true => isAssertNode(b) === true;
+        affirm *a === *b => return === true;
+        affirm isAssertNode(a) === false => return === true;
+        affirm isAssertNode(b) === true => return === true;
+    }]
+{
+    if !isAssertNode(a) { return true; };
+    if isAssertNode(b) { return true; };
+    return false;
 };
-fn sBVar<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, name: Str<'a>) -> Int ~ {
-    cur = mem::replace(extra, []);
-    r = mkBVarStr(base, cur, name);
-    *extra = r.extra;
-    return r.id;
+
+ghost fn firstBadKeepsAssert(e0: &List<AstNode>, e1: &List<AstNode>) -> Int
+    [{ affirm size(e1) >= size(e0); }]
+    [{
+        affirm return >= 0;
+        affirm return <= size(e0);
+        affirm return < size(e0) => keepsAssertNode(get(e0, return), get(e1, return)) === false;
+        affirm forall j in 0..return: keepsAssertNode(get(e0, j), get(e1, j)) === true;
+    }]
+{
+    n = size(e0);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(e0);
+            affirm size(e1) >= n;
+            affirm forall j in 0..i: keepsAssertNode(get(e0, j), get(e1, j)) === true;
+        }]
+        shrinks n - i
+    {
+        if !keepsAssertNode(&get(*e0, i), &get(*e1, i)) { return i; };
+        i = i + 1;
+    };
+    return n;
 };
-fn sPrim(base: &List<AstNode>, extra: &mut List<AstNode>, op: AstPrim, args: &List<Int>) -> Int ~ {
-    cur = mem::replace(extra, []);
-    r = mkPrimOp(base, cur, op, args);
-    *extra = r.extra;
-    return r.id;
+
+ghost fn keepsAsserts(e0: &List<AstNode>, e1: &List<AstNode>) -> Bool
+    [{}]
+    [{
+        affirm return === true => size(e1) >= size(e0);
+        affirm return === true => firstBadKeepsAssert(e0, e1) = size(e0);
+        affirm size(e1) >= size(e0) => firstBadKeepsAssert(e0, e1) = size(e0) => return === true;
+    }]
+{
+    if size(e1) < size(e0) { return false; };
+    if firstBadKeepsAssert(e0, e1) = size(e0) { return true; };
+    return false;
 };
-fn sPrim0(base: &List<AstNode>, extra: &mut List<AstNode>, op: AstPrim) -> Int ~ {
-    return sPrim(base, extra, op, []);
-};
-fn sPrim1(base: &List<AstNode>, extra: &mut List<AstNode>, op: AstPrim, a0: Int) -> Int ~ {
-    return sPrim(base, extra, op, [a0]);
-};
-fn sPrim2(base: &List<AstNode>, extra: &mut List<AstNode>, op: AstPrim, a0: Int, a1: Int) -> Int ~ {
-    return sPrim(base, extra, op, [a0, a1]);
-};
-fn sPlus(base: &List<AstNode>, extra: &mut List<AstNode>, x: Int, y: Int) -> Int ~ {
-    return sPrim2(base, extra, AstPrim::Plus, x, y);
-};
-fn sMinus(base: &List<AstNode>, extra: &mut List<AstNode>, x: Int, y: Int) -> Int ~ {
-    return sPrim2(base, extra, AstPrim::Minus, x, y);
-};
-fn sRel(base: &List<AstNode>, extra: &mut List<AstNode>, rel: AstRel, lhs: Int, rhs: Int) -> Int ~ {
-    cur = mem::replace(extra, []);
-    r = mkRel(base, cur, rel, lhs, rhs);
-    *extra = r.extra;
-    return r.id;
-};
-fn sImplies(base: &List<AstNode>, extra: &mut List<AstNode>, g: Int, c: Int) -> Int ~ {
-    cur = mem::replace(extra, []);
-    r = mkImplies(base, cur, g, c);
-    *extra = r.extra;
-    return r.id;
-};
-fn sForall<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, j: Str<'a>, guards: &List<Int>, body: Int) -> Int ~ {
-    cur = mem::replace(extra, []);
-    r = mkForallStr(base, cur, j, guards, body);
-    *extra = r.extra;
-    return r.id;
-};
-fn sIndexIn<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, j: Str<'a>, lo: Int, hi: Int, body: Int) -> Int ~ {
-    vj1 = sBVar(base, extra, j);
-    g1 = sRel(base, extra, AstRel::GtEq, vj1, lo);
-    vj2 = sBVar(base, extra, j);
-    g2 = sRel(base, extra, AstRel::Lt, vj2, hi);
-    return sForall(base, extra, j, [g1, g2], body);
-};
-fn sBlockField<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, prim: AstPrim, varName: Str<'a>) -> Int ~ {
-    v = sAtom(base, extra, varName);
-    return sPrim1(base, extra, prim, v);
-};
-fn sBlockFilled<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, bVar: Str<'a>, idxNode: Int) -> Int ~ {
-    arr = sBlockField(base, extra, AstPrim::BlockFilled, bVar);
-    return sPrim2(base, extra, AstPrim::Get, arr, idxNode);
-};
-fn sBlockAt<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, bVar: Str<'a>, idxNode: Int) -> Int ~ {
-    arr = sBlockField(base, extra, AstPrim::BlockContents, bVar);
-    return sPrim2(base, extra, AstPrim::Get, arr, idxNode);
-};
-fn sClause(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, proofNode: Int) -> Int ~ {
-    cur = mem::replace(extra, []);
-    a = mkAssert(base, cur, proofNode);
-    *extra = a.extra;
-    (*clauses).push(a.id);
+
+ghost fn lemmaKeepsRefl(e: &List<AstNode>) -> Int
+    [{}]
+    [{ affirm keepsAsserts(e, e) === true; }]
+{
+    q = firstBadKeepsAssert(e, e);
+    if q < size(e) {
+        affirm get(e, q) === get(e, q);
+        affirm keepsAssertNode(get(e, q), get(e, q)) === true;
+    };
+    affirm q = size(e);
     return 0;
 };
-fn sRelClause(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rel: AstRel, lhs: Int, rhs: Int) -> Int ~ {
+
+ghost fn lemmaPrefixToKeeps(e0: &List<AstNode>, e1: &List<AstNode>) -> Int
+    [{ affirm size(e1) >= size(e0); affirm forall i in 0..size(e0): get(e1, i) === get(e0, i); }]
+    [{ affirm keepsAsserts(e0, e1) === true; }]
+{
+    q = firstBadKeepsAssert(e0, e1);
+    if q < size(e0) {
+        affirm get(e1, q) === get(e0, q);
+        affirm keepsAssertNode(get(e0, q), get(e1, q)) === true;
+    };
+    affirm q = size(e0);
+    return 0;
+};
+
+ghost fn lemmaKeepsTrans(e0: &List<AstNode>, e1: &List<AstNode>, e2: &List<AstNode>) -> Int
+    [{ affirm keepsAsserts(e0, e1) === true; affirm keepsAsserts(e1, e2) === true; }]
+    [{ affirm keepsAsserts(e0, e2) === true; }]
+{
+    affirm size(e1) >= size(e0);
+    affirm size(e2) >= size(e1);
+    r01 = firstBadKeepsAssert(e0, e1);
+    r12 = firstBadKeepsAssert(e1, e2);
+    q = firstBadKeepsAssert(e0, e2);
+    if q < size(e0) {
+        affirm r01 = size(e0);
+        k01 = keepsAssertNode(&get(*e0, q), &get(*e1, q));
+        affirm k01 === true;
+        affirm r12 = size(e1);
+        k12 = keepsAssertNode(&get(*e1, q), &get(*e2, q));
+        affirm k12 === true;
+        if isAssertNode(&get(*e0, q)) {
+            affirm isAssertNode(get(e1, q)) === true;
+            affirm isAssertNode(get(e2, q)) === true;
+            k02 = keepsAssertNode(&get(*e0, q), &get(*e2, q));
+            affirm k02 === true;
+        } else {
+            k02 = keepsAssertNode(&get(*e0, q), &get(*e2, q));
+            affirm k02 === true;
+        };
+    };
+    affirm q = size(e0);
+    return 0;
+};
+
+ghost fn isAssertClauseInExtra(base: &List<AstNode>, extra: &List<AstNode>, cid: Int) -> Bool
+    [{}]
+    [{
+        affirm return === true => cid >= size(base);
+        affirm return === true => cid < size(base) + size(extra);
+        affirm return === true => isAssertNode(get(extra, cid - size(base))) === true;
+        affirm cid >= size(base)
+            => cid < size(base) + size(extra)
+            => isAssertNode(get(extra, cid - size(base))) === true
+            => return === true;
+    }]
+{
+    nb = size(base);
+    if cid < nb { return false; };
+    idx = cid - nb;
+    if idx >= size(extra) { return false; };
+    if isAssertNode(&get(*extra, idx)) { return true; };
+    return false;
+};
+
+ghost fn firstNonAssertInExtra(base: &List<AstNode>, extra: &List<AstNode>, clauses: &List<Int>) -> Int
+    [{}]
+    [{
+        affirm return >= 0;
+        affirm return <= size(clauses);
+        affirm return < size(clauses)
+            => isAssertClauseInExtra(base, extra, get(clauses, return)) === false;
+        affirm forall j in 0..return: isAssertClauseInExtra(base, extra, get(clauses, j)) === true;
+    }]
+{
+    n = size(clauses);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(clauses);
+            affirm forall j in 0..i: isAssertClauseInExtra(base, extra, get(clauses, j)) === true;
+        }]
+        shrinks n - i
+    {
+        if !isAssertClauseInExtra(base, extra, get(clauses, i)) { return i; };
+        i = i + 1;
+    };
+    return n;
+};
+
+ghost fn allAssertClauses(base: &List<AstNode>, extra: &List<AstNode>, clauses: &List<Int>) -> Bool
+    [{}]
+    [{
+        affirm size(clauses) = 0 => return === true;
+        affirm return === true => firstNonAssertInExtra(base, extra, clauses) = size(clauses);
+        affirm firstNonAssertInExtra(base, extra, clauses) = size(clauses) => return === true;
+    }]
+{
+    if firstNonAssertInExtra(base, extra, clauses) = size(clauses) { return true; };
+    return false;
+};
+
+ghost fn lemmaKeepsAssertsExtends(base: &List<AstNode>, e0: &List<AstNode>, e1: &List<AstNode>, clauses: &List<Int>) -> Int
+    [{ affirm keepsAsserts(e0, e1) === true; affirm allAssertClauses(base, e0, clauses) === true; }]
+    [{ affirm allAssertClauses(base, e1, clauses) === true; }]
+{
+    affirm size(e1) >= size(e0);
+    r01 = firstBadKeepsAssert(e0, e1);
+    f0 = firstNonAssertInExtra(base, e0, clauses);
+    affirm f0 = size(clauses);
+    q = firstNonAssertInExtra(base, e1, clauses);
+    if q < size(clauses) {
+        cid = get(clauses, q);
+        affirm isAssertClauseInExtra(base, e0, cid) === true;
+        idx = cid - size(base);
+        affirm idx >= 0;
+        affirm idx < size(e0);
+        affirm r01 = size(e0);
+        k = keepsAssertNode(&get(*e0, idx), &get(*e1, idx));
+        affirm k === true;
+        affirm isAssertNode(get(e0, idx)) === true;
+        affirm isAssertNode(get(e1, idx)) === true;
+        affirm cid >= size(base);
+        affirm cid < size(base) + size(e1);
+        affirm isAssertNode(get(e1, cid - size(base))) === true;
+        c1 = isAssertClauseInExtra(base, e1, cid);
+        affirm c1 === true;
+        affirm isAssertClauseInExtra(base, e1, cid) === true;
+    };
+    affirm q = size(clauses);
+    return 0;
+};
+
+ghost fn lemmaKeepsAssertsPush(
+    base: &List<AstNode>,
+    e0: &List<AstNode>,
+    e1: &List<AstNode>,
+    clauses0: &List<Int>,
+    clauses1: &List<Int>
+) -> Int
+    [{
+        affirm keepsAsserts(e0, e1) === true;
+        affirm allAssertClauses(base, e0, clauses0) === true;
+        affirm size(clauses1) = size(clauses0) + 1;
+        affirm forall i in 0..size(clauses0): get(clauses1, i) = get(clauses0, i);
+        affirm isAssertClauseInExtra(base, e1, get(clauses1, size(clauses0))) === true;
+    }]
+    [{ affirm allAssertClauses(base, e1, clauses1) === true; }]
+{
+    dExt = lemmaKeepsAssertsExtends(base, e0, e1, clauses0);
+    f1 = firstNonAssertInExtra(base, e1, clauses0);
+    affirm f1 = size(clauses0);
+    q = firstNonAssertInExtra(base, e1, clauses1);
+    if q < size(clauses1) {
+        if q < size(clauses0) {
+            affirm get(clauses1, q) = get(clauses0, q);
+            affirm isAssertClauseInExtra(base, e1, get(clauses0, q)) === true;
+        } else {
+            affirm q = size(clauses0);
+            affirm isAssertClauseInExtra(base, e1, get(clauses1, q)) === true;
+        };
+    };
+    affirm q = size(clauses1);
+    return 0;
+};
+
+ghost fn lemmaMaybeKeepsAssertsExtends(base: &List<AstNode>, e0: &List<AstNode>, e1: &List<AstNode>, clauses: &List<Int>) -> Int
+    [{ affirm keepsAsserts(e0, e1) === true; }]
+    [{
+        affirm allAssertClauses(base, e0, clauses) === true
+            => allAssertClauses(base, e1, clauses) === true;
+    }]
+{
+    if allAssertClauses(base, e0, clauses) {
+        d = lemmaKeepsAssertsExtends(base, e0, e1, clauses);
+    };
+    return 0;
+};
+
+ghost fn lemmaMaybeKeepsAssertsPush(
+    base: &List<AstNode>,
+    e0: &List<AstNode>,
+    e1: &List<AstNode>,
+    clauses0: &List<Int>,
+    clauses1: &List<Int>
+) -> Int
+    [{
+        affirm keepsAsserts(e0, e1) === true;
+        affirm size(clauses1) = size(clauses0) + 1;
+        affirm forall i in 0..size(clauses0): get(clauses1, i) = get(clauses0, i);
+        affirm isAssertClauseInExtra(base, e1, get(clauses1, size(clauses0))) === true;
+    }]
+    [{
+        affirm allAssertClauses(base, e0, clauses0) === true
+            => allAssertClauses(base, e1, clauses1) === true;
+    }]
+{
+    if allAssertClauses(base, e0, clauses0) {
+        d = lemmaKeepsAssertsPush(base, e0, e1, clauses0, clauses1);
+    };
+    return 0;
+};
+
+fn sInt(base: &List<AstNode>, extra: &mut List<AstNode>, n: Int) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    r = mkInt(base, mem::replace(extra, []), n);
+    ghost d0 = lemmaPrefixToKeeps(&e0, &r.extra);
+    *extra = r.extra;
+    return r.id;
+};
+fn sBool(base: &List<AstNode>, extra: &mut List<AstNode>, b: Bool) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    v = splitAddPayload(base, mem::replace(extra, []), AstNode::Value { value: AstValue::VBool { b: b } });
+    r = splitAddPayload(base, v.extra, AstNode::Proof { value: AstProof::CTerm { v: v.id } });
+    ghost d0 = lemmaPrefixToKeeps(&e0, &r.extra);
+    *extra = r.extra;
+    return r.id;
+};
+fn sAtom<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, name: Str<'a>) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    n = splitAddName(base, mem::replace(extra, []), name.toString());
+    r = splitAddPayload(base, n.extra, AstNode::Proof { value: AstProof::ATerm { n: n.id } });
+    ghost d0 = lemmaPrefixToKeeps(&e0, &r.extra);
+    *extra = r.extra;
+    return r.id;
+};
+fn sBVar<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, name: Str<'a>) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    n = splitAddName(base, mem::replace(extra, []), name.toString());
+    r = splitAddPayload(base, n.extra, AstNode::Proof { value: AstProof::BVar { n: n.id } });
+    ghost d0 = lemmaPrefixToKeeps(&e0, &r.extra);
+    *extra = r.extra;
+    return r.id;
+};
+fn sPrim(base: &List<AstNode>, extra: &mut List<AstNode>, op: AstPrim, args: &List<Int>) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    f = mkBuiltinProof(base, mem::replace(extra, []), AstBuiltin::Primitive { op: op });
+    r = mkApp(base, f.extra, f.id, args);
+    ghost d0 = lemmaPrefixToKeeps(&e0, &r.extra);
+    *extra = r.extra;
+    return r.id;
+};
+fn sPrim0(base: &List<AstNode>, extra: &mut List<AstNode>, op: AstPrim) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    return sPrim(base, extra, op, []);
+};
+fn sPrim1(base: &List<AstNode>, extra: &mut List<AstNode>, op: AstPrim, a0: Int) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    return sPrim(base, extra, op, [a0]);
+};
+fn sPrim2(base: &List<AstNode>, extra: &mut List<AstNode>, op: AstPrim, a0: Int, a1: Int) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    return sPrim(base, extra, op, [a0, a1]);
+};
+fn sPlus(base: &List<AstNode>, extra: &mut List<AstNode>, x: Int, y: Int) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    return sPrim2(base, extra, AstPrim::Plus, x, y);
+};
+fn sMinus(base: &List<AstNode>, extra: &mut List<AstNode>, x: Int, y: Int) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    return sPrim2(base, extra, AstPrim::Minus, x, y);
+};
+fn sRel(base: &List<AstNode>, extra: &mut List<AstNode>, rel: AstRel, lhs: Int, rhs: Int) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    r = mkRel(base, mem::replace(extra, []), rel, lhs, rhs);
+    ghost d0 = lemmaPrefixToKeeps(&e0, &r.extra);
+    *extra = r.extra;
+    return r.id;
+};
+fn sImplies(base: &List<AstNode>, extra: &mut List<AstNode>, g: Int, c: Int) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    r = splitAddPayload(base, mem::replace(extra, []), AstNode::Proof { value: AstProof::Implies { lhs: g, rhs: c } });
+    ghost d0 = lemmaPrefixToKeeps(&e0, &r.extra);
+    *extra = r.extra;
+    return r.id;
+};
+fn sForall<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, j: Str<'a>, guards: &List<Int>, body: Int) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    vn = splitAddName(base, mem::replace(extra, []), j.toString());
+    gs = mkProofList(base, vn.extra, guards);
+    r = splitAddPayload(base, gs.extra, AstNode::Proof { value: AstProof::Forall { n: vn.id, gs: gs.id, b: body } });
+    ghost d0 = lemmaPrefixToKeeps(&e0, &r.extra);
+    *extra = r.extra;
+    return r.id;
+};
+fn sIndexIn<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, j: Str<'a>, lo: Int, hi: Int, body: Int) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    vj1 = sBVar(base, extra, j);
+    ghost e1 = ghostSnapExtra(extra);
+    g1 = sRel(base, extra, AstRel::GtEq, vj1, lo);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    ghost e2 = ghostSnapExtra(extra);
+    vj2 = sBVar(base, extra, j);
+    ghost t2 = lemmaKeepsTrans(&e0, &e2, extra);
+    ghost e3 = ghostSnapExtra(extra);
+    g2 = sRel(base, extra, AstRel::Lt, vj2, hi);
+    ghost t3 = lemmaKeepsTrans(&e0, &e3, extra);
+    ghost e4 = ghostSnapExtra(extra);
+    res = sForall(base, extra, j, [g1, g2], body);
+    ghost t4 = lemmaKeepsTrans(&e0, &e4, extra);
+    return res;
+};
+fn sBlockField<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, prim: AstPrim, varName: Str<'a>) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    v = sAtom(base, extra, varName);
+    ghost e1 = ghostSnapExtra(extra);
+    res = sPrim1(base, extra, prim, v);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    return res;
+};
+fn sBlockFilled<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, bVar: Str<'a>, idxNode: Int) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    arr = sBlockField(base, extra, AstPrim::BlockFilled, bVar);
+    ghost e1 = ghostSnapExtra(extra);
+    res = sPrim2(base, extra, AstPrim::Get, arr, idxNode);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    return res;
+};
+fn sBlockAt<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, bVar: Str<'a>, idxNode: Int) -> Int writes(extra)
+    [{}]
+    [{ affirm keepsAsserts(old(*extra), *extra) === true; }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    arr = sBlockField(base, extra, AstPrim::BlockContents, bVar);
+    ghost e1 = ghostSnapExtra(extra);
+    res = sPrim2(base, extra, AstPrim::Get, arr, idxNode);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    return res;
+};
+fn sClause(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, proofNode: Int) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 1;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    ghost c0 = ghostSnapInts(clauses);
+    a = mkAssert(base, mem::replace(extra, []), proofNode);
+    ghost dK = lemmaPrefixToKeeps(&e0, &a.extra);
+    *extra = a.extra;
+    (*clauses).push(a.id);
+    affirm a.id = size(base) + size(e0);
+    affirm a.id >= size(base);
+    affirm a.id < size(base) + size(*extra);
+    ghost gNd = ghostIsAssertAtEnd(&e0, extra);
+    affirm gNd === true;
+    affirm isAssertNode(get(*extra, a.id - size(base))) === true;
+    ghost gCl = isAssertClauseInExtra(base, extra, a.id);
+    affirm gCl === true;
+    ghost dEmpty = allAssertClauses(base, &e0, &c0);
+    ghost d0 = lemmaMaybeKeepsAssertsPush(base, &e0, extra, &c0, clauses);
+    return 0;
+};
+fn sRelClause(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rel: AstRel, lhs: Int, rhs: Int) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 1;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
     rid = sRel(base, extra, rel, lhs, rhs);
-    return sClause(base, extra, clauses, rid);
+    ghost e1 = ghostSnapExtra(extra);
+    ghost dEd0 = allAssertClauses(base, &e0, clauses);
+    ghost d0 = lemmaMaybeKeepsAssertsExtends(base, &e0, &e1, clauses);
+    res = sClause(base, extra, clauses, rid);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    return res;
 };
-fn sAtLeastZero(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, x: Int) -> Int ~ {
+fn sAtLeastZero(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, x: Int) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 1;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
     z = sInt(base, extra, 0);
-    return sRelClause(base, extra, clauses, AstRel::GtEq, x, z);
+    ghost e1 = ghostSnapExtra(extra);
+    ghost dEd0 = allAssertClauses(base, &e0, clauses);
+    ghost d0 = lemmaMaybeKeepsAssertsExtends(base, &e0, &e1, clauses);
+    res = sRelClause(base, extra, clauses, AstRel::GtEq, x, z);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    return res;
 };
-fn sFieldRelField<'a, 'b>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rel: AstRel, prim: AstPrim, rVar: Str<'a>, bVar: Str<'b>) -> Int ~ {
+fn sFieldRelField<'a, 'b>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rel: AstRel, prim: AstPrim, rVar: Str<'a>, bVar: Str<'b>) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 1;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
     lhs = sBlockField(base, extra, prim, rVar);
+    ghost e1 = ghostSnapExtra(extra);
     rhs = sBlockField(base, extra, prim, bVar);
-    return sRelClause(base, extra, clauses, rel, lhs, rhs);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    ghost e2 = ghostSnapExtra(extra);
+    ghost dEd0 = allAssertClauses(base, &e0, clauses);
+    ghost d0 = lemmaMaybeKeepsAssertsExtends(base, &e0, &e2, clauses);
+    res = sRelClause(base, extra, clauses, rel, lhs, rhs);
+    ghost t2 = lemmaKeepsTrans(&e0, &e2, extra);
+    return res;
 };
-fn sFieldRelAtom<'a, 'b>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rel: AstRel, prim: AstPrim, bVar: Str<'a>, aName: Str<'b>) -> Int ~ {
+fn sFieldRelAtom<'a, 'b>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rel: AstRel, prim: AstPrim, bVar: Str<'a>, aName: Str<'b>) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 1;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
     lhs = sBlockField(base, extra, prim, bVar);
+    ghost e1 = ghostSnapExtra(extra);
     rhs = sAtom(base, extra, aName);
-    return sRelClause(base, extra, clauses, rel, lhs, rhs);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    ghost e2 = ghostSnapExtra(extra);
+    ghost dEd0 = allAssertClauses(base, &e0, clauses);
+    ghost d0 = lemmaMaybeKeepsAssertsExtends(base, &e0, &e2, clauses);
+    res = sRelClause(base, extra, clauses, rel, lhs, rhs);
+    ghost t2 = lemmaKeepsTrans(&e0, &e2, extra);
+    return res;
 };
-fn sFieldRelInt<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rel: AstRel, prim: AstPrim, bVar: Str<'a>, n: Int) -> Int ~ {
+fn sFieldRelInt<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rel: AstRel, prim: AstPrim, bVar: Str<'a>, n: Int) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 1;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
     lhs = sBlockField(base, extra, prim, bVar);
+    ghost e1 = ghostSnapExtra(extra);
     rhs = sInt(base, extra, n);
-    return sRelClause(base, extra, clauses, rel, lhs, rhs);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    ghost e2 = ghostSnapExtra(extra);
+    ghost dEd0 = allAssertClauses(base, &e0, clauses);
+    ghost d0 = lemmaMaybeKeepsAssertsExtends(base, &e0, &e2, clauses);
+    res = sRelClause(base, extra, clauses, rel, lhs, rhs);
+    ghost t2 = lemmaKeepsTrans(&e0, &e2, extra);
+    return res;
 };
-fn sFieldEqBool<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, prim: AstPrim, bVar: Str<'a>, flag: Bool) -> Int ~ {
+fn sFieldEqBool<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, prim: AstPrim, bVar: Str<'a>, flag: Bool) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 1;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
     lhs = sBlockField(base, extra, prim, bVar);
+    ghost e1 = ghostSnapExtra(extra);
     rhs = sBool(base, extra, flag);
-    return sRelClause(base, extra, clauses, AstRel::Eq, lhs, rhs);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    ghost e2 = ghostSnapExtra(extra);
+    ghost dEd0 = allAssertClauses(base, &e0, clauses);
+    ghost d0 = lemmaMaybeKeepsAssertsExtends(base, &e0, &e2, clauses);
+    res = sRelClause(base, extra, clauses, AstRel::Eq, lhs, rhs);
+    ghost t2 = lemmaKeepsTrans(&e0, &e2, extra);
+    return res;
 };
-fn sRetEqInt(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, n: Int) -> Int ~ {
+fn sRetEqInt(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, n: Int) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 1;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
     ret = sAtom(base, extra, "return");
+    ghost e1 = ghostSnapExtra(extra);
     z = sInt(base, extra, n);
-    return sRelClause(base, extra, clauses, AstRel::Eq, ret, z);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    ghost e2 = ghostSnapExtra(extra);
+    ghost dEd0 = allAssertClauses(base, &e0, clauses);
+    ghost d0 = lemmaMaybeKeepsAssertsExtends(base, &e0, &e2, clauses);
+    res = sRelClause(base, extra, clauses, AstRel::Eq, ret, z);
+    ghost t2 = lemmaKeepsTrans(&e0, &e2, extra);
+    return res;
 };
-fn sRetRelAtom<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rel: AstRel, aName: Str<'a>) -> Int ~ {
+fn sRetRelAtom<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rel: AstRel, aName: Str<'a>) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 1;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
     ret = sAtom(base, extra, "return");
+    ghost e1 = ghostSnapExtra(extra);
     va = sAtom(base, extra, aName);
-    return sRelClause(base, extra, clauses, rel, ret, va);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    ghost e2 = ghostSnapExtra(extra);
+    ghost dEd0 = allAssertClauses(base, &e0, clauses);
+    ghost d0 = lemmaMaybeKeepsAssertsExtends(base, &e0, &e2, clauses);
+    res = sRelClause(base, extra, clauses, rel, ret, va);
+    ghost t2 = lemmaKeepsTrans(&e0, &e2, extra);
+    return res;
 };
-fn sRetRelField<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rel: AstRel, prim: AstPrim, aVar: Str<'a>) -> Int ~ {
+fn sRetRelField<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rel: AstRel, prim: AstPrim, aVar: Str<'a>) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 1;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
     ret = sAtom(base, extra, "return");
+    ghost e1 = ghostSnapExtra(extra);
     f = sBlockField(base, extra, prim, aVar);
-    return sRelClause(base, extra, clauses, rel, ret, f);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    ghost e2 = ghostSnapExtra(extra);
+    ghost dEd0 = allAssertClauses(base, &e0, clauses);
+    ghost d0 = lemmaMaybeKeepsAssertsExtends(base, &e0, &e2, clauses);
+    res = sRelClause(base, extra, clauses, rel, ret, f);
+    ghost t2 = lemmaKeepsTrans(&e0, &e2, extra);
+    return res;
 };
 fn sAddrReturnZero(base: &List<AstNode>, extra: &mut List<AstNode>, outs: &mut List<Int>) -> Int ~ {
     r1 = sAtom(base, extra, "return");
@@ -169,7 +723,10 @@ fn sAddrReturnZero(base: &List<AstNode>, extra: &mut List<AstNode>, outs: &mut L
     z2 = sInt(base, extra, 0);
     return sRelClause(base, extra, outs, AstRel::Eq, ri, z2);
 };
-fn sSlotOf<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, bVar: Str<'a>) -> Int ~ {
+fn sSlotOf<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, bVar: Str<'a>) -> Int writes(extra, clauses)
+    [{}]
+    [{ affirm size(*clauses) = size(old(*clauses)) + 3; }] ~
+{
     d1 = sFieldRelAtom(base, extra, clauses, AstRel::Eq, AstPrim::BlockBase, bVar, "p");
     vi1 = sAtom(base, extra, "i");
     d2 = sAtLeastZero(base, extra, clauses, vi1);
@@ -177,28 +734,91 @@ fn sSlotOf<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut Li
     cap = sBlockField(base, extra, AstPrim::BlockCap, bVar);
     return sRelClause(base, extra, clauses, AstRel::Lt, vi2, cap);
 };
-fn sIsFilled<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, bVar: Str<'a>, idxNode: Int, flag: Bool) -> Int ~ {
+fn sIsFilled<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, bVar: Str<'a>, idxNode: Int, flag: Bool) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 1;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
     f = sBlockFilled(base, extra, bVar, idxNode);
+    ghost e1 = ghostSnapExtra(extra);
     bv = sBool(base, extra, flag);
-    return sRelClause(base, extra, clauses, AstRel::Eq, f, bv);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    ghost e2 = ghostSnapExtra(extra);
+    ghost dEd0 = allAssertClauses(base, &e0, clauses);
+    ghost d0 = lemmaMaybeKeepsAssertsExtends(base, &e0, &e2, clauses);
+    res = sRelClause(base, extra, clauses, AstRel::Eq, f, bv);
+    ghost t2 = lemmaKeepsTrans(&e0, &e2, extra);
+    return res;
 };
-fn sIsFullFrac<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, bVar: Str<'a>) -> Int ~ {
+fn sIsFullFrac<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, bVar: Str<'a>) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 1;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
     fr = sBlockField(base, extra, AstPrim::BlockFrac, bVar);
+    ghost e1 = ghostSnapExtra(extra);
     fu = sBlockField(base, extra, AstPrim::BlockFull, bVar);
-    return sRelClause(base, extra, clauses, AstRel::Eq, fr, fu);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    ghost e2 = ghostSnapExtra(extra);
+    ghost dEd0 = allAssertClauses(base, &e0, clauses);
+    ghost d0 = lemmaMaybeKeepsAssertsExtends(base, &e0, &e2, clauses);
+    res = sRelClause(base, extra, clauses, AstRel::Eq, fr, fu);
+    ghost t2 = lemmaKeepsTrans(&e0, &e2, extra);
+    return res;
 };
-fn sHasPosFrac<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, bVar: Str<'a>) -> Int ~ {
+fn sHasPosFrac<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, bVar: Str<'a>) -> Int writes(extra, clauses)
+    [{}]
+    [{ affirm size(*clauses) = size(old(*clauses)) + 1; }] ~
+{
     return sFieldRelInt(base, extra, clauses, AstRel::Gt, AstPrim::BlockFrac, bVar, 0);
 };
-fn sIsWhole<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, bVar: Str<'a>) -> Int ~ {
+fn sIsWhole<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, bVar: Str<'a>) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 3;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
     d1 = sFieldRelInt(base, extra, clauses, AstRel::Eq, AstPrim::BlockStart, bVar, 0);
+    ghost e1 = ghostSnapExtra(extra);
     cap = sBlockField(base, extra, AstPrim::BlockCap, bVar);
+    ghost e2 = ghostSnapExtra(extra);
     orig = sBlockField(base, extra, AstPrim::BlockOrigin, bVar);
+    ghost t12 = lemmaKeepsTrans(&e1, &e2, extra);
+    ghost e3 = ghostSnapExtra(extra);
     ext = sPrim1(base, extra, AstPrim::BlockExtent, orig);
+    ghost t13 = lemmaKeepsTrans(&e1, &e3, extra);
+    ghost e4 = ghostSnapExtra(extra);
+    ghost dEdExt = allAssertClauses(base, &e1, clauses);
+    ghost dExt = lemmaMaybeKeepsAssertsExtends(base, &e1, &e4, clauses);
     d2 = sRelClause(base, extra, clauses, AstRel::Eq, cap, ext);
-    return sIsFullFrac(base, extra, clauses, bVar);
+    ghost t14 = lemmaKeepsTrans(&e1, &e4, extra);
+    ghost t04 = lemmaKeepsTrans(&e0, &e1, extra);
+    ghost e5 = ghostSnapExtra(extra);
+    res = sIsFullFrac(base, extra, clauses, bVar);
+    ghost t05 = lemmaKeepsTrans(&e0, &e5, extra);
+    return res;
 };
-fn sAllEmpty<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, bVar: Str<'a>) -> Int ~ {
+fn sAllEmpty<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, bVar: Str<'a>) -> Int writes(extra, clauses)
+    [{}]
+    [{ affirm size(*clauses) = size(old(*clauses)) + 1; }] ~
+{
     z = sInt(base, extra, 0);
     cap = sBlockField(base, extra, AstPrim::BlockCap, bVar);
     vj = sBVar(base, extra, "j");
@@ -208,10 +828,16 @@ fn sAllEmpty<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut 
     fa = sIndexIn(base, extra, "j", z, cap, eq);
     return sClause(base, extra, clauses, fa);
 };
-fn sNoneFilled<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, bVar: Str<'a>) -> Int ~ {
+fn sNoneFilled<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, bVar: Str<'a>) -> Int writes(extra, clauses)
+    [{}]
+    [{ affirm size(*clauses) = size(old(*clauses)) + 1; }] ~
+{
     return sFieldRelInt(base, extra, clauses, AstRel::Eq, AstPrim::BlockCount, bVar, 0);
 };
-fn sNewBlockFacts(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, pNode: Int, nNode: Int) -> Int ~ {
+fn sNewBlockFacts(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, pNode: Int, nNode: Int) -> Int writes(extra, clauses)
+    [{}]
+    [{ affirm size(*clauses) = size(old(*clauses)) + 6; }] ~
+{
     b1 = sBlockField(base, extra, AstPrim::BlockBase, "return");
     d1 = sRelClause(base, extra, clauses, AstRel::Eq, b1, pNode);
     c1 = sBlockField(base, extra, AstPrim::BlockCap, "return");
@@ -223,7 +849,10 @@ fn sNewBlockFacts(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut
     d5 = sRelClause(base, extra, clauses, AstRel::Eq, ext, nNode);
     return sIsFullFrac(base, extra, clauses, "return");
 };
-fn sNewBlock(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, pNode: Int, nNode: Int) -> Int ~ {
+fn sNewBlock(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, pNode: Int, nNode: Int) -> Int writes(extra, clauses)
+    [{}]
+    [{ affirm size(*clauses) = size(old(*clauses)) + 8; }] ~
+{
     d1 = sNewBlockFacts(base, extra, clauses, pNode, nNode);
     d2 = sNoneFilled(base, extra, clauses, "return");
     return sAllEmpty(base, extra, clauses, "return");
@@ -234,10 +863,20 @@ fn sKeepsPrims<'a, 'b>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses:
     };
     return 0;
 };
-fn sKeeps<'a, 'b>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rVar: Str<'a>, bVar: Str<'b>) -> Int ~ {
-    return sKeepsPrims(base, extra, clauses, [AstPrim::BlockBase, AstPrim::BlockCap, AstPrim::BlockOrigin, AstPrim::BlockStart, AstPrim::BlockFrac], rVar, bVar);
+fn sKeeps<'a, 'b>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rVar: Str<'a>, bVar: Str<'b>) -> Int writes(extra, clauses)
+    [{}]
+    [{ affirm size(*clauses) = size(old(*clauses)) + 5; }] ~
+{
+    d1 = sFieldRelField(base, extra, clauses, AstRel::Eq, AstPrim::BlockBase, rVar, bVar);
+    d2 = sFieldRelField(base, extra, clauses, AstRel::Eq, AstPrim::BlockCap, rVar, bVar);
+    d3 = sFieldRelField(base, extra, clauses, AstRel::Eq, AstPrim::BlockOrigin, rVar, bVar);
+    d4 = sFieldRelField(base, extra, clauses, AstRel::Eq, AstPrim::BlockStart, rVar, bVar);
+    return sFieldRelField(base, extra, clauses, AstRel::Eq, AstPrim::BlockFrac, rVar, bVar);
 };
-fn sSameExcept<'a, 'b>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rVar: Str<'a>, bVar: Str<'b>, iNode: Int) -> Int ~ {
+fn sSameExcept<'a, 'b>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rVar: Str<'a>, bVar: Str<'b>, iNode: Int) -> Int writes(extra, clauses)
+    [{}]
+    [{ affirm size(*clauses) = size(old(*clauses)) + 2; }] ~
+{
     // filled
     z1 = sInt(base, extra, 0);
     cap1 = sBlockField(base, extra, AstPrim::BlockCap, bVar);
@@ -261,7 +900,10 @@ fn sSameExcept<'a, 'b>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses:
     fa2 = sForall(base, extra, "j", [g2a, g2b, g2c], eq2);
     return sClause(base, extra, clauses, fa2);
 };
-fn sEmptied<'a, 'b>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rVar: Str<'a>, bVar: Str<'b>, iNode: Int) -> Int ~ {
+fn sEmptied<'a, 'b>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, rVar: Str<'a>, bVar: Str<'b>, iNode: Int) -> Int writes(extra, clauses)
+    [{}]
+    [{ affirm size(*clauses) = size(old(*clauses)) + 9; }] ~
+{
     d1 = sKeeps(base, extra, clauses, rVar, bVar);
     d2 = sIsFilled(base, extra, clauses, rVar, iNode, false);
     c1 = sBlockField(base, extra, AstPrim::BlockCount, rVar);
@@ -310,164 +952,443 @@ fn sCellFullIns(base: &List<AstNode>, extra: &mut List<AstNode>, ins: &mut List<
 };
 
 // Look up primitive contract by MIR listOp word or AstBuiltin Primitive name.
-fn builtinSpecFor<'a>(base: &List<AstNode>, extra: List<AstNode>, name: Str<'a>) -> BuiltinSpec ~ {
+fn builtinSpecFor<'a>(base: &List<AstNode>, extra: List<AstNode>, name: Str<'a>) -> BuiltinSpec
+    [{}]
+    [{
+        affirm return.found === false => size(return.params) = 0;
+        affirm return.found === false => size(return.ins) = 0;
+        affirm return.found === false => size(return.outs) = 0;
+    }] ~
+{
     return builtinSpecForMode(base, extra, name, true);
 };
-fn sDynPairClauses<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, wParam: Str<'a>, dataParam: Str<'a>, tblParam: Str<'a>) -> Int ~ {
+fn sDynPairClauses<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, wParam: Str<'a>, dataParam: Str<'a>, tblParam: Str<'a>) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 2;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
     d1 = sFieldRelAtom(base, extra, clauses, AstRel::Eq, AstPrim::WitnessAddr, wParam, dataParam);
-    return sFieldRelAtom(base, extra, clauses, AstRel::Identity, AstPrim::WitnessTable, wParam, tblParam);
+    ghost e1 = ghostSnapExtra(extra);
+    res = sFieldRelAtom(base, extra, clauses, AstRel::Identity, AstPrim::WitnessTable, wParam, tblParam);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    return res;
 };
-fn sDynSingleSlotBlockClauses<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, blkParam: Str<'a>, dataParam: Str<'a>) -> Int ~ {
-    d1 = sFieldRelAtom(base, extra, clauses, AstRel::Eq, AstPrim::BlockBase, blkParam, dataParam);
-    d2 = sIsWhole(base, extra, clauses, blkParam);
+fn sDynSingleSlotCapCountFilled<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, blkParam: Str<'a>) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 3;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
     d3 = sFieldRelInt(base, extra, clauses, AstRel::Eq, AstPrim::BlockCap, blkParam, 1);
+    ghost e1 = ghostSnapExtra(extra);
     d4 = sFieldRelInt(base, extra, clauses, AstRel::Eq, AstPrim::BlockCount, blkParam, 1);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    ghost e2 = ghostSnapExtra(extra);
     z1 = sInt(base, extra, 0);
-    return sIsFilled(base, extra, clauses, blkParam, z1, true);
+    ghost t2 = lemmaKeepsTrans(&e0, &e2, extra);
+    ghost e3 = ghostSnapExtra(extra);
+    ghost dEdExt = allAssertClauses(base, &e2, clauses);
+    ghost dExt = lemmaMaybeKeepsAssertsExtends(base, &e2, &e3, clauses);
+    res = sIsFilled(base, extra, clauses, blkParam, z1, true);
+    ghost t3 = lemmaKeepsTrans(&e0, &e3, extra);
+    return res;
 };
-fn dynSingleSlotBlockClauses<'a>(base: &List<AstNode>, extra: List<AstNode>, blkParam: Str<'a>, dataParam: Str<'a>) -> ClausesAcc ~ {
-    ex = extra;
+fn sDynSingleSlotBlockClauses<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, blkParam: Str<'a>, dataParam: Str<'a>) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 7;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    d1 = sFieldRelAtom(base, extra, clauses, AstRel::Eq, AstPrim::BlockBase, blkParam, dataParam);
+    ghost e1 = ghostSnapExtra(extra);
+    d2 = sIsWhole(base, extra, clauses, blkParam);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    ghost e2 = ghostSnapExtra(extra);
+    res = sDynSingleSlotCapCountFilled(base, extra, clauses, blkParam);
+    ghost t2 = lemmaKeepsTrans(&e0, &e2, extra);
+    return res;
+};
+fn dynSingleSlotBlockClauses<'a>(base: &List<AstNode>, extraIn: List<AstNode>, blkParam: Str<'a>, dataParam: Str<'a>) -> ClausesAcc
+    [{}]
+    [{
+        affirm keepsAsserts(extraIn, return.extra) === true;
+        affirm size(return.clauses) = 7;
+        affirm allAssertClauses(base, return.extra, return.clauses) === true;
+    }] ~
+{
+    ex = extraIn;
     let cs: List<Int> = [];
     d = sDynSingleSlotBlockClauses(base, &mut ex, &mut cs, blkParam, dataParam);
     return ClausesAcc { extra: ex, clauses: cs };
 };
-fn sDynPreserveWitnessClauses<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, outs: &mut List<Int>, inParam: Str<'a>, supTbl: Str<'a>) -> Int ~ {
-    d1 = sFieldRelField(base, extra, outs, AstRel::Eq, AstPrim::WitnessAddr, "return", inParam);
-    wtR = sBlockField(base, extra, AstPrim::WitnessTable, "return");
-    wtRhs = if supTbl.bytes.len > 0 { sAtom(base, extra, supTbl) } else { sBlockField(base, extra, AstPrim::WitnessTable, inParam) };
-    d2 = sRelClause(base, extra, outs, AstRel::Identity, wtR, wtRhs);
-    d3 = sFieldRelField(base, extra, outs, AstRel::Eq, AstPrim::WitnessType, "return", inParam);
-    return sFieldRelField(base, extra, outs, AstRel::Eq, AstPrim::WitnessState, "return", inParam);
+fn sDynWitnessTableClause<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, outs: &mut List<Int>, inParam: Str<'a>, supTbl: Str<'a>) -> Int writes(extra, outs)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*outs) = size(old(*outs)) + 1;
+        affirm allAssertClauses(base, old(*extra), old(*outs)) === true
+            => allAssertClauses(base, *extra, *outs) === true;
+        affirm size(old(*outs)) = 0 => allAssertClauses(base, *extra, *outs) === true;
+    }] ~
+{
+    if supTbl.bytes.len > 0 {
+        return sFieldRelAtom(base, extra, outs, AstRel::Identity, AstPrim::WitnessTable, "return", supTbl);
+    };
+    return sFieldRelField(base, extra, outs, AstRel::Identity, AstPrim::WitnessTable, "return", inParam);
 };
-fn dynIsBuiltinSpec<'a>(base: &List<AstNode>, extra: List<AstNode>, wParam: Str<'a>, params: List<Str<'static>>) -> BuiltinSpec ~ {
-    ex = extra;
+fn sDynPreserveWitnessClauses<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, outs: &mut List<Int>, inParam: Str<'a>, supTbl: Str<'a>) -> Int writes(extra, outs)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*outs) = size(old(*outs)) + 4;
+        affirm allAssertClauses(base, old(*extra), old(*outs)) === true
+            => allAssertClauses(base, *extra, *outs) === true;
+        affirm size(old(*outs)) = 0 => allAssertClauses(base, *extra, *outs) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    d1 = sFieldRelField(base, extra, outs, AstRel::Eq, AstPrim::WitnessAddr, "return", inParam);
+    ghost e1 = ghostSnapExtra(extra);
+    d2 = sDynWitnessTableClause(base, extra, outs, inParam, supTbl);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    ghost e2 = ghostSnapExtra(extra);
+    d3 = sFieldRelField(base, extra, outs, AstRel::Eq, AstPrim::WitnessType, "return", inParam);
+    ghost t2 = lemmaKeepsTrans(&e0, &e2, extra);
+    ghost e3 = ghostSnapExtra(extra);
+    res = sFieldRelField(base, extra, outs, AstRel::Eq, AstPrim::WitnessState, "return", inParam);
+    ghost t3 = lemmaKeepsTrans(&e0, &e3, extra);
+    return res;
+};
+fn sDynIsImpliesClause<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, clauses: &mut List<Int>, wParam: Str<'a>, flag: Bool, rel: AstRel) -> Int writes(extra, clauses)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*clauses) = size(old(*clauses)) + 1;
+        affirm allAssertClauses(base, old(*extra), old(*clauses)) === true
+            => allAssertClauses(base, *extra, *clauses) === true;
+        affirm size(old(*clauses)) = 0 => allAssertClauses(base, *extra, *clauses) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
+    r1 = sAtom(base, extra, "return");
+    ghost e1 = ghostSnapExtra(extra);
+    bf = sBool(base, extra, flag);
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    ghost e2 = ghostSnapExtra(extra);
+    g1 = sRel(base, extra, AstRel::Eq, r1, bf);
+    ghost t2 = lemmaKeepsTrans(&e0, &e2, extra);
+    ghost e3 = ghostSnapExtra(extra);
+    w1 = sBlockField(base, extra, AstPrim::WitnessType, wParam);
+    ghost t3 = lemmaKeepsTrans(&e0, &e3, extra);
+    ghost e4 = ghostSnapExtra(extra);
+    tg1 = sAtom(base, extra, "tag");
+    ghost t4 = lemmaKeepsTrans(&e0, &e4, extra);
+    ghost e5 = ghostSnapExtra(extra);
+    c1 = sRel(base, extra, rel, w1, tg1);
+    ghost t5 = lemmaKeepsTrans(&e0, &e5, extra);
+    ghost e6 = ghostSnapExtra(extra);
+    imp = sImplies(base, extra, g1, c1);
+    ghost t6 = lemmaKeepsTrans(&e0, &e6, extra);
+    ghost e7 = ghostSnapExtra(extra);
+    ghost dEdExt = allAssertClauses(base, &e0, clauses);
+    ghost dExt = lemmaMaybeKeepsAssertsExtends(base, &e0, &e7, clauses);
+    res = sClause(base, extra, clauses, imp);
+    ghost t7 = lemmaKeepsTrans(&e0, &e7, extra);
+    return res;
+};
+fn dynIsBuiltinSpec<'a>(base: &List<AstNode>, extraIn: List<AstNode>, wParam: Str<'a>, params: List<Str<'static>>) -> BuiltinSpec
+    [{}]
+    [{
+        affirm return.found === true;
+        affirm keepsAsserts(extraIn, return.extra) === true;
+        affirm size(return.ins) = 1;
+        affirm size(return.outs) = 2;
+        affirm allAssertClauses(base, return.extra, return.ins) === true;
+        affirm allAssertClauses(base, return.extra, return.outs) === true;
+    }] ~
+{
+    ex = extraIn;
+    ghost e0 = ghostSnapExtra(&ex);
     let ins: List<Int> = [];
     let outs: List<Int> = [];
     d0 = sFieldRelAtom(base, &mut ex, &mut ins, AstRel::Identity, AstPrim::WitnessTable, wParam, "table");
-    r1 = sAtom(base, &mut ex, "return");
-    bT = sBool(base, &mut ex, true);
-    g1 = sRel(base, &mut ex, AstRel::Eq, r1, bT);
-    w1 = sBlockField(base, &mut ex, AstPrim::WitnessType, wParam);
-    tg1 = sAtom(base, &mut ex, "tag");
-    c1 = sRel(base, &mut ex, AstRel::Eq, w1, tg1);
-    imp1 = sImplies(base, &mut ex, g1, c1);
-    d1 = sClause(base, &mut ex, &mut outs, imp1);
-    r2 = sAtom(base, &mut ex, "return");
-    bF = sBool(base, &mut ex, false);
-    g2 = sRel(base, &mut ex, AstRel::Eq, r2, bF);
-    w2 = sBlockField(base, &mut ex, AstPrim::WitnessType, wParam);
-    tg2 = sAtom(base, &mut ex, "tag");
-    c2 = sRel(base, &mut ex, AstRel::NotEq, w2, tg2);
-    imp2 = sImplies(base, &mut ex, g2, c2);
-    d2 = sClause(base, &mut ex, &mut outs, imp2);
+    ghost eIns = ghostSnapExtra(&ex);
+    d1 = sDynIsImpliesClause(base, &mut ex, &mut outs, wParam, true, AstRel::Eq);
+    ghost eMid = ghostSnapExtra(&ex);
+    d2 = sDynIsImpliesClause(base, &mut ex, &mut outs, wParam, false, AstRel::NotEq);
+    ghost t1 = lemmaKeepsTrans(&eIns, &eMid, &ex);
+    ghost t2 = lemmaKeepsTrans(&e0, &eIns, &ex);
+    ghost dExt = lemmaKeepsAssertsExtends(base, &eIns, &ex, &ins);
     return BuiltinSpec { found: true, extra: ex, params: params, ins: ins, outs: outs };
 };
-fn sDynAsPreClauses<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, ins: &mut List<Int>, wParam: Str<'a>) -> Int ~ {
+fn sDynAsPreClauses<'a>(base: &List<AstNode>, extra: &mut List<AstNode>, ins: &mut List<Int>, wParam: Str<'a>) -> Int writes(extra, ins)
+    [{}]
+    [{
+        affirm keepsAsserts(old(*extra), *extra) === true;
+        affirm size(*ins) = size(old(*ins)) + 3;
+        affirm allAssertClauses(base, old(*extra), old(*ins)) === true
+            => allAssertClauses(base, *extra, *ins) === true;
+        affirm size(old(*ins)) = 0 => allAssertClauses(base, *extra, *ins) === true;
+    }] ~
+{
+    ghost e0 = ghostSnapExtra(extra);
     d1 = sDynPairClauses(base, extra, ins, wParam, "data", "table");
-    return sFieldRelAtom(base, extra, ins, AstRel::Eq, AstPrim::WitnessType, wParam, "tag");
+    ghost e1 = ghostSnapExtra(extra);
+    res = sFieldRelAtom(base, extra, ins, AstRel::Eq, AstPrim::WitnessType, wParam, "tag");
+    ghost t1 = lemmaKeepsTrans(&e0, &e1, extra);
+    return res;
 };
-fn dynBuiltinSpec(base: &List<AstNode>, extra: List<AstNode>, op: AstPrim) -> BuiltinSpec ~ {
-    if op is AstPrim::DynRefToAddr || op is AstPrim::DynMutToAddr {
-        return BuiltinSpec { found: true, extra: extra, params: ["r"], ins: [], outs: [] };
+fn dynPairNewSpec(base: &List<AstNode>, extraIn: List<AstNode>) -> BuiltinSpec
+    [{}]
+    [{
+        affirm return.found === true;
+        affirm keepsAsserts(extraIn, return.extra) === true;
+        affirm size(return.extra) >= size(extraIn);
+        affirm size(return.ins) = 0;
+        affirm allAssertClauses(base, return.extra, return.ins) === true;
+        affirm allAssertClauses(base, return.extra, return.outs) === true;
+    }] ~
+{
+    ex = extraIn;
+    let ins: List<Int> = [];
+    let outs: List<Int> = [];
+    d = sDynPairClauses(base, &mut ex, &mut outs, "return", "data", "table");
+    return BuiltinSpec { found: true, extra: ex, params: ["data", "table", "r"], ins: ins, outs: outs };
+};
+fn dynPreserveSpec(base: &List<AstNode>, extraIn: List<AstNode>, inP: Str<'static>) -> BuiltinSpec
+    [{}]
+    [{
+        affirm return.found === true;
+        affirm keepsAsserts(extraIn, return.extra) === true;
+        affirm size(return.extra) >= size(extraIn);
+        affirm size(return.ins) = 0;
+        affirm allAssertClauses(base, return.extra, return.ins) === true;
+        affirm allAssertClauses(base, return.extra, return.outs) === true;
+    }] ~
+{
+    ex = extraIn;
+    let ins: List<Int> = [];
+    let outs: List<Int> = [];
+    d = sDynPreserveWitnessClauses(base, &mut ex, &mut outs, inP, "");
+    return BuiltinSpec { found: true, extra: ex, params: [inP], ins: ins, outs: outs };
+};
+fn dynWitnessFieldSpec(base: &List<AstNode>, extraIn: List<AstNode>, op: AstPrim, rel: AstRel) -> BuiltinSpec
+    [{}]
+    [{
+        affirm return.found === true;
+        affirm keepsAsserts(extraIn, return.extra) === true;
+        affirm size(return.extra) >= size(extraIn);
+        affirm size(return.ins) = 0;
+        affirm allAssertClauses(base, return.extra, return.ins) === true;
+        affirm allAssertClauses(base, return.extra, return.outs) === true;
+    }] ~
+{
+    ex = extraIn;
+    let ins: List<Int> = [];
+    let outs: List<Int> = [];
+    d = sRetRelField(base, &mut ex, &mut outs, rel, op, "w");
+    return BuiltinSpec { found: true, extra: ex, params: ["w"], ins: ins, outs: outs };
+};
+fn dynBuiltinSpec(base: &List<AstNode>, extraIn: List<AstNode>, op: AstPrim) -> BuiltinSpec
+    [{}]
+    [{
+        affirm keepsAsserts(extraIn, return.extra) === true;
+        affirm size(return.extra) >= size(extraIn);
+        affirm return.found === false => size(return.params) = 0;
+        affirm return.found === false => size(return.ins) = 0;
+        affirm return.found === false => size(return.outs) = 0;
+        affirm allAssertClauses(base, return.extra, return.ins) === true;
+        affirm allAssertClauses(base, return.extra, return.outs) === true;
+        affirm op is AstPrim::DynCheckShared => return.found === true;
+        affirm op is AstPrim::DynCheckShared => size(return.ins) > 0;
+        affirm op is AstPrim::DynCheckMut => return.found === true;
+        affirm op is AstPrim::DynCheckMut => size(return.ins) > 0;
+        affirm op is AstPrim::DynDropOwned => return.found === true;
+        affirm op is AstPrim::DynDropOwned => size(return.ins) > 0;
+        affirm op is AstPrim::DynAsShared => return.found === true;
+        affirm op is AstPrim::DynAsShared => size(return.ins) > 0;
+        affirm op is AstPrim::DynAsMut => return.found === true;
+        affirm op is AstPrim::DynAsMut => size(return.ins) > 0;
+        affirm op is AstPrim::DynOwnWitnessNew => return.found === true;
+        affirm op is AstPrim::DynOwnWitnessNew => size(return.ins) > 0;
+        affirm op is AstPrim::DynOwnToBlock => return.found === true;
+        affirm op is AstPrim::DynOwnToBlock => size(return.ins) > 0;
+        affirm op is AstPrim::BlockNew => return.found === false;
+        affirm op is AstPrim::BlockResized => return.found === false;
+    }] ~
+{
+    ex = extraIn;
+    ghost eStart = ghostSnapExtra(&ex);
+    ghost dRefl = lemmaKeepsRefl(&eStart);
+    let ins: List<Int> = [];
+    let outs: List<Int> = [];
+    if op is AstPrim::BlockNew {
+        return BuiltinSpec { found: false, extra: ex, params: [], ins: ins, outs: outs };
+    };
+    if op is AstPrim::BlockResized {
+        return BuiltinSpec { found: false, extra: ex, params: [], ins: ins, outs: outs };
+    };
+    if op is AstPrim::DynRefToAddr {
+        return BuiltinSpec { found: true, extra: ex, params: ["r"], ins: ins, outs: outs };
+    };
+    if op is AstPrim::DynMutToAddr {
+        return BuiltinSpec { found: true, extra: ex, params: ["r"], ins: ins, outs: outs };
     };
     if op is AstPrim::DynOwnFromAddr {
-        ex = extra;
-        let outs: List<Int> = [];
         d = sRetRelAtom(base, &mut ex, &mut outs, AstRel::Eq, "addr");
-        return BuiltinSpec { found: true, extra: ex, params: ["addr"], ins: [], outs: outs };
+        return BuiltinSpec { found: true, extra: ex, params: ["addr"], ins: ins, outs: outs };
     };
-    if op is AstPrim::DynSharedWitnessNew || op is AstPrim::DynMutWitnessNew {
-        ex = extra;
-        let outs: List<Int> = [];
-        d = sDynPairClauses(base, &mut ex, &mut outs, "return", "data", "table");
-        return BuiltinSpec { found: true, extra: ex, params: ["data", "table", "r"], ins: [], outs: outs };
-    };
+    if op is AstPrim::DynSharedWitnessNew { return dynPairNewSpec(base, ex); };
+    if op is AstPrim::DynMutWitnessNew { return dynPairNewSpec(base, ex); };
     if op is AstPrim::DynCheckShared || op is AstPrim::DynCheckMut {
-        ex = extra;
-        let ins: List<Int> = [];
-        let outs: List<Int> = [];
         d1 = sDynPairClauses(base, &mut ex, &mut ins, "loan", "data", "table");
+        ghost eIns = ghostSnapExtra(&ex);
         d2 = sRetRelAtom(base, &mut ex, &mut outs, AstRel::Eq, "data");
+        ghost t1 = lemmaKeepsTrans(&eStart, &eIns, &ex);
+        ghost dExt = lemmaKeepsAssertsExtends(base, &eIns, &ex, &ins);
         return BuiltinSpec { found: true, extra: ex, params: ["data", "table", "loan"], ins: ins, outs: outs };
     };
     if op is AstPrim::DynUpcastShared || op is AstPrim::DynUpcastOwned || op is AstPrim::DynUpcastMut {
         inP = if op is AstPrim::DynUpcastOwned { "owner" } else { "loan" };
-        ex = extra;
-        let ins: List<Int> = [];
-        let outs: List<Int> = [];
         d1 = sFieldRelAtom(base, &mut ex, &mut ins, AstRel::Identity, AstPrim::WitnessTable, inP, "subTable");
+        ghost eIns = ghostSnapExtra(&ex);
         d2 = sDynPreserveWitnessClauses(base, &mut ex, &mut outs, inP, "supTable");
+        ghost t1 = lemmaKeepsTrans(&eStart, &eIns, &ex);
+        ghost dExt = lemmaKeepsAssertsExtends(base, &eIns, &ex, &ins);
         return BuiltinSpec { found: true, extra: ex, params: [inP, "subTable", "supTable"], ins: ins, outs: outs };
     };
-    if op is AstPrim::DynOwnBorrow || op is AstPrim::DynOwnBorrowMut || op is AstPrim::DynMutAsShared || op is AstPrim::DynMutReborrow {
-        inP = if op is AstPrim::DynOwnBorrow || op is AstPrim::DynOwnBorrowMut { "owner" } else { "loan" };
-        ex = extra;
-        let outs: List<Int> = [];
-        d = sDynPreserveWitnessClauses(base, &mut ex, &mut outs, inP, "");
-        return BuiltinSpec { found: true, extra: ex, params: [inP], ins: [], outs: outs };
-    };
+    if op is AstPrim::DynOwnBorrow { return dynPreserveSpec(base, ex, "owner"); };
+    if op is AstPrim::DynOwnBorrowMut { return dynPreserveSpec(base, ex, "owner"); };
+    if op is AstPrim::DynMutAsShared { return dynPreserveSpec(base, ex, "loan"); };
+    if op is AstPrim::DynMutReborrow { return dynPreserveSpec(base, ex, "loan"); };
     if op is AstPrim::DynDropOwned {
-        ex = extra;
-        let ins: List<Int> = [];
         d = sDynPairClauses(base, &mut ex, &mut ins, "owner", "data", "table");
-        return BuiltinSpec { found: true, extra: ex, params: ["data", "table", "owner"], ins: ins, outs: [] };
+        return BuiltinSpec { found: true, extra: ex, params: ["data", "table", "owner"], ins: ins, outs: outs };
     };
-    if op is AstPrim::WitnessAddr || op is AstPrim::WitnessTable || op is AstPrim::WitnessType || op is AstPrim::WitnessState {
-        ex = extra;
-        let outs: List<Int> = [];
-        rel = if op is AstPrim::WitnessTable { AstRel::Identity } else { AstRel::Eq };
-        d = sRetRelField(base, &mut ex, &mut outs, rel, op, "w");
-        return BuiltinSpec { found: true, extra: ex, params: ["w"], ins: [], outs: outs };
-    };
+    if op is AstPrim::WitnessAddr { return dynWitnessFieldSpec(base, ex, AstPrim::WitnessAddr, AstRel::Eq); };
+    if op is AstPrim::WitnessTable { return dynWitnessFieldSpec(base, ex, AstPrim::WitnessTable, AstRel::Identity); };
+    if op is AstPrim::WitnessType { return dynWitnessFieldSpec(base, ex, AstPrim::WitnessType, AstRel::Eq); };
+    if op is AstPrim::WitnessState { return dynWitnessFieldSpec(base, ex, AstPrim::WitnessState, AstRel::Eq); };
     if op is AstPrim::DynAttachSharedLoan {
-        ex = extra;
-        let outs: List<Int> = [];
         d = sRetRelAtom(base, &mut ex, &mut outs, AstRel::Identity, "r");
-        return BuiltinSpec { found: true, extra: ex, params: ["r", "loan"], ins: [], outs: outs };
+        return BuiltinSpec { found: true, extra: ex, params: ["r", "loan"], ins: ins, outs: outs };
     };
     if op is AstPrim::DynIsShared || op is AstPrim::DynIsMut {
-        return dynIsBuiltinSpec(base, extra, "loan", ["table", "vtRef", "vtOwn", "loan", "tag"]);
+        return dynIsBuiltinSpec(base, ex, "loan", ["table", "vtRef", "vtOwn", "loan", "tag"]);
     };
     if op is AstPrim::DynIsOwned {
-        return dynIsBuiltinSpec(base, extra, "owner", ["table", "vtOwn", "owner", "tag"]);
+        return dynIsBuiltinSpec(base, ex, "owner", ["table", "vtOwn", "owner", "tag"]);
     };
     if op is AstPrim::DynAsShared || op is AstPrim::DynAsMut {
-        ex = extra;
-        let ins: List<Int> = [];
         d = sDynAsPreClauses(base, &mut ex, &mut ins, "loan");
-        return BuiltinSpec { found: true, extra: ex, params: ["data", "table", "loan", "tag"], ins: ins, outs: [] };
+        return BuiltinSpec { found: true, extra: ex, params: ["data", "table", "loan", "tag"], ins: ins, outs: outs };
     };
     if op is AstPrim::DynOwnToAddr {
-        ex = extra;
-        let ins: List<Int> = [];
-        let outs: List<Int> = [];
         d1 = sDynAsPreClauses(base, &mut ex, &mut ins, "owner");
+        ghost eIns = ghostSnapExtra(&ex);
         d2 = sRetRelAtom(base, &mut ex, &mut outs, AstRel::Eq, "data");
+        ghost t1 = lemmaKeepsTrans(&eStart, &eIns, &ex);
+        ghost dExt = lemmaKeepsAssertsExtends(base, &eIns, &ex, &ins);
         return BuiltinSpec { found: true, extra: ex, params: ["data", "table", "owner", "tag"], ins: ins, outs: outs };
     };
     if op is AstPrim::DynOwnWitnessNew {
-        ex = extra;
-        let ins: List<Int> = [];
-        let outs: List<Int> = [];
         d1 = sDynSingleSlotBlockClauses(base, &mut ex, &mut ins, "blk", "data");
+        ghost eIns = ghostSnapExtra(&ex);
         d2 = sDynPairClauses(base, &mut ex, &mut outs, "return", "data", "table");
+        ghost t1 = lemmaKeepsTrans(&eStart, &eIns, &ex);
+        ghost dExt = lemmaKeepsAssertsExtends(base, &eIns, &ex, &ins);
         return BuiltinSpec { found: true, extra: ex, params: ["data", "table", "blk"], ins: ins, outs: outs };
     };
     if op is AstPrim::DynOwnToBlock {
+        d1 = sDynAsPreClauses(base, &mut ex, &mut ins, "owner");
+        ghost eIns = ghostSnapExtra(&ex);
+        d2 = sDynSingleSlotBlockClauses(base, &mut ex, &mut outs, "return", "data");
+        ghost t1 = lemmaKeepsTrans(&eStart, &eIns, &ex);
+        ghost dExt = lemmaKeepsAssertsExtends(base, &eIns, &ex, &ins);
+        return BuiltinSpec { found: true, extra: ex, params: ["data", "table", "owner", "tag"], ins: ins, outs: outs };
+    };
+    return BuiltinSpec { found: false, extra: ex, params: [], ins: ins, outs: outs };
+};
+
+fn blockAllocBuiltinSpec(base: &List<AstNode>, extra: List<AstNode>, op: AstPrim) -> BuiltinSpec
+    [{}]
+    [{
+        affirm return.found === false => size(return.params) = 0;
+        affirm return.found === false => size(return.ins) = 0;
+        affirm return.found === false => size(return.outs) = 0;
+        affirm op is AstPrim::BlockNew => return.found === true;
+        affirm op is AstPrim::BlockNew => size(return.ins) > 0;
+        affirm op is AstPrim::BlockResized => return.found === true;
+        affirm op is AstPrim::BlockResized => size(return.ins) > 0;
+    }] ~
+{
+    if op is AstPrim::BlockNew {
         ex = extra;
         let ins: List<Int> = [];
         let outs: List<Int> = [];
-        d1 = sDynAsPreClauses(base, &mut ex, &mut ins, "owner");
-        d2 = sDynSingleSlotBlockClauses(base, &mut ex, &mut outs, "return", "data");
-        return BuiltinSpec { found: true, extra: ex, params: ["data", "table", "owner", "tag"], ins: ins, outs: outs };
+        vn0 = sAtom(base, &mut ex, "n");
+        dIn = sAtLeastZero(base, &mut ex, &mut ins, vn0);
+        vp = sAtom(base, &mut ex, "p");
+        vn = sAtom(base, &mut ex, "n");
+        d = sNewBlock(base, &mut ex, &mut outs, vp, vn);
+        return BuiltinSpec { found: true, extra: ex, params: ["p", "n"], ins: ins, outs: outs };
+    };
+    if op is AstPrim::BlockResized {
+        ex = extra;
+        let ins: List<Int> = [];
+        let outs: List<Int> = [];
+        vn0 = sAtom(base, &mut ex, "n");
+        dIn = sAtLeastZero(base, &mut ex, &mut ins, vn0);
+        vq = sAtom(base, &mut ex, "q"); vn = sAtom(base, &mut ex, "n");
+        d0 = sNewBlockFacts(base, &mut ex, &mut outs, vq, vn);
+        d1 = sFieldRelField(base, &mut ex, &mut outs, AstRel::Eq, AstPrim::BlockCount, "return", "b");
+        z1 = sInt(base, &mut ex, 0); n1 = sAtom(base, &mut ex, "n"); cap1 = sBlockField(base, &mut ex, AstPrim::BlockCap, "b");
+        j1a = sBVar(base, &mut ex, "j"); g1a = sRel(base, &mut ex, AstRel::GtEq, j1a, z1);
+        j1b = sBVar(base, &mut ex, "j"); g1b = sRel(base, &mut ex, AstRel::Lt, j1b, n1);
+        j1c = sBVar(base, &mut ex, "j"); g1c = sRel(base, &mut ex, AstRel::Lt, j1c, cap1);
+        j1d = sBVar(base, &mut ex, "j"); lhs1 = sBlockFilled(base, &mut ex, "return", j1d);
+        j1e = sBVar(base, &mut ex, "j"); rhs1 = sBlockFilled(base, &mut ex, "b", j1e);
+        eq1 = sRel(base, &mut ex, AstRel::Eq, lhs1, rhs1);
+        fa1 = sForall(base, &mut ex, "j", [g1a, g1b, g1c], eq1);
+        d2 = sClause(base, &mut ex, &mut outs, fa1);
+        z2 = sInt(base, &mut ex, 0); n2 = sAtom(base, &mut ex, "n"); cap2 = sBlockField(base, &mut ex, AstPrim::BlockCap, "b");
+        j2a = sBVar(base, &mut ex, "j"); g2a = sRel(base, &mut ex, AstRel::GtEq, j2a, z2);
+        j2b = sBVar(base, &mut ex, "j"); g2b = sRel(base, &mut ex, AstRel::Lt, j2b, n2);
+        j2c = sBVar(base, &mut ex, "j"); g2c = sRel(base, &mut ex, AstRel::Lt, j2c, cap2);
+        j2d = sBVar(base, &mut ex, "j"); lhs2 = sBlockAt(base, &mut ex, "return", j2d);
+        j2e = sBVar(base, &mut ex, "j"); rhs2 = sBlockAt(base, &mut ex, "b", j2e);
+        eq2 = sRel(base, &mut ex, AstRel::Eq, lhs2, rhs2);
+        fa2 = sForall(base, &mut ex, "j", [g2a, g2b, g2c], eq2);
+        d3 = sClause(base, &mut ex, &mut outs, fa2);
+        cap3 = sBlockField(base, &mut ex, AstPrim::BlockCap, "b"); n3 = sAtom(base, &mut ex, "n");
+        j3a = sBVar(base, &mut ex, "j"); g3a = sRel(base, &mut ex, AstRel::GtEq, j3a, cap3);
+        j3b = sBVar(base, &mut ex, "j"); g3b = sRel(base, &mut ex, AstRel::Lt, j3b, n3);
+        j3c = sBVar(base, &mut ex, "j"); lhs3 = sBlockFilled(base, &mut ex, "return", j3c);
+        bf = sBool(base, &mut ex, false); eq3 = sRel(base, &mut ex, AstRel::Eq, lhs3, bf);
+        fa3 = sForall(base, &mut ex, "j", [g3a, g3b], eq3);
+        d4 = sClause(base, &mut ex, &mut outs, fa3);
+        return BuiltinSpec { found: true, extra: ex, params: ["b", "q", "n"], ins: ins, outs: outs };
     };
     return BuiltinSpec { found: false, extra: extra, params: [], ins: [], outs: [] };
 };
 
-fn builtinSpecForMode<'a>(base: &List<AstNode>, extra: List<AstNode>, name: Str<'a>, useAddrAlgebra: Bool) -> BuiltinSpec ~ {
-    pOpt = astPrimFromAnyWord(name);
-    if pOpt is Option::None { return BuiltinSpec { found: false, extra: extra, params: [], ins: [], outs: [] }; };
-    op = (pOpt as Option::Some).value;
+fn otherBuiltinSpec(base: &List<AstNode>, extra: List<AstNode>, op: AstPrim, useAddrAlgebra: Bool) -> BuiltinSpec ~ {
     if op is AstPrim::AddrNull {
         if !useAddrAlgebra { return BuiltinSpec { found: true, extra: extra, params: [], ins: [], outs: [] }; };
         ex = extra;
@@ -508,14 +1429,6 @@ fn builtinSpecForMode<'a>(base: &List<AstNode>, extra: List<AstNode>, name: Str<
         let outs: List<Int> = [];
         d1 = sAddrReturnZero(base, &mut ex, &mut outs);
         return BuiltinSpec { found: true, extra: ex, params: ["n"], ins: ins, outs: outs };
-    };
-    if op is AstPrim::BlockNew {
-        ex = extra;
-        let outs: List<Int> = [];
-        vp = sAtom(base, &mut ex, "p");
-        vn = sAtom(base, &mut ex, "n");
-        d = sNewBlock(base, &mut ex, &mut outs, vp, vn);
-        return BuiltinSpec { found: true, extra: ex, params: ["p", "n"], ins: [], outs: outs };
     };
     if op is AstPrim::AddrGet {
         ex = extra;
@@ -830,39 +1743,6 @@ fn builtinSpecForMode<'a>(base: &List<AstNode>, extra: List<AstNode>, name: Str<
         let outs: List<Int> = [];
         d4 = sAddrReturnZero(base, &mut ex, &mut outs);
         return BuiltinSpec { found: true, extra: ex, params: ["p", "n", "b"], ins: ins, outs: outs };
-    };
-    if op is AstPrim::BlockResized {
-        ex = extra;
-        let outs: List<Int> = [];
-        vq = sAtom(base, &mut ex, "q"); vn = sAtom(base, &mut ex, "n");
-        d0 = sNewBlockFacts(base, &mut ex, &mut outs, vq, vn);
-        d1 = sFieldRelField(base, &mut ex, &mut outs, AstRel::Eq, AstPrim::BlockCount, "return", "b");
-        z1 = sInt(base, &mut ex, 0); n1 = sAtom(base, &mut ex, "n"); cap1 = sBlockField(base, &mut ex, AstPrim::BlockCap, "b");
-        j1a = sBVar(base, &mut ex, "j"); g1a = sRel(base, &mut ex, AstRel::GtEq, j1a, z1);
-        j1b = sBVar(base, &mut ex, "j"); g1b = sRel(base, &mut ex, AstRel::Lt, j1b, n1);
-        j1c = sBVar(base, &mut ex, "j"); g1c = sRel(base, &mut ex, AstRel::Lt, j1c, cap1);
-        j1d = sBVar(base, &mut ex, "j"); lhs1 = sBlockFilled(base, &mut ex, "return", j1d);
-        j1e = sBVar(base, &mut ex, "j"); rhs1 = sBlockFilled(base, &mut ex, "b", j1e);
-        eq1 = sRel(base, &mut ex, AstRel::Eq, lhs1, rhs1);
-        fa1 = sForall(base, &mut ex, "j", [g1a, g1b, g1c], eq1);
-        d2 = sClause(base, &mut ex, &mut outs, fa1);
-        z2 = sInt(base, &mut ex, 0); n2 = sAtom(base, &mut ex, "n"); cap2 = sBlockField(base, &mut ex, AstPrim::BlockCap, "b");
-        j2a = sBVar(base, &mut ex, "j"); g2a = sRel(base, &mut ex, AstRel::GtEq, j2a, z2);
-        j2b = sBVar(base, &mut ex, "j"); g2b = sRel(base, &mut ex, AstRel::Lt, j2b, n2);
-        j2c = sBVar(base, &mut ex, "j"); g2c = sRel(base, &mut ex, AstRel::Lt, j2c, cap2);
-        j2d = sBVar(base, &mut ex, "j"); lhs2 = sBlockAt(base, &mut ex, "return", j2d);
-        j2e = sBVar(base, &mut ex, "j"); rhs2 = sBlockAt(base, &mut ex, "b", j2e);
-        eq2 = sRel(base, &mut ex, AstRel::Eq, lhs2, rhs2);
-        fa2 = sForall(base, &mut ex, "j", [g2a, g2b, g2c], eq2);
-        d3 = sClause(base, &mut ex, &mut outs, fa2);
-        cap3 = sBlockField(base, &mut ex, AstPrim::BlockCap, "b"); n3 = sAtom(base, &mut ex, "n");
-        j3a = sBVar(base, &mut ex, "j"); g3a = sRel(base, &mut ex, AstRel::GtEq, j3a, cap3);
-        j3b = sBVar(base, &mut ex, "j"); g3b = sRel(base, &mut ex, AstRel::Lt, j3b, n3);
-        j3c = sBVar(base, &mut ex, "j"); lhs3 = sBlockFilled(base, &mut ex, "return", j3c);
-        bf = sBool(base, &mut ex, false); eq3 = sRel(base, &mut ex, AstRel::Eq, lhs3, bf);
-        fa3 = sForall(base, &mut ex, "j", [g3a, g3b], eq3);
-        d4 = sClause(base, &mut ex, &mut outs, fa3);
-        return BuiltinSpec { found: true, extra: ex, params: ["b", "q", "n"], ins: [], outs: outs };
     };
     if op is AstPrim::AddrFree {
         ex = extra;
@@ -1238,16 +2118,6 @@ fn builtinSpecForMode<'a>(base: &List<AstNode>, extra: List<AstNode>, name: Str<
         d1 = sRelClause(base, &mut ex, &mut outs, AstRel::Identity, dret, vv);
         return BuiltinSpec { found: true, extra: ex, params: ["value"], ins: [], outs: outs };
     };
-    if op is AstPrim::DynRefToAddr || op is AstPrim::DynMutToAddr || op is AstPrim::DynOwnFromAddr
-        || op is AstPrim::DynSharedWitnessNew || op is AstPrim::DynMutWitnessNew || op is AstPrim::DynOwnWitnessNew
-        || op is AstPrim::DynCheckShared || op is AstPrim::DynCheckMut
-        || op is AstPrim::DynUpcastShared || op is AstPrim::DynUpcastOwned || op is AstPrim::DynUpcastMut
-        || op is AstPrim::DynOwnBorrow || op is AstPrim::DynOwnBorrowMut || op is AstPrim::DynMutAsShared || op is AstPrim::DynMutReborrow
-        || op is AstPrim::DynDropOwned || op is AstPrim::WitnessAddr || op is AstPrim::WitnessTable || op is AstPrim::WitnessType || op is AstPrim::WitnessState
-        || op is AstPrim::DynAttachSharedLoan || op is AstPrim::DynIsShared || op is AstPrim::DynIsMut || op is AstPrim::DynIsOwned
-        || op is AstPrim::DynAsShared || op is AstPrim::DynAsMut || op is AstPrim::DynOwnToAddr || op is AstPrim::DynOwnToBlock {
-        return dynBuiltinSpec(base, extra, op);
-    };
     if op is AstPrim::CellId {
         ex = extra;
         let outs: List<Int> = [];
@@ -1345,4 +2215,46 @@ fn builtinSpecForMode<'a>(base: &List<AstNode>, extra: List<AstNode>, name: Str<
         return BuiltinSpec { found: true, extra: ex, params: ["b1", "b2"], ins: ins, outs: outs };
     };
     return BuiltinSpec { found: false, extra: extra, params: [], ins: [], outs: [] };
+};
+
+fn builtinSpecForOp(base: &List<AstNode>, extra: List<AstNode>, op: AstPrim, useAddrAlgebra: Bool) -> BuiltinSpec
+    [{}]
+    [{
+        affirm return.found === false => size(return.params) = 0;
+        affirm return.found === false => size(return.ins) = 0;
+        affirm return.found === false => size(return.outs) = 0;
+        affirm op is AstPrim::BlockNew => return.found === true;
+        affirm op is AstPrim::BlockNew => size(return.ins) > 0;
+        affirm op is AstPrim::BlockResized => return.found === true;
+        affirm op is AstPrim::BlockResized => size(return.ins) > 0;
+        affirm op is AstPrim::DynCheckShared => return.found === true;
+        affirm op is AstPrim::DynCheckShared => size(return.ins) > 0;
+        affirm op is AstPrim::DynCheckMut => return.found === true;
+        affirm op is AstPrim::DynCheckMut => size(return.ins) > 0;
+        affirm op is AstPrim::DynOwnWitnessNew => return.found === true;
+        affirm op is AstPrim::DynOwnWitnessNew => size(return.ins) > 0;
+        affirm op is AstPrim::DynOwnToBlock => return.found === true;
+        affirm op is AstPrim::DynOwnToBlock => size(return.ins) > 0;
+    }] ~
+{
+    r0 = dynBuiltinSpec(base, extra, op);
+    if r0.found { return r0; };
+    rB = blockAllocBuiltinSpec(base, r0.extra, op);
+    if rB.found { return rB; };
+    r1 = otherBuiltinSpec(base, rB.extra, op, useAddrAlgebra);
+    if !r1.found { return BuiltinSpec { found: false, extra: r1.extra, params: [], ins: [], outs: [] }; };
+    return r1;
+};
+
+fn builtinSpecForMode<'a>(base: &List<AstNode>, extra: List<AstNode>, name: Str<'a>, useAddrAlgebra: Bool) -> BuiltinSpec
+    [{}]
+    [{
+        affirm return.found === false => size(return.params) = 0;
+        affirm return.found === false => size(return.ins) = 0;
+        affirm return.found === false => size(return.outs) = 0;
+    }] ~
+{
+    pOpt = astPrimFromAnyWord(name);
+    if pOpt is Option::None { return BuiltinSpec { found: false, extra: extra, params: [], ins: [], outs: [] }; };
+    return builtinSpecForOp(base, extra, (pOpt as Option::Some).value, useAddrAlgebra);
 };

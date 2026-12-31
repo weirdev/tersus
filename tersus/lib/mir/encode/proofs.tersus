@@ -1,6 +1,18 @@
 import std::core::types { Option };
 
-import data::ast::ast { AstNode, AstValue, AstBuiltin, AstOptName, AstRel, AstValidation };
+import data::ast::ast {
+    AstBuiltin,
+    AstExpression,
+    AstExpressions,
+    AstName,
+    AstNode,
+    AstOptName,
+    AstProof,
+    AstProofs,
+    AstRel,
+    AstValidation,
+    AstValue
+};
 import data::codec::codec { Token, IntKind, intKindMinDecimal, intKindMaxDecimal };
 import data::intrinsics::intrinsics { AstPrim, astPrimWord, astPrimCastTarget };
 import data::validator::validator {
@@ -67,8 +79,8 @@ import mir::encode::variants {
 };
 import mir::encode::wire {
     ArenaStepsResult, BuildState, CtorFieldId, EncStep, LambdaInfo, ProofSeqEntry, ScalarRelShape, StepsResult, ValidatorSymbol,
-    applyBuiltinStep, applySymStep, arraySizeSteps, assignStep, assumeStep, checkStep, checkStepRel, encStep, encStepRel, encStepTag, expectedValidatorRel, fieldSymbol, freshLocal,
-    havocStep, internSymbol, literalBigInt, literalInt, localRef,
+    applyBuiltinStep, applyFreshStep, applySymStep, arraySizeSteps, assignStep, assumeStep, checkStep, checkStepRel, encStep, encStepRel, encStepTag, expectedValidatorRel, fieldSymbol, freshLocal,
+    ghostSnapSteps, havocStep, internSymbol, isAssumeEncStep, isCheckEncStep, isHavocExecStep, lemmaHavocExecStep, literalBigInt, literalInt, localRef,
     operandAt, prependCtorFields, scalarRelOfProof, splitConjuncts, splitImpliesParts, splitNameValue, splitTermItems, splitTermView, splitTransportNames, stripEncSteps, termRef, trimRecipes, validatorSymbol
 };
 import mir::full::records { splitNodeRef, EnvEntry, entryAt };
@@ -90,13 +102,159 @@ struct ProofResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<Enc
 struct ProofCheckResult { pub ok: Bool, pub extra: List<AstNode>, pub steps: List<EncStep>, pub value: EncStep, pub state: BuildState };
 fn unmodeledProof(extra: List<AstNode>, state: BuildState) -> ProofResult
     [{}]
-    [{ affirm return.ok === false; affirm return.extra === extra; }] ~ {
+    [{
+        affirm return.ok === false;
+        affirm size(return.steps) = 0;
+        affirm return.extra === extra;
+    }]
+{
     return ProofResult { ok: false, extra: extra, steps: [], value: termRef(0), state: state };
 };
 fn unmodeledCheck(extra: List<AstNode>, state: BuildState) -> ProofCheckResult
     [{}]
-    [{ affirm return.ok === false; }] ~ {
+    [{
+        affirm return.ok === false;
+        affirm size(return.steps) = 0;
+        affirm return.value.step === ExecutionStep::Unsupported;
+        affirm return.extra === extra;
+    }]
+{
     return ProofCheckResult { ok: false, extra: extra, steps: [], value: encStep(ExecutionStep::Unsupported), state: state };
+};
+fn astNameMatchesStrAt(base: &List<AstNode>, extra: &List<AstNode>, nameId: Int, target: &String, pos: Int, fuel: Int) -> Bool
+    [{ affirm pos >= 0; affirm fuel >= 0; }]
+    [{}]
+    shrinks fuel
+{
+    if fuel = 0 { return true; };
+    if nameId < 0 || nameId >= size(base) + size(extra) { return false; };
+    nd = splitNodeRef(base, extra, nameId);
+    if !((*nd) is AstNode::Name) { return false; };
+    nv = &(((*nd) as AstNode::Name).value);
+    if (*nv) is AstName::End { return pos = size(&target.bytes); };
+    if (*nv) is AstName::Part {
+        p = (*nv) as AstName::Part;
+        plen = size(&p.text.bytes);
+        if pos > size(&target.bytes) || plen > size(&target.bytes) - pos { return false; };
+        for i in 0..plen
+            [{
+                affirm i >= 0;
+                affirm i <= plen;
+                affirm pos + plen <= size(target.bytes);
+                affirm plen = size(p.text.bytes);
+            }]
+        {
+            if get(&p.text.bytes, i) != get(&target.bytes, pos + i) { return false; };
+        };
+        return astNameMatchesStrAt(base, extra, p.tail, target, pos + plen, fuel - 1);
+    };
+    return false;
+};
+fn proofHasFreeAtomAt(base: &List<AstNode>, extra: &List<AstNode>, id: Int, name: &String, fuel: Int) -> Bool
+    [{ affirm fuel >= 0; }]
+    [{}]
+    shrinks fuel
+{
+    if fuel = 0 { return true; };
+    if id < 0 || id >= size(base) + size(extra) { return false; };
+    nd = splitNodeRef(base, extra, id);
+    if (*nd) is AstNode::Proof {
+        pv = &(((*nd) as AstNode::Proof).value);
+        if (*pv) is AstProof::ATerm {
+            return astNameMatchesStrAt(base, extra, ((*pv) as AstProof::ATerm).n, name, 0, 64);
+        };
+        if (*pv) is AstProof::FApp {
+            fa = (*pv) as AstProof::FApp;
+            if proofHasFreeAtomAt(base, extra, fa.f, name, fuel - 1) { return true; };
+            return proofsListHasFreeAtomAt(base, extra, fa.xs, name, fuel - 1);
+        };
+        if (*pv) is AstProof::TupleIndex {
+            return proofHasFreeAtomAt(base, extra, ((*pv) as AstProof::TupleIndex).target, name, fuel - 1);
+        };
+        if (*pv) is AstProof::Implies {
+            imp = (*pv) as AstProof::Implies;
+            if proofHasFreeAtomAt(base, extra, imp.lhs, name, fuel - 1) { return true; };
+            return proofHasFreeAtomAt(base, extra, imp.rhs, name, fuel - 1);
+        };
+        if (*pv) is AstProof::Forall {
+            fa = (*pv) as AstProof::Forall;
+            if proofsListHasFreeAtomAt(base, extra, fa.gs, name, fuel - 1) { return true; };
+            return proofHasFreeAtomAt(base, extra, fa.b, name, fuel - 1);
+        };
+        return false;
+    };
+    if (*nd) is AstNode::Expression {
+        ev = &(((*nd) as AstNode::Expression).value);
+        if (*ev) is AstExpression::Var {
+            return astNameMatchesStrAt(base, extra, ((*ev) as AstExpression::Var).n, name, 0, 64);
+        };
+        if (*ev) is AstExpression::F {
+            fe = (*ev) as AstExpression::F;
+            if proofHasFreeAtomAt(base, extra, fe.f, name, fuel - 1) { return true; };
+            return proofsListHasFreeAtomAt(base, extra, fe.xs, name, fuel - 1);
+        };
+        if (*ev) is AstExpression::TupleIndex {
+            return proofHasFreeAtomAt(base, extra, ((*ev) as AstExpression::TupleIndex).target, name, fuel - 1);
+        };
+    };
+    return false;
+};
+fn proofsListHasFreeAtomAt(base: &List<AstNode>, extra: &List<AstNode>, root: Int, name: &String, fuel: Int) -> Bool
+    [{ affirm fuel >= 0; }]
+    [{}]
+    shrinks fuel
+{
+    if fuel = 0 { return true; };
+    if root < 0 || root >= size(base) + size(extra) { return false; };
+    nd = splitNodeRef(base, extra, root);
+    if (*nd) is AstNode::Proofs {
+        ps = &(((*nd) as AstNode::Proofs).value);
+        if (*ps) is AstProofs::Cons {
+            c = (*ps) as AstProofs::Cons;
+            if proofHasFreeAtomAt(base, extra, c.head, name, fuel - 1) { return true; };
+            return proofsListHasFreeAtomAt(base, extra, c.tail, name, fuel - 1);
+        };
+        return false;
+    };
+    if (*nd) is AstNode::Expressions {
+        es = &(((*nd) as AstNode::Expressions).value);
+        if (*es) is AstExpressions::Cons {
+            c = (*es) as AstExpressions::Cons;
+            if proofHasFreeAtomAt(base, extra, c.head, name, fuel - 1) { return true; };
+            return proofsListHasFreeAtomAt(base, extra, c.tail, name, fuel - 1);
+        };
+    };
+    return false;
+};
+fn proofHasFreeAtom(base: &List<AstNode>, extra: &List<AstNode>, id: Int, name: &String) -> Bool
+    [{}]
+    [{}]
+{
+    return proofHasFreeAtomAt(base, extra, id, name, 256);
+};
+fn proofsListHasFreeAtom(base: &List<AstNode>, extra: &List<AstNode>, root: Int, name: &String) -> Bool
+    [{}]
+    [{}]
+{
+    return proofsListHasFreeAtomAt(base, extra, root, name, 256);
+};
+fn guardIdsHasFreeAtom(base: &List<AstNode>, extra: &List<AstNode>, ids: &List<Int>, name: &String) -> Bool
+    [{}]
+    [{
+        affirm forall i where return === false, i >= 0, i
+            < size(ids): proofHasFreeAtom(base, extra, get(ids, i), name) === false;
+    }]
+{
+    for i in 0..size(ids)
+        [{
+            affirm i >= 0;
+            affirm i <= size(ids);
+            affirm forall k in 0..i: proofHasFreeAtom(base, extra, get(ids, k), name) === false;
+        }]
+    {
+        if proofHasFreeAtom(base, extra, get(ids, i), name) { return true; };
+    };
+    return false;
 };
 fn proofValue(tokens: &List<Token>, state: BuildState) -> ProofValue ~ {
     value = operandAt(tokens, 0, size(tokens), state);
@@ -120,13 +278,17 @@ fn atomOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: In
     key = splitNameValue(&penv.baseArena, &extra, name);
     return atomOperandByName(penv, extra, env, &key, state);
 };
-fn constantOperand(base: &List<AstNode>, extra: List<AstNode>, value: Int, state: BuildState) -> ProofResult ~ {
+fn constantOperand(base: &List<AstNode>, extra: List<AstNode>, value: Int, state: BuildState) -> ProofResult
+    [{}]
+    [{ affirm size(return.steps) = 0; affirm return.extra === extra; }] ~ {
     tokens = constantValueTokens(base, &extra, value, false);
     if !tokens.ok { return unmodeledProof(extra, state); };
     v = proofValue(appendTokens([word(String::fromStr("const"))], &tokens.tokens), state);
     return ProofResult { ok: v.ok, extra: extra, steps: [], value: v.value, state: v.state };
 };
-fn arrayLiteralOperand(base: &List<AstNode>, extra: List<AstNode>, arg: Int, state: BuildState) -> ProofResult ~ {
+fn arrayLiteralOperand(base: &List<AstNode>, extra: List<AstNode>, arg: Int, state: BuildState) -> ProofResult
+    [{}]
+    [{ affirm size(return.steps) = 0; affirm return.extra === extra; }] ~ {
     p = splitTermView(base, &extra, arg);
     if !(p is PackTerm::Constant) { return unmodeledProof(extra, state); };
     xsId = 0 - 1;
@@ -141,7 +303,16 @@ fn arrayLiteralOperand(base: &List<AstNode>, extra: List<AstNode>, arg: Int, sta
     v = proofValue(appendTokens([word(String::fromStr("const"))], &tokens.tokens), state);
     return ProofResult { ok: v.ok, extra: extra, steps: [], value: v.value, state: v.state };
 };
-fn arithmeticBuiltin(op: AstPrim) -> Option<ValidatorBuiltin> ~ {
+fn arithmeticBuiltin(op: AstPrim) -> Option<ValidatorBuiltin>
+    [{}]
+    [{
+        affirm op is AstPrim::Plus => return === Option::Some { value: ValidatorBuiltin::Add };
+        affirm op is AstPrim::Minus => return === Option::Some { value: ValidatorBuiltin::Sub };
+        affirm op is AstPrim::Times => return === Option::Some { value: ValidatorBuiltin::Mul };
+        affirm op is AstPrim::Div => return === Option::Some { value: ValidatorBuiltin::Div };
+        affirm op is AstPrim::Mod => return === Option::Some { value: ValidatorBuiltin::Mod };
+    }]
+{
     if op is AstPrim::Plus { return Option::Some { value: ValidatorBuiltin::Add }; };
     if op is AstPrim::Minus { return Option::Some { value: ValidatorBuiltin::Sub }; };
     if op is AstPrim::Times { return Option::Some { value: ValidatorBuiltin::Mul }; };
@@ -149,7 +320,17 @@ fn arithmeticBuiltin(op: AstPrim) -> Option<ValidatorBuiltin> ~ {
     if op is AstPrim::Mod { return Option::Some { value: ValidatorBuiltin::Mod }; };
     return Option::None;
 };
-fn relationBuiltin(relation: AstRel) -> Option<ValidatorBuiltin> ~ {
+fn relationBuiltin(relation: AstRel) -> Option<ValidatorBuiltin>
+    [{}]
+    [{
+        affirm normalizeProofRel(relation) = 0 => return === Option::Some { value: ValidatorBuiltin::Eq };
+        affirm normalizeProofRel(relation) = 1 => return === Option::Some { value: ValidatorBuiltin::Neq };
+        affirm normalizeProofRel(relation) = 2 => return === Option::Some { value: ValidatorBuiltin::Lt };
+        affirm normalizeProofRel(relation) = 3 => return === Option::Some { value: ValidatorBuiltin::Gt };
+        affirm normalizeProofRel(relation) = 4 => return === Option::Some { value: ValidatorBuiltin::Le };
+        affirm normalizeProofRel(relation) = 5 => return === Option::Some { value: ValidatorBuiltin::Ge };
+    }]
+{
     r = normalizeProofRel(relation);
     if r = 0 { return Option::Some { value: ValidatorBuiltin::Eq }; };
     if r = 1 { return Option::Some { value: ValidatorBuiltin::Neq }; };
@@ -159,12 +340,60 @@ fn relationBuiltin(relation: AstRel) -> Option<ValidatorBuiltin> ~ {
     if r = 5 { return Option::Some { value: ValidatorBuiltin::Ge }; };
     return Option::None;
 };
-fn wordConversion(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, arg: Int, signed: Bool, bits: Int, state: BuildState) -> ProofResult ~ {
+fn isSupportedWordBits(bits: Int) -> Bool
+    [{}]
+    [{
+        affirm bits = 8 => return === true;
+        affirm bits = 16 => return === true;
+        affirm bits = 32 => return === true;
+        affirm bits != 8 => bits != 16 => bits != 32 => return === false;
+    }]
+{
+    if bits = 8 { return true; };
+    if bits = 16 { return true; };
+    if bits = 32 { return true; };
+    return false;
+};
+fn appendRangeChecks(extra: List<AstNode>, stepsIn: List<EncStep>, loVal: ValueRef, val: ValueRef, hiVal: ValueRef, hiRel: ValidatorRelation, state: BuildState) -> ProofResult
+    [{}]
+    [{
+        affirm return.ok === true;
+        affirm size(return.steps) >= 2;
+        affirm encStepTag(get(return.steps, size(return.steps) - 2)) = 1;
+        affirm encStepRel(get(return.steps, size(return.steps) - 2)) === ValidatorRelation::AtMost;
+        affirm encStepTag(get(return.steps, size(return.steps) - 1)) = 1;
+        affirm encStepRel(get(return.steps, size(return.steps) - 1)) === hiRel;
+    }] ~ {
+    loChk = checkStepRel(ValidatorRelation::AtMost, loVal, val);
+    hiChk = checkStepRel(hiRel, val, hiVal);
+    ghost dLoT = encStepTag(&loChk);
+    ghost dLoR = encStepRel(&loChk);
+    ghost dHiT = encStepTag(&hiChk);
+    ghost dHiR = encStepRel(&hiChk);
+    steps = stepsIn;
+    steps.push(loChk);
+    steps.push(hiChk);
+    affirm get(steps, size(steps) - 2) === loChk;
+    affirm get(steps, size(steps) - 1) === hiChk;
+    return ProofResult { ok: true, extra: extra, steps: steps, value: val, state: state };
+};
+fn wordConversion(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, arg: Int, signed: Bool, bits: Int, state: BuildState) -> ProofResult
+    [{}]
+    [{
+        affirm bits != 8 => bits != 16 => bits != 32 => return.ok === false;
+        affirm return.ok === true => size(return.steps) >= 2;
+        affirm return.ok === true => encStepTag(get(return.steps, size(return.steps) - 2)) = 1;
+        affirm return.ok === true
+            => encStepRel(get(return.steps, size(return.steps) - 2)) === ValidatorRelation::AtMost;
+        affirm return.ok === true => encStepTag(get(return.steps, size(return.steps) - 1)) = 1;
+        affirm return.ok === true
+            => encStepRel(get(return.steps, size(return.steps) - 1)) === ValidatorRelation::Less;
+    }] ~ {
+    if !isSupportedWordBits(bits) { return unmodeledProof(extra, state); };
     high = 0;
     if bits = 8 { high = 256; }
     else if bits = 16 { high = 65536; }
-    else if bits = 32 { high = 4294967296; }
-    else { return unmodeledProof(extra, state); };
+    else { high = 4294967296; };
     low = 0;
     if signed { high = high / 2; low = 0 -| high; };
     value = proofOperand(penv, extra, env, arg, state);
@@ -173,11 +402,19 @@ fn wordConversion(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, arg: 
     if !bottom.ok { return ProofResult { ok: false, extra: value.extra, steps: [], value: termRef(0), state: bottom.state }; };
     top = proofValue([word(String::fromStr("const")), word(String::fromStr("int")), intToken(high)], bottom.state);
     if !top.ok { return ProofResult { ok: false, extra: value.extra, steps: [], value: termRef(0), state: top.state }; };
-    value.steps.push(checkStep(3, bottom.value, value.value)); p4t0 = mem::replace(&mut value.steps, []); steps = p4t0;
-    steps.push(checkStep(2, value.value, top.value));
-    return ProofResult { ok: true, extra: value.extra, steps: steps, value: value.value, state: top.state };
+    return appendRangeChecks(value.extra, value.steps, bottom.value, value.value, top.value, ValidatorRelation::Less, top.state);
 };
-fn intKindConversion(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, arg: Int, dst: IntKind, state: BuildState) -> ProofResult ~ {
+fn intKindConversion(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, arg: Int, dst: IntKind, state: BuildState) -> ProofResult
+    [{}]
+    [{
+        affirm return.ok === true => size(return.steps) >= 2;
+        affirm return.ok === true => encStepTag(get(return.steps, size(return.steps) - 2)) = 1;
+        affirm return.ok === true
+            => encStepRel(get(return.steps, size(return.steps) - 2)) === ValidatorRelation::AtMost;
+        affirm return.ok === true => encStepTag(get(return.steps, size(return.steps) - 1)) = 1;
+        affirm return.ok === true
+            => encStepRel(get(return.steps, size(return.steps) - 1)) === ValidatorRelation::AtMost;
+    }] ~ {
     value = proofOperand(penv, extra, env, arg, state);
     if !value.ok { return value; };
     loDec = intKindMinDecimal(dst);
@@ -186,9 +423,7 @@ fn intKindConversion(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, ar
     if !low.ok { return ProofResult { ok: false, extra: value.extra, steps: [], value: termRef(0), state: low.state }; };
     high = literalBigInt(hiDec.toString(), low.state);
     if !high.ok { return ProofResult { ok: false, extra: value.extra, steps: [], value: termRef(0), state: high.state }; };
-    value.steps.push(checkStep(3, termRef(low.id), clone(value.value))); p4t0b = mem::replace(&mut value.steps, []); steps = p4t0b;
-    steps.push(checkStep(3, clone(value.value), termRef(high.id)));
-    return ProofResult { ok: true, extra: value.extra, steps: steps, value: value.value, state: high.state };
+    return appendRangeChecks(value.extra, value.steps, termRef(low.id), value.value, termRef(high.id), ValidatorRelation::AtMost, high.state);
 };
 fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int, state: BuildState) -> ProofResult ~ {
     p = splitTermView(&penv.baseArena, &extra, id);
@@ -243,7 +478,10 @@ fn proofOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int
         if name.eqStr("get") { return proofGetOperand(penv, extra, env, &args, state); };
         prim = proofSequenceName(&name);
         if !prim.isEmpty() { return sequenceOperand(penv, extra, env, prim, &args, state); };
-        if (name.eqStr("toByte") || name.eqStr("toInt")) && size(&args) = 1 {
+        if name.eqStr("toByte") && size(&args) = 1 {
+            return wordConversion(penv, extra, env, get(&args, 0), false, 8, state);
+        };
+        if name.eqStr("toInt") && size(&args) = 1 {
             return proofOperand(penv, extra, env, get(&args, 0), state);
         };
         if !name.contains("$") && !name.contains("::") {
@@ -400,8 +638,25 @@ fn proofArg(penv: &ProgramEnv, env: &SplitEnv, id: Int, args: ProofArgs) -> Proo
     args.values.push(result.value); p4t2 = mem::replace(&mut args.values, []);
     return ProofArgs { ok: true, extra: result.extra, steps: steps, values: p4t2, state: result.state };
 };
-fn appendEncSteps(out: List<EncStep>, more: &List<EncStep>) -> List<EncStep> ~ {
-    for s in more { out.push(clone(s)); };
+fn appendEncSteps(out: List<EncStep>, more: &List<EncStep>) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) = size(out) + size(more);
+        affirm forall i in 0..size(out): get(return, i) === get(out, i);
+    }]
+{
+    origLen = size(&out);
+    ghost outSnap = ghostSnapSteps(&out);
+    for i in 0..size(more)
+        [{
+            affirm i >= 0;
+            affirm i <= size(more);
+            affirm size(out) = origLen + i;
+            affirm forall k in 0..origLen: get(out, k) === get(outSnap, k);
+        }]
+    {
+        out.push(clone(get(more, i)));
+    };
     return out;
 };
 fn proofResolvedFnCall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, callee: &String, ids: &List<Int>, state: BuildState) -> ProofResult
@@ -695,9 +950,8 @@ fn proofCtor(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, nameId: In
     };
     if variantFamily(&cname) != cname {
         vp = assumeVariantPredSteps(&cname, localRef(local), true, st);
-        if vp.ok {
-            for s in &vp.steps { steps.push(clone(s)); };
-        };
+        if !vp.ok { return unmodeledProof(curExtra, vp.state); };
+        for s in &vp.steps { steps.push(clone(s)); };
         return ProofResult { ok: true, extra: curExtra, steps: steps, value: localRef(local), state: vp.state };
     };
     return ProofResult { ok: true, extra: curExtra, steps: steps, value: localRef(local), state: st };
@@ -875,8 +1129,22 @@ fn refOperandTokens(state: &BuildState, refVal: ValueRef) -> RefTokens ~ {
 };
 
 struct ProofAssumedSteps { pub ok: Bool, pub steps: List<EncStep> };
-fn appendAssumedSteps(out: List<EncStep>, prefix: &List<EncStep>, check: &EncStep) -> ProofAssumedSteps ~ {
-    for part in prefix {
+fn appendAssumedSteps(out: List<EncStep>, prefix: &List<EncStep>, check: &EncStep) -> ProofAssumedSteps
+    [{}]
+    [{
+        affirm return.ok === true => size(return.steps) > size(out);
+        affirm return.ok === true
+            => isAssumeEncStep(get(return.steps, size(return.steps) - 1)) === true;
+    }] ~ {
+    origLen = size(&out);
+    for i in 0..size(prefix)
+        [{
+            affirm i >= 0;
+            affirm i <= size(prefix);
+            affirm size(out) >= origLen;
+        }]
+    {
+        part = get(prefix, i);
         if part.step is ExecutionStep::ApplyFresh || part.step is ExecutionStep::Assume || part.step is ExecutionStep::Havoc || part.step is ExecutionStep::Assign || part.step is ExecutionStep::AssumeForall || part.step is ExecutionStep::Scoped {
             out.push(clone(part));
         } else if !(part.step is ExecutionStep::Check) && !(part.step is ExecutionStep::RequireVariant) {
@@ -885,17 +1153,30 @@ fn appendAssumedSteps(out: List<EncStep>, prefix: &List<EncStep>, check: &EncSte
     };
     if check.step is ExecutionStep::RequireVariant {
         rv = check.step as ExecutionStep::RequireVariant;
-        p4t7 = out; p4t7.push(encStep(ExecutionStep::AssumeVariant { object: rv.object, family: rv.family, constructor: rv.constructor, matches: true }));
+        avStep = encStep(ExecutionStep::AssumeVariant { object: rv.object, family: rv.family, constructor: rv.constructor, matches: true });
+        ghost dAv = isAssumeEncStep(&avStep);
+        p4t7 = out; p4t7.push(avStep);
         return ProofAssumedSteps { ok: true, steps: p4t7 };
     };
     if check.step is ExecutionStep::Check {
         c = check.step as ExecutionStep::Check;
-        p4t8 = out; p4t8.push(encStep(ExecutionStep::Assume { relation: c.relation, left: c.left, right: c.right }));
+        aStep = encStep(ExecutionStep::Assume { relation: c.relation, left: c.left, right: c.right });
+        ghost dAs = isAssumeEncStep(&aStep);
+        p4t8 = out; p4t8.push(aStep);
         return ProofAssumedSteps { ok: true, steps: p4t8 };
     };
     return ProofAssumedSteps { ok: false, steps: out };
 };
-fn builtinContractClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, assumeMode: Bool, acc: ArenaStepsResult) -> ArenaStepsResult ~ {
+fn builtinContractClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, assumeMode: Bool, acc: ArenaStepsResult) -> ArenaStepsResult
+    [{}]
+    [{
+        affirm acc.ok === false => return.ok === false;
+        affirm return.ok === true => assumeMode === false => size(return.steps) > size(acc.steps);
+        affirm return.ok === true
+            => assumeMode === false
+            => isCheckEncStep(get(return.steps, size(return.steps) - 1)) === true;
+    }] ~ {
+    if !acc.ok { return acc; };
     proofId = 0 - 1;
     hasProof = false;
     if clauseId >= 0 && clauseId < size(&penv.baseArena) + size(&acc.extra) {
@@ -930,24 +1211,44 @@ fn builtinContractClause(penv: &ProgramEnv, env: &SplitEnv, clauseId: Int, assum
         return ArenaStepsResult { ok: assumed.ok, extra: checked.extra, steps: assumed.steps, state: checked.state };
     };
     steps = acc.steps;
-    for s in &checked.steps { steps.push(clone(s)); };
+    origLen = size(&steps);
+    for i in 0..size(&checked.steps)
+        [{
+            affirm i >= 0;
+            affirm i <= size(checked.steps);
+            affirm size(steps) >= origLen;
+        }]
+    {
+        steps.push(clone(get(&checked.steps, i)));
+    };
+    ghost dBc = isCheckEncStep(&checked.value);
     p4t9 = steps; p4t9.push(checked.value);
     return ArenaStepsResult { ok: true, extra: checked.extra, steps: p4t9, state: checked.state };
 };
 fn builtinCallFacts<'a>(penv: &ProgramEnv, extra: List<AstNode>, opName: Str<'a>, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
-    if state.inlineDepth > 0 || state.inTemplate { return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state }; };
     spec = builtinSpecForMode(&penv.baseArena, extra, opName, state.useAddrAlgebra);
     specExtra = spec.extra;
     specParams = spec.params;
     specIns = spec.ins;
     specOuts = spec.outs;
     if !spec.found || size(&specParams) != size(refs) {
+        return ArenaStepsResult { ok: false, extra: specExtra, steps: [], state: state };
+    };
+    hasMandatoryPre = size(&specIns) > 0;
+    omitPost = state.inlineDepth > 0 || state.inTemplate;
+    if omitPost && !hasMandatoryPre {
         return ArenaStepsResult { ok: true, extra: specExtra, steps: [], state: state };
+    };
+    if state.inlineDepth >= 8 {
+        return ArenaStepsResult { ok: false, extra: specExtra, steps: [], state: state };
     };
     own = [];
     for i in 0..size(&specParams) {
         tok = refOperandTokens(&state, get(refs, i));
-        if !tok.found { return ArenaStepsResult { ok: true, extra: specExtra, steps: [], state: state }; };
+        if !tok.found {
+            if hasMandatoryPre { return ArenaStepsResult { ok: false, extra: specExtra, steps: [], state: state }; };
+            return ArenaStepsResult { ok: true, extra: specExtra, steps: [], state: state };
+        };
         own.push(EnvEntry { name: get(&specParams, i).toString(), value: tok.tokens });
     };
     own.push(EnvEntry { name: String::fromStr("return"), value: [word(String::fromStr("copy")), intToken(resultLocal)] });
@@ -961,6 +1262,13 @@ fn builtinCallFacts<'a>(penv: &ProgramEnv, extra: List<AstNode>, opName: Str<'a>
             dD1 = mem::replace(&mut acc.state.inlineDepth, savedDepth);
             return ArenaStepsResult { ok: false, extra: acc.extra, steps: [], state: acc.state };
         };
+    };
+    if hasMandatoryPre && size(&acc.steps) > 0 {
+        acc.state.hasProofCallPre = true;
+    };
+    if omitPost {
+        dD4 = mem::replace(&mut acc.state.inlineDepth, savedDepth);
+        return ArenaStepsResult { ok: true, extra: acc.extra, steps: acc.steps, state: acc.state };
     };
     for id in &specOuts {
         acc = builtinContractClause(penv, &env, id, true, acc);
@@ -1093,6 +1401,9 @@ fn emitPairFact(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, fact: &
     return ForallFactResult { matched: true, ok: true, extra: base.extra, steps: p4t14, state: dest.state };
 };
 fn forallFactSteps(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, index: &String, guards: &List<Int>, body: Int, state: BuildState) -> ForallFactResult ~ {
+    if proofHasFreeAtom(&penv.baseArena, &extra, body, index) || guardIdsHasFreeAtom(&penv.baseArena, &extra, guards, index) {
+        return ForallFactResult { matched: false, ok: false, extra: extra, steps: [], state: state };
+    };
     allowModelSliceGet = !state.physical;
     constFact = constantSequenceFact(penv, env, &extra, guards, body, index, allowModelSliceGet, state.isGeneric);
     if constFact.found { return emitConstantFact(penv, extra, env, &constFact, state); };
@@ -1351,7 +1662,28 @@ fn inlineBoundTerms(steps: &List<EncStep>, seq: ValueRef) -> List<BoundTerm> ~ {
     };
     return out;
 };
-fn binaryOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, op: ValidatorBuiltin, args: &List<Int>, state: BuildState) -> ProofResult ~ {
+fn binaryOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, op: ValidatorBuiltin, args: &List<Int>, state: BuildState) -> ProofResult
+    [{}]
+    [{
+        affirm size(args) != 2 => return.ok === false;
+        affirm return.ok === true => size(return.steps) >= 1;
+        affirm return.ok === true
+            => get(return.steps, size(return.steps) - 1).step is ExecutionStep::ApplyFresh;
+        affirm return.ok === true => op is ValidatorBuiltin::Div => size(return.steps) >= 2;
+        affirm return.ok === true
+            => op is ValidatorBuiltin::Div
+            => encStepTag(get(return.steps, size(return.steps) - 2)) = 1;
+        affirm return.ok === true
+            => op is ValidatorBuiltin::Div
+            => encStepRel(get(return.steps, size(return.steps) - 2)) === ValidatorRelation::Different;
+        affirm return.ok === true => op is ValidatorBuiltin::Mod => size(return.steps) >= 2;
+        affirm return.ok === true
+            => op is ValidatorBuiltin::Mod
+            => encStepTag(get(return.steps, size(return.steps) - 2)) = 1;
+        affirm return.ok === true
+            => op is ValidatorBuiltin::Mod
+            => encStepRel(get(return.steps, size(return.steps) - 2)) === ValidatorRelation::Different;
+    }] ~ {
     if size(args) != 2 { return unmodeledProof(extra, state); };
     left = proofOperand(penv, extra, env, get(args, 0), state);
     if !left.ok { return left; };
@@ -1362,21 +1694,34 @@ fn binaryOperand(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, op: Va
     if op is ValidatorBuiltin::Div || op is ValidatorBuiltin::Mod {
         zero = proofValue([word(String::fromStr("const")), word(String::fromStr("int")), intToken(0)], right.state);
         if !zero.ok { return ProofResult { ok: false, extra: right.extra, steps: [], value: termRef(0), state: zero.state }; };
-        steps.push(checkStep(1, right.value, zero.value));
+        zeroChk = checkStepRel(ValidatorRelation::Different, right.value, zero.value);
+        ghost dZT = encStepTag(&zeroChk);
+        ghost dZR = encStepRel(&zeroChk);
+        steps.push(zeroChk);
         return finishApplication(right.extra, fnBuiltin(op), steps, [left.value, right.value], zero.state);
     };
     return finishApplication(right.extra, fnBuiltin(op), steps, [left.value, right.value], right.state);
 };
-fn finishApplication(extra: List<AstNode>, fnVal: ValidatorFn, steps: List<EncStep>, args: List<ValueRef>, state: BuildState) -> ProofResult ~ {
+fn finishApplication(extra: List<AstNode>, fnVal: ValidatorFn, steps: List<EncStep>, args: List<ValueRef>, state: BuildState) -> ProofResult
+    [{}]
+    [{
+        affirm return.ok === true;
+        affirm return.extra === extra;
+        affirm size(return.steps) = size(steps) + 1;
+        affirm forall i in 0..size(steps): get(return.steps, i) === get(steps, i);
+        affirm get(return.steps, size(steps)).step is ExecutionStep::ApplyFresh;
+        affirm return.value is ValueRef::Local;
+    }] ~ {
     allocated = freshLocal(state);
     local = allocated.id;
-    apply = applyStep(local, fnVal, args);
+    apply = applyFreshStep(local, fnVal, args);
     p4t15 = steps; p4t15.push(apply);
     return ProofResult { ok: true, extra: extra, steps: p4t15, value: localRef(local), state: allocated.state };
 };
 fn proofCheck(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, id: Int, state: BuildState) -> ProofCheckResult
     [{}]
     [{
+        affirm return.ok === false => return.value.step === ExecutionStep::Unsupported;
         affirm return.ok === true => encStepTag(return.value) >= 1;
         affirm return.ok === true => encStepTag(return.value) <= 3;
         affirm return.ok === true
@@ -1483,82 +1828,194 @@ fn isVariantProofName(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> S
     if !symbol.found || !(symbol.value is AstBuiltin::Is) { return String::new(); };
     return splitNameValue(base, extra, (symbol.value as AstBuiltin::Is).n);
 };
-fn checkImpliesPart(penv: &ProgramEnv, env: &SplitEnv, partId: Int, acc: ArenaStepsResult) -> ArenaStepsResult ~ {
+fn checkImpliesPart(penv: &ProgramEnv, env: &SplitEnv, partId: Int, acc: ArenaStepsResult) -> ArenaStepsResult
+    [{}]
+    [{
+        affirm acc.ok === false => return.ok === false;
+        affirm return.ok === true => size(return.steps) > size(acc.steps);
+        affirm forall i where return.ok === true, i >= 0, i
+            < size(acc.steps): get(return.steps, i) === get(acc.steps, i);
+        affirm return.ok === true
+            => isCheckEncStep(get(return.steps, size(return.steps) - 1)) === true;
+    }] ~ {
     if !acc.ok { return acc; };
     checked = proofCheck(penv, acc.extra, env, partId, acc.state);
     if !checked.ok { return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: checked.state }; };
     steps = acc.steps;
-    for s in &checked.steps { steps.push(clone(s)); };
+    origLen = size(&steps);
+    ghost accSnap = ghostSnapSteps(&steps);
+    for i in 0..size(&checked.steps)
+        [{
+            affirm i >= 0;
+            affirm i <= size(checked.steps);
+            affirm size(steps) >= origLen;
+            affirm forall k in 0..origLen: get(steps, k) === get(accSnap, k);
+        }]
+    {
+        steps.push(clone(get(&checked.steps, i)));
+    };
+    ghost dIp = isCheckEncStep(&checked.value);
     steps.push(checked.value);
     return ArenaStepsResult { ok: true, extra: checked.extra, steps: steps, state: checked.state };
 };
 fn checkImplies(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, lhs: Int, rhs: Int, state: BuildState) -> ProofCheckResult
     [{}]
     [{
+        affirm return.ok === false => return.value.step === ExecutionStep::Unsupported;
         affirm return.ok === true => return.value.step is ExecutionStep::Scoped;
         affirm return.ok === true => encStepTag(return.value) = 3;
+        affirm return.ok === true => size((return.value.step as ExecutionStep::Scoped).steps) >= 2;
     }] ~ {
     keep = size(&state.lambdas);
     imp = splitImpliesParts(&penv.baseArena, &extra, lhs, rhs);
     let prefix: ArenaStepsResult = ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
-    for guardId in &imp.guards {
-        prefix = checkForallGuard(penv, env, guardId, prefix);
+    for gi in 0..size(&imp.guards)
+        [{
+            affirm gi >= 0;
+            affirm gi <= size(imp.guards);
+            affirm prefix.ok === true;
+            affirm size(prefix.steps) >= gi;
+        }]
+    {
+        prefix = checkForallGuard(penv, env, get(&imp.guards, gi), prefix);
         if !prefix.ok { return unmodeledCheck(prefix.extra, prefix.state); };
     };
     bodyParts = splitConjuncts(&penv.baseArena, &prefix.extra, imp.body, []);
     acc = prefix;
-    for partId in &bodyParts {
-        acc = checkImpliesPart(penv, env, partId, acc);
+    for pi in 0..size(&bodyParts)
+        [{
+            affirm pi >= 0;
+            affirm pi <= size(bodyParts);
+            affirm acc.ok === true;
+            affirm size(acc.steps) >= 1 + pi;
+        }]
+    {
+        acc = checkImpliesPart(penv, env, get(&bodyParts, pi), acc);
         if !acc.ok { return unmodeledCheck(acc.extra, acc.state); };
     };
+    wireSteps = stripEncSteps(&acc.steps);
+    affirm size(wireSteps) >= 2;
     d = trimRecipes(&mut acc.state, keep);
-    return ProofCheckResult { ok: true, extra: acc.extra, steps: [], value: encStep(ExecutionStep::Scoped { steps: stripEncSteps(&acc.steps) }), state: acc.state };
+    return ProofCheckResult { ok: true, extra: acc.extra, steps: [], value: encStep(ExecutionStep::Scoped { steps: wireSteps }), state: acc.state };
 };
-fn checkForall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: Int, guards: Int, body: Int, state: BuildState) -> ProofCheckResult
+struct RecipeAppendResult { pub steps: List<EncStep>, pub state: BuildState };
+fn appendLambdaRecipeSteps(
+    penv: &ProgramEnv,
+    env: &SplitEnv,
+    extra: &List<AstNode>,
+    guardIds: &List<Int>,
+    body: Int,
+    indexName: &String,
+    local: Int,
+    steps: List<EncStep>,
+    st: BuildState
+) -> RecipeAppendResult
     [{}]
     [{
+        affirm size(return.steps) >= size(steps);
+        affirm forall i in 0..size(steps): get(return.steps, i) === get(steps, i);
+    }] ~ {
+    fact = lambdaSequenceFact(penv, env, extra, guardIds, body, indexName, !st.physical, st.isGeneric);
+    if !fact.found { return RecipeAppendResult { steps: steps, state: st }; };
+    recipe = buildRecipe(penv, extra, env, indexName, fact.expr, st);
+    st1 = recipe.state;
+    if !(recipe.info is Option::Some) { return RecipeAppendResult { steps: steps, state: st1 }; };
+    info = (recipe.info as Option::Some).value;
+    localRhs = instantiateRecipe(&info, localRef(local), [], st1);
+    outSteps = appendEncSteps(steps, &localRhs.steps);
+    return RecipeAppendResult { steps: outSteps, state: localRhs.state };
+};
+fn checkForallWithIndex(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, indexName: &String, guards: Int, body: Int, state: BuildState) -> ProofCheckResult
+    [{}]
+    [{
+        affirm return.ok === false => return.value.step === ExecutionStep::Unsupported;
         affirm return.ok === true => return.value.step is ExecutionStep::Scoped;
         affirm return.ok === true => encStepTag(return.value) = 3;
+        affirm return.ok === true => size((return.value.step as ExecutionStep::Scoped).steps) >= 2;
+        affirm return.ok === true
+            => isHavocExecStep(get((return.value.step as ExecutionStep::Scoped).steps, 0)) === true;
+        affirm return.ok === true
+            => proofHasFreeAtom(penv.baseArena, extra, body, indexName) === false;
+        affirm return.ok === true
+            => proofsListHasFreeAtom(penv.baseArena, extra, guards, indexName) === false;
     }] ~ {
     keep = size(&state.lambdas);
-    indexName = splitNameValue(&penv.baseArena, &extra, name);
+    if proofHasFreeAtom(&penv.baseArena, &extra, body, indexName) || proofsListHasFreeAtom(&penv.baseArena, &extra, guards, indexName) {
+        return unmodeledCheck(extra, state);
+    };
     guardIds = splitTermItems(&penv.baseArena, &extra, guards);
     allocated = freshLocal(state);
     local = allocated.id;
     kToks = [word(String::fromStr("copy")), intToken(local)];
     bound = prependSplitEnv(env, clone(indexName), clone(kToks));
-    let prefix: ArenaStepsResult = ArenaStepsResult { ok: true, extra: extra, steps: [havocStep(local)], state: allocated.state };
-    for guardId in &guardIds {
-        prefix = checkForallGuard(penv, &bound, guardId, prefix);
+    hStep = havocStep(local);
+    ghost dH0 = isHavocExecStep(&hStep.step);
+    let prefix: ArenaStepsResult = ArenaStepsResult { ok: true, extra: extra, steps: [hStep], state: allocated.state };
+    for gi in 0..size(&guardIds)
+        [{
+            affirm gi >= 0;
+            affirm gi <= size(guardIds);
+            affirm prefix.ok === true;
+            affirm size(prefix.steps) >= 1;
+            affirm isHavocExecStep(get(prefix.steps, 0).step) === true;
+        }]
+    {
+        prefix = checkForallGuard(penv, &bound, get(&guardIds, gi), prefix);
         if !prefix.ok { return unmodeledCheck(prefix.extra, prefix.state); };
     };
     inst = indexInstances(penv, prefix.extra, &kToks, prefix.state);
-    steps = prefix.steps;
-    for s in &inst.steps { steps.push(clone(s)); };
-    st = inst.state;
-    fact = lambdaSequenceFact(penv, env, &inst.extra, &guardIds, body, &indexName, !st.physical, st.isGeneric);
-    if fact.found {
-        recipe = buildRecipe(penv, &inst.extra, env, &indexName, fact.expr, st);
-        st = recipe.state;
-        if recipe.info is Option::Some {
-            info = (recipe.info as Option::Some).value;
-            localRhs = instantiateRecipe(&info, localRef(local), steps, st);
-            steps = localRhs.steps;
-            st = localRhs.state;
-        };
-    };
-    checked = proofCheck(penv, inst.extra, &bound, body, st);
-    if !checked.ok { return checked; };
-    for s in &checked.steps { steps.push(clone(s)); };
+    steps1 = appendEncSteps(prefix.steps, &inst.steps);
+    affirm isHavocExecStep(get(steps1, 0).step) === true;
+    recRes = appendLambdaRecipeSteps(penv, env, &inst.extra, &guardIds, body, indexName, local, steps1, inst.state);
+    affirm isHavocExecStep(get(recRes.steps, 0).step) === true;
+    checked = proofCheck(penv, inst.extra, &bound, body, recRes.state);
+    if !checked.ok { return unmodeledCheck(checked.extra, checked.state); };
+    steps = appendEncSteps(recRes.steps, &checked.steps);
+    affirm isHavocExecStep(get(steps, 0).step) === true;
     steps.push(checked.value);
+    wireSteps = stripEncSteps(&steps);
+    affirm get(wireSteps, 0) === get(steps, 0).step;
+    affirm isHavocExecStep(get(wireSteps, 0)) === true;
     d = trimRecipes(&mut checked.state, keep);
-    return ProofCheckResult { ok: true, extra: checked.extra, steps: [], value: encStep(ExecutionStep::Scoped { steps: stripEncSteps(&steps) }), state: checked.state };
+    out = ProofCheckResult { ok: true, extra: checked.extra, steps: [], value: encStep(ExecutionStep::Scoped { steps: wireSteps }), state: checked.state };
+    affirm get((out.value.step as ExecutionStep::Scoped).steps, 0) === get(wireSteps, 0);
+    affirm isHavocExecStep(get((out.value.step as ExecutionStep::Scoped).steps, 0)) === true;
+    return out;
 };
-fn checkForallGuard(penv: &ProgramEnv, env: &SplitEnv, guardId: Int, prefix: ArenaStepsResult) -> ArenaStepsResult ~ {
+fn checkForall(penv: &ProgramEnv, extra: List<AstNode>, env: &SplitEnv, name: Int, guards: Int, body: Int, state: BuildState) -> ProofCheckResult
+    [{}]
+    [{
+        affirm return.ok === false => return.value.step === ExecutionStep::Unsupported;
+        affirm return.ok === true => encStepTag(return.value) = 3;
+    }] ~ {
+    indexName = splitNameValue(&penv.baseArena, &extra, name);
+    return checkForallWithIndex(penv, extra, env, &indexName, guards, body, state);
+};
+fn checkForallGuard(penv: &ProgramEnv, env: &SplitEnv, guardId: Int, prefix: ArenaStepsResult) -> ArenaStepsResult
+    [{}]
+    [{
+        affirm prefix.ok === false => return.ok === false;
+        affirm return.ok === true => size(return.steps) > size(prefix.steps);
+        affirm forall i where return.ok === true, i >= 0, i
+            < size(prefix.steps): get(return.steps, i) === get(prefix.steps, i);
+        affirm return.ok === true
+            => isAssumeEncStep(get(return.steps, size(return.steps) - 1)) === true;
+    }] ~ {
+    if !prefix.ok { return prefix; };
     checked = proofCheck(penv, prefix.extra, env, guardId, prefix.state);
     if !checked.ok { return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: checked.state }; };
     steps = prefix.steps;
-    for s in &checked.steps {
+    origLen = size(&steps);
+    ghost preSnap = ghostSnapSteps(&steps);
+    for si in 0..size(&checked.steps)
+        [{
+            affirm si >= 0;
+            affirm si <= size(checked.steps);
+            affirm size(steps) >= origLen;
+            affirm forall k in 0..origLen: get(steps, k) === get(preSnap, k);
+        }]
+    {
+        s = get(&checked.steps, si);
         if !(s.step is ExecutionStep::ApplyFresh) && !(s.step is ExecutionStep::Assume) && !(s.step is ExecutionStep::Assign) && !(s.step is ExecutionStep::AssumeForall) && !(s.step is ExecutionStep::Check) && !(s.step is ExecutionStep::RequireVariant) && !(s.step is ExecutionStep::Scoped) {
             return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: checked.state };
         };
@@ -1566,20 +2023,37 @@ fn checkForallGuard(penv: &ProgramEnv, env: &SplitEnv, guardId: Int, prefix: Are
     };
     if checked.value.step is ExecutionStep::RequireVariant {
         rv = checked.value.step as ExecutionStep::RequireVariant;
-        steps.push(encStep(ExecutionStep::AssumeVariant { object: rv.object, family: rv.family, constructor: rv.constructor, matches: true }));
         vname = isVariantProofName(&penv.baseArena, &checked.extra, guardId);
         if size(&vname.bytes) > 0 {
             vpred = assumeVariantPredSteps(&vname, rv.object, true, checked.state);
             if !vpred.ok { return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: vpred.state }; };
-            for ps in &vpred.steps { steps.push(clone(ps)); };
+            vsteps = vpred.steps;
+            for pi in 0..size(&vsteps)
+                [{
+                    affirm pi >= 0;
+                    affirm pi <= size(vsteps);
+                    affirm size(steps) >= origLen;
+                    affirm forall k in 0..origLen: get(steps, k) === get(preSnap, k);
+                }]
+            {
+                steps.push(clone(get(&vsteps, pi)));
+            };
+            avStep1 = encStep(ExecutionStep::AssumeVariant { object: rv.object, family: rv.family, constructor: rv.constructor, matches: true });
+            ghost dAv1 = isAssumeEncStep(&avStep1);
+            steps.push(avStep1);
             return ArenaStepsResult { ok: true, extra: checked.extra, steps: steps, state: vpred.state };
         };
+        avStep2 = encStep(ExecutionStep::AssumeVariant { object: rv.object, family: rv.family, constructor: rv.constructor, matches: true });
+        ghost dAv2 = isAssumeEncStep(&avStep2);
+        steps.push(avStep2);
         return ArenaStepsResult { ok: true, extra: checked.extra, steps: steps, state: checked.state };
     };
     if !(checked.value.step is ExecutionStep::Check) {
         return ArenaStepsResult { ok: false, extra: checked.extra, steps: [], state: checked.state };
     };
     c = checked.value.step as ExecutionStep::Check;
-    steps.push(encStep(ExecutionStep::Assume { relation: c.relation, left: c.left, right: c.right }));
+    aStepG = encStep(ExecutionStep::Assume { relation: c.relation, left: c.left, right: c.right });
+    ghost dAsG = isAssumeEncStep(&aStepG);
+    steps.push(aStepG);
     return ArenaStepsResult { ok: true, extra: checked.extra, steps: steps, state: checked.state };
 };
