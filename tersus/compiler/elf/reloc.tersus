@@ -9,6 +9,7 @@ import compiler::elf::elf {
     ElfNameChunk,
     ElfReader,
     byteAt,
+    isValidRange,
     load16,
     load32,
     load64,
@@ -32,10 +33,11 @@ fn scanName<R: ElfReader>(src: &R, offset: Int, maxRem: Int) -> RelocNameScan
     want = if maxRem > ElfNameChunk { ElfNameChunk } else { maxRem };
     if want <= 0 { return RelocNameScan { code: 0 - 1, name: [] }; };
     let buf: List<Byte> = List::withCapacity(want);
-    let Result::Ok { value: got } = src.elfReadAt(offset, &mut buf, want) else {
+    if !readExactIntoSrc(src, offset, want, &mut buf) {
         return RelocNameScan { code: 0 - 1, name: [] };
     };
-    if got <= 0 || got > size(&buf) { return RelocNameScan { code: 0 - 1, name: [] }; };
+    got = size(&buf);
+    if got != want { return RelocNameScan { code: 0 - 1, name: [] }; };
     nul = scanNulInBuf(&buf, 0, got);
     if nul >= got { return RelocNameScan { code: 0 - 1, name: [] }; };
     let out: List<Byte> = List::withCapacity(nul);
@@ -119,8 +121,11 @@ fn defaultAllowedRuntimeUndefined() -> HashSet<String> ~ {
     return out;
 };
 
+fn isExecAllowedRelocSectionName(name: &String) -> Bool ~ {
+    return name.eqStr(".text") || name.startsWith(".text.");
+};
+
 fn isAllowedRelocSectionName(name: &String) -> Bool ~ {
-    if name.eqStr("") { return true; };
     if name.eqStr(".text") || name.startsWith(".text.") { return true; };
     if name.eqStr(".rodata") || name.startsWith(".rodata.") { return true; };
     if name.eqStr(".data") || name.startsWith(".data.") { return true; };
@@ -135,21 +140,106 @@ fn isAllowedRelocSectionName(name: &String) -> Bool ~ {
     return false;
 };
 
-fn isAllowedRelocSectionType(sType: Int) -> Bool ~ {
-    // SHT_NULL=0, SHT_PROGBITS=1, SHT_SYMTAB=2, SHT_STRTAB=3, SHT_RELA=4, SHT_NOTE=7, SHT_NOBITS=8, SHT_LLVM_ADDRSIG=0x6fff4c03
-    if sType = 0 || sType = 1 || sType = 2 || sType = 3 || sType = 4 || sType = 7 || sType = 8 || sType = 1879002115 {
-        return true;
-    };
+fn isAllowedRelocSectionType(sType: Int) -> Bool
+    [{}]
+    [{
+        affirm sType = 0 => return;
+        affirm sType = 1 => return;
+        affirm sType = 2 => return;
+        affirm sType = 3 => return;
+        affirm sType = 4 => return;
+        affirm sType = 7 => return;
+        affirm sType = 8 => return;
+        affirm sType = 1879002115 => return;
+        affirm (sType != 0 && sType != 1 && sType != 2 && sType != 3 && sType != 4 && sType != 7 && sType != 8 && sType != 1879002115)
+            => !return;
+    }]
+{
+    if sType = 0 { return true; };
+    if sType = 1 { return true; };
+    if sType = 2 { return true; };
+    if sType = 3 { return true; };
+    if sType = 4 { return true; };
+    if sType = 7 { return true; };
+    if sType = 8 { return true; };
+    if sType = 1879002115 { return true; };
     return false;
 };
 
-fn relocTypeWidth(rType: Int) -> Int ~ {
-    // Restricted static x86-64 ELF64 relocations:
-    // NONE(0):0, 64(1):8, PC32(2):4, PLT32(4):4, 32(10):4, 32S(11):4, PC64(24):8; else -1
+fn relocTypeWidth(rType: Int) -> Int
+    [{}]
+    [{
+        affirm return >= 0 - 1;
+        affirm return <= 8;
+        affirm rType = 0 => return = 0;
+        affirm rType = 1 => return = 8;
+        affirm rType = 24 => return = 8;
+        affirm rType = 2 => return = 4;
+        affirm rType = 4 => return = 4;
+        affirm rType = 10 => return = 4;
+        affirm rType = 11 => return = 4;
+        affirm (rType != 0 && rType != 1 && rType != 2 && rType != 4 && rType != 10 && rType != 11 && rType != 24)
+            => return = 0 - 1;
+    }]
+{
     if rType = 0 { return 0; };
-    if rType = 1 || rType = 24 { return 8; };
-    if rType = 2 || rType = 4 || rType = 10 || rType = 11 { return 4; };
+    if rType = 1 { return 8; };
+    if rType = 24 { return 8; };
+    if rType = 2 { return 4; };
+    if rType = 4 { return 4; };
+    if rType = 10 { return 4; };
+    if rType = 11 { return 4; };
     return 0 - 1;
+};
+
+fn isValidRelocWrite(relOff: Int, relWidth: Int, targetSize: Int) -> Bool
+    [{}]
+    [{
+        affirm return => relOff >= 0;
+        affirm return => relWidth >= 0;
+        affirm return => targetSize >= 0;
+        affirm return => relOff <= targetSize;
+        affirm return => relWidth <= targetSize - relOff;
+        affirm (relOff >= 0 && relWidth >= 0 && targetSize >= 0 && relOff <= targetSize && relWidth <= targetSize - relOff)
+            => return;
+    }]
+{
+    return isValidRange(relOff, relWidth, targetSize);
+};
+
+fn isSectionOverlappingEhdr(sType: Int, sOff: Int, sSize: Int) -> Bool
+    [{}]
+    [{
+        affirm return => sType != 0;
+        affirm return => sType != 8;
+        affirm return => sSize > 0;
+        affirm return => sOff < 64;
+        affirm (sType != 0 && sType != 8 && sSize > 0 && sOff < 64) => return;
+    }]
+{
+    if sType = 0 { return false; };
+    if sType = 8 { return false; };
+    if sSize <= 0 { return false; };
+    if sOff >= 64 { return false; };
+    return true;
+};
+
+fn isValidRelocSymIndex(relType: Int, relSym: Int, symCount: Int) -> Bool
+    [{}]
+    [{
+        affirm return => relSym >= 0;
+        affirm return => relSym < symCount;
+        affirm (return && relType != 0) => relSym > 0;
+        affirm (relSym > 0 && relSym < symCount) => return;
+        affirm (relType = 0 && relSym = 0 && symCount > 0) => return;
+    }]
+{
+    if relSym < 0 { return false; };
+    if relSym >= symCount { return false; };
+    if relType != 0 {
+        if relSym = 0 { return false; };
+    };
+    return true;
 };
 
 fn auditRelocRelaSections<R: ElfReader>(
@@ -211,11 +301,11 @@ fn auditRelocRelaSections<R: ElfReader>(
                         if relWidth < 0 {
                             return relocErr(5, "reloc-audit: forbidden x86-64 relocation type ".concatString(String::fromInt(relType)));
                         };
-                        if relOff < 0 || relOff > targetSize - relWidth {
+                        if !isValidRelocWrite(relOff, relWidth, targetSize) {
                             return relocErr(5, String::fromStr("reloc-audit: relocation write extends outside target section"));
                         };
-                        if relSym < 0 || relSym >= symCount {
-                            return relocErr(5, String::fromStr("reloc-audit: relocation references out-of-range symbol"));
+                        if !isValidRelocSymIndex(relType, relSym, symCount) {
+                            return relocErr(5, String::fromStr("reloc-audit: relocation references out-of-range or undefined symbol"));
                         };
                     };
                     rDone = rDone + chunk;
@@ -266,6 +356,7 @@ fn auditRelocSymtab<R: ElfReader>(
             e = j * 24;
             stName = load32(&symBuf, e);
             stInfo = byteAt(&symBuf, e + 4);
+            stOther = byteAt(&symBuf, e + 5);
             stShndx = load16(&symBuf, e + 6);
             stValue = load64(&symBuf, e + 8);
             stSize = load64(&symBuf, e + 16);
@@ -273,7 +364,7 @@ fn auditRelocSymtab<R: ElfReader>(
             symType = stInfo % 16;
 
             if globalIdx = 0 {
-                if stName != 0 || stInfo != 0 || stShndx != 0 || stValue != 0 || stSize != 0 {
+                if stName != 0 || stInfo != 0 || stOther != 0 || stShndx != 0 || stValue != 0 || stSize != 0 {
                     return relocErr(4, String::fromStr("reloc-audit: non-null STN_UNDEF entry"));
                 };
             } else {
@@ -298,12 +389,26 @@ fn auditRelocSymtab<R: ElfReader>(
                     if stShndx = 0 {
                         return relocErr(7, String::fromStr("reloc-audit: undefined STB_LOCAL symbol"));
                     };
-                    if stShndx = 65521 {
-                        if symType != 4 {
-                            return relocErr(7, String::fromStr("reloc-audit: SHN_ABS local symbol is not STT_FILE"));
+                    if stName != 0 {
+                        if stName < 0 || stName >= strSize {
+                            return relocErr(4, String::fromStr("reloc-audit: local symbol name offset out of range"));
                         };
-                    } else if stShndx >= 65280 || stShndx >= shnum {
+                        locNs = scanName(src, strOff + stName, strSize - stName);
+                        if locNs.code < 0 || locNs.code >= ElfNameChunk {
+                            return relocErr(4, String::fromStr("reloc-audit: unreadable or overlong local symbol name"));
+                        };
+                    };
+                    if stShndx = 65521 {
+                        if symType != 4 || stValue != 0 || stSize != 0 {
+                            return relocErr(7, String::fromStr("reloc-audit: SHN_ABS local symbol is not a zero-valued STT_FILE"));
+                        };
+                    } else if stShndx < 0 || stShndx >= 65280 || stShndx >= shnum || stShndx >= size(secSizes) {
                         return relocErr(7, String::fromStr("reloc-audit: STB_LOCAL symbol has reserved or out-of-range section index"));
+                    } else {
+                        locLim = get(secSizes, stShndx);
+                        if !isValidRange(stValue, stSize, locLim) {
+                            return relocErr(7, String::fromStr("reloc-audit: STB_LOCAL symbol value/size outside section bounds"));
+                        };
                     };
                 };
 
@@ -324,6 +429,9 @@ fn auditRelocSymtab<R: ElfReader>(
                             undefList.push(symName);
                         };
                     } else {
+                        if stOther != 0 {
+                            return relocErr(7, "reloc-audit: defined global symbol must have STV_DEFAULT visibility: ".concatString(&symName));
+                        };
                         if stShndx < 0 || stShndx >= 65280 || stShndx >= shnum || stShndx >= size(secTypes) || stShndx >= size(secFlags) || stShndx >= size(secSizes) {
                             return relocErr(7, "reloc-audit: global symbol has invalid section index: ".concatString(&symName));
                         };
@@ -332,7 +440,7 @@ fn auditRelocSymtab<R: ElfReader>(
                             return relocErr(7, "reloc-audit: defined global symbol is not an executable SHT_PROGBITS function: ".concatString(&symName));
                         };
                         sLim = get(secSizes, stShndx);
-                        if stValue < 0 || stSize < 0 || sLim < 0 || stValue > sLim || stSize > sLim - stValue {
+                        if !isValidRange(stValue, stSize, sLim) {
                             return relocErr(7, "reloc-audit: defined global symbol value/size outside section bounds: ".concatString(&symName));
                         };
                         if !expectedExports.contains(&symName) {
@@ -439,8 +547,11 @@ fn auditRelocReader<R: ElfReader>(src: &R, expectedExports: &HashSet<String>, al
         if sOff < 0 || sSize < 0 || sEnt < 0 || sFlags < 0 {
             return relocErr(4, String::fromStr("reloc-audit: section field out of range"));
         };
-        if sType != 8 && (sOff > fileSize || sSize > fileSize - sOff) {
+        if sType != 8 && !isValidRange(sOff, sSize, fileSize) {
             return relocErr(4, String::fromStr("reloc-audit: section runs past end of file"));
+        };
+        if isSectionOverlappingEhdr(sType, sOff, sSize) {
+            return relocErr(4, String::fromStr("reloc-audit: section overlaps ELF64 header"));
         };
         if sNameOff < 0 || sNameOff >= shstrSize {
             return relocErr(4, String::fromStr("reloc-audit: section name offset out of range"));
@@ -451,19 +562,19 @@ fn auditRelocReader<R: ElfReader>(src: &R, expectedExports: &HashSet<String>, al
         };
         secName = String::fromBytes(ns.name);
         if i = 0 {
-            if sType != 0 || sFlags != 0 || sSize != 0 || !secName.eqStr("") {
+            if sType != 0 || sFlags != 0 || sOff != 0 || sSize != 0 || sLink != 0 || sInfo != 0 || sEnt != 0 || !secName.eqStr("") {
                 return relocErr(4, String::fromStr("reloc-audit: section 0 must be SHT_NULL"));
             };
         } else {
             if sType = 0 {
                 return relocErr(4, String::fromStr("reloc-audit: unexpected SHT_NULL section at non-zero index"));
             };
+            if !isAllowedRelocSectionName(&secName) {
+                return relocErr(5, "reloc-audit: forbidden section name: ".concatString(&secName));
+            };
         };
         if !isAllowedRelocSectionType(sType) {
             return relocErr(5, "reloc-audit: forbidden section type in ".concatString(&secName));
-        };
-        if !isAllowedRelocSectionName(&secName) {
-            return relocErr(5, "reloc-audit: forbidden section name: ".concatString(&secName));
         };
         if intrinsic::bitAnd(sFlags, 1) != 0 && intrinsic::bitAnd(sFlags, 4) != 0 {
             return relocErr(6, "reloc-audit: writable and executable section: ".concatString(&secName));
@@ -474,8 +585,8 @@ fn auditRelocReader<R: ElfReader>(src: &R, expectedExports: &HashSet<String>, al
         if sType = 8 && intrinsic::bitAnd(sFlags, 4) != 0 {
             return relocErr(6, "reloc-audit: executable SHT_NOBITS section: ".concatString(&secName));
         };
-        if secName.eqStr(".note.GNU-stack") && intrinsic::bitAnd(sFlags, 4) != 0 {
-            return relocErr(6, String::fromStr("reloc-audit: executable GNU-stack note"));
+        if intrinsic::bitAnd(sFlags, 4) != 0 && !isExecAllowedRelocSectionName(&secName) {
+            return relocErr(6, "reloc-audit: executable non-text section: ".concatString(&secName));
         };
         if sType = 2 {
             if symIdx >= 0 { return relocErr(4, String::fromStr("reloc-audit: multiple SHT_SYMTAB sections")); };

@@ -8,6 +8,7 @@ import std::cell { RefCell };
 import std::core::storage { listPopValue };
 import std::core::types { Option, Result };
 import std::map::map { HashMap };
+import std::os::linux { Memfd };
 import std::set::set { HashSet };
 
 import data::defs::defs { DefEntry, DefKind };
@@ -22,7 +23,7 @@ import compiler::bootstrap::materialize { ObjectCompileOut, compileIrToObjectLib
 import compiler::capture { CaptureOpts, captureLibraryPackageSync };
 import compiler::cliargs { CliArgs };
 import compiler::clioutput { eprintLine, eprintStr };
-import compiler::elf::reloc { auditRelocObjectPath, defaultAllowedRuntimeUndefined };
+import compiler::elf::reloc { auditRelocObjectSealedMemfd, defaultAllowedRuntimeUndefined };
 import compiler::handoff {
     ElaboratedUnit,
     ResolverInventory,
@@ -433,22 +434,32 @@ fn emitAuditAndPublishLibrary(
     stageSub = objStaged.stageDir;
     compileFlags = objStaged.compileFlags;
 
-    // 8. Dedicated Linux x86-64 ET_REL verification (exact defined globals + exact allowed undefineds).
-    allowedUndef = defaultAllowedRuntimeUndefined();
-    aud = auditRelocObjectPath(&objTmp, &expectedSymSet, &allowedUndef);
-    if !aud.ok {
-        dRm = removeTree(&stageSub, 4);
-        d = eprintLine(&aud.error);
-        return 1;
-    };
-
+    // 8. Read staged object ONCE into memory, seal in an immutable memfd, and run dedicated ET_REL audit
+    //    on those exact bytes (eliminates TOCTOU between ELF audit and immutable artifact publication).
     objRd = readFileAll(&objTmp);
     dRmTmp = removeTree(&stageSub, 4);
     if !objRd.ok {
-        d = eprintStr("lib-build: could not read verified staged object bytes");
+        d = eprintStr("lib-build: could not read staged object bytes");
         return 1;
     };
     objBytes = objRd.value;
+    mfdRes = Memfd::fromBytes("tersus-lib-audit", &objBytes.bytes, true);
+    if mfdRes is Result::Err {
+        d = eprintStr("lib-build: could not create memfd for object audit");
+        return 1;
+    };
+    sealRes = mfdRes.unwrap().sealImmutable();
+    if sealRes is Result::Err {
+        d = eprintStr("lib-build: could not seal memfd for object audit");
+        return 1;
+    };
+    sealedObj = sealRes.unwrap();
+    allowedUndef = defaultAllowedRuntimeUndefined();
+    aud = auditRelocObjectSealedMemfd(&sealedObj, &expectedSymSet, &allowedUndef);
+    if !aud.ok {
+        d = eprintLine(&aud.error);
+        return 1;
+    };
     objSha = sha256String(&objBytes);
     objSize = size(&objBytes.bytes);
 
@@ -531,7 +542,7 @@ fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, c
 
     f0Res = callF0Worker(&f0, &cap.request);
     dcF0 = f0.close();
-    if !f0Res.ok || (f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0) {
+    if !f0Res.ok || f0Res.code != 0 {
         dc2 = e0.close();
         err = if size(&f0Res.stderr.bytes) > 0 { f0Res.stderr } else { String::fromStr("elaborator failed during lib-build") };
         d = eprintLine(&err);
@@ -745,7 +756,36 @@ fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, c
         return 1;
     };
     nativeReply = (replyParsedRes as Result::Ok).value;
-    parsedOblig = parseExpectedObligationsFromE0(&nativeReply.obligationsText);
+    if size(&nativeReply.exportLines) != size(&resolvedDecls) {
+        dc2 = e0.close();
+        d = eprintStr("lib-build: native ABI export count mismatch against requested --export declarations");
+        return 1;
+    };
+    parsedObligRes = parseExpectedObligationsFromE0(&nativeReply.obligationsText);
+    if parsedObligRes is Result::Err {
+        dc2 = e0.close();
+        err = (parsedObligRes as Result::Err).error;
+        d = eprintLine(&err);
+        return 1;
+    };
+    parsedOblig = (parsedObligRes as Result::Ok).value;
+    let obExportSet: HashSet<String> = HashSet::new();
+    for oe in &parsedOblig.expected.exports {
+        if !exportRootSet.contains(oe) || !obExportSet.insert(clone(oe)) {
+            dc2 = e0.close();
+            err = "lib-build: unexpected or duplicate export in E0 obligation ledger: ".concatString(oe);
+            d = eprintLine(&err);
+            return 1;
+        };
+    };
+    for rd in &resolvedDecls {
+        if !obExportSet.contains(rd) {
+            dc2 = e0.close();
+            err = "lib-build: requested export omitted from E0 obligation ledger: ".concatString(rd);
+            d = eprintLine(&err);
+            return 1;
+        };
+    };
     contributions = collectGlobalContributions(&unitsForContrib, &linked.linkedProg, &parsedOblig.linkedConversions, &cfg.pkgName);
 
     rawEncRes = encodeProgramFrames(&e0, prepVal.program, false, false);

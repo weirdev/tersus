@@ -10,7 +10,7 @@ import mir::abi::selected { SelectedBinding, SelectedImport, SelectedParam, Sele
 import mir::full::full { FullProgram };
 import mir::full::read { noFull };
 import mir::full::selected { bindSelectedImports };
-import mir::full::tokens { integerAt, textAt, wordIs };
+import mir::full::tokens { integerAt, quotedAt, textAt, wordIs };
 import mir::reachability::prune { programUsedSelectedNames };
 
 import compiler::bootstrap { Toolchain };
@@ -57,13 +57,72 @@ struct SelectedCheckCfg {
     pub mutateImportSpec: String
 };
 
-fn parseNonNegDigits(s: &String) -> Int ~ {
-    if size(&s.bytes) = 0 { return 0 - 1; };
+fn parseStrictBoolFlag(v: Int) -> Int
+    [{}]
+    [{
+        affirm v = 0 => return = 0;
+        affirm v = 1 => return = 1;
+        affirm (v != 0 && v != 1) => return = 0 - 1;
+        affirm (return >= 0 && v != 0) => v = 1;
+    }]
+{
+    if v = 0 { return 0; };
+    if v = 1 { return 1; };
+    return 0 - 1;
+};
+
+fn isValidSelectedIndex(idx: Int, limit: Int) -> Bool
+    [{}]
+    [{
+        affirm return => idx >= 0;
+        affirm return => idx < limit;
+        affirm (idx >= 0 && idx < limit) => return;
+    }]
+{
+    if idx < 0 { return false; };
+    if idx >= limit { return false; };
+    return true;
+};
+
+fn isValidOptionalNodeId(id: Int, arenaLen: Int) -> Bool
+    [{}]
+    [{
+        affirm id = 0 - 1 => return;
+        affirm (id >= 0 && id < arenaLen) => return;
+        affirm (return && id != 0 - 1) => id >= 0;
+        affirm (return && id != 0 - 1) => id < arenaLen;
+    }]
+{
+    if id = 0 - 1 { return true; };
+    if id < 0 { return false; };
+    if id >= arenaLen { return false; };
+    return true;
+};
+
+fn parseNonNegDigits(s: &String) -> Int
+    [{}]
+    [{ affirm return >= 0 - 1; affirm size(s.bytes) = 0 => return = 0 - 1; }]
+{
+    n = size(&s.bytes);
+    if n = 0 { return 0 - 1; };
     v = 0;
-    for b in &s.bytes {
-        c = toInt(b);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(s.bytes);
+            affirm v >= 0;
+        }]
+        shrinks n - i
+    {
+        c = toInt(get(&s.bytes, i));
         if c < 48 || c > 57 { return 0 - 1; };
-        v = (v *| 10) +| (c - 48);
+        d = c - 48;
+        if v > 922337203685477580 { return 0 - 1; };
+        if v = 922337203685477580 && d > 7 { return 0 - 1; };
+        v = v * 10 + d;
+        i = i + 1;
     };
     return v;
 };
@@ -100,6 +159,7 @@ fn loadSelectedFile(path: &String, dropSelects: &HashSet<String>) -> LoadedSelec
     nLines = size(&lines);
     let imports: List<SelectedImport> = [];
     let expectByDecl: HashMap<String, SelectedExpectation> = HashMap::new();
+    let seenDecls: HashSet<String> = HashSet::new();
     li = 0;
     while li < nLines [{ affirm li >= 0; }] ~ {
         ln = get(&lines, li);
@@ -109,22 +169,45 @@ fn loadSelectedFile(path: &String, dropSelects: &HashSet<String>) -> LoadedSelec
             pt = tokenizeStrictStr(ln.asStr());
             if pt.out is Option::None { return loadSelectedErr("invalid header line in --selected-file"); };
             ts = (pt.out as Option::Some).value;
-            if size(&ts) != 14 || !wordIs(&ts, 0, "SEL") {
+            if size(&ts) != 14 || !wordIs(&ts, 0, "SEL") || !quotedAt(&ts, 1) || !quotedAt(&ts, 2) || !quotedAt(&ts, 3) {
                 return loadSelectedErr("expected SEL header in --selected-file");
             };
             decl = textAt(&ts, 1);
             cFp = textAt(&ts, 2);
             nFp = textAt(&ts, 3);
-            rWorld = integerAt(&ts, 4).unwrapOr(0) != 0;
-            rInput = integerAt(&ts, 5).unwrapOr(0) != 0;
-            reqId = integerAt(&ts, 6).unwrapOr(0 - 1);
-            ensId = integerAt(&ts, 7).unwrapOr(0 - 1);
-            termId = integerAt(&ts, 8).unwrapOr(0 - 1);
-            nParams = integerAt(&ts, 9).unwrapOr(0 - 1);
-            nFrom = integerAt(&ts, 10).unwrapOr(0 - 1);
-            nWrites = integerAt(&ts, 11).unwrapOr(0 - 1);
-            nBinds = integerAt(&ts, 12).unwrapOr(0 - 1);
-            nArena = integerAt(&ts, 13).unwrapOr(0 - 1);
+            if size(&decl.bytes) = 0 { return loadSelectedErr("empty declaration in --selected-file"); };
+            if !seenDecls.insert(clone(decl)) { return loadSelectedErr("duplicate SEL declaration in --selected-file"); };
+            rWorldOpt = integerAt(&ts, 4);
+            rInputOpt = integerAt(&ts, 5);
+            reqOpt = integerAt(&ts, 6);
+            ensOpt = integerAt(&ts, 7);
+            termOpt = integerAt(&ts, 8);
+            nParamsOpt = integerAt(&ts, 9);
+            nFromOpt = integerAt(&ts, 10);
+            nWritesOpt = integerAt(&ts, 11);
+            nBindsOpt = integerAt(&ts, 12);
+            nArenaOpt = integerAt(&ts, 13);
+            if rWorldOpt is Option::None || rInputOpt is Option::None
+                || reqOpt is Option::None || ensOpt is Option::None || termOpt is Option::None
+                || nParamsOpt is Option::None || nFromOpt is Option::None || nWritesOpt is Option::None
+                || nBindsOpt is Option::None || nArenaOpt is Option::None {
+                return loadSelectedErr("non-integer field in SEL header");
+            };
+            rWorldFlag = parseStrictBoolFlag((rWorldOpt as Option::Some).value);
+            rInputFlag = parseStrictBoolFlag((rInputOpt as Option::Some).value);
+            if rWorldFlag < 0 || rInputFlag < 0 {
+                return loadSelectedErr("invalid boolean flag in SEL header (expected 0 or 1)");
+            };
+            rWorld = rWorldFlag = 1;
+            rInput = rInputFlag = 1;
+            reqId = (reqOpt as Option::Some).value;
+            ensId = (ensOpt as Option::Some).value;
+            termId = (termOpt as Option::Some).value;
+            nParams = (nParamsOpt as Option::Some).value;
+            nFrom = (nFromOpt as Option::Some).value;
+            nWrites = (nWritesOpt as Option::Some).value;
+            nBinds = (nBindsOpt as Option::Some).value;
+            nArena = (nArenaOpt as Option::Some).value;
             if nParams < 0 || nFrom < 0 || nWrites < 0 || nBinds < 0 || nArena < 0 {
                 return loadSelectedErr("negative count in --selected-file");
             };
@@ -136,14 +219,17 @@ fn loadSelectedFile(path: &String, dropSelects: &HashSet<String>) -> LoadedSelec
                 pTok = tokenizeStrictStr(pLine.asStr());
                 if pTok.out is Option::None { return loadSelectedErr("invalid PARAM tokens"); };
                 pts = (pTok.out as Option::Some).value;
-                if size(&pts) < 5 || !wordIs(&pts, 0, "PARAM") { return loadSelectedErr("expected PARAM line"); };
-                pLoc = integerAt(&pts, 1).unwrapOr(0 - 1);
+                if size(&pts) < 5 || !wordIs(&pts, 0, "PARAM") || !quotedAt(&pts, 2) { return loadSelectedErr("expected PARAM line"); };
+                pLocOpt = integerAt(&pts, 1);
+                if pLocOpt is Option::None { return loadSelectedErr("invalid PARAM local id"); };
+                pLoc = (pLocOpt as Option::Some).value;
+                if pLoc < 0 { return loadSelectedErr("negative PARAM local id"); };
                 pName = textAt(&pts, 2);
                 pModeWord = textAt(&pts, 3);
                 pModeOpt = parseNativeModeWord(&pModeWord);
                 if pModeOpt is Option::None { return loadSelectedErr("invalid PARAM mode"); };
                 pTyRes = typeAt(&pts, 4);
-                if pTyRes.out is Option::None { return loadSelectedErr("invalid PARAM type"); };
+                if pTyRes.out is Option::None || pTyRes.pos != size(&pts) { return loadSelectedErr("invalid PARAM type"); };
                 params.push(SelectedParam { local: pLoc, name: pName, ty: (pTyRes.out as Option::Some).value, mode: (pModeOpt as Option::Some).value });
             };
             if li >= nLines { return loadSelectedErr("unexpected EOF reading RESULT"); };
@@ -154,7 +240,7 @@ fn loadSelectedFile(path: &String, dropSelects: &HashSet<String>) -> LoadedSelec
             rts = (rTok.out as Option::Some).value;
             if size(&rts) < 2 || !wordIs(&rts, 0, "RESULT") { return loadSelectedErr("expected RESULT line"); };
             rTyRes = typeAt(&rts, 1);
-            if rTyRes.out is Option::None { return loadSelectedErr("invalid RESULT type"); };
+            if rTyRes.out is Option::None || rTyRes.pos != size(&rts) { return loadSelectedErr("invalid RESULT type"); };
             resTy = (rTyRes.out as Option::Some).value;
 
             if li >= nLines { return loadSelectedErr("unexpected EOF reading FROM"); };
@@ -165,7 +251,13 @@ fn loadSelectedFile(path: &String, dropSelects: &HashSet<String>) -> LoadedSelec
             fts = (fTok.out as Option::Some).value;
             if size(&fts) < 1 || size(&fts) - 1 != nFrom || !wordIs(&fts, 0, "FROM") { return loadSelectedErr("expected FROM line"); };
             let froms: List<Int> = [];
-            for fi in 0..nFrom { froms.push(integerAt(&fts, 1 + fi).unwrapOr(0 - 1)); };
+            for fi in 0..nFrom {
+                fIdxOpt = integerAt(&fts, 1 + fi);
+                if fIdxOpt is Option::None { return loadSelectedErr("invalid FROM index"); };
+                fIdx = (fIdxOpt as Option::Some).value;
+                if !isValidSelectedIndex(fIdx, nParams) { return loadSelectedErr("out-of-range FROM index"); };
+                froms.push(fIdx);
+            };
 
             if li >= nLines { return loadSelectedErr("unexpected EOF reading WRITES"); };
             wLine = get(&lines, li);
@@ -175,7 +267,13 @@ fn loadSelectedFile(path: &String, dropSelects: &HashSet<String>) -> LoadedSelec
             wts = (wTok.out as Option::Some).value;
             if size(&wts) < 1 || size(&wts) - 1 != nWrites || !wordIs(&wts, 0, "WRITES") { return loadSelectedErr("expected WRITES line"); };
             let writes: List<Int> = [];
-            for wi in 0..nWrites { writes.push(integerAt(&wts, 1 + wi).unwrapOr(0 - 1)); };
+            for wi in 0..nWrites {
+                wIdxOpt = integerAt(&wts, 1 + wi);
+                if wIdxOpt is Option::None { return loadSelectedErr("invalid WRITES index"); };
+                wIdx = (wIdxOpt as Option::Some).value;
+                if !isValidSelectedIndex(wIdx, nParams) { return loadSelectedErr("out-of-range WRITES index"); };
+                writes.push(wIdx);
+            };
 
             let bindings: List<SelectedParamBinding> = [];
             for bi in 0..nBinds [{ affirm li >= 0; }] {
@@ -185,8 +283,12 @@ fn loadSelectedFile(path: &String, dropSelects: &HashSet<String>) -> LoadedSelec
                 bTok = tokenizeStrictStr(bLine.asStr());
                 if bTok.out is Option::None { return loadSelectedErr("invalid BIND tokens"); };
                 bts = (bTok.out as Option::Some).value;
-                if size(&bts) != 3 || !wordIs(&bts, 0, "BIND") { return loadSelectedErr("expected BIND line"); };
-                bindings.push(SelectedParamBinding { name: textAt(&bts, 1), param: integerAt(&bts, 2).unwrapOr(0 - 1) });
+                if size(&bts) != 3 || !wordIs(&bts, 0, "BIND") || !quotedAt(&bts, 1) { return loadSelectedErr("expected BIND line"); };
+                bIdxOpt = integerAt(&bts, 2);
+                if bIdxOpt is Option::None { return loadSelectedErr("invalid BIND parameter index"); };
+                bIdx = (bIdxOpt as Option::Some).value;
+                if !isValidSelectedIndex(bIdx, nParams) { return loadSelectedErr("out-of-range BIND parameter index"); };
+                bindings.push(SelectedParamBinding { name: textAt(&bts, 1), param: bIdx });
             };
 
             if li > nLines || nArena > nLines - li { return loadSelectedErr("unexpected EOF reading arena"); };
@@ -198,6 +300,10 @@ fn loadSelectedFile(path: &String, dropSelects: &HashSet<String>) -> LoadedSelec
             astRes = parseAstLines(&aLines);
             if astRes.out is Option::None { return loadSelectedErr("invalid arena in --selected-file"); };
             ast = (astRes.out as Option::Some).value;
+            arenaLen = size(&ast.nodes);
+            if !isValidOptionalNodeId(reqId, arenaLen) || !isValidOptionalNodeId(ensId, arenaLen) || !isValidOptionalNodeId(termId, arenaLen) {
+                return loadSelectedErr("out-of-range contract AST node id in --selected-file");
+            };
             if !dropSelects.contains(&decl) {
                 imports.push(SelectedImport {
                     declaration: clone(decl),

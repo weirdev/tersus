@@ -5,6 +5,7 @@ import std::sync::channel { MpmcChannel, RecvResult, SendResult };
 import std::sys::alloc { systemTrimHeap };
 
 import data::codec::codec { pushIntDigits };
+import data::defs::defs { ModelKind, modelKindFromWord };
 import data::meta::meta { mirModelAttr };
 import data::reader::reader { tokenizeMirStr };
 import data::validator::validator { LimitHints, ValidationOutcome };
@@ -27,6 +28,8 @@ import compiler::capture {
     captureSourceTextFromSnap
 };
 import compiler::elf { auditElfPath };
+import compiler::nativeabi::obligations { bridgeFunctionSpecDigest, isStdCoreStorageOwner };
+import compiler::nativeabi::store { isHexSha256 };
 import compiler::os {
     Worker,
     countNewlines,
@@ -663,6 +666,9 @@ fn runValidatorSerialBatches(
     {
         b = &get(*batches, bi);
         (subF, subH) = buildBatchSlice(&mut uncached, &mut uncachedHashes, &(*b).ordinals);
+        if size(&subF) != size(&(*b).ordinals) || size(&subF) <= 0 {
+            return (makeReconcileExecError(String::fromStr("Validation failed: incomplete serial validator batch slice")), batchHashes);
+        };
         bo = if nChunks = 1 && observeLogical {
             runValidatorChunkEvalObserved(valPath, valHash16, cacheDir, (*b).batchId, &subF, true)
         } else {
@@ -886,13 +892,35 @@ impl CachePartitionModel {
     };
 };
 
+fn canPublishReconciledMarkers(useCache: Bool, hasExecError: Bool) -> Bool
+    [{}]
+    [{
+        affirm return => useCache;
+        affirm return => !hasExecError;
+        affirm !useCache => !return;
+        affirm hasExecError => !return;
+    }]
+{
+    if !useCache { return false; };
+    if hasExecError { return false; };
+    return true;
+};
+
 fn isVerdictCacheHit(useCache: Bool, cacheDir: &String, verdictNs: &String, fh: &String) -> Bool
     [{}]
     [{ affirm return => useCache; }]
 ~ {
-    if !useCache { return false; };
+    if !useCache || !isHexSha256(fh) { return false; };
     mp = verdictMarkerPath(cacheDir, verdictNs, fh);
-    return size(&mp.bytes) > 0 && isFile(&mp);
+    if size(&mp.bytes) = 0 || !isFile(&mp) { return false; };
+    rd = readFileAll(&mp);
+    return rd.ok && rd.value.eqStr("ok\n");
+};
+
+fn isPreEncodeCacheHit(marker: &String) -> Bool ~ {
+    if size(&marker.bytes) = 0 || !isFile(marker) { return false; };
+    rd = readFileAll(marker);
+    return rd.ok && rd.value.eqStr("VERIFIED\n");
 };
 
 struct ValFramesDetailedOut {
@@ -980,7 +1008,7 @@ fn runValidatorFramesDetailed(
         };
         (rec, batchHashes) = runValidatorSerialBatches(valPath, valHash16, cacheDir, uncached, uncachedHashes, &batches, useCache && observeLogical);
         if prof { dLog = profileValidatorBatches("typed", nf, total, 1, &batchHashes, &rec, traceKeys); };
-        if useCache {
+        if canPublishReconciledMarkers(useCache, rec.hasExecError) {
             dPub = publishReconciledMarkers(cacheDir, verdictNs, &batchHashes, &rec.validBatchIds);
         };
         if !rec.ok {
@@ -1006,7 +1034,7 @@ fn runValidatorFramesDetailed(
     };
     (rec, batchHashes) = runValidatorPoolBatches(valPath, uncached, uncachedHashes, &batches, workers);
     if prof { dLog = profileValidatorBatches("typed", nf, total, workers, &batchHashes, &rec, traceKeys); };
-    if useCache {
+    if canPublishReconciledMarkers(useCache, rec.hasExecError) {
         dPub = publishReconciledMarkers(cacheDir, verdictNs, &batchHashes, &rec.validBatchIds);
     };
     if !rec.ok {
@@ -1038,23 +1066,105 @@ fn runValidatorFrames(
     if !d.ok { return statusErr(d.error); };
     return statusOk(if d.usedPool { String::fromStr("parallel-ok") } else { String::fromStr("serial-ok") });
 };
-fn collectPhysicalBridges(fns: &List<FullFunction>) -> HashSet<String> ~ {
-    let out: HashSet<String> = HashSet::new();
-    for f in fns {
+struct PhysBridgeSig {
+    pub modelTag: String,
+    pub specDigest: String
+};
+impl Clone for PhysBridgeSig { };
+
+fn isPhysicalBridgeModelKind(mk: ModelKind) -> Bool
+    [{}]
+    [{
+        affirm mk = ModelKind::PhysicalBridge => return;
+        affirm mk = ModelKind::SliceFromSeq => return;
+        affirm (mk != ModelKind::PhysicalBridge && mk != ModelKind::SliceFromSeq) => !return;
+    }]
+{
+    if mk = ModelKind::PhysicalBridge { return true; };
+    if mk = ModelKind::SliceFromSeq { return true; };
+    return false;
+};
+
+fn collectVerifiedPhysicalBridges(coreView: &FullProgram) -> Result<HashMap<String, PhysBridgeSig>, String> ~ {
+    let out: HashMap<String, PhysBridgeSig> = HashMap::new();
+    for f in &coreView.functions {
         mtag = mirModelAttr(&f.meta.attrs);
-        if mtag.eqStr("physicalBridge") || mtag.eqStr("sliceFromSeq") {
-            fnm = textStrAt(&f.header, 1);
-            out.insertBorrowed(&fnm);
+        mkOpt = modelKindFromWord(&mtag);
+        if mkOpt is Option::Some && isPhysicalBridgeModelKind((mkOpt as Option::Some).value) {
+            fnm = textAt(&f.header, 1);
+            if !isStdCoreStorageOwner(&coreView.defs, f.defId, &fnm) {
+                return Result::Err { error: "Validation failed: physical bridge not owned by std::core::storage: ".concatString(&fnm) };
+            };
+            if out.contains(&fnm) {
+                return Result::Err { error: "Validation failed: duplicate physical bridge in core view: ".concatString(&fnm) };
+            };
+            out.insert(fnm, PhysBridgeSig {
+                modelTag: mtag,
+                specDigest: bridgeFunctionSpecDigest(f, &coreView.arena)
+            });
         };
     };
-    return out;
+    return Result::Ok { value: out };
 };
-fn filterBridgeFrames(framesIn: List<EncodedFrame>, physBridges: &HashSet<String>) -> List<EncodedFrame> ~ {
+
+fn buildFnNameIndex(prog: &FullProgram) -> Result<HashMap<String, Int>, String> ~ {
+    let idx: HashMap<String, Int> = HashMap::withCapacity(size(&prog.functions));
+    for fi in 0..size(&prog.functions) {
+        f = &get(prog.functions, fi);
+        if size(&(*f).header) > 1 {
+            fnm = textAt(&(*f).header, 1);
+            if idx.contains(&fnm) {
+                return Result::Err { error: "Validation failed: duplicate function name in linked program: ".concatString(&fnm) };
+            };
+            idx.insert(fnm, fi);
+        };
+    };
+    return Result::Ok { value: idx };
+};
+
+fn verifyLinkedBridgeCorrespondence(
+    linkedProg: &FullProgram,
+    fnByName: &HashMap<String, Int>,
+    bridges: &HashMap<String, PhysBridgeSig>,
+    fbase: &String
+) -> Result<Bool, String> ~ {
+    bIdx = bridges.lookupIndex(fbase);
+    if bIdx < 0 { return Result::Ok { value: false }; };
+    sig = bridges.valueRefAt(bIdx);
+    fi = fnByName.lookup(fbase, 0 - 1);
+    if fi < 0 || fi >= size(&linkedProg.functions) {
+        return Result::Err { error: "Validation failed: physical bridge missing from linked program: ".concatString(fbase) };
+    };
+    pf = &get(linkedProg.functions, fi);
+    if !isStdCoreStorageOwner(&linkedProg.defs, (*pf).defId, fbase) {
+        return Result::Err { error: "Validation failed: physical bridge owner mismatch for ".concatString(fbase) };
+    };
+    if mirModelAttr(&(*pf).meta.attrs) != (*sig).modelTag {
+        return Result::Err { error: "Validation failed: physical bridge @model tag mismatch for ".concatString(fbase) };
+    };
+    if bridgeFunctionSpecDigest(pf, &linkedProg.arena) != (*sig).specDigest {
+        return Result::Err { error: "Validation failed: mismatched physical bridge evidence for ".concatString(fbase) };
+    };
+    return Result::Ok { value: true };
+};
+
+fn filterVerifiedBridgeFrames(
+    linkedProg: &FullProgram,
+    framesIn: List<EncodedFrame>,
+    bridges: &HashMap<String, PhysBridgeSig>
+) -> Result<List<EncodedFrame>, String> ~ {
     frames = framesIn;
     nf = size(&frames);
     let userOut: List<EncodedFrame> = List::withCapacity(nf);
     let stdOut: List<EncodedFrame> = [];
-    hasBridges = physBridges.size() > 0;
+    hasBridges = bridges.size() > 0;
+    let fnByName: HashMap<String, Int> = HashMap::new();
+    if hasBridges {
+        idxRes = buildFnNameIndex(linkedProg);
+        if idxRes is Result::Err { return Result::Err { error: (idxRes as Result::Err).error }; };
+        fnByName = (idxRes as Result::Ok).value;
+    };
+    let verifiedCache: HashSet<String> = HashSet::new();
     for i in 0..nf {
         if i < size(&frames) {
             fr = &get(frames, i);
@@ -1063,7 +1173,22 @@ fn filterBridgeFrames(framesIn: List<EncodedFrame>, physBridges: &HashSet<String
             if hasBridges {
                 ltAt = fname.find(toByte(60), 0);
                 fbase = fname.sub(0, ltAt);
-                skipBridge = physBridges.contains(&fbase);
+                if bridges.contains(&fbase) {
+                    if verifiedCache.contains(&fbase) {
+                        skipBridge = true;
+                    } else {
+                        fbOwned = fbase.toString();
+                        vChk = verifyLinkedBridgeCorrespondence(linkedProg, &fnByName, bridges, &fbOwned);
+                        if vChk is Result::Err {
+                            return Result::Err { error: (vChk as Result::Err).error };
+                        };
+                        if !(vChk as Result::Ok).value {
+                            return Result::Err { error: "Validation failed: physical bridge correspondence returned false for ".concatString(&fbOwned) };
+                        };
+                        verifiedCache.insert(fbOwned);
+                        skipBridge = true;
+                    };
+                };
             };
             if !skipBridge {
                 isStd = isStdFrameViewName(fname.asStr());
@@ -1076,7 +1201,68 @@ fn filterBridgeFrames(framesIn: List<EncodedFrame>, physBridges: &HashSet<String
     for j in 0..ns {
         if j < size(&stdOut) { userOut.push(takeEncodedFrame(&mut stdOut, j)); };
     };
-    return userOut;
+    return Result::Ok { value: userOut };
+};
+
+fn filterVerifiedBridgeFrameIndices<'a>(
+    linkedProg: &FullProgram,
+    encoded: Str<'a>,
+    spans: &List<EncodedFrameSpan>,
+    bridges: &HashMap<String, PhysBridgeSig>
+) -> Result<List<Int>, String> ~ {
+    nf = size(spans);
+    let userOut: List<Int> = List::withCapacity(nf);
+    let stdOut: List<Int> = [];
+    hasBridges = bridges.size() > 0;
+    let fnByName: HashMap<String, Int> = HashMap::new();
+    if hasBridges {
+        idxRes = buildFnNameIndex(linkedProg);
+        if idxRes is Result::Err { return Result::Err { error: (idxRes as Result::Err).error }; };
+        fnByName = (idxRes as Result::Ok).value;
+    };
+    let verifiedCache: HashSet<String> = HashSet::new();
+    for i in 0..nf {
+        fv = get(spans, i).view(encoded);
+        keep = true;
+        if hasBridges {
+            ltAt = fv.name.find(toByte(60), 0);
+            fbase = fv.name.sub(0, ltAt);
+            if bridges.contains(&fbase) {
+                if verifiedCache.contains(&fbase) {
+                    keep = false;
+                } else {
+                    fbOwned = fbase.toString();
+                    vChk = verifyLinkedBridgeCorrespondence(linkedProg, &fnByName, bridges, &fbOwned);
+                    if vChk is Result::Err {
+                        return Result::Err { error: (vChk as Result::Err).error };
+                    };
+                    if !(vChk as Result::Ok).value {
+                        return Result::Err { error: "Validation failed: physical bridge correspondence returned false for ".concatString(&fbOwned) };
+                    };
+                    verifiedCache.insert(fbOwned);
+                    keep = false;
+                };
+            };
+        };
+        if keep {
+            if isStdFrameViewName(fv.name) { stdOut.push(i); } else { userOut.push(i); };
+        };
+    };
+    for j in 0..size(&stdOut) { userOut.push(get(&stdOut, j)); };
+    return Result::Ok { value: userOut };
+};
+
+fn collectPhysicalBridges(fns: &List<FullFunction>) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    for f in fns {
+        mtag = mirModelAttr(&f.meta.attrs);
+        mkOpt = modelKindFromWord(&mtag);
+        if mkOpt is Option::Some && isPhysicalBridgeModelKind((mkOpt as Option::Some).value) {
+            fnm = textStrAt(&f.header, 1);
+            out.insertBorrowed(&fnm);
+        };
+    };
+    return out;
 };
 
 fn isStdFrameViewName<'a>(nm: Str<'a>) -> Bool ~ {
@@ -1367,7 +1553,9 @@ fn runValidatorFrameViews<'a>(
         if useCache || prof {
             batchHashes = [uncachedHashes];
             if prof { dLog = profileValidatorBatches("framed", nk, total, 1, &batchHashes, &rec, traceKeys); };
-            if useCache { dPub = publishReconciledMarkers(cacheDir, verdictNs, &batchHashes, &rec.validBatchIds); };
+            if canPublishReconciledMarkers(useCache, rec.hasExecError) {
+                dPub = publishReconciledMarkers(cacheDir, verdictNs, &batchHashes, &rec.validBatchIds);
+            };
         };
         if !rec.ok { return formatReconciledFailure(&rec, e0, mono, viewMir); };
         return statusOk(String::fromStr("serial-ok"));
@@ -1386,7 +1574,9 @@ fn runValidatorFrameViews<'a>(
     if !sc.ok { return statusErr(sc.error); };
     (rec, batchHashes) = runValidatorPoolViews(valPath, encoded, spans, &uncachedIdx, uncachedHashes, &batches, workers);
     if prof { dLog = profileValidatorBatches("framed", nk, total, workers, &batchHashes, &rec, traceKeys); };
-    if useCache { dPub = publishReconciledMarkers(cacheDir, verdictNs, &batchHashes, &rec.validBatchIds); };
+    if canPublishReconciledMarkers(useCache, rec.hasExecError) {
+        dPub = publishReconciledMarkers(cacheDir, verdictNs, &batchHashes, &rec.validBatchIds);
+    };
     if !rec.ok { return formatReconciledFailure(&rec, e0, mono, viewMir); };
     return statusOk(String::fromStr("parallel-ok"));
 };
@@ -1453,7 +1643,7 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
     useFrameCache = !hasSelected && activeE0.digest.ok && canReuseVerdictCache(skipCache, cacheDir, &val.verdictNs, &val.e0Sha, &activeE0.digest.value);
     usePreEncodeCache = !hasSelected && canReusePreEncodeCache(useFrameCache, e0.inproc, &activeE0);
     transport = if e0.directE0 { "typed-" } else { "framed-" };
-    let physBridges: HashSet<String> = HashSet::new();
+    let verifiedBridges: HashMap<String, PhysBridgeSig> = HashMap::new();
     coreSelector = String::fromStr("no-core");
 
     tPhys = monotonicMs();
@@ -1464,7 +1654,9 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
     if linked.hasCore {
         corePrep = extractModelStorage(linked.coreProg.clone());
         if !corePrep.ok { return proofDetailedErr(corePrep.error); };
-        physBridges = collectPhysicalBridges(&corePrep.view.functions);
+        vbRes = collectVerifiedPhysicalBridges(&corePrep.view);
+        if vbRes is Result::Err { return proofDetailedErr((vbRes as Result::Err).error); };
+        verifiedBridges = (vbRes as Result::Ok).value;
         sMirRes = captureFullMir(&corePrep.view);
         if !sMirRes.ok { return proofDetailedErr(sMirRes.error); };
         physMark = if usePreEncodeCache {
@@ -1474,7 +1666,7 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
                 verdictMarkerPath(cacheDir, &val.verdictNs, &physKey)
             } else { String::new() }
         } else { String::new() };
-        if size(&physMark.bytes) = 0 || !isFile(&physMark) {
+        if !isPreEncodeCacheHit(&physMark) {
             sCheck = if e0.directE0 {
                 seResp = callE0Direct(e0ReqEncode(compactProgramArena(corePrep.view), true, true));
                 if !seResp.ok {
@@ -1533,7 +1725,7 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
         } else { String::new() }
     } else { String::new() };
     dpSer = profLog(prof, "val_prep_ser_sha", tSer);
-    if size(&progMark.bytes) = 0 || !isFile(&progMark) {
+    if !isPreEncodeCacheHit(&progMark) {
         tEnc = monotonicMs();
         if e0.directE0 {
             compView = compactProgramArena(prep.view);
@@ -1553,7 +1745,9 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
             };
             rawFrames = directEntriesToFrames(eResp.entries);
             tRun = monotonicMs();
-            framesToCheck = filterBridgeFrames(rawFrames, &physBridges);
+            filtRes = filterVerifiedBridgeFrames(&linked.linkedProg, rawFrames, &verifiedBridges);
+            if filtRes is Result::Err { return proofDetailedErr((filtRes as Result::Err).error); };
+            framesToCheck = (filtRes as Result::Ok).value;
             vCheck = runValidatorFramesDetailed(&val.path, &val.hash16, &val.verdictNs, cacheDir, framesToCheck, useFrameCache, prof, traceKeys, e0, prep.mono, &viewMirRes.value, allowNoteReplay, &linked.linkedProg, !hasSelected, allowNoteReplay);
             dpRun = profLog(prof, "val_run", tRun);
             if !vCheck.ok {
@@ -1590,7 +1784,9 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
             dpEnc = profLog(prof, "val_encode", tEnc);
             if !batch.ok { return proofDetailedFailure(batch.refused, batch.error); };
             tRun = monotonicMs();
-            keptIdx = filterBridgeFrameIndices(encV, &batch.spans, &physBridges);
+            keptRes = filterVerifiedBridgeFrameIndices(&linked.linkedProg, encV, &batch.spans, &verifiedBridges);
+            if keptRes is Result::Err { return proofDetailedErr((keptRes as Result::Err).error); };
+            keptIdx = (keptRes as Result::Ok).value;
             vc1 = runValidatorFrameViews(&val.path, &val.verdictNs, cacheDir, encV, &batch.spans, &keptIdx, useFrameCache, prof, traceKeys, e0, prep.mono, &viewMirRes.value);
             dpRun = profLog(prof, "val_run", tRun);
             if !vc1.ok { return proofDetailedFailure(vc1.refused, vc1.error); };
@@ -1769,9 +1965,9 @@ fn ensureValidatorEntry(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bo
     if !forceFresh && isFile(&valBin) && isFile(&certPath) {
         certRd = readFileAll(&certPath);
         binSha = sha256FileStd(&valBin);
-        if certRd.ok && binSha.ok {
-            expectedPrefix = "checks-v5 ".concatString(&binSha.value);
-            if certRd.value.startsWith(expectedPrefix.asStr()) {
+        if certRd.ok && binSha.ok && isHexSha256(&binSha.value) {
+            expectedBody = "checks-v5 ".concatString(&binSha.value).concatStr("\n");
+            if certRd.value = expectedBody {
                 aud = auditElfPath(&valBin);
                 if aud.ok {
                     return makeValInfo(valBin, &binSha.value, e0H.value);

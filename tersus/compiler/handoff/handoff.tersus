@@ -20,8 +20,7 @@ import data::reader::reader {
     tokenizeStrictStr,
     nameValue,
     parseAstStr,
-    tokenizeMirStr,
-    transportNames
+    tokenizeMirStr
 };
 import mir::full::full { FullRecord, FullProgram, fullAt };
 import mir::full::read { noFull };
@@ -60,22 +59,104 @@ impl Clone for HandoffResult { };
 fn handoffErr(msg: String) -> HandoffResult ~ {
     return HandoffResult { ok: false, error: msg, program: noFull() };
 };
-fn extractTransportRows(nodes: &List<AstNode>, start: Int) -> List<TransportRow> ~ {
-    let out: List<TransportRow> = [];
-    if start < 0 || start >= size(nodes) { return out; };
+fn isValidTransportRange(idx: Int, count: Int) -> Bool
+    [{}]
+    [{
+        affirm return => idx >= 0;
+        affirm return => idx < count;
+        affirm (idx >= 0 && idx < count) => return;
+    }]
+{
+    if idx < 0 { return false; };
+    if idx >= count { return false; };
+    return true;
+};
+
+fn isValidDescendingLink(tail: Int, cur: Int) -> Bool
+    [{}]
+    [{
+        affirm return => tail >= 0;
+        affirm return => tail < cur;
+        affirm (tail >= 0 && tail < cur) => return;
+    }]
+{
+    if tail < 0 { return false; };
+    if tail >= cur { return false; };
+    return true;
+};
+
+fn extractTransportNamesStrict(nodes: &List<AstNode>, start: Int) -> Result<List<String>, String> ~ {
+    n = size(nodes);
+    if !isValidTransportRange(start, n) {
+        return Result::Err { error: String::fromStr("AstData: transport names root out of range") };
+    };
+    let out: List<String> = [];
     id = start;
-    while id >= 0 && id < size(nodes)
-        [{ affirm id >= 0; affirm id < size(nodes); }]
+    while id >= 0 && id < n
+        [{ affirm id >= 0; affirm id < n; affirm n = size(nodes); }]
         shrinks id + 1
     {
-        let AstNode::Entries { value: AstEntries::Cons { head, tail } } = get(nodes, id) else { return out; };
-        if head < 0 || head >= size(nodes) { return out; };
-        let AstNode::Entry { value: AstEntry::NamesEntry { n, ns } } = get(nodes, head) else { return out; };
-        out.push(TransportRow { key: nameValue(nodes, n), values: transportNames(nodes, ns) });
-        if tail < 0 || tail >= id { return out; };
+        let AstNode::Names { value: nv } = get(nodes, id) else {
+            return Result::Err { error: String::fromStr("AstData: malformed transport names node") };
+        };
+        if nv is AstNames::End {
+            return Result::Ok { value: out };
+        };
+        let AstNames::Cons { head, tail } = nv else {
+            return Result::Err { error: String::fromStr("AstData: malformed transport names cons") };
+        };
+        if !isValidTransportRange(head, n) || !(get(nodes, head) is AstNode::Name) {
+            return Result::Err { error: String::fromStr("AstData: malformed transport name element") };
+        };
+        out.push(nameValue(nodes, head));
+        if !isValidDescendingLink(tail, id) {
+            return Result::Err { error: String::fromStr("AstData: non-descending transport names link") };
+        };
         id = tail;
     };
-    return out;
+    return Result::Err { error: String::fromStr("AstData: unterminated transport names list") };
+};
+
+fn extractTransportRowsChecked(nodes: &List<AstNode>, start: Int) -> Result<List<TransportRow>, String> ~ {
+    n = size(nodes);
+    if !isValidTransportRange(start, n) {
+        return Result::Err { error: String::fromStr("AstData: transport entries root out of range") };
+    };
+    let out: List<TransportRow> = [];
+    id = start;
+    while id >= 0 && id < n
+        [{ affirm id >= 0; affirm id < n; affirm n = size(nodes); }]
+        shrinks id + 1
+    {
+        let AstNode::Entries { value: ev } = get(nodes, id) else {
+            return Result::Err { error: String::fromStr("AstData: malformed transport entries node") };
+        };
+        if ev is AstEntries::End {
+            return Result::Ok { value: out };
+        };
+        let AstEntries::Cons { head, tail } = ev else {
+            return Result::Err { error: String::fromStr("AstData: malformed transport entries cons") };
+        };
+        if !isValidTransportRange(head, n) {
+            return Result::Err { error: String::fromStr("AstData: transport entry head out of range") };
+        };
+        let AstNode::Entry { value: AstEntry::NamesEntry { n: nameId, ns } } = get(nodes, head) else {
+            return Result::Err { error: String::fromStr("AstData: malformed transport entry kind") };
+        };
+        if !isValidTransportRange(nameId, n) || !(get(nodes, nameId) is AstNode::Name) {
+            return Result::Err { error: String::fromStr("AstData: malformed transport entry key") };
+        };
+        valsRes = extractTransportNamesStrict(nodes, ns);
+        if valsRes is Result::Err {
+            return Result::Err { error: (valsRes as Result::Err).error };
+        };
+        out.push(TransportRow { key: nameValue(nodes, nameId), values: (valsRes as Result::Ok).value });
+        if !isValidDescendingLink(tail, id) {
+            return Result::Err { error: String::fromStr("AstData: non-descending transport entries link") };
+        };
+        id = tail;
+    };
+    return Result::Err { error: String::fromStr("AstData: unterminated transport entries list") };
 };
 fn hasAngleBracket(text: &String) -> Bool ~ {
     return text.find(toByte(60), 0) < size(&text.bytes);
@@ -131,12 +212,21 @@ fn applyOwnershipHandoffCore<'a>(modLabel: Str<'a>, mirRows: List<List<Token>>, 
     let AstNode::OwnershipFacts { protocols, ownership } = get(&astVal.nodes, astVal.root) else {
         return handoffErr(String::fromStr("AstData: wrong root kind"));
     };
-    protoEntries = extractTransportRows(&astVal.nodes, protocols);
-    ownEntries = extractTransportRows(&astVal.nodes, ownership);
+    protoRes = extractTransportRowsChecked(&astVal.nodes, protocols);
+    if protoRes is Result::Err {
+        return handoffErr((protoRes as Result::Err).error);
+    };
+    protoEntries = (protoRes as Result::Ok).value;
+    ownRes = extractTransportRowsChecked(&astVal.nodes, ownership);
+    if ownRes is Result::Err {
+        return handoffErr((ownRes as Result::Err).error);
+    };
+    ownEntries = (ownRes as Result::Ok).value;
 
-    // Lowering.withFacts: protocol uniqueness check runs first.
+    // Lowering.withFacts: protocol uniqueness check runs first (including duplicate keys across rows).
+    let seenProtos: HashSet<String> = HashSet::withCapacity(size(&protoEntries));
     for entry in &protoEntries {
-        if size(entry.values) > 1 {
+        if size(entry.values) > 1 || !seenProtos.insertBorrowed(&entry.key) {
             ek = size(&entry.key.bytes);
             eCap = if ek <= 1073741824 { 52 + ek } else { 0 };
             if eCap < 0 { eCap = 0; };
@@ -153,11 +243,18 @@ fn applyOwnershipHandoffCore<'a>(modLabel: Str<'a>, mirRows: List<List<Token>>, 
 
     let allOwners: HashSet<String> = HashSet::withCapacity(size(&ownEntries));
     for entry in &ownEntries {
-        allOwners.insertBorrowed(&entry.key);
+        if !allOwners.insertBorrowed(&entry.key) {
+            return handoffErr("AstData: duplicate ownership facts for ".concatString(&entry.key));
+        };
     };
 
-    declaredNames = trailerNames(get(&program.trailer, 4));
-    nestedNames = trailerNames(get(&program.trailer, 5));
+    declRow = get(&program.trailer, 4);
+    nestRow = get(&program.trailer, 5);
+    if !wordIs(declRow, 0, "declared") || !wordIs(nestRow, 0, "nested") {
+        return handoffErr(String::fromStr("ownership handoff: malformed declared/nested trailer rows"));
+    };
+    declaredNames = trailerNames(declRow);
+    nestedNames = trailerNames(nestRow);
     let declaredSet: HashSet<String> = HashSet::withCapacity(size(&declaredNames));
     for n in &declaredNames { declaredSet.insertBorrowed(n); };
     let nestedSet: HashSet<String> = HashSet::withCapacity(size(&nestedNames));
@@ -717,8 +814,10 @@ fn parsePackageReplyText(text: &String) -> ReplyParseResult ~ {
 fn parsePackageUnitsFromPos(text: &String, startPos: Int, keepIface: Bool) -> ReplyParseResult ~ {
     tv = text.asStr();
     n = tv.bytes.len;
-    ls = Lines::new();
-    if startPos >= 0 && startPos <= n { ls.pos = startPos; };
+    if startPos < 0 || startPos > n {
+        return replyErr(String::fromStr("ownership handoff: invalid package reply start position"));
+    };
+    ls = Lines { pos: startPos };
     let units: List<ElaboratedUnit> = [];
     while ls.pos < n ~ {
         let frames: List<ReplyFrame> = [];
@@ -832,8 +931,10 @@ fn resFileErr(msg: &Str<'static>, pos: Int) -> ParsedResFile ~ {
 fn parseResolverFile(startPos: Int, text: &String) -> ParsedResFile ~ {
     tv = text.asStr();
     n = tv.bytes.len;
-    ls = Lines::new();
-    if startPos >= 0 && startPos <= n { ls.pos = startPos; };
+    if startPos < 0 || startPos > n {
+        return resFileErr("library handoff: invalid resolver file start position", 0);
+    };
+    ls = Lines { pos: startPos };
     if ls.pos >= n { return resFileErr("library handoff: truncated resolver file", ls.pos); };
     fLine = ls.nextLine(tv);
     fTok = tokenizeMirStr(fLine);
@@ -913,6 +1014,7 @@ fn parseLibraryReplyText(text: &String) -> LibraryReplyParseResult ~ {
     if nPkgs < 0 { return libReplyErr(String::fromStr("library handoff: negative resolver package count")); };
 
     let pkgs: List<ResolverPkg> = [];
+    let seenPkgs: HashSet<String> = HashSet::new();
     while ls.pos < n [{ affirm n = tv.bytes.len; }] ~ {
         line = ls.nextLine(tv);
         if line.same("end-resolver") {
@@ -958,6 +1060,9 @@ fn parseLibraryReplyText(text: &String) -> LibraryReplyParseResult ~ {
             if modsOpt is Option::None {
                 return libReplyErr(String::fromStr("library handoff: malformed modNames list"));
             };
+            if !seenPkgs.insert(clone(pName)) {
+                return libReplyErr(String::fromStr("library handoff: duplicate resolver package entry"));
+            };
             pkgs.push(ResolverPkg {
                 name: pName,
                 root: pRoot,
@@ -978,6 +1083,9 @@ fn parseLibraryReplyText(text: &String) -> LibraryReplyParseResult ~ {
             mCol = wordIs(&ts, 3, "true");
             mColStem = if quotedAt(&ts, 4) { textAt(&ts, 4) } else { String::new() };
             if !quotedAt(&ts, 4) && !wordIs(&ts, 4, "none") { return libReplyErr(String::fromStr("library handoff: malformed collapsed stem")); };
+            if (mCol && (!quotedAt(&ts, 4) || size(&mColStem.bytes) = 0)) || (!mCol && !wordIs(&ts, 4, "none")) {
+                return libReplyErr(String::fromStr("library handoff: inconsistent collapsed module metadata"));
+            };
             nFilesOpt = integerAt(&ts, 5);
             if nFilesOpt is Option::None { return libReplyErr(String::fromStr("library handoff: malformed file count")); };
             nFiles = (nFilesOpt as Option::Some).value;
@@ -991,6 +1099,9 @@ fn parseLibraryReplyText(text: &String) -> LibraryReplyParseResult ~ {
             };
             if size(&pkgs) > 0 {
                 (pkgs, pkgVal) = listPopValue(pkgs);
+                if mPkg != pkgVal.name {
+                    return libReplyErr(String::fromStr("library handoff: resolver mod package mismatch"));
+                };
                 pkgVal.modules.push(ResolverModule { pkg: mPkg, hasMod: mHas, modu: mSub, collapsed: mCol, collapsedStem: mColStem, files: rFiles });
                 pkgs.push(pkgVal);
             };

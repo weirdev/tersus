@@ -7,16 +7,29 @@ import std::set::set { HashSet };
 import data::arena::arena { compactArenaRoots };
 import data::ast::ast {
     AstNode,
-    AstStatement,
-    AstStatements,
     AstValidation,
-    AstValidations,
     pushNode
 };
-import data::codec::codec { Token, isLifetimeParamName, isRegionParamName, pushIntDigits };
-import data::defs::defs { DefEntry, DefKind, langItemAttrName };
-import data::meta::meta { FnKind, mirModelAttr };
-import mir::full::full { FullFunction, FullProgram };
+import data::codec::codec {
+    Token,
+    isLifetimeParamName,
+    isRegionParamName,
+    pushIntDigits,
+    pushType
+};
+import data::defs::defs {
+    DefEntry,
+    DefKind,
+    ModelKind,
+    defLine,
+    langItemAttrName,
+    modelKindFromWord
+};
+import data::meta::meta { FnKind, fnMetaLine, mirModelAttr };
+import data::reader::reader { nodeRefs };
+import mir::abi::nativecalls { NativeMode };
+import mir::abi::selected { SelectedBinding };
+import mir::full::full { FullFunction, FullProgram, FullRecord };
 import mir::full::records { payloadSlots };
 import mir::full::tokens { intToken, integerAt, textAt, textStrAt, tokenLine, wordIs };
 import mir::reader::reader { headerAt };
@@ -339,6 +352,24 @@ fn isStdCoreStorageOwner(defs: &List<DefEntry>, defId: Int, expectedName: &Strin
     return false;
 };
 
+fn isPhysicalBridgeModelKind(mk: ModelKind) -> Bool
+    [{}]
+    [{
+        affirm mk = ModelKind::PhysicalBridge => return;
+        affirm mk = ModelKind::SliceFromSeq => return;
+        affirm (mk != ModelKind::PhysicalBridge && mk != ModelKind::SliceFromSeq) => !return;
+    }]
+{
+    if mk = ModelKind::PhysicalBridge { return true; };
+    if mk = ModelKind::SliceFromSeq { return true; };
+    return false;
+};
+
+fn isPhysicalBridgeModelWord(mtag: &String) -> Bool ~ {
+    mkOpt = modelKindFromWord(mtag);
+    return mkOpt is Option::Some && isPhysicalBridgeModelKind((mkOpt as Option::Some).value);
+};
+
 // Build verified physical-bridge evidence from corePrep.view + ACTUAL validated physical frames (sFrames).
 fn buildVerifiedPhysicalBridges(
     coreView: &FullProgram,
@@ -364,10 +395,13 @@ fn buildVerifiedPhysicalBridges(
     let out: HashMap<String, VerifiedBridgeEntry> = HashMap::new();
     for f in &coreView.functions {
         mtag = mirModelAttr(&f.meta.attrs);
-        if mtag.eqStr("physicalBridge") || mtag.eqStr("sliceFromSeq") {
+        if isPhysicalBridgeModelWord(&mtag) {
             fnm = textAt(&f.header, 1);
             if !isStdCoreStorageOwner(&coreView.defs, f.defId, &fnm) {
                 return Result::Err { error: "physical bridge not owned by std::core::storage: ".concatString(&fnm) };
+            };
+            if out.contains(&fnm) {
+                return Result::Err { error: "duplicate physical bridge declaration in core view: ".concatString(&fnm) };
             };
             let fNames: List<String> = [];
             bi2 = byBaseIdx.lookupIndex(&fnm);
@@ -389,13 +423,78 @@ fn buildVerifiedPhysicalBridges(
     return Result::Ok { value: out };
 };
 
+enum ObligationTag {
+    Export,
+    Body,
+    Covered,
+    Generic,
+    Rule,
+    Witness,
+    LinkedConv,
+    Unknown
+};
+impl Clone for ObligationTag { };
+impl Copy for ObligationTag { };
+impl Eq for ObligationTag { };
+
+fn classifyObligationTag(tagByte: Int) -> ObligationTag
+    [{}]
+    [{
+        affirm tagByte = 69 => return = ObligationTag::Export;
+        affirm tagByte = 66 => return = ObligationTag::Body;
+        affirm tagByte = 67 => return = ObligationTag::Covered;
+        affirm tagByte = 71 => return = ObligationTag::Generic;
+        affirm tagByte = 82 => return = ObligationTag::Rule;
+        affirm tagByte = 87 => return = ObligationTag::Witness;
+        affirm tagByte = 75 => return = ObligationTag::LinkedConv;
+        affirm (tagByte != 69 && tagByte != 66 && tagByte != 67 && tagByte != 71 && tagByte != 82 && tagByte != 87 && tagByte != 75)
+            => return = ObligationTag::Unknown;
+    }]
+{
+    if tagByte = 69 { return ObligationTag::Export; };
+    if tagByte = 66 { return ObligationTag::Body; };
+    if tagByte = 67 { return ObligationTag::Covered; };
+    if tagByte = 71 { return ObligationTag::Generic; };
+    if tagByte = 82 { return ObligationTag::Rule; };
+    if tagByte = 87 { return ObligationTag::Witness; };
+    if tagByte = 75 { return ObligationTag::LinkedConv; };
+    return ObligationTag::Unknown;
+};
+
+fn isBridgeVerificationComplete(
+    hasCore: Bool,
+    verifiedFrameCount: Int,
+    ownerOk: Bool,
+    modelMatch: Bool,
+    digestMatch: Bool
+) -> Bool
+    [{}]
+    [{
+        affirm return => hasCore;
+        affirm return => verifiedFrameCount > 0;
+        affirm return => ownerOk;
+        affirm return => modelMatch;
+        affirm return => digestMatch;
+        affirm (hasCore && verifiedFrameCount > 0 && ownerOk && modelMatch && digestMatch)
+            => return;
+    }]
+{
+    if !hasCore { return false; };
+    if verifiedFrameCount <= 0 { return false; };
+    if !ownerOk { return false; };
+    if !modelMatch { return false; };
+    if !digestMatch { return false; };
+    return true;
+};
+
 struct ParsedLibObligations {
     pub expected: ExpectedObligations,
     pub linkedConversions: List<String>
 };
 
 // Parse expected validation obligations + linked conversions returned by E0 op 12 (`enumerateLibObligationsDirect`).
-fn parseExpectedObligationsFromE0(text: &String) -> ParsedLibObligations ~ {
+// Fails closed on any unknown tag, missing space separator, or empty payload.
+fn parseExpectedObligationsFromE0(text: &String) -> Result<ParsedLibObligations, String> ~ {
     let exports: List<String> = [];
     let bodies: List<String> = [];
     let covered: List<String> = [];
@@ -408,31 +507,84 @@ fn parseExpectedObligationsFromE0(text: &String) -> ParsedLibObligations ~ {
     ls = Lines::new();
     while ls.pos < n [{ affirm ls.pos >= 0; affirm ls.pos <= n; affirm n = tv.bytes.len; }] ~ {
         line = ls.nextLine(tv);
-        if line.bytes.len >= 2 && toInt(line.get(1)) = 32 {
-            tag = toInt(line.get(0));
+        if line.bytes.len > 0 {
+            if line.bytes.len < 3 || toInt(line.get(1)) != 32 {
+                return Result::Err { error: "obligation ledger: malformed E0 obligation line: ".concat(line) };
+            };
+            tag = classifyObligationTag(toInt(line.get(0)));
             rest = line.sub(2, line.bytes.len).toString();
-            if tag = 69 { exports.push(rest); }
-            else if tag = 66 { bodies.push(rest); }
-            else if tag = 67 { covered.push(rest); }
-            else if tag = 71 { generics.push(rest); }
-            else if tag = 82 { rules.push(rest); }
-            else if tag = 87 { witnesses.push(rest); }
-            else if tag = 75 { linkedConvs.push(rest); };
+            if size(&rest.bytes) = 0 {
+                return Result::Err { error: "obligation ledger: empty E0 obligation payload".toString() };
+            };
+            match tag {
+                ObligationTag::Export => { exports.push(rest); },
+                ObligationTag::Body => { bodies.push(rest); },
+                ObligationTag::Covered => { covered.push(rest); },
+                ObligationTag::Generic => { generics.push(rest); },
+                ObligationTag::Rule => { rules.push(rest); },
+                ObligationTag::Witness => { witnesses.push(rest); },
+                ObligationTag::LinkedConv => { linkedConvs.push(rest); },
+                ObligationTag::Unknown => {
+                    return Result::Err { error: "obligation ledger: unknown E0 obligation tag in line: ".concat(line) };
+                },
+            };
         };
     };
     wCount = size(&witnesses);
-    return ParsedLibObligations {
-        expected: ExpectedObligations {
-            exports: exports,
-            bodiesAndSupport: bodies,
-            coveredCopies: covered,
-            generics: generics,
-            rules: rules,
-            conversionWitnesses: witnesses,
-            conversionCount: wCount
-        },
-        linkedConversions: linkedConvs
+    return Result::Ok {
+        value: ParsedLibObligations {
+            expected: ExpectedObligations {
+                exports: exports,
+                bodiesAndSupport: bodies,
+                coveredCopies: covered,
+                generics: generics,
+                rules: rules,
+                conversionWitnesses: witnesses,
+                conversionCount: wCount
+            },
+            linkedConversions: linkedConvs
+        }
     };
+};
+
+fn verifyBridgeCorrespondence(
+    prog: &FullProgram,
+    progFnByName: &HashMap<String, Int>,
+    verifiedBridges: &HashMap<String, VerifiedBridgeEntry>,
+    hasCore: Bool,
+    bridgeBase: &String,
+    displayName: &String
+) -> Result<Bool, String> ~ {
+    vbIdx = verifiedBridges.lookupIndex(bridgeBase);
+    if vbIdx < 0 {
+        return Result::Err { error: "obligation ledger: missing verified physical bridge entry: ".concatString(displayName) };
+    };
+    pfi = progFnByName.lookup(bridgeBase, 0 - 1);
+    if pfi < 0 || pfi >= size(&prog.functions) {
+        return Result::Err { error: "obligation ledger: physical bridge missing from linked program: ".concatString(displayName) };
+    };
+    vb = verifiedBridges.valueRefAt(vbIdx);
+    vCount = size(&(*vb).verifiedFrameNames);
+    pf = &get(prog.functions, pfi);
+    ownerOk = isStdCoreStorageOwner(&prog.defs, (*pf).defId, bridgeBase);
+    modelMatch = mirModelAttr(&(*pf).meta.attrs) = (*vb).modelTag;
+    digestMatch = bridgeFunctionSpecDigest(pf, &prog.arena) = (*vb).specDigest;
+    if !isBridgeVerificationComplete(hasCore, vCount, ownerOk, modelMatch, digestMatch) {
+        if !hasCore {
+            return Result::Err { error: "obligation ledger: physical bridge removal without core physical validation: ".concatString(displayName) };
+        };
+        if vCount <= 0 {
+            return Result::Err { error: "obligation ledger: physical bridge has zero validated physical frames: ".concatString(displayName) };
+        };
+        if !ownerOk {
+            return Result::Err { error: "obligation ledger: physical bridge owner mismatch for ".concatString(displayName) };
+        };
+        if !modelMatch {
+            return Result::Err { error: "obligation ledger: physical bridge @model tag mismatch for ".concatString(displayName) };
+        };
+        return Result::Err { error: "obligation ledger: mismatched physical bridge evidence for ".concatString(displayName) };
+    };
+    return Result::Ok { value: true };
 };
 
 // Verify complete pre-filtering obligation ledger, enforce strict physical-bridge correspondence
@@ -457,7 +609,11 @@ fn reconcileAndFilterObligations(
     for fi in 0..size(&prog.functions) {
         f = &get(prog.functions, fi);
         if size(&(*f).header) > 1 {
-            progFnByName.insert(textAt(&(*f).header, 1), fi);
+            fnm = textAt(&(*f).header, 1);
+            if progFnByName.contains(&fnm) {
+                return reconcileErr("obligation ledger: duplicate function name in linked program: ".concatString(&fnm));
+            };
+            progFnByName.insert(fnm, fi);
         };
     };
 
@@ -468,10 +624,16 @@ fn reconcileAndFilterObligations(
         };
     };
 
-    // 2. Every non-generic body/support function MUST appear in rawFrames (unless it is a verified physical bridge).
+    // 2. Every non-generic body/support function MUST appear in rawFrames (or pass strict physical-bridge verification).
     for bn in &expected.bodiesAndSupport {
-        if !rawFrameSet.contains(bn) && !verifiedBridges.contains(bn) {
-            return reconcileErr("obligation ledger: missing encoded frame for body/support ".concatString(bn));
+        if !rawFrameSet.contains(bn) {
+            if !verifiedBridges.contains(bn) {
+                return reconcileErr("obligation ledger: missing encoded frame for body/support ".concatString(bn));
+            };
+            bChk = verifyBridgeCorrespondence(prog, &progFnByName, verifiedBridges, hasCore, bn, bn);
+            if bChk is Result::Err {
+                return reconcileErr((bChk as Result::Err).error);
+            };
         };
     };
 
@@ -490,12 +652,18 @@ fn reconcileAndFilterObligations(
     };
 
     // 5. Generated-copy coverage: every covered copy MUST trace back to an ACTUAL validated covering
-    //    frame in rawFrames (or a verified physical bridge) — never merely a function entry in prog!
+    //    frame in rawFrames (or a strictly verified physical bridge) — never merely a name match!
     for cov in &expected.coveredCopies {
         base = copyOriginBaseName(cov);
-        hasOrigin = rawFrameSet.contains(&base) || rawBaseSet.contains(&base) || verifiedBridges.contains(&base);
-        if !hasOrigin {
-            return reconcileErr("obligation ledger: covered generated copy lacks validated covering frame: ".concatString(cov));
+        hasFrame = rawFrameSet.contains(&base) || rawBaseSet.contains(&base);
+        if !hasFrame {
+            if !verifiedBridges.contains(&base) {
+                return reconcileErr("obligation ledger: covered generated copy lacks validated covering frame: ".concatString(cov));
+            };
+            cChk = verifyBridgeCorrespondence(prog, &progFnByName, verifiedBridges, hasCore, &base, cov);
+            if cChk is Result::Err {
+                return reconcileErr((cChk as Result::Err).error);
+            };
         };
     };
 
@@ -509,30 +677,9 @@ fn reconcileAndFilterObligations(
     let unusedStdGenerics: List<String> = [];
     for genName in &expected.generics {
         if verifiedBridges.contains(genName) {
-            if !hasCore {
-                return reconcileErr("obligation ledger: physical bridge generic without core physical validation: ".concatString(genName));
-            };
-            gvbIdx = verifiedBridges.lookupIndex(genName);
-            if gvbIdx < 0 {
-                return reconcileErr("obligation ledger: missing verified physical bridge entry for generic: ".concatString(genName));
-            };
-            gvb = verifiedBridges.valueRefAt(gvbIdx);
-            if size(&(*gvb).verifiedFrameNames) = 0 {
-                return reconcileErr("obligation ledger: physical bridge generic has zero validated physical frames: ".concatString(genName));
-            };
-            gfi = progFnByName.lookup(genName, 0 - 1);
-            if gfi < 0 || gfi >= size(&prog.functions) {
-                return reconcileErr("obligation ledger: generic physical bridge missing from linked program: ".concatString(genName));
-            };
-            gf = &get(prog.functions, gfi);
-            if !isStdCoreStorageOwner(&prog.defs, (*gf).defId, genName) {
-                return reconcileErr("obligation ledger: generic physical bridge owner mismatch for ".concatString(genName));
-            };
-            if mirModelAttr(&(*gf).meta.attrs) != (*gvb).modelTag {
-                return reconcileErr("obligation ledger: generic physical bridge @model tag mismatch for ".concatString(genName));
-            };
-            if bridgeFunctionSpecDigest(gf, &prog.arena) != (*gvb).specDigest {
-                return reconcileErr("obligation ledger: mismatched physical bridge evidence for generic ".concatString(genName));
+            gChk = verifyBridgeCorrespondence(prog, &progFnByName, verifiedBridges, hasCore, genName, genName);
+            if gChk is Result::Err {
+                return reconcileErr((gChk as Result::Err).error);
             };
         } else if !rawFrameSet.contains(genName) && !rawBaseSet.contains(genName) {
             gfi2 = progFnByName.lookup(genName, 0 - 1);
@@ -560,32 +707,9 @@ fn reconcileAndFilterObligations(
             if exportSet.contains(&fr.name) || exportSet.contains(&fbase) {
                 return reconcileErr("obligation ledger: native export cannot be filtered as a physical bridge: ".concatString(&fr.name));
             };
-            if !hasCore {
-                return reconcileErr("obligation ledger: physical bridge removal without core physical validation: ".concatString(&fr.name));
-            };
-            vbIdx = verifiedBridges.lookupIndex(&fbase);
-            if vbIdx < 0 {
-                return reconcileErr("obligation ledger: missing verified physical bridge entry: ".concatString(&fr.name));
-            };
-            vb = verifiedBridges.valueRefAt(vbIdx);
-            if size(&(*vb).verifiedFrameNames) = 0 {
-                return reconcileErr("obligation ledger: physical bridge has zero validated physical frames: ".concatString(&fr.name));
-            };
-            pfi = progFnByName.lookup(&fbase, 0 - 1);
-            if pfi < 0 || pfi >= size(&prog.functions) {
-                return reconcileErr("obligation ledger: removed physical bridge missing from linked program: ".concatString(&fr.name));
-            };
-            pf = &get(prog.functions, pfi);
-            if !isStdCoreStorageOwner(&prog.defs, (*pf).defId, &fbase) {
-                return reconcileErr("obligation ledger: physical bridge owner mismatch for ".concatString(&fr.name));
-            };
-            pfModel = mirModelAttr(&(*pf).meta.attrs);
-            if pfModel != (*vb).modelTag {
-                return reconcileErr("obligation ledger: physical bridge @model tag mismatch for ".concatString(&fr.name));
-            };
-            pfDigest = bridgeFunctionSpecDigest(pf, &prog.arena);
-            if pfDigest != (*vb).specDigest {
-                return reconcileErr("obligation ledger: mismatched physical bridge evidence for ".concatString(&fr.name));
+            fChk = verifyBridgeCorrespondence(prog, &progFnByName, verifiedBridges, hasCore, &fbase, &fr.name);
+            if fChk is Result::Err {
+                return reconcileErr((fChk as Result::Err).error);
             };
             removedBridges.push(clone(fr.name));
         } else {
@@ -594,7 +718,7 @@ fn reconcileAndFilterObligations(
             if pfi2 >= 0 && pfi2 < size(&prog.functions) {
                 pf2 = &get(prog.functions, pfi2);
                 m2 = mirModelAttr(&(*pf2).meta.attrs);
-                if (m2.eqStr("physicalBridge") || m2.eqStr("sliceFromSeq")) && !isStdCoreStorageOwner(&prog.defs, (*pf2).defId, &fbase) {
+                if isPhysicalBridgeModelWord(&m2) && !isStdCoreStorageOwner(&prog.defs, (*pf2).defId, &fbase) {
                     return reconcileErr("obligation ledger: non-std physical bridge rejected: ".concatString(&fr.name));
                 };
             };
@@ -674,7 +798,7 @@ fn assumptionSortKey(a: &AttributedAssumption) -> String ~ {
     return out;
 };
 
-// Iterative, unbounded AST walk for AstValidation::Assume across all statement/validation containers.
+// Exhaustive iterative AST walk for AstValidation::Assume across EVERY AstNode container via nodeRefs.
 fn astNodeHasAssume(arena: &List<AstNode>, rootId: Int) -> Bool ~ {
     let stack: List<Int> = [rootId];
     let visited: HashSet<Int> = HashSet::new();
@@ -687,58 +811,10 @@ fn astNodeHasAssume(arena: &List<AstNode>, rootId: Int) -> Bool ~ {
             if (*nd) is AstNode::Validation {
                 v = ((*nd) as AstNode::Validation).value;
                 if v is AstValidation::Assume { return true; };
-            } else if (*nd) is AstNode::Validations {
-                vs = ((*nd) as AstNode::Validations).value;
-                if vs is AstValidations::Cons {
-                    c = vs as AstValidations::Cons;
-                    stack.push(c.tail);
-                    stack.push(c.head);
-                };
-            } else if (*nd) is AstNode::Statements {
-                ss = ((*nd) as AstNode::Statements).value;
-                if ss is AstStatements::Cons {
-                    c = ss as AstStatements::Cons;
-                    stack.push(c.tail);
-                    stack.push(c.head);
-                };
-            } else if (*nd) is AstNode::Statement {
-                st = ((*nd) as AstNode::Statement).value;
-                if st is AstStatement::ValidationStatement {
-                    stack.push((st as AstStatement::ValidationStatement).v);
-                } else if st is AstStatement::Block {
-                    stack.push((st as AstStatement::Block).xs);
-                } else if st is AstStatement::If {
-                    sIf = st as AstStatement::If;
-                    stack.push(sIf.b);
-                    stack.push(sIf.a);
-                } else if st is AstStatement::While {
-                    sWh = st as AstStatement::While;
-                    stack.push(sWh.xs);
-                    stack.push(sWh.vs);
-                } else if st is AstStatement::PackLoop {
-                    sPl = st as AstStatement::PackLoop;
-                    stack.push(sPl.xs);
-                    stack.push(sPl.inv);
-                } else if st is AstStatement::ProofDef {
-                    sPd = st as AstStatement::ProofDef;
-                    stack.push(sPd.body);
-                    stack.push(sPd.outs);
-                    stack.push(sPd.ins);
-                } else if st is AstStatement::AxiomDef {
-                    sAx = st as AstStatement::AxiomDef;
-                    stack.push(sAx.outs);
-                    stack.push(sAx.ins);
-                } else if st is AstStatement::With {
-                    stack.push((st as AstStatement::With).xs);
-                } else if st is AstStatement::AttrDef {
-                    stack.push((st as AstStatement::AttrDef).s);
-                } else if st is AstStatement::BoundedDef {
-                    stack.push((st as AstStatement::BoundedDef).s);
-                } else if st is AstStatement::WhereDef {
-                    stack.push((st as AstStatement::WhereDef).s);
-                } else if st is AstStatement::ImplDef {
-                    stack.push((st as AstStatement::ImplDef).xs);
-                };
+            };
+            childIds = nodeRefs(nd);
+            for cid in &childIds {
+                stack.push(cid);
             };
         };
     };
@@ -950,33 +1026,128 @@ fn collectAttributedAssumptionsFromUnits(units: &List<ElaboratedUnit>) -> List<A
     return out;
 };
 
+fn pushRecordListDigest(buf: &mut String, recs: &List<FullRecord>) -> () writes(buf) ~ {
+    integer(buf, size(recs));
+    for r in recs {
+        atom(buf, r.name.asStr());
+        integer(buf, r.defId);
+        rl = tokenLine(&r.tokens);
+        atom(buf, rl.asStr());
+    };
+    return ();
+};
+
+fn pushTokenRowsDigest(buf: &mut String, rows: &List<List<Token>>) -> () writes(buf) ~ {
+    integer(buf, size(rows));
+    for row in rows {
+        rl = tokenLine(row);
+        atom(buf, rl.asStr());
+    };
+    return ();
+};
+
+fn nativeModeTag(m: &NativeMode) -> Str<'static> [{}] [{}] {
+    match m {
+        NativeMode::Owned => { return "owned"; },
+        NativeMode::Shared => { return "shared"; },
+        NativeMode::Update => { return "update"; },
+    };
+};
+
+fn pushSelectedListDigest(buf: &mut String, sels: &List<SelectedBinding>) -> () writes(buf) ~ {
+    integer(buf, size(sels));
+    for sb in sels {
+        atom(buf, sb.declaration.asStr());
+        integer(buf, size(&sb.params));
+        for p in &sb.params {
+            integer(buf, p.local);
+            atom(buf, p.name.asStr());
+            atom(buf, nativeModeTag(&p.mode));
+            tyBuf = String::new();
+            dPt = pushType(&mut tyBuf, &p.ty);
+            atom(buf, tyBuf.asStr());
+        };
+        resBuf = String::new();
+        dRt = pushType(&mut resBuf, &sb.result);
+        atom(buf, resBuf.asStr());
+        integer(buf, size(&sb.from));
+        for fi in &sb.from { integer(buf, fi); };
+        integer(buf, size(&sb.writes));
+        for wi in &sb.writes { integer(buf, wi); };
+        integer(buf, size(&sb.bindings));
+        for b in &sb.bindings {
+            atom(buf, b.name.asStr());
+            integer(buf, b.param);
+        };
+        integer(buf, sb.requiresNode);
+        integer(buf, sb.ensuresNode);
+        integer(buf, sb.terminationNode);
+        atom(buf, if sb.readsWorld { "1" } else { "0" });
+        atom(buf, if sb.readsInput { "1" } else { "0" });
+    };
+    return ();
+};
+
+fn pushFnDigest(buf: &mut String, f: &FullFunction) -> () writes(buf) ~ {
+    integer(buf, f.defId);
+    ml = fnMetaLine(&f.meta);
+    atom(buf, ml.asStr());
+    hl = tokenLine(&f.header);
+    atom(buf, hl.asStr());
+    el = tokenLine(&f.env);
+    atom(buf, el.asStr());
+    sl = tokenLine(&f.spec);
+    atom(buf, sl.asStr());
+    pushRecordListDigest(buf, &f.locals);
+    pushRecordListDigest(buf, &f.loops);
+    integer(buf, size(&f.blocks));
+    for b in &f.blocks {
+        integer(buf, b.id);
+        pushTokenRowsDigest(buf, &b.lines);
+    };
+    return ();
+};
+
 fn unitGenerationDigest(u: &ElaboratedUnit) -> String ~ {
-    buf = String { bytes: List::withCapacity(1024) };
-    atom(&mut buf, "tersus-unit-gen-v1");
+    buf = String { bytes: List::withCapacity(2048) };
+    atom(&mut buf, "tersus-unit-gen-v3");
     atom(&mut buf, u.pkg.asStr());
+    atom(&mut buf, if u.hasSub { "1" } else { "0" });
     atom(&mut buf, u.sub.asStr());
+    integer(&mut buf, size(&u.loweringStd));
+    for ls in &u.loweringStd { atom(&mut buf, ls.asStr()); };
     integer(&mut buf, size(&u.ifaceLines));
     for l in &u.ifaceLines { atom(&mut buf, l.asStr()); };
+    atom(&mut buf, if u.program.checked { "checked" } else { "unchecked" });
     integer(&mut buf, size(&u.program.defs));
     for d in &u.program.defs {
-        atom(&mut buf, d.canonicalName.asStr());
-        atom(&mut buf, d.pkg.asStr());
-        atom(&mut buf, d.modu.asStr());
+        dl = defLine(d);
+        atom(&mut buf, dl.asStr());
     };
+    pushRecordListDigest(&mut buf, &u.program.types);
+    pushRecordListDigest(&mut buf, &u.program.generics);
+    pushRecordListDigest(&mut buf, &u.program.invariants);
+    pushRecordListDigest(&mut buf, &u.program.bounded);
+    pushRecordListDigest(&mut buf, &u.program.boundedFacts);
+    pushRecordListDigest(&mut buf, &u.program.instances);
+    pushRecordListDigest(&mut buf, &u.program.ghostTypes);
+    pushRecordListDigest(&mut buf, &u.program.ghostFns);
+    pushRecordListDigest(&mut buf, &u.program.assocTypes);
+    pushRecordListDigest(&mut buf, &u.program.ownedElems);
+    pushRecordListDigest(&mut buf, &u.program.ownership);
     integer(&mut buf, size(&u.program.functions));
     for f in &u.program.functions {
-        hl = tokenLine(&f.header);
-        atom(&mut buf, hl.asStr());
-        sl = tokenLine(&f.spec);
-        atom(&mut buf, sl.asStr());
-        integer(&mut buf, size(&f.blocks));
-        for b in &f.blocks {
-            integer(&mut buf, b.id);
-            for row in &b.lines {
-                rl = tokenLine(row);
-                atom(&mut buf, rl.asStr());
-            };
-        };
+        pushFnDigest(&mut buf, f);
+    };
+    pushFnDigest(&mut buf, &u.program.entry);
+    pushTokenRowsDigest(&mut buf, &u.program.trailer);
+    pushTokenRowsDigest(&mut buf, &u.program.shared);
+    pushSelectedListDigest(&mut buf, &u.program.selected);
+    integer(&mut buf, size(&u.program.arena));
+    for nd in &u.program.arena {
+        nb = String::new();
+        dN = pushNode(&mut nb, nd);
+        atom(&mut buf, nb.asStr());
     };
     return sha256String(&buf);
 };

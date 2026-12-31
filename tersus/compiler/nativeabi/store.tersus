@@ -3,6 +3,7 @@
 // contributions + attributed assumptions + toolchain/runtime/support/flags bindings into private
 // compiler-managed state without ever overwriting an existing immutable key or leaving partial state.
 import std::core::types { Option, Result };
+import std::os::linux { Memfd };
 import std::process { id };
 import std::set::set { HashSet };
 
@@ -10,7 +11,7 @@ import data::codec::codec { pushIntDigits };
 
 import compiler::elf::reloc {
     RelocAuditResult,
-    auditRelocObjectPath,
+    auditRelocObjectSealedMemfd,
     defaultAllowedRuntimeUndefined
 };
 import compiler::handoff {
@@ -33,6 +34,78 @@ import compiler::os {
 fn hexNibble(n: Int) -> Byte [{ affirm n >= 0; affirm n < 16; }] [{}] {
     if n < 10 { return toByte(48 + n); };
     return toByte(87 + n);
+};
+
+fn isHexLowerByte(b: Int) -> Bool
+    [{}]
+    [{
+        affirm (b >= 48 && b <= 57) => return;
+        affirm (b >= 97 && b <= 102) => return;
+        affirm b < 48 => !return;
+        affirm (b > 57 && b < 97) => !return;
+        affirm b > 102 => !return;
+    }]
+{
+    if b < 48 { return false; };
+    if b <= 57 { return true; };
+    if b < 97 { return false; };
+    if b <= 102 { return true; };
+    return false;
+};
+
+fn isHexSha256Bytes(bs: &List<Byte>) -> Bool
+    [{}]
+    [{
+        affirm return => size(bs) = 64;
+        affirm forall i where i >= 0, i < 64, return = true: isHexLowerByte(toInt(get(bs, i)));
+    }]
+{
+    if size(bs) != 64 { return false; };
+    i = 0;
+    while i < 64
+        [{
+            affirm i >= 0;
+            affirm i <= 64;
+            affirm size(bs) = 64;
+            affirm forall j in 0..i: isHexLowerByte(toInt(get(bs, j)));
+        }]
+        shrinks 64 - i
+    {
+        if !isHexLowerByte(toInt(get(bs, i))) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+fn isHexSha256(s: &String) -> Bool
+    [{}]
+    [{
+        affirm return => size(s.bytes) = 64;
+        affirm forall i where i >= 0, i < 64, return = true: isHexLowerByte(toInt(get(s.bytes, i)));
+    }]
+{
+    return isHexSha256Bytes(&s.bytes);
+};
+
+ghost fn lemmaHexSha256HasNoSlashOrDot(s: &String, idx: Int) -> Int
+    [{
+        affirm isHexSha256(s);
+        affirm idx >= 0;
+        affirm idx < 64;
+    }]
+    [{
+        affirm toInt(get(s.bytes, idx)) != 47;
+        affirm toInt(get(s.bytes, idx)) != 46;
+        affirm toInt(get(s.bytes, idx)) != 92;
+        affirm toInt(get(s.bytes, idx)) != 0;
+    }]
+{
+    r = isHexSha256(s);
+    affirm r;
+    b = toInt(get(&s.bytes, idx));
+    rb = isHexLowerByte(b);
+    affirm rb;
+    return 0;
 };
 
 // Strictly injective, collision-free native ELF symbol derived from a checked qualified declaration identity.
@@ -323,20 +396,14 @@ fn verifyExistingImmutableRecord(
 fn ensureDirDurable(path: &String) -> Bool ~ {
     target = absPath(path);
     let missing: List<String> = [];
+    let visited: HashSet<String> = HashSet::new();
     cur = clone(target);
-    steps = 0;
-    while !isDir(&cur) && steps < 256
-        [{ affirm steps >= 0; affirm steps <= 256; }]
-        shrinks 256 - steps
-    {
+    while !isDir(&cur) ~ {
+        if !visited.insert(clone(cur)) { return false; };
         missing.push(clone(cur));
         parent = dirName(&cur);
-        if parent = cur {
-            steps = 256;
-        } else {
-            cur = parent;
-            steps = steps + 1;
-        };
+        if parent = cur { return false; };
+        cur = parent;
     };
     if size(&missing) = 0 {
         return isDir(&target);
@@ -345,7 +412,7 @@ fn ensureDirDurable(path: &String) -> Bool ~ {
     for i in 0..size(&missing) {
         if !fsyncDir(&get(missing, i)) { return false; };
     };
-    if isDir(&cur) && !fsyncDir(&cur) { return false; };
+    if !fsyncDir(&cur) { return false; };
     return true;
 };
 
@@ -423,13 +490,107 @@ fn publishLibraryArtifact(
     };
 };
 
-// Verify a published immutable record on disk: manifest SHA == artifactKey, exact line-anchored
-// header + unique object_sha256 + unique object_bytes match object.o, and dedicated ET_REL audit passes.
+fn sortedListsEqual(a: &List<String>, b: &List<String>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if get(a, i) != get(b, i) { return false; };
+    };
+    return true;
+};
+
+enum ManifestKeyClass {
+    Singleton,
+    DefinedGlobal,
+    UndefinedSymbol,
+    Repeatable,
+    Unknown
+};
+impl Clone for ManifestKeyClass { };
+impl Copy for ManifestKeyClass { };
+impl Eq for ManifestKeyClass { };
+
+fn classifyManifestKey<'a>(k: Str<'a>) -> ManifestKeyClass ~ {
+    if k.same("target") || k.same("package") || k.same("compiler_sha256")
+        || k.same("validator_hash") || k.same("verdict_ns") || k.same("runtime_sha256")
+        || k.same("clang_path") || k.same("clang_sha256") || k.same("compile_flags")
+        || k.same("object_sha256") || k.same("object_bytes")
+        || k.same("resolver_digest") || k.same("composition_digest")
+        || k.same("obligation_ledger_digest") || k.same("obligation_exports")
+        || k.same("obligation_bodies") || k.same("obligation_covered")
+        || k.same("obligation_generics") || k.same("obligation_rules")
+        || k.same("obligation_witnesses") || k.same("obligation_bridges")
+        || k.same("obligation_checked_frames")
+        || k.same("defined_globals_count") || k.same("undefined_symbols_count")
+        || k.same("exports_count") || k.same("lang_items_count")
+        || k.same("types_count") || k.same("impls_count")
+        || k.same("ownership_count") || k.same("instances_count")
+        || k.same("conversions_count") || k.same("specializations_count")
+        || k.same("dep_generations_count") || k.same("assumptions_count")
+        || k.same("resolver_payload") {
+        return ManifestKeyClass::Singleton;
+    };
+    if k.same("defined_global") { return ManifestKeyClass::DefinedGlobal; };
+    if k.same("undefined_symbol") { return ManifestKeyClass::UndefinedSymbol; };
+    if k.same("export") || k.same("lang_item") || k.same("type") || k.same("impl")
+        || k.same("ownership") || k.same("instance") || k.same("conversion")
+        || k.same("specialization") || k.same("dep_generation") || k.same("assumption") {
+        return ManifestKeyClass::Repeatable;
+    };
+    return ManifestKeyClass::Unknown;
+};
+
+fn requiredManifestSingletons() -> List<Str<'static>> ~ {
+    return [
+        "target",
+        "package",
+        "compiler_sha256",
+        "validator_hash",
+        "verdict_ns",
+        "runtime_sha256",
+        "clang_path",
+        "clang_sha256",
+        "compile_flags",
+        "object_sha256",
+        "object_bytes",
+        "resolver_digest",
+        "composition_digest",
+        "obligation_ledger_digest",
+        "obligation_exports",
+        "obligation_bodies",
+        "obligation_covered",
+        "obligation_generics",
+        "obligation_rules",
+        "obligation_witnesses",
+        "obligation_bridges",
+        "obligation_checked_frames",
+        "defined_globals_count",
+        "undefined_symbols_count",
+        "exports_count",
+        "lang_items_count",
+        "types_count",
+        "impls_count",
+        "ownership_count",
+        "instances_count",
+        "conversions_count",
+        "specializations_count",
+        "dep_generations_count",
+        "assumptions_count",
+        "resolver_payload",
+    ];
+};
+
+// Verify a published immutable record on disk: artifactKey is a valid 64-hex SHA-256 matching manifest.rec,
+// object.o is read once and audited from a SealedMemfd (zero TOCTOU), and the manifest conforms strictly
+// to tersus-native-lib-manifest-v1 (trailing newline, no unknown keys, no lines without '=', exact unique
+// required singleton keys, and exact target/object_sha256/object_bytes/defined_global/undefined_symbol match).
 fn verifyPublishedArtifact(
     storeRoot: &String,
     artifactKey: &String,
     expectedExportSyms: &HashSet<String>
 ) -> Result<RelocAuditResult, String> ~ {
+    if !isHexSha256(artifactKey) {
+        return Result::Err { error: String::fromStr("published artifact key is not a valid 64-hex SHA-256 digest") };
+    };
     recordsDir = joinPathStr(storeRoot, "records");
     finalDir = joinPath(&recordsDir, artifactKey);
     manPath = joinPathStr(&finalDir, "manifest.rec");
@@ -444,35 +605,76 @@ fn verifyPublishedArtifact(
     objSha = sha256String(&objRd.value);
     objBytesStr = String::fromInt(size(&objRd.value.bytes));
 
+    mfdRes = Memfd::fromBytes("tersus-verify-obj", &objRd.value.bytes, true);
+    if mfdRes is Result::Err {
+        return Result::Err { error: String::fromStr("published artifact could not create memfd for object audit") };
+    };
+    sealRes = mfdRes.unwrap().sealImmutable();
+    if sealRes is Result::Err {
+        return Result::Err { error: String::fromStr("published artifact could not seal memfd for object audit") };
+    };
+    sealedObj = sealRes.unwrap();
+    allowedUndef = defaultAllowedRuntimeUndefined();
+    aud = auditRelocObjectSealedMemfd(&sealedObj, expectedExportSyms, &allowedUndef);
+    if !aud.ok { return Result::Err { error: aud.error }; };
+
+    defCountStr = String::fromInt(size(&aud.definedGlobals));
+    undefCountStr = String::fromInt(size(&aud.undefinedSymbols));
+
     man = manRd.value;
     n = size(&man.bytes);
+    if n = 0 || toInt(get(&man.bytes, n - 1)) != 10 {
+        return Result::Err { error: String::fromStr("published artifact manifest missing trailing newline") };
+    };
     pos = 0;
     firstLine = true;
-    shaMatches = 0;
-    shaLines = 0;
-    bytesMatches = 0;
-    bytesLines = 0;
+    targetOk = false;
+    shaOk = false;
+    bytesOk = false;
+    defCountOk = false;
+    undefCountOk = false;
+    let seenSingletons: HashSet<String> = HashSet::new();
+    let manDefGlobals: List<String> = [];
+    let manUndefSyms: List<String> = [];
     headerOk = false;
     while pos < n [{ affirm pos >= 0; affirm pos <= n; affirm n = size(man.bytes); }] ~ {
         nl = man.find(toByte(10), pos);
         line = man.sub(pos, nl);
         if firstLine {
-            if line.same("tersus-native-lib-manifest-v1") { headerOk = true; };
+            if !line.same("tersus-native-lib-manifest-v1") {
+                return Result::Err { error: String::fromStr("published artifact manifest missing version header") };
+            };
+            headerOk = true;
             firstLine = false;
         } else {
-            shaRest = line.stripPrefix("object_sha256=");
-            if shaRest is Option::Some {
-                shaLines = shaLines +| 1;
-                if (shaRest as Option::Some).value.same(objSha.asStr()) {
-                    shaMatches = shaMatches +| 1;
-                };
+            eq = line.find(toByte(61), 0);
+            if eq <= 0 || eq >= line.bytes.len {
+                return Result::Err { error: String::fromStr("published artifact manifest line missing '=' key separator") };
             };
-            bytesRest = line.stripPrefix("object_bytes=");
-            if bytesRest is Option::Some {
-                bytesLines = bytesLines +| 1;
-                if (bytesRest as Option::Some).value.same(objBytesStr.asStr()) {
-                    bytesMatches = bytesMatches +| 1;
-                };
+            k = line.sub(0, eq);
+            v = line.sub(eq + 1, line.bytes.len);
+            kClass = classifyManifestKey(k);
+            match kClass {
+                ManifestKeyClass::Singleton => {
+                    if !seenSingletons.insertBorrowed(&k) {
+                        return Result::Err { error: "published artifact manifest duplicate singleton key: ".concat(k) };
+                    };
+                    if k.same("target") { targetOk = v.same("linux-x86_64-elf"); }
+                    else if k.same("object_sha256") { shaOk = v.same(objSha.asStr()); }
+                    else if k.same("object_bytes") { bytesOk = v.same(objBytesStr.asStr()); }
+                    else if k.same("defined_globals_count") { defCountOk = v.same(defCountStr.asStr()); }
+                    else if k.same("undefined_symbols_count") { undefCountOk = v.same(undefCountStr.asStr()); };
+                },
+                ManifestKeyClass::DefinedGlobal => {
+                    manDefGlobals.push(v.toString());
+                },
+                ManifestKeyClass::UndefinedSymbol => {
+                    manUndefSyms.push(v.toString());
+                },
+                ManifestKeyClass::Repeatable => { },
+                ManifestKeyClass::Unknown => {
+                    return Result::Err { error: "published artifact manifest unrecognized key: ".concat(k) };
+                },
             };
         };
         pos = if nl < n { nl + 1 } else { n };
@@ -480,14 +682,28 @@ fn verifyPublishedArtifact(
     if !headerOk {
         return Result::Err { error: String::fromStr("published artifact manifest missing version header") };
     };
-    if shaLines != 1 || shaMatches != 1 {
+    reqKeys = requiredManifestSingletons();
+    for rk in &reqKeys {
+        if !seenSingletons.contains(&rk) {
+            return Result::Err { error: "published artifact manifest missing required key: ".concat(rk) };
+        };
+    };
+    if !targetOk {
+        return Result::Err { error: String::fromStr("published artifact manifest target does not match linux-x86_64-elf") };
+    };
+    if !shaOk {
         return Result::Err { error: String::fromStr("published artifact object.o SHA-256 does not match manifest") };
     };
-    if bytesLines != 1 || bytesMatches != 1 {
+    if !bytesOk {
         return Result::Err { error: String::fromStr("published artifact object.o byte length does not match manifest") };
     };
-    allowedUndef = defaultAllowedRuntimeUndefined();
-    aud = auditRelocObjectPath(&objPath, expectedExportSyms, &allowedUndef);
-    if !aud.ok { return Result::Err { error: aud.error }; };
+    dS1 = sortStringsInPlace(&mut manDefGlobals);
+    dS2 = sortStringsInPlace(&mut manUndefSyms);
+    if !defCountOk || !sortedListsEqual(&manDefGlobals, &aud.definedGlobals) {
+        return Result::Err { error: String::fromStr("published artifact manifest defined globals do not match object.o") };
+    };
+    if !undefCountOk || !sortedListsEqual(&manUndefSyms, &aud.undefinedSymbols) {
+        return Result::Err { error: String::fromStr("published artifact manifest undefined symbols do not match object.o") };
+    };
     return Result::Ok { value: aud };
 };
