@@ -1,17 +1,112 @@
 import std::core::types { Option };
 
-import data::ast::ast { AstExpression, AstNode, AstProof, AstValue };
-import data::codec::codec { IntKind, intKindBits, intKindMaxDecimal, intKindMinDecimal };
+import data::ast::ast { AstExpression, AstNode, AstProof, AstRel, AstValue };
+import data::codec::codec {
+    IntKind,
+    intKindBits,
+    intKindMaxDecimal,
+    intKindMinDecimal,
+    intKindName
+};
+import data::intrinsics::intrinsics { AstPrim };
 
 import elaborate::arithkind { primitiveIntKind };
+import elaborate::builtins { builtinPrimAt };
 import elaborate::calls { inScope, valueType };
 import elaborate::expplace { functionOf, leaf, pathOf, traitPath };
 import elaborate::expr { inferVarExpr };
 import elaborate::out { emit, emitName, emitVal };
-import elaborate::records { exprOf };
-import elaborate::state { St, indexIn, intKindTy, typeErrorStr };
+import elaborate::proofs { inferProof, proofBuiltin, proofGeneral, proofOf };
+import elaborate::records { exprOf, listItems, nameText, nodeIn };
+import elaborate::state {
+    St,
+    StrPair,
+    indexIn,
+    intKindOfTy,
+    intKindTy,
+    normalizeTy,
+    nth,
+    tyAt,
+    typeErrorStr,
+    zonk
+};
+import elaborate::traitresolve { blanketOriginSatisfied };
 
 struct IntegerLimit { pub kind: IntKind, pub decimal: String };
+
+fn hasAssociatedFunction(st: &St, owner: &String, item: &String) -> Bool ~ {
+    return st.assoc.contains(StrPair { a: owner.asStr(), b: item.asStr() });
+};
+
+fn checkFitsTarget(st: St, callee: Int, kind: IntKind) -> St ~ {
+    let AstProof::ATerm { n: n } = proofOf(&st, callee) else { return typeErrorStr(st, "invalid integer fits target"); };
+    name = nameText(&st.nodes, n);
+    owner = pathOf(&name).toString();
+    method = functionOf(&name).toString();
+    let Option::Some { value: target } = primitiveIntKind(&owner) else { return typeErrorStr(st, "invalid integer fits target"); };
+    if target != kind || !method.eqStr("fits") { return typeErrorStr(st, "invalid integer fits target"); };
+    if hasAssociatedFunction(&st, &owner, &method) || st.assoc.contains(StrPair { a: intKindName(kind), b: method.asStr() }) {
+        return typeErrorStr(st, "integer fits conflicts with an associated function; use a qualified method path or explicit bounds");
+    };
+    idx = st.assoc.lookupIndex(StrPair { a: "$blanket", b: method.asStr() });
+    if idx >= 0 {
+        origins = clone(*st.assoc.valueRefAt(idx));
+        st = intKindTy(st, kind);
+        ownerTy = st.ty;
+        for origin in &origins {
+            (st, applies) = blanketOriginSatisfied(st, origin, ownerTy);
+            if st.status != 0 { return st; };
+            if applies { return typeErrorStr(st, "integer fits conflicts with a blanket trait function; use explicit bounds"); };
+        };
+    };
+    return st;
+};
+
+// Ordinary proof arithmetic can give an Int result to an expression over abstract parameters.
+// Check each arithmetic input before that information is lost, without inserting runtime casts.
+fn inferFitsTerm(st: St, term: Int) -> St ~ {
+    if let AstProof::FApp { f: f, xs: xs } = proofOf(&st, term) {
+        if let Option::Some { value: op } = builtinPrimAt(&st, proofBuiltin(&st, f)) {
+            if op is AstPrim::Plus || op is AstPrim::Minus || op is AstPrim::Times || op is AstPrim::Div || op is AstPrim::Mod {
+                types = [];
+                nodes = [];
+                for arg in listItems(&st.nodes, xs) {
+                    st = inferFitsTerm(st, arg);
+                    if st.status != 0 { return st; };
+                    types.push(st.ty);
+                    nodes.push(st.nid);
+                };
+                return proofGeneral(st, f, &types, &nodes);
+            };
+        };
+    };
+    st = inferProof(st, term);
+    if st.status != 0 { return st; };
+    node = st.nid;
+    if st.hasProjections { st = normalizeTy(st, st.ty); if st.status != 0 { return st; }; };
+    ty = st.ty; d = zonk(&mut st, ty);
+    if intKindOfTy(tyAt(&st, st.ty)) is Option::None { return typeErrorStr(st, "fits requires a concrete integer proof expression"); };
+    st.nid = node;
+    return st;
+};
+
+fn inferFitsBound(st: St, funct: Int, rel: AstRel, args: &List<Int>) -> St ~ {
+    bound = nth(args, 1);
+    let AstProof::CTerm { v: v } = proofOf(&st, bound) else { return typeErrorStr(st, "invalid integer fits limit"); };
+    let AstNode::Value { value: AstValue::VTypedInt { n: n, kind: k } } = nodeIn(&st.nodes, v) else { return typeErrorStr(st, "invalid integer fits limit"); };
+    digits = nameText(&st.nodes, n);
+    if !((rel is AstRel::GtEq && digits.eqStr(intKindMinDecimal(k))) || (rel is AstRel::LtEq && digits.eqStr(intKindMaxDecimal(k)))) {
+        return typeErrorStr(st, "invalid integer fits relation");
+    };
+    st = checkFitsTarget(st, nth(args, 2), k);
+    if st.status != 0 { return st; };
+    st = inferFitsTerm(st, nth(args, 0));
+    if st.status != 0 { return st; };
+    operand = st.nid; operandTy = st.ty;
+    st = intKindTy(st, k);
+    types = [operandTy, st.ty];
+    return proofGeneral(st, funct, &types, [operand, bound]);
+};
 
 fn integerLimit(owner: &String, item: &String) -> Option<IntegerLimit> {
     let Option::Some { value: k } = primitiveIntKind(owner) else { return Option::None; };
