@@ -489,6 +489,68 @@ suspension. A frame owning its referent is insufficient if moving the frame
 invalidates an internal address. Reject self-referential movable values initially;
 evaluate stable storage or handles before adopting a pinning concept.
 
+### Owning projected views (D0d design gate)
+
+Status: specification only. `tests/integration/sync_projection_model.py`
+pins today's compiler behaviour and runs an executable model of the rule; no
+compiler change implements it yet (that is D4d).
+
+A guard that owns a read loan can be mapped to a view of part of its referent:
+
+```text
+map(Guard<'h, T>, for<'a> Fn(self, &'a T) -> &'a U) -> Guard<'h, U>   where T: 'h, U: 'h
+deref(&'g Guard<'h, U>) -> &min('g, 'loan) U
+```
+
+- **Existential loan lifetime.** The projector is checked with `'a` rigid, so
+  its result can only come from its argument (or a `'static` value). `map`
+  then instantiates `'a` with the guard's own loan lifetime `'loan`, which
+  `Guard<'h, U>` packs existentially: it outlives no named lifetime, so a view
+  can leave the guard only through `deref`, whose result ends with both the
+  borrow of the guard and the loan. A `'static` projection keeps the original
+  release obligation. `tryMap` returning `None` drops the guard, releasing the
+  loan exactly once. The projector runs exactly once.
+- **Address stability.** The root must not move with the guard: a `Box<T>`
+  root (moving a `Box` copies its pointer and keeps the heap address) or a
+  borrowed root such as `Ref<'h, T>` or a `ReadRight`. An inline `T` is
+  refused. Child allocations reached through the root (a `List` buffer, a
+  nested `Box`) are frozen by the read loan and stay put.
+- **Refused projections.** A callback temporary; the guard being moved by
+  `map`; a capture shorter than `'a`, including one returned inside
+  `Option<&U>`; a reference into the projector's own captures, which the single
+  call consumes; and any `&self -> &X from self` backing that another `&self`
+  method (`Cell::replace`) or a shared-invariant event can replace. A view
+  rebuilt from `intrinsic::refAddr` and `Addr::fromInt` carries no loan and is
+  refused.
+- **Erasure.** `'loan` and ghost permissions erase. The view lowers to one
+  opaque pointer with no drop glue; no `Block<U>` is minted for it, since only
+  `Block::assumeRaw` could produce one for a projected sub-place.
+
+Facts about the current compiler that the probes check:
+
+- `for 'a: Trait<'a>` and `for<'a> Fn(...)` bounds (in `<...>` and `where`) do
+  not parse: `'for' is a reserved keyword and cannot be used as a name`. The
+  elaborator's quantified-bound nodes exist but have no surface syntax.
+- Storing a call-local borrow of a guard next to the moved guard is refused.
+  As a type error when the field's lifetime is written (`expected &'h Int, got
+  &Int`), and in `MirMoves` after a rebinding cast (`g.a is borrowed in this
+  expression, and g, which holds it, is moved by it too` and `the value returned
+  holds a reference to g.a, which is mapRef's own`). This is the gap that loan
+  packing closes.
+- `intrinsic::refAddr` followed by `Addr::fromInt` checks with `No
+  assumptions`, so the trusted-entry audit (D2a2) has to cover `refAddr`.
+- `Ref::deref(&'g Ref<'h, T>) -> &'g T`: the result cannot be used after
+  `release` and cannot be returned as `&'h T`.
+- A struct of a `Box<Pair>` or `Ref<'h, Pair>` root and a `&'h Int` view lowers
+  to 16 bytes, with the view as a pointer at offset 8 and drop glue only for the
+  root (the ghost `CellPerm` in `Ref` takes no space).
+
+The model's machine has real allocations, moves and loans. Every accepted
+program in a bounded enumeration (projector terms up to three steps, three
+root kinds, up to three follow-up operations) runs without a fault. Every
+required refusal also faults when run unchecked, and switching off any one rule
+lets the enumeration reach an accepted program that faults.
+
 ## Delivery plan and acceptance gates
 
 Two decisions are made before the stages start, so they are not reopened

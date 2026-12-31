@@ -89,6 +89,7 @@ def manifest(compiler):
             Lane(2, [
                 python('protected_payloads'),
                 native('protected_payload_units', ('data', 'mir'), entry_finish=True),
+                python('sync_projection_model'),
             ]),
         ]),
         Bucket('integration-heavy-b2', [

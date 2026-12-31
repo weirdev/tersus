@@ -122,7 +122,7 @@ class ManifestTest(unittest.TestCase):
                          ['worker_pack_origins:checked', 'check_pack_origins', 'raw-task-source'])
         self.assertEqual(heavy_b1.lanes[0].suites[-1].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
         self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
-                         ['protected_payloads', 'protected_payload_units:checked'])
+                         ['protected_payloads', 'protected_payload_units:checked', 'sync_projection_model'])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_b2.lanes], [
             ['mir_passes_cli_subproc:checked'],
         ])
@@ -239,6 +239,15 @@ class ManifestTest(unittest.TestCase):
             ['python3', 'tests/integration/test_weights.py'],
             ['python3', '-B', 'scripts/test_integration_worker.py'],
         ])
+
+    def test_sync_projection_model_uses_requested_compiler(self):
+        compiler = '/tmp/alternate compiler'
+        bucket, = runner.select(runner.manifest(compiler), 'integration-heavy-b1', ['sync_projection_model'])
+        self.assertEqual([[s.argv for s in lane.suites] for lane in bucket.lanes], [
+            [], [['python3', 'tests/integration/sync_projection_model.py', compiler]],
+        ])
+        suite, = [s for lane in bucket.lanes for s in lane.suites]
+        self.assertFalse(suite.expect_zero_line)
 
     def test_checked_and_fast_variants(self):
         native = [s for s in self.suites if s.argv[0] == './tersus']
