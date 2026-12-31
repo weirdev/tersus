@@ -21,7 +21,7 @@ import data::codec::codec {
     floatKindWire
 };
 import data::defs::defs { defBaseName, defImplNameForCheckNameMap, defIsGhost };
-import data::intrinsics::intrinsics { AstPrim };
+import data::intrinsics::intrinsics { isGhostIntrinsic, mirIntrinsicFromStr, AstPrim };
 import data::meta::meta { FnKind, LocalKind, Span };
 import data::reader::reader { nodeRefs };
 import data::validator::validator {
@@ -411,26 +411,49 @@ fn rowUsesErasedLocal(row: &List<Token>, erased: &HashSet<Int>, start: Int) -> B
     };
     return false;
 };
-fn erasedLocalsPass(info: &FnInfo, erased: &mut HashSet<Int>) -> Bool writes(erased) ~ {
+fn typeMentionsGhostName(ty: &List<Token>, ghostTypes: &HashSet<String>) -> Bool ~ {
+    ut = unwrapRefTokens(ty);
+    if wordIs(&ut, 0, "block") || wordIs(&ut, 0, "blockr") { return true; };
+    if ghostTypes.size() = 0 || !wordIs(&ut, 0, "named") { return false; };
+    nm = instanceNameAt(&ut, 0);
+    if ghostTypes.contains(&nm) { return true; };
+    bn = baseNameOf(&nm);
+    return size(&bn.bytes) > 0 && ghostTypes.contains(&bn);
+};
+fn isGhostListOpRow(row: &List<Token>) -> Bool ~ {
+    if !wordIs(row, 2, "listop") || size(row) < 4 { return false; };
+    op = textStrAt(row, 3);
+    mi = mirIntrinsicFromStr(op);
+    if mi is Option::Some { return isGhostIntrinsic((mi as Option::Some).value); };
+    return false;
+};
+fn callCalleeIsGhost(penv: &ProgramEnv, row: &List<Token>) -> Bool ~ {
+    if !wordIs(row, 0, "call") || !wordIs(row, 1, "const") || !wordIs(row, 2, "fn") { return false; };
+    nm = textAt(row, 3);
+    if HashSet::contains(&penv.ghostFns, &nm) { return true; };
+    bn = baseNameOf(&nm);
+    return HashSet::contains(&penv.ghostFns, &bn);
+};
+fn erasedLocalsPass(penv: &ProgramEnv, info: &FnInfo, erased: &mut HashSet<Int>) -> Bool writes(erased) ~ {
     changed = false;
     for blk in &info.blocks {
         for row in &blk.lines {
-            if wordIs(row, 0, "assign") {
+            if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") {
                 dOpt = integerAt(row, 1);
                 if dOpt is Option::Some {
                     d = (dOpt as Option::Some).value;
-                    if !erased.contains(&d) && rowUsesErasedLocal(row, erased, 2) {
+                    if !erased.contains(&d) && (isGhostListOpRow(row) || rowUsesErasedLocal(row, erased, 2)) {
                         erased.insert(d);
                         changed = true;
                     };
                 };
             } else if wordIs(row, 0, "call") {
                 nr = size(row);
-                if nr >= 3 {
+                if nr >= 3 && callCalleeIsGhost(penv, row) {
                     dOpt = integerAt(row, nr - 2);
                     if dOpt is Option::Some {
                         d = (dOpt as Option::Some).value;
-                        if !erased.contains(&d) && rowUsesErasedLocal(row, erased, 1) {
+                        if !erased.contains(&d) {
                             erased.insert(d);
                             changed = true;
                         };
@@ -441,15 +464,23 @@ fn erasedLocalsPass(info: &FnInfo, erased: &mut HashSet<Int>) -> Bool writes(era
     };
     return changed;
 };
-fn computeErasedLocals(info: &FnInfo) -> HashSet<Int> ~ {
+fn computeErasedLocals(prog: &FullProgram, penv: &ProgramEnv, info: &FnInfo) -> HashSet<Int> ~ {
     let erased: HashSet<Int> = HashSet::new();
+    let ghostTypes: HashSet<String> = HashSet::withCapacity(size(&prog.ghostTypes));
+    for gt in &prog.ghostTypes {
+        ghostTypes.insert(clone(gt.name));
+        bn = baseNameOf(&gt.name);
+        if size(&bn.bytes) > 0 { ghostTypes.insert(bn); };
+    };
     for lid in &info.localIds {
         li = info.locals.lookupIndex(&lid);
-        if li >= 0 && ((*info.locals.valueRefAt(li)).kind is LocalKind::Ghost) {
-            erased.insert(lid);
+        if li >= 0 {
+            loc = info.locals.valueRefAt(li);
+            if ((*loc).kind is LocalKind::Ghost) || typeMentionsGhostName(&(*loc).ty, &ghostTypes) {
+                erased.insert(lid);
+            };
         };
     };
-    if erased.size() = 0 { return erased; };
     maxPass = size(&info.localIds) + 1;
     pass = 0;
     changed = true;
@@ -457,7 +488,7 @@ fn computeErasedLocals(info: &FnInfo) -> HashSet<Int> ~ {
         [{ affirm pass >= 0; affirm pass <= maxPass; }]
         shrinks maxPass - pass
     {
-        changed = erasedLocalsPass(info, &mut erased);
+        changed = erasedLocalsPass(penv, info, &mut erased);
         pass = pass + 1;
     };
     return erased;
@@ -2233,7 +2264,7 @@ fn buildScalarContextFrom(
     return BuildCtxResult {
         ok: live.ok,
         ctx: ScalarContext {
-            erasedLocals: computeErasedLocals(info),
+            erasedLocals: computeErasedLocals(prog, penv, info),
             refs: refs,
             regions: regions,
             guardGraph: loopGuardGraph(info),
