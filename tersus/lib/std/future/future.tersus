@@ -60,12 +60,26 @@ trait Future: Drop where Self::Spec: SpecPred<Self::Output> {
 // Polling takes `self` by value and returns either `Ready { value }` or `Pending { next }`,
 // preventing silent drops across suspension points. Every `Future` entails `LinearFuture`.
 @lang("linear_future")
-trait LinearFuture {
+trait LinearFuture where Self::Spec: SpecPred<Self::Output> {
     type Output: ?Drop;
-    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<Self::Output, Self>;
+    type Spec = TrivialSpec<Self::Output>;
+    ghost fn spec(self: &Self) -> Option<Self::Spec> [{}] [{}] {
+        return Option::None;
+    };
+    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<Self::Output, Self>
+        [{}]
+        [{
+            affirm return is LinearPoll::Pending
+                => LinearFuture::spec((return as LinearPoll::Pending).next) === LinearFuture::spec(self);
+            affirm return is LinearPoll::Ready
+                => LinearFuture::spec(self) is Option::Some
+                => SpecPred::holds((LinearFuture::spec(self) as Option::Some).value, (return as LinearPoll::Ready).value)
+                    = true;
+        }];
 };
 
-// Leaf future that resolves immediately on its first poll and returns `Pending` thereafter.
+// Leaf future that resolves immediately on its first consuming poll, carrying a `ReadySpec<T>`
+// witness for droppable non-interior-mutable values. Use `readyLinear` for linear `?Drop` outputs.
 pub ghost struct ReadySpec<T> {
     pub expected: T,
 };
@@ -82,66 +96,65 @@ impl<T> SpecPred<T> for ReadySpec<T> {
     };
 };
 
-enum Ready<T> {
-    Value { value: T },
-    Done { spec: ReadySpec<T> },
+struct Ready<T> {
+    value: T,
 };
 
-ghost fn snapshotReady<T>(r: &Ready<T>) -> ReadySpec<T> [{ affirm r is Ready::Value; }] [{
-    affirm return === ReadySpec<T> { expected: (r as Ready::Value).value };
-}] {
-    return ReadySpec<T> { expected: (r as Ready::Value).value };
-};
-
-impl<T> Future for Ready<T> {
+impl<T> LinearFuture for Ready<T> {
     type Output = T;
     type Spec = ReadySpec<T>;
     ghost fn spec(self: &Self) -> Option<ReadySpec<T>> [{}] [{
-        affirm self is Ready::Value => return === Option::Some { value: ReadySpec<T> { expected: (self as Ready::Value).value } };
-        affirm self is Ready::Done => return === Option::Some { value: (self as Ready::Done).spec };
+        affirm return === Option::Some { value: ReadySpec<T> { expected: self.value } };
     }] {
-        if self is Ready::Value {
-            return Option::Some { value: ReadySpec<T> { expected: (self as Ready::Value).value } };
-        };
-        return Option::Some { value: (self as Ready::Done).spec };
+        return Option::Some { value: ReadySpec<T> { expected: self.value } };
     };
-    fn poll(self: &mut Self, cx: &Context) -> Poll<T> writes(self)
+    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<T, Self>
         [{}]
         [{
-            affirm Future::spec(*self) === old(Future::spec(*self));
-            affirm return is Poll::Ready
-                => Future::spec(*self) is Option::Some
-                => SpecPred::holds((Future::spec(*self) as Option::Some).value, (return as Poll::Ready).value)
+            affirm return is LinearPoll::Pending
+                => LinearFuture::spec((return as LinearPoll::Pending).next) === LinearFuture::spec(self);
+            affirm return is LinearPoll::Ready
+                => LinearFuture::spec(self) is Option::Some
+                => SpecPred::holds((LinearFuture::spec(self) as Option::Some).value, (return as LinearPoll::Ready).value)
                     = true;
         }]
     {
-        if *self is Ready::Done {
-            return Poll::Pending;
-        };
-        ghost sp = snapshotReady(&*self);
-        taken = mem::replace(self, Ready::Done { spec: sp });
-        return match taken {
-            Ready::Value { value: v } => Poll::Ready { value: v },
-            Ready::Done { spec: _ } => Poll::Pending,
-        };
+        return LinearPoll::Ready { value: self.value };
     };
 };
 
 fn ready<T>(value: T) -> Ready<T> [{}] [{
-    affirm Future::spec(return) === Option::Some { value: ReadySpec<T> { expected: value } };
+    affirm LinearFuture::spec(return) === Option::Some { value: ReadySpec<T> { expected: value } };
 }] {
     ghost sp = ReadySpec<T> { expected: value };
-    return Ready::Value { value: value };
+    return Ready<T> { value: value };
 };
 
-// Leaf future that never resolves.
-struct Pending<T> { };
+// Leaf future for arbitrary `?Drop` values (including linear resources) that resolves on its first
+// consuming poll. Droppable iff `T: Drop`.
+struct ReadyLinear<T: ?Drop> {
+    value: T,
+};
 
-fn pending<T>() -> Pending<T> [{}] [{}] {
+impl<T: ?Drop> LinearFuture for ReadyLinear<T> {
+    type Output = T;
+    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<T, Self> [{}] [{}] {
+        return LinearPoll::Ready { value: self.value };
+    };
+};
+
+fn readyLinear<T: ?Drop>(value: T) -> ReadyLinear<T> [{}] [{}] {
+    return ReadyLinear<T> { value: value };
+};
+
+// Leaf future that never resolves. Droppable even when `T` is linear.
+struct Pending<T: ?Drop> { };
+
+fn pending<T: ?Drop>() -> Pending<T> [{}] [{}] {
     return Pending<T> { };
 };
 
-impl<T> Future for Pending<T> {
+impl<T: ?Drop> Future for Pending<T> {
     type Output = T;
     fn poll(self: &mut Self, cx: &Context) -> Poll<T> writes(self) [{}] [{}] {
         return Poll::Pending;
@@ -165,7 +178,94 @@ impl<T, F: Fn(&mut self, &Context) -> Poll<T>> Future for PollFn<T, F> {
     };
 };
 
-// Single non-blocking poll step (terminating).
+// Erased non-owning witness wrapper holding an optional `SpecPred` value in a `ghost` field.
+ghost struct SpecWitness<S: ?Drop> {
+    pub value: Option<S>,
+};
+
+ghost fn captureSpecWitness<F: LinearFuture + ?Drop>(f: &F) -> SpecWitness<F::Spec>
+    [{}]
+    [{ affirm return.value === LinearFuture::spec(*f); }]
+{
+    return SpecWitness<F::Spec> { value: LinearFuture::spec(f) };
+};
+
+// Explicit affine adapter from any droppable consuming `LinearFuture` to borrowed-poll `Future`.
+// Retains an erased non-owning spec witness separately from the live slot so `Future::spec()`
+// stays identical through pending, ready, and post-completion repolls without repolling `F`.
+struct BorrowedPollAdapter<F: LinearFuture> {
+    inner: Option<F>,
+    ghost witness: SpecWitness<F::Spec>,
+} invariant
+    [{
+        affirm inner is Option::Some
+            => LinearFuture::spec((inner as Option::Some).value) === witness.value;
+    }];
+
+fn intoBorrowedPoll<F: LinearFuture>(f: F) -> BorrowedPollAdapter<F>
+    [{}]
+    [{ affirm Future::spec(return) === LinearFuture::spec(f); }]
+{
+    ghost w = captureSpecWitness(&f);
+    return BorrowedPollAdapter<F> { inner: Option::Some { value: f }, witness: w };
+};
+
+impl<F: LinearFuture> Future for BorrowedPollAdapter<F> {
+    type Output = F::Output;
+    type Spec = F::Spec;
+    ghost fn spec(self: &Self) -> Option<F::Spec> [{}] [{ affirm return === self.witness.value; }] {
+        return self.witness.value;
+    };
+    fn poll(self: &mut Self, cx: &Context) -> Poll<F::Output> writes(self)
+        [{}]
+        [{
+            affirm Future::spec(*self) === old(Future::spec(*self));
+            affirm return is Poll::Ready
+                => Future::spec(*self) is Option::Some
+                => SpecPred::holds((Future::spec(*self) as Option::Some).value, (return as Poll::Ready).value)
+                    = true;
+        }]
+    {
+        ghost sp0 = Future::spec(&*self);
+        taken = mem::replace(&mut (*self).inner, Option::None);
+        match taken {
+            Option::Some { value: fut } => {
+                match fut.pollLinear(cx) {
+                    LinearPoll::Ready { value: v } => {
+                        affirm Future::spec(*self) === sp0;
+                        return Poll::Ready { value: v };
+                    },
+                    LinearPoll::Pending { next: nf } => {
+                        (*self).inner = Option::Some { value: nf };
+                        affirm Future::spec(*self) === sp0;
+                        return Poll::Pending;
+                    },
+                };
+            },
+            Option::None => {
+                affirm Future::spec(*self) === sp0;
+                return Poll::Pending;
+            },
+        };
+    };
+};
+
+// Single non-blocking borrowed poll step for affine `Future`s (terminating).
 fn pollOnce<F: Future>(f: &mut F, cx: &Context) -> Poll<F::Output> [{}] [{}] {
     return f.poll(cx);
+};
+
+// Single non-blocking consuming poll step for any `LinearFuture` (terminating).
+fn pollLinearOnce<F: LinearFuture + ?Drop>(f: F, cx: &Context) -> LinearPoll<F::Output, F> from f
+    [{}]
+    [{
+        affirm return is LinearPoll::Pending
+            => LinearFuture::spec((return as LinearPoll::Pending).next) === LinearFuture::spec(f);
+        affirm return is LinearPoll::Ready
+            => LinearFuture::spec(f) is Option::Some
+            => SpecPred::holds((LinearFuture::spec(f) as Option::Some).value, (return as LinearPoll::Ready).value)
+                = true;
+    }]
+{
+    return f.pollLinear(cx);
 };

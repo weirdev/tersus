@@ -44,7 +44,10 @@ import elaborate::asyncfn {
     asyncFutureName,
     asyncGenericParams,
     asyncImplFnName,
+    asyncOptionTypeNameFor,
     asyncOutputTy,
+    asyncProtoHasSpec,
+    asyncSpecPredBase,
     asyncStateName,
     attrsHaveAsync,
     isAffineAsyncDecl,
@@ -58,6 +61,7 @@ import elaborate::asyncfn {
 };
 import elaborate::asyncspecs {
     asyncSpecPredSpec,
+    asyncSpecPredSpecFor,
     asyncTraitCheckWrapper,
     asyncTraitCheckWrapperWithArgs,
     emitAsyncSpecDefs,
@@ -86,6 +90,7 @@ import elaborate::core {
     ctorInfo,
     ctorInfoRef,
     holdsGhost,
+    holdsRef,
     isDroppable,
     typeCtors,
     typeCtorsRef,
@@ -102,6 +107,7 @@ import elaborate::derive {
     deriveEqSymFn,
     deriveEqTransFn,
     deriveLinearFutureBridgeFn,
+    deriveLinearFutureBridgeSpecFn,
     resolveDeriveShape,
     shapeHasListSelf
 };
@@ -292,6 +298,7 @@ import elaborate::traits {
     applyWrapperDropBounds,
     argListOf,
     assocTypeBorrowError,
+    assocTypeBorrowErrorWithOwner,
     boundsNodeFromInfos,
     boundsWithEqsOf,
     buildTraitSubstPlan,
@@ -1101,7 +1108,15 @@ fn processImplTypeDefsLoop(st: St, tname: &String, traitArgs: &List<Int>, typeNa
                 if indexIn(&allowedImplLts, sLt) < 0 { allowedImplLts.push(clone(sLt)); };
             };
         };
-        implBorrErr = assocTypeBorrowError(&st, rhsTy, &allowedImplLts, hasImplLtScope, catStrS("associated type ", aname));
+        allowLoanAssoc = isHiddenAsyncAssocName(&aname)
+            || ((aname.eqStr("Output") || aname.eqStr("Spec")) && protocolIs(&st, "LinearFuture", tname))
+            || ((aname.eqStr("Output") || aname.eqStr("Spec")) && protocolIs(&st, "Future", tname) && typeName.endsWith("$Future"));
+        implOwnerCarriesLoans = false;
+        if allowLoanAssoc {
+            st = holdsRef(st, selfType);
+            implOwnerCarriesLoans = st.ok || kindOf(&st, resolve(&st, rhsTy)) = TyKind::Proj;
+        };
+        implBorrErr = assocTypeBorrowErrorWithOwner(&st, rhsTy, implOwnerCarriesLoans, &allowedImplLts, hasImplLtScope, catStrS("associated type ", aname));
         if size(&implBorrErr.bytes) > 0 {
             st = typeError(st, implBorrErr);
             return st;
@@ -1348,7 +1363,15 @@ fn processImplDefaultAssocsLoop(st: St, tname: &String, traitArgs: &List<Int>, t
                         if indexIn(&allowedDefLts, sLtD) < 0 { allowedDefLts.push(clone(sLtD)); };
                     };
                 };
-                defBorrErr = assocTypeBorrowError(&st, defTy, &allowedDefLts, hasDefLtScope, catStrS("default associated type ", ta.name));
+                allowDefLoanAssoc = isHiddenAsyncAssocName(&ta.name)
+                    || ((ta.name.eqStr("Output") || ta.name.eqStr("Spec")) && protocolIs(&st, "LinearFuture", tname))
+                    || ((ta.name.eqStr("Output") || ta.name.eqStr("Spec")) && protocolIs(&st, "Future", tname) && typeName.endsWith("$Future"));
+                defOwnerCarriesLoans = false;
+                if allowDefLoanAssoc {
+                    st = holdsRef(st, selfType);
+                    defOwnerCarriesLoans = st.ok || kindOf(&st, resolve(&st, defTy)) = TyKind::Proj;
+                };
+                defBorrErr = assocTypeBorrowErrorWithOwner(&st, defTy, defOwnerCarriesLoans, &allowedDefLts, hasDefLtScope, catStrS("default associated type ", ta.name));
                 if size(&defBorrErr.bytes) > 0 {
                     st = typeError(st, defBorrErr);
                     return st;
@@ -2811,20 +2834,67 @@ fn checkScopedImpl(st: St, top: Bool, traitNode: Int, argsNode: Int, nameNode: I
                 brCtxTy = st.ty;
                 dAtBr = addTyIn(&mut st, Ty { kind: TyKind::Ref, name: String::new(), args: [brCtxTy], n: 0, flag: false, sizes: [], types: [] });
                 brCtxRefTy = st.ty;
-                brPollFn = implFunctionNameStr(&typeName, &tSpec, "poll");
                 brParams = collectDeriveParams(&st, brSelfTy);
-                st = deriveLinearFutureBridgeFn(st, clone(brPollLinName), &brPollFn, &pollProtoBr, &lpProtoBr, brSelfTy, brOutTy, brCtxRefTy, &brParams, brPollMayDiv);
-                brFns = [st.nid];
+                brLinSpecForOut = String::new();
+                brOptSomeForOut = String::new();
+                brSpecHoldsForOut = String::new();
+                let brSpecStmts: List<Int> = [];
+                brFutSpecFn = implFunctionNameStr(&typeName, &tSpec, "spec");
+                if (HashMap::contains(&st.fns, &brFutSpecFn) || HashMap::contains(&st.templates, &brFutSpecFn)) && asyncProtoHasSpec(&st, &lfProtoBr) {
+                    brLinSpecFn = implFunctionNameStr(&typeName, &lfProtoBr, "spec");
+                    if !HashMap::contains(&st.fns, &brLinSpecFn) && !HashMap::contains(&st.templates, &brLinSpecFn) {
+                        st = projTy(st, brSelfTy, clone(brTname), 0 - 1, [], String::fromStr("Spec"), []);
+                        brSpecTy = st.ty;
+                        if st.hasProjections {
+                            st = normalizeTy(st, brSpecTy);
+                            if st.status = 0 { brSpecTy = st.ty; } else { st.status = 0; stuBrS = String::new(); st.msg = stuBrS; };
+                        };
+                        optProtoBr = asyncOptionTypeNameFor(&st, &lfProtoBr);
+                        if size(&optProtoBr.bytes) > 0 {
+                            st = namedTy(st, clone(optProtoBr), [brSpecTy]);
+                            brOptSpecTy = st.ty;
+                            dAtSr = addTyIn(&mut st, Ty { kind: TyKind::Ref, name: String::new(), args: [brSelfTy], n: 0, flag: false, sizes: [], types: [] });
+                            brSelfRefTy = st.ty;
+                            st = deriveLinearFutureBridgeSpecFn(st, clone(brLinSpecFn), &brFutSpecFn, brSelfRefTy, brOptSpecTy, &brParams);
+                            for brSpStmt in &st.outs { brSpecStmts.push(brSpStmt); };
+                            st.derivedFns.push(clone(brLinSpecFn));
+                            spPredBr = asyncSpecPredBase(&st, &lfProtoBr);
+                            if size(&spPredBr.bytes) > 0 {
+                                brLinSpecForOut = brLinSpecFn;
+                                brOptSomeForOut = catSStr(optProtoBr, "::Some");
+                                brSpecHoldsForOut = catSStr(spPredBr, "::holds");
+                            };
+                        };
+                    };
+                };
+                brPollCheckFn = catSStr(cat3S(tSpec, " for ", typeName), "::poll");
+                brHasCheckTpl = size(&brLinSpecForOut.bytes) > 0 && HashMap::contains(&st.templates, &brPollCheckFn);
+                brUseCheckWrapper = size(&brLinSpecForOut.bytes) > 0 && (
+                    (!useBounded && size(&brParams.typeParams) = 0 && HashMap::contains(&st.fns, &brPollCheckFn))
+                    || brHasCheckTpl
+                );
+                brPollFn = if brUseCheckWrapper {
+                    brPollCheckFn
+                } else {
+                    implFunctionNameStr(&typeName, &tSpec, "poll")
+                };
+                st = deriveLinearFutureBridgeFn(st, clone(brPollLinName), &brPollFn, &pollProtoBr, &lpProtoBr, brSelfTy, brOutTy, brCtxRefTy, &brParams, brPollMayDiv, &brLinSpecForOut, &brOptSomeForOut, &brSpecHoldsForOut);
+                brFns = [];
+                for brSpStmt2 in &brSpecStmts { brFns.push(brSpStmt2); };
+                brFns.push(st.nid);
                 st.derivedFns.push(clone(brPollLinName));
                 if !skipStandaloneHeader {
                     st = localImplHeader(st, &lfProtoBr, &typeName, String::new(), String::new(), clone(pattern), false);
                     if st.status = 0 {
                         st = localImplHeader(st, &lfProtoBr, &typeName, String::fromStr("pollLinear"), clone(brPollLinName), clone(pattern), false);
                     };
+                    if st.status = 0 && size(&brLinSpecForOut.bytes) > 0 {
+                        st = localImplHeader(st, &lfProtoBr, &typeName, String::fromStr("spec"), clone(brLinSpecForOut), clone(pattern), false);
+                    };
                 };
                 if st.status = 0 {
                     let emptyBrTraitArgs: List<Int> = [];
-                    if useBounded {
+                    if useBounded || brHasCheckTpl {
                         st = checkBoundedImpl(st, clone(lfProtoBr), emptyBrTraitArgs, clone(typeName), selfInput, brBounds, clone(implProjEqs), brFns, tyNode, argsNode, boundsNode, whereNode);
                     } else {
                         st = checkImpl(st, clone(lfProtoBr), emptyBrTraitArgs, clone(typeName), nameNode, selfInput, brFns, tyNode, argsNode);
@@ -3910,7 +3980,8 @@ fn checkImplFunctions(st: St, tname: &String, typeName: &String, selfName: &Stri
                         hasInsM = size(listItems(&st.nodes, native.ins)) > 0;
                         hasPostM = size(listItems(&st.nodes, native.outs)) > 0;
                         hasSpecM = hasInsM || hasPostM;
-                        spPredM = if hasPostM { asyncSpecPredSpec(&st, fs.rty) } else { String::new() };
+                        spProtoM = if isLinAsyncM2 { protocolName(&st, "LinearFuture") } else { protocolName(&st, "Future") };
+                        spPredM = if hasPostM { asyncSpecPredSpecFor(&st, &spProtoM, fs.rty) } else { String::new() };
                         st = preRegisterAsyncFnWith(st, clone(name), &fs, isMayDiverge(&st, native.term), hasSpecM, hasPostM, spPredM, native.ins, native.outs, native.stmts);
                         if st.status != 0 { st.relaxedDropParams = outerMethodRel; return st; };
                         asyncStructM = st.nid;
@@ -4735,7 +4806,8 @@ fn boundedImplTemplates(st: St, tname: &String, typeName: &String, selfName: &St
                 hasInsBm = size(listItems(&st.nodes, bmNative.ins)) > 0;
                 hasPostBm = size(listItems(&st.nodes, bmNative.outs)) > 0;
                 hasSpecBm = hasInsBm || hasPostBm;
-                spPredBm = if hasPostBm { asyncSpecPredSpec(&st, fs.rty) } else { String::new() };
+                spProtoBm = if isLinAsyncBm { protocolName(&st, "LinearFuture") } else { protocolName(&st, "Future") };
+                spPredBm = if hasPostBm { asyncSpecPredSpecFor(&st, &spProtoBm, fs.rty) } else { String::new() };
                 st.hasGenericAsync = true;
                 bmConstEqs = clone(st.constEqs);
                 st = preRegisterAsyncFnWithBounds(st, clone(name), &fs, bounds, boundsNode, whereNode, projEqs, &bmConstEqs, isMayDiverge(&st, (*defI).term), true, hasSpecBm, hasPostBm, spPredBm, bmNative.ins, bmNative.outs, bmNative.stmts);
@@ -5151,6 +5223,79 @@ fn collectTraitRelaxedAssocs(st: St, ownTy: Int, trName: &String, trArgs: &List<
     };
     return st;
 };
+fn lookupFnTraitName(st: &St, name: &String) -> String ~ {
+    ftIdx = st.defState.fnTraitName.lookupIndex(name);
+    if ftIdx >= 0 && ftIdx < st.defState.fnTraitName.size() {
+        return clone(*st.defState.fnTraitName.valueRefAt(ftIdx));
+    };
+    return String::new();
+};
+fn collectDefRelaxedAssocs(st: St, defRelaxed: &List<String>) -> (St, List<String>) ~ {
+    let defRelaxedAll: List<String> = clone(*defRelaxed);
+    anyRelAb = false;
+    for abi0 in 0..size(&st.activeBounds) {
+        if !anyRelAb && abi0 < size(&st.activeBounds) {
+            if traitHasRelaxedAssoc(&st, &(*(&get(st.activeBounds, abi0))).n, 16) { anyRelAb = true; };
+        };
+    };
+    if !anyRelAb { return (st, defRelaxedAll); };
+    let abSnapWork: List<(String, String, List<Int>)> = [];
+    for abi in 0..size(&st.activeBounds) {
+        if abi < size(&st.activeBounds) {
+            abR = &get(st.activeBounds, abi);
+            if traitHasRelaxedAssoc(&st, &(*abR).n, 16) {
+                abSnapWork.push((clone((*abR).p), clone((*abR).n), clone((*abR).ts)));
+            };
+        };
+    };
+    let relaxedWork: List<(Int, String, List<Int>, String)> = [];
+    for abi in 0..size(&abSnapWork) {
+        if abi < size(&abSnapWork) {
+            abItem = &get(abSnapWork, abi);
+            ownTyR = 0 - 1;
+            if isProjOwnerKey(&(*abItem).0) { ownTyR = findProjTyByKey(&st, &(*abItem).0); }
+            else {
+                dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone((*abItem).0), args: [], n: 0, flag: false, sizes: [], types: [] });
+                ownTyR = st.ty;
+            };
+            if ownTyR >= 0 {
+                let foundAssocs: List<(String, List<Int>, String)> = [];
+                st = collectTraitRelaxedAssocs(st, ownTyR, &(*abItem).1, &(*abItem).2, &mut foundAssocs, 16);
+                for fai in 0..size(&foundAssocs) {
+                    if fai < size(&foundAssocs) {
+                        fa = &get(foundAssocs, fai);
+                        relaxedWork.push((ownTyR, clone((*fa).0), clone((*fa).1), clone((*fa).2)));
+                    };
+                };
+            };
+        };
+    };
+    for rwi in 0..size(&relaxedWork) {
+        if rwi < size(&relaxedWork) {
+            rw = &get(relaxedWork, rwi);
+            st = projTy(st, (*rw).0, clone((*rw).1), 0 - 1, clone((*rw).2), clone((*rw).3), []);
+            pTyR = st.ty;
+            if st.hasProjections {
+                st = normalizeTy(st, pTyR);
+                if st.status != 0 { st.status = 0; stuNormR = String::new(); st.msg = stuNormR; }
+                else { pTyR = st.ty; };
+            };
+            if kindOf(&st, pTyR) = TyKind::Proj {
+                st = isDroppable(st, pTyR);
+                if !st.ok {
+                    pKeyR = projNonDropKey(&st, pTyR);
+                    if indexIn(&defRelaxedAll, &pKeyR) < 0 { defRelaxedAll.push(pKeyR); };
+                    if size(&(*rw).2) > 0 {
+                        st = projTy(st, (*rw).0, clone((*rw).1), 0 - 1, [], clone((*rw).3), []);
+                        pKeyShortR = projNonDropKey(&st, st.ty);
+                        if indexIn(&defRelaxedAll, &pKeyShortR) < 0 { defRelaxedAll.push(pKeyShortR); };
+                    };
+                };
+            };
+        };
+    };
+    return (st, defRelaxedAll);
+};
 fn checkDefinition(st: St, name: &String) -> St ~ {
     tmIdxD = st.templates.lookupIndex(name);
     tm = if tmIdxD >= 0 { clone(*st.templates.valueRefAt(tmIdxD)) } else { emptyTemplate() };
@@ -5181,9 +5326,15 @@ fn checkDefinition(st: St, name: &String) -> St ~ {
     outerScopedCtors = cloneScopedCtors(&st.scopedCtors);
     outerScopedInsts = cloneScopedInsts(&st.scopedInsts);
     nextEqScope = if size(&tm.projEqs) > 0 || size(&tm.constEqs) > 0 { st.eqScopeId +| 1 } else { st.eqScopeId };
+    outerDefInTrait = st.inTrait;
+    outerDefCurTrait = clone(st.currentTrait);
     stub = HashSet::contains(&st.defState.traitStubs, name);
     defRelaxed = if stub { [] } else { computeRelaxedDropParams(&st, &tm.types, &tm.bounds, true) };
     st.defChecking = true; stuAsk = []; st.defAddedStubKeys = stuAsk; stuAck = []; st.defAddedCallKeys = stuAck; stuArk = []; st.defAddedRefKeys = stuArk; stu125 = clone(tm.bounds); st.activeBounds = stu125; st.relaxedDropParams = clone(defRelaxed); stu126 = clone(tm.projEqs); st.projEqs = stu126; stu126c = cloneConstEqs(&tm.constEqs); st.constEqs = stu126c; st.eqScopeId = nextEqScope;
+    fnTrNameD = lookupFnTraitName(&st, name);
+    if stub && size(&fnTrNameD.bytes) > 0 {
+        st.currentTrait = clone(fnTrNameD);
+    };
     if tm.whereNode >= 0 { st = loadOutlivesFromWhere(st, tm.whereNode); };
     st = loadImpliedParamOutlives(st, &tm.ptys);
     // (the bounds of a pack of types are those of each of its elements' types, which the body makes as it reads them)
@@ -5215,71 +5366,11 @@ fn checkDefinition(st: St, name: &String) -> St ~ {
     };
     outerPackBounds = clone(st.packBounds);
     st.packBounds = packBounds;
-    let defRelaxedAll: List<String> = clone(defRelaxed);
-    if !stub {
-        anyRelAb = false;
-        for abi0 in 0..size(&st.activeBounds) {
-            if !anyRelAb && abi0 < size(&st.activeBounds) {
-                if traitHasRelaxedAssoc(&st, &(*(&get(st.activeBounds, abi0))).n, 16) { anyRelAb = true; };
-            };
-        };
-        if anyRelAb {
-            let abSnapWork: List<(String, String, List<Int>)> = [];
-            for abi in 0..size(&st.activeBounds) {
-                if abi < size(&st.activeBounds) {
-                    abR = &get(st.activeBounds, abi);
-                    if traitHasRelaxedAssoc(&st, &(*abR).n, 16) {
-                        abSnapWork.push((clone((*abR).p), clone((*abR).n), clone((*abR).ts)));
-                    };
-                };
-            };
-            let relaxedWork: List<(Int, String, List<Int>, String)> = [];
-            for abi in 0..size(&abSnapWork) {
-                if abi < size(&abSnapWork) {
-                    abItem = &get(abSnapWork, abi);
-                    ownTyR = 0 - 1;
-                    if isProjOwnerKey(&(*abItem).0) { ownTyR = findProjTyByKey(&st, &(*abItem).0); }
-                    else {
-                        dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone((*abItem).0), args: [], n: 0, flag: false, sizes: [], types: [] });
-                        ownTyR = st.ty;
-                    };
-                    if ownTyR >= 0 {
-                        let foundAssocs: List<(String, List<Int>, String)> = [];
-                        st = collectTraitRelaxedAssocs(st, ownTyR, &(*abItem).1, &(*abItem).2, &mut foundAssocs, 16);
-                        for fai in 0..size(&foundAssocs) {
-                            if fai < size(&foundAssocs) {
-                                fa = &get(foundAssocs, fai);
-                                relaxedWork.push((ownTyR, clone((*fa).0), clone((*fa).1), clone((*fa).2)));
-                            };
-                        };
-                    };
-                };
-            };
-            for rwi in 0..size(&relaxedWork) {
-                if rwi < size(&relaxedWork) {
-                    rw = &get(relaxedWork, rwi);
-                    st = projTy(st, (*rw).0, clone((*rw).1), 0 - 1, clone((*rw).2), clone((*rw).3), []);
-                    pTyR = st.ty;
-                    if st.hasProjections {
-                        st = normalizeTy(st, pTyR);
-                        if st.status != 0 { st.status = 0; stuR = String::new(); st.msg = stuR; }
-                        else { pTyR = st.ty; };
-                    };
-                    if kindOf(&st, pTyR) = TyKind::Proj {
-                        st = isDroppable(st, pTyR);
-                        if !st.ok {
-                            pKeyR = projNonDropKey(&st, pTyR);
-                            if indexIn(&defRelaxedAll, &pKeyR) < 0 { defRelaxedAll.push(pKeyR); };
-                            if size(&(*rw).2) > 0 {
-                                st = projTy(st, (*rw).0, clone((*rw).1), 0 - 1, [], clone((*rw).3), []);
-                                pKeyShortR = projNonDropKey(&st, st.ty);
-                                if indexIn(&defRelaxedAll, &pKeyShortR) < 0 { defRelaxedAll.push(pKeyShortR); };
-                            };
-                        };
-                    };
-                };
-            };
-        };
+    let defRelaxedAll: List<String> = [];
+    if stub {
+        defRelaxedAll = clone(defRelaxed);
+    } else {
+        (st, defRelaxedAll) = collectDefRelaxedAssocs(st, &defRelaxed);
     };
     isAsyncDef = isAsyncDecl(&st, name);
     if !stub && size(&defRelaxedAll) > 0 {
@@ -5302,19 +5393,16 @@ fn checkDefinition(st: St, name: &String) -> St ~ {
     fs = FnSig { params: clone(tm.params), ptys: clone(tm.ptys), rty: bodyRty, sizes: clone(tm.sizes), types: clone(tm.types), writes: bodyWrites, froms: bodyFroms };
     // (a trait's stub is checked as the trait's functions are, whose contracts may be over the trait's type parameters;
     // a default trait method `Trait::$default::m` is checked in modular defaultBody mode: inTrait = false, rigid Self, currentTrait set)
-    ftIdxD = st.defState.fnTraitName.lookupIndex(name);
-    fnTrNameD = if ftIdxD >= 0 && ftIdxD < st.defState.fnTraitName.size() { clone(*st.defState.fnTraitName.valueRefAt(ftIdxD)) } else { String::new() };
     hasFnTrD = size(&fnTrNameD.bytes) > 0;
     isDefBody = !stub && !HashSet::contains(&st.defState.traitImplFns, name) && hasFnTrD;
-    outerCurTrait = clone(st.currentTrait);
     if stub {
         st.inTrait = true; st.currentTrait = fnTrNameD;
     } else if isDefBody {
         st.currentTrait = fnTrNameD;
     };
     st = checkFunctionWithAsyncStubOut(st, name, stub, clone(fs), tm.ins, tm.outs, tm.term, tm.body);
-    if stub { st.inTrait = false; st.currentTrait = outerCurTrait; }
-    else if isDefBody { st.currentTrait = outerCurTrait; };
+    if stub { st.inTrait = outerDefInTrait; st.currentTrait = clone(outerDefCurTrait); }
+    else if isDefBody { st.currentTrait = clone(outerDefCurTrait); };
     if st.status = 0 && isDefBody {
         st = checkDefBodyDirectRecursion(st, name, &tm);
     };
@@ -5324,6 +5412,7 @@ fn checkDefinition(st: St, name: &String) -> St ~ {
     if st.status != 0 {
         st = rollbackDefAdded(st, prevStubSigsLen, prevRefListLen, prevGenCallsLen);
     };
+    st.inTrait = outerDefInTrait; st.currentTrait = outerDefCurTrait;
     st.defChecking = outerDefChecking; st.defAddedStubKeys = outerDefAddedStubs; st.defAddedCallKeys = outerDefAddedCalls; st.defAddedRefKeys = outerDefAddedRefs; st.activeBounds = outerActiveBounds; st.relaxedDropParams = outerRelaxedDef; st.projEqs = outerProjEqs; st.constEqs = outerConstEqs; st.lifetimeOutlives = outerDefLtOut; st.typeOutlives = outerDefTyOut; st.eqScopeId = outerEqScopeId; st.scopedCtors = outerScopedCtors; st.scopedInsts = outerScopedInsts; st.impls = impls; st.implArgs = implArgs; st.implSpecs = implSpecs; st.assoc = assoc; st.fns = fns; st.ghostFns = savedGhostFns; st.boundMethodWhere = savedBoundMethodWhere; st.refResultNames = refResultNames; st.refResultParams = refResultParams; st.refResultFroms = refResultFroms; st.packBounds = outerPackBounds;
     return st;
 };

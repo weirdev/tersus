@@ -3,6 +3,8 @@ import data::codec::codec { catStrS, catSStr, catStrings, isRegionParamName, isL
 
 import elaborate::builtins { substitute };
 import elaborate::check { fnSigOf };
+import elaborate::core { holdsRef, unrefOf };
+import elaborate::elabstate { truncateStringList };
 import elaborate::records { nameText, namesText, signatureOf };
 import elaborate::refs { fromsOfStr, traitResultFrom };
 import elaborate::state {
@@ -18,6 +20,7 @@ import elaborate::state {
     indexOfByteIn,
     intText,
     isRegion,
+    isStaticRefTy,
     kindOf,
     lParam,
     lifetimeOutlives,
@@ -192,6 +195,34 @@ fn checkTraitTyRequires(
     return st;
 };
 
+@noinline
+fn refParamFlags(st: &St, ptys: &List<Int>) -> List<Bool> ~ {
+    out = [];
+    for t in ptys {
+        k = kindOf(st, t);
+        out.push((k = TyKind::Ref && !isStaticRefTy(st, t)) || k = TyKind::MutRef);
+    };
+    return out;
+};
+@noinline
+fn holdsRefWithExtraScope(st: St, ty: Int, extra: &List<String>, addSelf: Bool, ignoreErr: Bool) -> St ~ {
+    savedLen = size(&st.typeScope);
+    if addSelf {
+        selfStr = String::fromStr("Self");
+        if indexIn(&st.typeScope, &selfStr) < 0 { st.typeScope.push(selfStr); };
+    };
+    for dt in extra {
+        if indexIn(&st.typeScope, &dt) < 0 { st.typeScope.push(clone(dt)); };
+    };
+    st = holdsRef(st, ty);
+    if ignoreErr && st.status != 0 {
+        st.status = 0;
+        st.msg = String::new();
+        st.ok = false;
+    };
+    dPop = truncateStringList(&mut st.typeScope, savedLen);
+    return st;
+};
 fn checkTraitEffects(
     st: St,
     here: &String,
@@ -234,20 +265,55 @@ fn checkTraitEffects(
             };
         };
     };
-    if size(fs.froms) > 0 {
-        isRef = [];
-        for t in &d.ptys { k = kindOf(st, t); isRef.push(k = TyKind::Ref || k = TyKind::MutRef); };
-        actualFrom = namesText(&st.nodes, sig.fs);
+    rtyIsRefTr = kindOf(&st, fs.rty) = TyKind::Ref || kindOf(&st, fs.rty) = TyKind::MutRef;
+    if !rtyIsRefTr && size(&fs.froms) = 0 {
+        st = holdsRefWithExtraScope(st, fs.rty, &fs.types, true, true);
+        rtyIsRefTr = st.ok;
+    };
+    effTraitFroms = clone(fs.froms);
+    if size(&effTraitFroms) = 0 && rtyIsRefTr {
+        traitIsRef = refParamFlags(&st, &fs.ptys);
+        effTraitFroms = traitResultFrom(&fs.froms, &fs.params, &traitIsRef);
+    };
+    isRef = refParamFlags(&st, &d.ptys);
+    actualFrom = namesText(&st.nodes, sig.fs);
+    if size(&actualFrom) = 0 {
+        actualFrom = fromsOfStr(&st, fullImplFn.asStr()).froms;
         if size(&actualFrom) = 0 {
-            actualFrom = fromsOfStr(&st, fullImplFn.asStr()).froms;
-            if size(&actualFrom) = 0 {
-                actualFrom = traitResultFrom(&actualFrom, &d.params, &isRef);
-            };
+            actualFrom = traitResultFrom(&actualFrom, &d.params, &isRef);
         };
+    };
+    if size(&effTraitFroms) > 0 {
         for p in &actualFrom {
             i = indexIn(&d.params, p);
-            if i < 0 || i >= size(fs.params) || indexIn(&fs.froms, &get(fs.params, i)) < 0 {
+            if i < 0 || i >= size(fs.params) || indexIn(&effTraitFroms, &get(fs.params, i)) < 0 {
                 return typeError3S(st, here, ": ", catSStr(fname, " does not meet the trait's from clause"));
+            };
+        };
+    } else {
+        hasSelfReceiverZ = false;
+        if size(&fs.ptys) > 0 {
+            uIdZ = resolve(&st, unrefOf(&st, resolve(&st, get(&fs.ptys, 0))));
+            if uIdZ >= 0 && uIdZ < size(&st.tys) {
+                uTrZ = &get(st.tys, uIdZ);
+                if ((*uTrZ).kind = TyKind::Named || (*uTrZ).kind = TyKind::Param) && (*uTrZ).name.eqStr("Self") && size(&(*uTrZ).args) = 0 {
+                    hasSelfReceiverZ = true;
+                };
+            };
+        };
+        hasNonSelfFromZ = false;
+        for pZ in &actualFrom {
+            iZ = indexIn(&d.params, pZ);
+            if !hasSelfReceiverZ || iZ != 0 {
+                hasNonSelfFromZ = true;
+            };
+        };
+        rtyLtsZ = if hasNonSelfFromZ { collectLifetimesInTy(&st, d.rty, [], 0) } else { [] };
+        if hasNonSelfFromZ && size(&rtyLtsZ) = 0 {
+            sigPsZ = namesText(&st.nodes, sig.ps);
+            st = holdsRefWithExtraScope(st, d.rty, &sigPsZ, false, false);
+            if st.ok {
+                return typeError3S(st, here, ": ", catSStr(fname, " borrows from a non-self parameter not declared in the trait's from clause"));
             };
         };
     };

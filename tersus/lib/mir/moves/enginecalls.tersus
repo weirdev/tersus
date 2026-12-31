@@ -724,6 +724,21 @@ fn callPostErrors(
     return appendErrs(out, lostErrors(mp, fnInfo, pos, stPrime, dest));
 };
 struct CallSourcesRes { pub declared: List<SourceArg>, pub sources: List<SourceArg> };
+fn isFuturePollName(mp: &MoveProgram, name: &String) -> Bool ~ {
+    if HashSet::contains(&mp.futurePollFns, name) { return true; };
+    br = 0;
+    while br < size(&name.bytes) && toInt(get(&name.bytes, br)) != 91
+        [{ affirm br >= 0; }]
+        shrinks size(name.bytes) - br
+    {
+        br = br + 1;
+    };
+    if br < size(&name.bytes) {
+        base = name.slice(0, br);
+        return HashSet::contains(&mp.futurePollFns, &base);
+    };
+    return false;
+};
 fn computeCallSources(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -736,7 +751,7 @@ fn computeCallSources(
     resultType: &List<Token>
 ) -> CallSourcesRes ~ {
     declared = resultFromArgs(mp, cache, fnInfo, stPrime, calleeOp, args, resultType);
-    isPollCall = HashSet::contains(&mp.futurePollBoundCalls, callNameEarly) || HashSet::contains(&mp.futurePollFns, callNameEarly);
+    isPollCall = HashSet::contains(&mp.futurePollBoundCalls, callNameEarly) || isFuturePollName(mp, callNameEarly);
     defaultSources = [];
     nDef = size(args);
     if size(lent) < nDef { nDef = size(lent); };
@@ -845,7 +860,7 @@ fn checkCallTerminator(
     callNameEarly = clone(callName).unwrapOr(String::new());
     isGhostCallee = isGhostFnName(mp, &callNameEarly);
     noBoundaryModel = HashSet::contains(&mp.futurePollBoundCalls, &callNameEarly)
-        || HashSet::contains(&mp.futurePollFns, &callNameEarly)
+        || isFuturePollName(mp, &callNameEarly)
         || modelKindIs(modelTag, ModelKind::SeqPush) || modelKindIs(modelTag, ModelKind::SeqSet)
         || modelKindIs(modelTag, ModelKind::SeqReplace) || modelKindIs(modelTag, ModelKind::SeqSwapRemove) || modelKindIs(modelTag, ModelKind::SeqNew) || modelKindIs(modelTag, ModelKind::SeqWithCapacity)
         || modelKindIs(modelTag, ModelKind::BoxNew) || modelKindIs(modelTag, ModelKind::BoxUnbox) || modelKindIs(modelTag, ModelKind::SeqLen)
@@ -1094,10 +1109,34 @@ fn checkReturnTerminator(
                 for p in &fe.places { ps.push(clone(p)); };
             };
         };
+        isAnyPollFn = false;
+        isBorrowedSelfPollFn = false;
+        pollSelfLocal = 0 - 1;
+        pollCxLocal = 0 - 1;
+        if size(&fnInfo.params) >= 2 {
+            p0Ret = get(&fnInfo.params, 0);
+            p1Ret = get(&fnInfo.params, 1);
+            if isFuturePollName(mp, &fnInfo.name) {
+                isAnyPollFn = true;
+                pollSelfLocal = p0Ret;
+                pollCxLocal = p1Ret;
+                if intListContains(&fnInfo.borrowed, p0Ret) || intListContains(&fnInfo.mutBorrowed, p0Ret) {
+                    isBorrowedSelfPollFn = true;
+                };
+            };
+        };
         for place in nubPlaces(&ps) {
             if size(&ownReturned) = 0 && !callersPlace(fnInfo, cx, st, place) {
                 txt = "the value returned holds a reference to ".concatString(describePlace(fnInfo, place))
                     .concatStr(", which is ").concat(&fnInfo.name).concatStr("'s own and ends with the call");
+                ownReturned = [message(fnInfo, pos, &txt)];
+            } else if size(&ownReturned) = 0 && isAnyPollFn && place.root = pollCxLocal {
+                txt = "Future::poll/LinearFuture::pollLinear cannot return a borrow of ".concatString(describePlace(fnInfo, place))
+                    .concatStr(" (the poll Context does not outlive the poll call)");
+                ownReturned = [message(fnInfo, pos, &txt)];
+            } else if size(&ownReturned) = 0 && isBorrowedSelfPollFn && place.root = pollSelfLocal && size(&place.steps) > 0 {
+                txt = "Future::poll cannot return a borrow of ".concatString(describePlace(fnInfo, place))
+                    .concatStr(" (only loans already carried inside self may be forwarded)");
                 ownReturned = [message(fnInfo, pos, &txt)];
             };
         };
