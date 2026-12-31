@@ -570,6 +570,66 @@ fn dynListOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashM
     return out;
 };
 
+fn hasSizeParam(f: &Function, name: &String) -> Bool [{}] [{}] {
+    for sp in &f.sizeParams {
+        if sp = name { return true; };
+    };
+    return false;
+};
+
+fn isSizeParamLocal(f: &Function, locals: &HashMap<Int, Int>, l: Int, name: &String) -> Bool [{}] [{}] {
+    nParams = size(&f.params);
+    nSizes = size(&f.sizeParams);
+    if nSizes <= 0 || nSizes > nParams { return false; };
+    start = nParams - nSizes;
+    for i in start..nParams {
+        si = i - start;
+        if i >= 0 && i < nParams && si >= 0 && si < nSizes && get(&f.params, i) = l && get(&f.sizeParams, si) = name {
+            idx = locals.lookupIndex(&l);
+            if idx >= 0 {
+                pos = *locals.valueRefAt(idx);
+                if pos >= 0 && pos < size(&f.locals) {
+                    d = &get(f.locals, pos);
+                    return (*d).named && (*d).name = name && (*d).ty is Type::TInt;
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn hasTrailingSizeParam(f: &Function, locals: &HashMap<Int, Int>, name: &String) -> Bool [{}] [{}] {
+    if !hasSizeParam(f, name) { return false; };
+    nParams = size(&f.params);
+    nSizes = size(&f.sizeParams);
+    if nSizes <= 0 || nSizes > nParams { return false; };
+    start = nParams - nSizes;
+    for i in start..nParams {
+        if i >= 0 && i < nParams && isSizeParamLocal(f, locals, get(&f.params, i), name) { return true; };
+    };
+    return false;
+};
+
+fn arrayDestSizeWhy(f: &Function, locals: &HashMap<Int, Int>, sz: &Size, allowUnsized: Bool) -> Str<'static> [{}] [{}] {
+    match sz {
+        Size::SConst { n: n } => {
+            if n < 0 { return "array size must be non-negative"; };
+            return "";
+        },
+        Size::SParam { name: name } => {
+            if !hasTrailingSizeParam(f, locals, name) { return "array size parameter is not declared on function"; };
+            return "";
+        },
+        Size::SVar { n: n } => {
+            if allowUnsized && n >= 0 { return ""; };
+            return "array destination requires a fixed size";
+        },
+        Size::SAssoc { .. } => {
+            return "array construction cannot use an unresolved associated constant size";
+        },
+    };
+};
+
 fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, d: &Type, op: MirIntrinsic, args: &List<Operand>, inSet: Bool) -> List<String> ~ {
     if isListMutationIntrinsic(op) { return one(String::fromStr("mutable list operations need an assignref destination")); };
     out = [];
@@ -612,14 +672,26 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
             if d is Type::TArray {
                 e = Box::unbox((d as Type::TArray).elem);
                 sz = (d as Type::TArray).size;
+                szWhy = arrayDestSizeWhy(f, locals, &sz, false);
+                if szWhy.bytes.len > 0 { return one(String::fromStr(szWhy)); };
                 given = argAt(args, 0);
                 sizeOk = false;
                 match given {
                     Operand::Const { value: c } => {
                         if c is Constant::CInt && sz is Size::SConst && (c as Constant::CInt).n = (sz as Size::SConst).n { sizeOk = true; };
                     },
-                    Operand::Copy { local: l } => { if sz is Size::SParam { sizeOk = true; }; },
-                    Operand::Move { local: l } => { if sz is Size::SParam { sizeOk = true; }; },
+                    Operand::Copy { local: l } => {
+                        if sz is Size::SParam {
+                            sp = sz as Size::SParam;
+                            if isSizeParamLocal(f, locals, l, &sp.name) { sizeOk = true; };
+                        };
+                    },
+                    Operand::Move { local: l } => {
+                        if sz is Size::SParam {
+                            sp = sz as Size::SParam;
+                            if isSizeParamLocal(f, locals, l, &sp.name) { sizeOk = true; };
+                        };
+                    },
                 };
                 if !sizeOk { return one(String::fromStr("array needs a result that is an array and a size that is a constant")); };
                 if !fits(p, funcs, f, locals, e, argAt(args, 1)) { out = expectedWhy(p, f, locals, e, argAt(args, 1)); };
@@ -761,8 +833,23 @@ fn listOpWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
         MirIntrinsic::FromList => {
             if n != 1 { return intrinsicArityError(op, n); };
             if d is Type::TArray {
+                sz = (d as Type::TArray).size;
+                szWhy = arrayDestSizeWhy(f, locals, &sz, true);
+                if szWhy.bytes.len > 0 { return one(String::fromStr(szWhy)); };
                 e = clone(Box::unbox((d as Type::TArray).elem));
-                if !sequenceFits(p, funcs, f, locals, e, argAt(args, 0)) { return one(renderOperand(p, f, locals, argAt(args, 0)).concatStr(" is not a list of ").concat(renderType(&e))); };
+                src = argAt(args, 0);
+                if borrowedParameter(f, locals, &src) {
+                    return one(String::fromStr("Array::fromList cannot consume a borrowed list parameter"));
+                };
+                ot = operandTy(p, funcs, f, locals, &src);
+                okList = false;
+                if ot.ok && isListTy(p, &ot.ty) {
+                    le = listElemOf(p, &ot.ty);
+                    okList = le.ok && typeEq(&e, &le.ty);
+                };
+                if !okList {
+                    return one(renderOperand(p, f, locals, &src).concatStr(" is not a list of ").concat(renderType(&e)));
+                };
                 return out;
             };
             return one(String::fromStr("Array::fromList needs a result that is an array"));

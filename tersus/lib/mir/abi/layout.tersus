@@ -358,6 +358,9 @@ fn frameShapeOf(index: &HashMap<String, Int>, fl: &FrameLayouts, t: &Type) -> Fr
         elem = frameShapeOf(index, fl, &arr.elem);
         if !(elem is FrameShape::Ready) { return elem; };
         e = (elem as FrameShape::Ready).layout;
+        if arr.length < 0 || (e.size > 0 && arr.length > 9223372036854775807 / e.size) {
+            return FrameShape::Failed { error: "Invalid array size in native layout: ".concatString(renderType(t)) };
+        };
         return FrameShape::Ready { layout: Layout { size: arr.length *| e.size, align: e.align } };
     };
     if t is Type::TTuple {
@@ -368,9 +371,13 @@ fn frameShapeOf(index: &HashMap<String, Int>, fl: &FrameLayouts, t: &Type) -> Fr
             if !(shape is FrameShape::Ready) { return shape; };
             l = (shape as FrameShape::Ready).layout;
             if l.align > align { align = l.align; };
-            end = roundUp(end, l.align) +| l.size;
+            end = checkedAddNonNeg(checkedRoundUp(end, l.align), l.size);
         };
-        return FrameShape::Ready { layout: Layout { size: roundUp(end, align), align: align } };
+        total = checkedRoundUp(end, align);
+        if total < 0 {
+            return FrameShape::Failed { error: "Invalid tuple size in native layout: ".concatString(renderType(t)) };
+        };
+        return FrameShape::Ready { layout: Layout { size: total, align: align } };
     };
     if !(t is Type::TNamed) && !(t is Type::TVariant) { return FrameShape::Ready { layout: wordLayout() }; };
     i = frameDeclIndex(index, fl, t);
@@ -420,6 +427,25 @@ fn settledFrameShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &
     return shape;
 };
 
+fn checkedAddNonNeg(a: Int, b: Int) -> Int [{}] [{}] {
+    if a < 0 || b < 0 { return 0 - 1; };
+    if a > 9223372036854775807 - b { return 0 - 1; };
+    return a + b;
+};
+
+fn checkedRoundUp(v: Int, align: Int) -> Int [{}] [{}] {
+    if v < 0 || align <= 0 { return 0 - 1; };
+    if align <= 1 { return v; };
+    rem = v % align;
+    if rem = 0 { return v; };
+    pad = align - rem;
+    return checkedAddNonNeg(v, pad);
+};
+
+fn layoutOverflow() -> FrameShape ~ {
+    return FrameShape::Failed { error: String::fromStr("aggregate layout size overflows Int") };
+};
+
 fn frameFieldsShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, fields: &List<Field>) -> FrameShape ~ {
     align = 1;
     end = 0;
@@ -428,9 +454,11 @@ fn frameFieldsShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &m
         if !(shape is FrameShape::Ready) { return shape; };
         l = (shape as FrameShape::Ready).layout;
         if l.align > align { align = l.align; };
-        end = roundUp(end, l.align) +| l.size;
+        end = checkedAddNonNeg(checkedRoundUp(end, l.align), l.size);
     };
-    return FrameShape::Ready { layout: Layout { size: roundUp(end, align), align: align } };
+    total = checkedRoundUp(end, align);
+    if total < 0 { return layoutOverflow(); };
+    return FrameShape::Ready { layout: Layout { size: total, align: align } };
 };
 
 fn frameDeclShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, decl: &TypeDecl) -> FrameShape ~ {
@@ -445,7 +473,9 @@ fn frameDeclShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut
         if l.size > widest { widest = l.size; };
     };
     align = if payload < 4 { 4 } else { payload };
-    return FrameShape::Ready { layout: Layout { size: roundUp(roundUp(4, payload) +| widest, align), align: align } };
+    total = checkedRoundUp(checkedAddNonNeg(checkedRoundUp(4, payload), widest), align);
+    if total < 0 { return layoutOverflow(); };
+    return FrameShape::Ready { layout: Layout { size: total, align: align } };
 };
 
 fn llvmType(t: &Type) -> Result<Str<'static>, String> ~ {
@@ -456,7 +486,7 @@ fn llvmType(t: &Type) -> Result<Str<'static>, String> ~ {
     if t is Type::TBool { return Result::Ok { value: "i1" }; };
     if t is Type::TAddr || t is Type::TRef || t is Type::TMutRef { return Result::Ok { value: "ptr" }; };
     arr = sizedArray(t);
-    if arr.ok {
+    if arr.ok && arr.length >= 0 {
         inner = llvmType(arr.elem);
         if inner is Result::Err { return inner; };
         return Result::Ok { value: "ptr" };
