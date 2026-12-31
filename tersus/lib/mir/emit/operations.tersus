@@ -36,6 +36,7 @@ import mir::emit::types {
     closurePayloadSlot,
     workerJobPayloadOffset,
     constructedType,
+    declIndex,
     derefAddrElem,
     dropRangeSymbol,
     dropSymbol,
@@ -102,7 +103,7 @@ import mir::emit::values {
     zeroOf,
     zeroWords
 };
-import mir::reader::reader { Constant, Operand, Rvalue, Statement, Function };
+import mir::reader::reader { Constant, Operand, Rvalue, Statement, Function, TypeDecl };
 import mir::support::support { noStrings, showInt, sizedArray, isAggregate };
 
 // Whether a remainder and the divisor have opposite signs and the remainder is not 0, which is when truncating and rounding down differ
@@ -115,13 +116,77 @@ fn roundsTheOtherWay<'a>(g: &mut Gen, dt: Str<'a>, r: &String, divisor: &String)
     differ = ins(g, "c", "icmp slt ".concat(dt).concatStr(" ").then(&signs).concatStr(", 0"));
     return ins(g, "c", "and i1 ".thenString(&nonZero).concatStr(", ").then(&differ));
 };
-fn predicate(op: MirBinOp, signed: Bool) -> Str<'static> [{}] [{}] {
+fn isCompareBinOp(op: MirBinOp) -> Bool
+    [{}]
+    [{
+        affirm (op is MirBinOp::Eq) => return = true;
+        affirm (op is MirBinOp::NotEq) => return = true;
+        affirm (op is MirBinOp::Lt) => return = true;
+        affirm (op is MirBinOp::LtEq) => return = true;
+        affirm (op is MirBinOp::Gt) => return = true;
+        affirm (op is MirBinOp::GtEq) => return = true;
+        affirm (op is MirBinOp::Add) => return = false;
+        affirm (op is MirBinOp::Sub) => return = false;
+        affirm (op is MirBinOp::Mul) => return = false;
+        affirm (op is MirBinOp::Div) => return = false;
+        affirm (op is MirBinOp::Mod) => return = false;
+    }]
+{
+    match op {
+        MirBinOp::Eq | MirBinOp::NotEq | MirBinOp::Lt | MirBinOp::LtEq | MirBinOp::Gt | MirBinOp::GtEq => { return true; },
+        _ => { return false; },
+    };
+};
+fn predicate(op: MirBinOp, signed: Bool) -> Str<'static>
+    [{}]
+    [{ affirm return.bytes.len > 0; }]
+{
     if op is MirBinOp::Eq { return "eq"; };
     if op is MirBinOp::NotEq { return "ne"; };
     if op is MirBinOp::Lt { return if signed { "slt" } else { "ult" }; };
     if op is MirBinOp::Gt { return if signed { "sgt" } else { "ugt" }; };
     if op is MirBinOp::LtEq { return if signed { "sle" } else { "ule" }; };
     return if signed { "sge" } else { "uge" };
+};
+ghost fn lemmaFloorDivModAdjust(x: Int, y: Int, qy: Int, r: Int) -> Int
+    [{
+        affirm y != 0;
+        affirm y >= 0 - 281474976710656;
+        affirm y <= 281474976710656;
+        affirm qy >= 0 - 281474976710656;
+        affirm qy <= 281474976710656;
+        affirm x = qy + r;
+        affirm r != 0;
+        affirm y > 0 => r < 0;
+        affirm y > 0 => r > 0 - y;
+        affirm y < 0 => r > 0;
+        affirm y < 0 => r < 0 - y;
+    }]
+    [{
+        affirm (qy - y) + (r + y) = x;
+        affirm y > 0 => 0 <= r + y;
+        affirm y > 0 => r + y < y;
+        affirm y < 0 => y < r + y;
+        affirm y < 0 => r + y <= 0;
+    }]
+{
+    return 0;
+};
+ghost fn intCastOpCode(srcBits: Int, dstBits: Int, signed: Bool) -> Int
+    [{}]
+    [{
+        affirm srcBits > dstBits => return = 1;
+        affirm srcBits < dstBits => signed = true => return = 2;
+        affirm srcBits < dstBits => signed = false => return = 3;
+        affirm srcBits = dstBits => return = 0;
+    }]
+{
+    if srcBits > dstBits { return 1; };
+    if srcBits < dstBits {
+        if signed { return 2; };
+        return 3;
+    };
+    return 0;
 };
 
 // A value as the word the runtime takes: an Int/64-bit int as it is, narrower ints sign/zero-extended to i64, a Bool as 0 or 1, a Box as its address
@@ -222,21 +287,26 @@ fn addressElement(f: &Function, o: &Operand) -> LT [{}] [{}] {
     return LT { ok: false, ty: Type::TInt };
 };
 
-// The address of the slot i of the memory at p, as an LLVM ptr (using getelementptr inbounds, zero inttoptr)
-fn slotAddress(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, p: &Operand, i: &Operand) -> String ~ {
+// The address of the slot i of the memory at p, as an LLVM ptr.
+// Only Block-guarded memory operations may set `inbounds = true`; pure `Addr::offset` promises nothing about memory.
+fn slotAddressWith(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, p: &Operand, i: &Operand, inbounds: Bool) -> String ~ {
     e = addressElement(f, p);
     if !e.ok { return failGS(g, String::fromStr("Not an address")); };
     bytes = bytesIn(g, cx, e.ty);
     addrTy = Type::TAddr { inner: Box::new(clone(e.ty)) };
     base = operandValue(g, pool, cx, f, addrTy, p);
     x = operandValue(g, pool, cx, f, Type::TInt, i);
+    gep = if inbounds { "getelementptr inbounds i8, ptr " } else { "getelementptr i8, ptr " };
     if bytes = 1 {
         if x.eqStr("0") { return base; };
-        return ins(g, "p", "getelementptr inbounds i8, ptr ".thenString(&base).concatStr(", i64 ").then(&x));
+        return ins(g, "p", gep.thenString(&base).concatStr(", i64 ").then(&x));
     };
     if x.eqStr("0") { return base; };
     o = ins(g, "o", "mul i64 ".thenString(&x).concatStr(", ").then(showInt(bytes)));
-    return ins(g, "p", "getelementptr inbounds i8, ptr ".thenString(&base).concatStr(", i64 ").then(&o));
+    return ins(g, "p", gep.thenString(&base).concatStr(", i64 ").then(&o));
+};
+fn slotAddress(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, p: &Operand, i: &Operand) -> String ~ {
+    return slotAddressWith(g, pool, cx, f, p, i, true);
 };
 
 // The operations on addresses (POINTERS.md), whose permissions are erased: an address is an LLVM ptr,
@@ -245,7 +315,8 @@ fn addressOp(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType
     n = size(args);
     match op {
         MirIntrinsic::AddrNull if n = 0 => { return String::fromStr("null"); },
-        MirIntrinsic::AddrOffset | MirIntrinsic::AddrGetRef | MirIntrinsic::AddrGetRefAt if n = 2 => { return slotAddress(g, pool, cx, f, get(args, 0), get(args, 1)); },
+        MirIntrinsic::AddrOffset if n = 2 => { return slotAddressWith(g, pool, cx, f, get(args, 0), get(args, 1), false); },
+        MirIntrinsic::AddrGetRef | MirIntrinsic::AddrGetRefAt if n = 2 => { return slotAddress(g, pool, cx, f, get(args, 0), get(args, 1)); },
         MirIntrinsic::AddrCast if n = 1 => {
             lt = operandLocalType(f, get(args, 0));
             srcTy = if lt.ok { lt.ty } else { clone(destType) };
@@ -412,16 +483,21 @@ fn cmpxchgFailOrdText(okCode: Int, failCode: Int) -> Str<'static> [{}] [{}] {
         },
     };
 };
-fn rmwOpText(k: Int) -> Str<'static> [{}] [{}] {
-    match k {
-        0 => { return "xchg"; },
-        1 => { return "add"; },
-        2 => { return "sub"; },
-        3 => { return "and"; },
-        4 => { return "or"; },
-        5 => { return "xor"; },
-        _ => { return ""; },
-    };
+fn rmwOpText(k: Int) -> Str<'static>
+    [{}]
+    [{
+        affirm k >= 0 => k <= 5 => return.bytes.len > 0;
+        affirm k < 0 => return.bytes.len = 0;
+        affirm k > 5 => return.bytes.len = 0;
+    }]
+{
+    if k < 0 || k > 5 { return ""; };
+    if k < 1 { return "xchg"; };
+    if k < 2 { return "add"; };
+    if k < 3 { return "sub"; };
+    if k < 4 { return "and"; };
+    if k < 5 { return "or"; };
+    return "xor";
 };
 fn fenceOrdText(k: Int) -> Str<'static> [{}] [{}] {
     match k {
@@ -879,8 +955,12 @@ fn rvalue(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, destType: &
             op = (rv as Rvalue::BinaryOp).op;
             a = (rv as Rvalue::BinaryOp).a;
             b = (rv as Rvalue::BinaryOp).b;
-            operands = [clone(a), clone(b)];
-            ty = sharedType(cx, f, operands);
+            ty = if isCompareBinOp(op) {
+                operands = [clone(a), clone(b)];
+                sharedType(cx, f, operands)
+            } else {
+                clone(destType)
+            };
             x = operandValue(g, pool, cx, f, ty, a);
             y = operandValue(g, pool, cx, f, ty, b);
             return binary(g, cx, op, ty, &x, &y);
@@ -1193,6 +1273,17 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                         lt0 = operandLocalType(f, get(args, 0));
                         if lt0.ok { elemTy = lt0.ty; hasElem = true; };
                     };
+                    if !hasElem && ty is Type::TNamed {
+                        tnk = typeNamedKey(ty);
+                        di = declIndex(cx, &tnk);
+                        if di >= 0 && di < size(&cx.types) {
+                            td = &get(cx.types, di);
+                            if (*td) is TypeDecl::DStruct && size(&((*td) as TypeDecl::DStruct).fields) > 0 {
+                                elemTy = clone(get(&((*td) as TypeDecl::DStruct).fields, 0).ty);
+                                hasElem = true;
+                            };
+                        };
+                    };
                     if hasElem && !isAggregate(&elemTy) {
                         val = operandValue(g, pool, cx, f, &elemTy, get(args, 0));
                         df = freeOld(g, cx, f, dropsOld, ty, dest);
@@ -1220,9 +1311,18 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                         count = ins(g, "c", "load i64, ptr ".thenString(&countAddress));
                         capAddress = ins(g, "cp", "getelementptr i8, ptr ".thenString(&listSlot).concatStr(", i64 16"));
                         cap = ins(g, "cap", "load i64, ptr ".thenString(&capAddress));
-                        total = ins(g, "b", "mul i64 ".thenString(&count).concatStr(", ").then(showInt(elemBytes)));
                         df = freeOld(g, cx, f, dropsOld, ty, dest);
-                        d0 = emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr ".thenString(&target).concatStr(", ptr ").then(&p).concatStr(", i64 ").then(&total).concatStr(", i1 false)"));
+                        if elemBytes > 0 {
+                            hasCnt = ins(g, "hn", "icmp sgt i64 ".thenString(&count).concatStr(", 0"));
+                            flCopy = freshLabel(g, "flcopy");
+                            flAfterCopy = freshLabel(g, "flafter");
+                            dc0 = emit(g, "br i1 ".thenString(&hasCnt).concatStr(", label %").then(&flCopy).concatStr(", label %").then(&flAfterCopy));
+                            dc1 = label(g, flCopy);
+                            total = ins(g, "b", "mul i64 ".thenString(&count).concatStr(", ").then(showInt(elemBytes)));
+                            d0 = emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr ".thenString(&target).concatStr(", ptr ").then(&p).concatStr(", i64 ").then(&total).concatStr(", i1 false)"));
+                            dc2 = emit(g, "br label %".thenString(&flAfterCopy));
+                            dc3 = label(g, flAfterCopy);
+                        };
                         hasCap = ins(g, "hc", "icmp sgt i64 ".thenString(&cap).concatStr(", 0"));
                         flFree = freshLabel(g, "flfree");
                         flDone = freshLabel(g, "fldone");
@@ -1471,7 +1571,7 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                 et = get(&es, i);
                 valOp = get(values, i);
                 srcVal = elementValue(g, pool, cx, f, et, valOp);
-                if isAggregate(et) && srcVal = target {
+                if isAggregate(et) && (srcVal = target || isPeekPtr(g, operandLocalId(valOp))) {
                     fbytes = bytesIn(g, cx, et);
                     lay = layoutIn(g, cx, et);
                     room = entryTemp(g, (fbytes +| 7) / 8, lay.align);
@@ -1534,7 +1634,7 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                 if j < 0 || j >= size(values) { return failG(g, "A field is missing: ".thenString(&name).concatStr(".").then(&(*field).name)); };
                 valOp = &get(values, j);
                 srcVal = elementValue(g, pool, cx, f, &(*field).ty, valOp);
-                if isAggregate(&(*field).ty) && srcVal = target {
+                if isAggregate(&(*field).ty) && (srcVal = target || isPeekPtr(g, operandLocalId(valOp))) {
                     fbytes = bytesIn(g, cx, &(*field).ty);
                     lay = layoutIn(g, cx, &(*field).ty);
                     room = entryTemp(g, (fbytes +| 7) / 8, lay.align);
@@ -1588,7 +1688,12 @@ fn store(g: &mut Gen, cx: &Ctx, f: &Function, dest: Int, value: &String) -> Int 
     lt = localTypeOf(f, dest);
     if !lt.ok { return failG(g, "Undeclared local ".thenString(showInt(dest))); };
     t = typeText(g, lt.ty);
-    return emit(g, "store ".thenString(&t).concatStr(" ").then(value).concatStr(", ptr ").then(slot(dest)));
+    if size((*g).error.bytes) > 0 { return 0; };
+    if isBoolMemLocal(g, dest) {
+        sl = slot(dest);
+        return storeAt(g, &lt.ty, &sl, value);
+    };
+    return emit(g, llvmStoreText("store ", &t, value, slot(dest)));
 };
 
 // Stores the result of a statement; in the entry, the return slot being assigned is what makes the program return a value
@@ -1760,7 +1865,12 @@ fn emitAssignOrPeek(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f:
         if isAggregate(lt.ty) { return assignAggregate(g, pool, cx, f, true, dest, lt.ty, rv); };
         value = rvalue(g, pool, cx, f, lt.ty, rv);
         t = typeText(g, lt.ty);
-        return emit(g, "store ".thenString(t).thenStr(" ").then(value).thenStr(", ptr ").then(slot(dest)));
+        if size((*g).error.bytes) > 0 { return 0; };
+        if isBoolMemLocal(g, dest) {
+            sl = slot(dest);
+            return storeAt(g, &lt.ty, &sl, &value);
+        };
+        return emit(g, llvmStoreText("store ", &t, &value, slot(dest)));
     };
     if rv is Rvalue::Copy {
         dc = cloneInto(g, pool, cx, f, dest, lt.ty, (rv as Rvalue::Copy).o);
@@ -1821,7 +1931,8 @@ fn emitStatement(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &F
         value = rvalue(g, pool, cx, f, ty, rv2);
         if size((*g).error.bytes) > 0 { return 0; };
         storeType = typeText(g, ty);
-        return emit(g, "store ".thenString(&storeType).concatStr(" ").then(&value).concatStr(", ptr ").then(&addr));
+        if size((*g).error.bytes) > 0 { return 0; };
+        return storeAt(g, &ty, &addr, &value);
     };
     return 0;
 };

@@ -66,6 +66,7 @@ import mir::reader::reader {
 };
 import mir::support::support {
     escaped,
+    isAggregate,
     renderType,
     lookupDecl,
     declaredName,
@@ -96,13 +97,41 @@ fn global(prefix: &String, name: &String) -> String [{}] [{}] {
 // Types
 
 // The 8-byte words of room a value held inline takes in a frame (Mir.slotsOf)
-fn slotsOf(types: &List<TypeDecl>, t: &Type, layouts: &mut LayoutGraph) -> Result<Int, String> ~ {
+fn slotsOf(types: &List<TypeDecl>, t: &Type, layouts: &mut LayoutGraph) -> Result<Int, String>
+    [{}]
+    [{ affirm (return is Result::Ok) => (return as Result::Ok).value >= 0; }] ~ {
     l = boundedLayoutOf(types, t, &mut *layouts);
     if l is Result::Err { return Result::Err { error: (l as Result::Err).error }; };
     n = (l as Result::Ok).value.size;
+    if n < 0 { return Result::Err { error: String::fromStr("negative frame layout size") }; };
     words = n / 8;
-    if n % 8 != 0 { words = words +| 1; };
+    if n % 8 != 0 { words = words + 1; };
     return Result::Ok { value: words };
+};
+
+ghost fn frameWordsOf(bytes: Int) -> Int
+    [{ affirm bytes >= 0; affirm bytes <= 281474976710656; }]
+    [{
+        affirm return >= 0;
+        affirm return * 8 >= bytes;
+        affirm return * 8 - bytes < 8;
+        affirm return <= 8192 => bytes <= 65536;
+    }]
+{
+    q = bytes / 8;
+    r = bytes % 8;
+    affirm bytes = q * 8 + r;
+    affirm r >= 0;
+    affirm r < 8;
+    if r = 0 {
+        affirm q * 8 - bytes = 0;
+        return q;
+    };
+    res = q + 1;
+    affirm r >= 1;
+    affirm res * 8 = q * 8 + 8;
+    affirm res * 8 - bytes = 8 - r;
+    return res;
 };
 
 // ---- verification ----
@@ -865,15 +894,20 @@ fn ctorFields(p: &Program, ctor: &String) -> List<Field> ~ {
     };
     return [];
 };
-fn placeWhy(p: &Program, f: &Function, locals: &HashMap<Int, Int>, root: Int, steps: &List<RefStep>) -> TyRes ~ {
-    return placeTy(p, f, locals, root, steps, true);
+fn placeWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, root: Int, steps: &List<RefStep>) -> TyRes ~ {
+    return placeTy(p, funcs, f, locals, root, steps, true);
 };
 
 // The type of the part a place's last step reaches, before what a reference there is to is taken for it
-fn heldTy(p: &Program, f: &Function, locals: &HashMap<Int, Int>, root: Int, steps: &List<RefStep>) -> TyRes ~ {
-    return placeTy(p, f, locals, root, steps, false);
+fn heldTy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, root: Int, steps: &List<RefStep>) -> TyRes ~ {
+    return placeTy(p, funcs, f, locals, root, steps, false);
 };
-fn placeTy(p: &Program, f: &Function, locals: &HashMap<Int, Int>, root: Int, steps: &List<RefStep>, throughLast: Bool) -> TyRes ~ {
+fn placeMatchesOwner(p: &Program, ty: &Type, owner: &String) -> Bool ~ {
+    if (*ty) is Type::TParam || (*ty) is Type::TProj { return true; };
+    target = Type::TNamed { defId: 0 - 1, base: clone(owner), args: [] };
+    return sub(p, &target, ty) || sameErasedNamedLayout(p, &target, ty);
+};
+fn placeTy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<Int, Int>, root: Int, steps: &List<RefStep>, throughLast: Bool) -> TyRes ~ {
     lt = localTy(f, locals, root);
     if !lt.ok { return noTy(); };
     ty = lt.ty;
@@ -883,12 +917,30 @@ fn placeTy(p: &Program, f: &Function, locals: &HashMap<Int, Int>, root: Int, ste
     while i < size(steps) [{ affirm i >= 0; affirm i <= size(steps); }] ~ {
         step = get(steps, i);
         if step is RefStep::Field {
-            fields = ctorFields(p, (step as RefStep::Field).ctor);
-            found = false;
-            for fd in fields {
-                if fd.name = (step as RefStep::Field).field { ty = clone(fd.ty); found = true; };
+            rawCtor = (step as RefStep::Field).ctor;
+            rawField = (step as RefStep::Field).field;
+            effCtor = specializedCtorName(p, &funcs.ctorToDecl, &rawCtor, &ty);
+            owner = ctorOwnerName(p, funcs, &effCtor);
+            matched = size(&owner.bytes) > 0 && placeMatchesOwner(p, &ty, &owner);
+            unw = !matched;
+            while unw ~ {
+                bt = boxInnerOf(p, &ty);
+                if bt.ok {
+                    ty = bt.ty;
+                    effCtor = specializedCtorName(p, &funcs.ctorToDecl, &rawCtor, &ty);
+                    owner = ctorOwnerName(p, funcs, &effCtor);
+                    if size(&owner.bytes) > 0 && placeMatchesOwner(p, &ty, &owner) {
+                        matched = true;
+                        unw = false;
+                    };
+                } else {
+                    unw = false;
+                };
             };
-            if !found { return noTy(); };
+            if !matched { return noTy(); };
+            ft = ctorFieldTyFast(p, funcs, &effCtor, &rawField);
+            if !ft.ok { return noTy(); };
+            ty = ft.ty;
         };
         if step is RefStep::TupleIndex {
             idx = (step as RefStep::TupleIndex).index;
@@ -999,7 +1051,9 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
                 out = resultWhy(d, Type::TBool);
                 ta = operandTy(p, funcs, f, locals, a);
                 tb = operandTy(p, funcs, f, locals, b);
-                if ta.ok && tb.ok {
+                if !ta.ok || !tb.ok {
+                    out.push(String::fromStr("equality operand has no known type"));
+                } else {
                     // (only words are compared: any other value is compared by its Eq, which the checker calls in its place)
                     if !isWordType(ta.ty) || !isWordType(tb.ty) { out.push("only words are compared, and the operands are ".concatString(renderType(ta.ty)).concatStr(" and ").concat(renderType(tb.ty))); }
                     else if !sub(p, ta.ty, tb.ty) && !sub(p, tb.ty, ta.ty)
@@ -1012,7 +1066,9 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
                 out = resultWhy(d, Type::TBool);
                 ta = operandTy(p, funcs, f, locals, a);
                 tb = operandTy(p, funcs, f, locals, b);
-                if ta.ok && tb.ok {
+                if !ta.ok || !tb.ok {
+                    out.push(String::fromStr("ordering operand has no known type"));
+                } else {
                     bothInt = intKindOf(&ta.ty) is Option::Some && intKindOf(&tb.ty) is Option::Some;
                     bothFloat = floatKindOf(&ta.ty) is Option::Some && floatKindOf(&tb.ty) is Option::Some;
                     if !bothInt && !bothFloat {
@@ -1043,7 +1099,7 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
                 },
                 CtorView::Found { typeName: cvTypeName, fields: cvFields } => {
                     n = size(*cvFields);
-                    namesOk = size(fields) = n;
+                    namesOk = size(fields) = n && size(values) = n;
                     if namesOk {
                         i = 0;
                         while i < n [{ affirm i >= 0; }] ~ {
@@ -1148,7 +1204,7 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
             if !fits(p, funcs, f, locals, d, o) { out = expectedWhy(p, f, locals, d, o); };
         },
         Rvalue::Borrow { root: root, steps: steps, mutable: m } => {
-            pt = placeWhy(p, f, locals, root, steps);
+            pt = placeWhy(p, funcs, f, locals, root, steps);
             held = boxInnerOf(p, pt.ty);
             wanted = noTy();
             if d is Type::TRef { wanted = TyRes { ok: true, ty: clone(Box::unbox((d as Type::TRef).inner)) }; };
@@ -1883,16 +1939,21 @@ fn callWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<In
     };
     return out;
 };
+fn pushRvalueLocals(out: &mut List<Int>, rv: &Rvalue) -> Int writes(out) [{}] [{}] {
+    if (*rv) is Rvalue::Borrow { (*out).push(((*rv) as Rvalue::Borrow).root); };
+    for o in rvalueOperands(rv) { for x in operandLocals(o) { (*out).push(x); }; };
+    return 0;
+};
 fn statementLocals(st: &Statement) -> List<Int> [{}] [{}] {
     out = [];
     match st {
         Statement::Assign { local: l, rv: rv } => {
             out = single(l);
-            for o in rvalueOperands(rv) { for x in operandLocals(o) { out.push(x); }; };
+            d0 = pushRvalueLocals(&mut out, &rv);
         },
         Statement::Peek { local: l, rv: rv } => {
             out = single(l);
-            for o in rvalueOperands(rv) { for x in operandLocals(o) { out.push(x); }; };
+            d0 = pushRvalueLocals(&mut out, &rv);
         },
         Statement::Drop { local: l } => { out = single(l); },
         Statement::Ghost => { },
@@ -1905,7 +1966,7 @@ fn statementLocals(st: &Statement) -> List<Int> [{}] [{}] {
         },
         Statement::AssignRef { local: l, steps: steps, rv: rv } => {
             out = single(l);
-            for o in rvalueOperands(rv) { for x in operandLocals(o) { out.push(x); }; };
+            d0 = pushRvalueLocals(&mut out, &rv);
             for o in refStepOperands(steps) { for x in operandLocals(o) { out.push(x); }; };
         },
     };
@@ -1995,10 +2056,45 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
         };
         k = k +| 1;
     };
+    let seenBlocks: HashSet<Int> = HashSet::new();
+    for b in &f.blocks {
+        if b.id < 0 {
+            m = fnProblemPrefix(&f.name); d0 = m.pushStrView("has negative block id "); d1 = pushIntDigits(&mut m, b.id); out.push(m);
+        } else if HashSet::contains(&seenBlocks, &b.id) {
+            m = fnProblemPrefix(&f.name); d0 = m.pushStrView("duplicate block bb"); d1 = pushIntDigits(&mut m, b.id); out.push(m);
+        } else {
+            seenBlocks.insert(b.id);
+        };
+    };
+    let paramSet: HashSet<Int> = HashSet::new();
     for pid in &f.params {
         if !declared(locals, pid) {
             m = fnProblemPrefix(&f.name); d0 = m.pushStrView("parameter _"); d1 = pushIntDigits(&mut m, pid); d2 = m.pushStrView(" is not declared"); out.push(m);
         };
+        if HashSet::contains(&paramSet, &pid) {
+            m = fnProblemPrefix(&f.name); d0 = m.pushStrView("duplicate parameter _"); d1 = pushIntDigits(&mut m, pid); out.push(m);
+        } else {
+            paramSet.insert(pid);
+        };
+        if f.meta.kind = FnKind::ExternFn {
+            pt = localTy(f, locals, pid);
+            if pt.ok && (isAggregate(&pt.ty) || isReferenceType(&pt.ty)) {
+                m = fnProblemPrefix(&f.name); d0 = m.pushStrView("extern fn parameter _"); d1 = pushIntDigits(&mut m, pid); d2 = m.pushStrView(" has non-C-ABI type "); rt = renderType(&pt.ty); d3 = m.pushStr(&rt); out.push(m);
+            };
+        };
+    };
+    for bid in &f.borrowed {
+        if !HashSet::contains(&paramSet, &bid) {
+            m = fnProblemPrefix(&f.name); d0 = m.pushStrView("borrowed _"); d1 = pushIntDigits(&mut m, bid); d2 = m.pushStrView(" is not a parameter"); out.push(m);
+        };
+    };
+    for mid in &f.mutBorrowed {
+        if !HashSet::contains(&paramSet, &mid) {
+            m = fnProblemPrefix(&f.name); d0 = m.pushStrView("mutBorrowed _"); d1 = pushIntDigits(&mut m, mid); d2 = m.pushStrView(" is not a parameter"); out.push(m);
+        };
+    };
+    if f.meta.kind = FnKind::ExternFn && (size(&f.borrowed) > 0 || size(&f.mutBorrowed) > 0) {
+        m = fnProblemPrefix(&f.name); d0 = m.pushStrView("extern fn cannot have borrowed or mutBorrowed parameters"); out.push(m);
     };
     if f.hasReturn {
         if !declared(locals, 0) {
@@ -2007,6 +2103,9 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
         z = localTy(f, locals, 0);
         if z.ok && !typeEq(z.ty, f.returns) {
             m = fnProblemPrefix(&f.name); d0 = m.pushStrView("_0 is "); r1 = renderType(z.ty); d1 = m.pushStr(&r1); d2 = m.pushStrView(" but the function returns "); r2 = renderType(f.returns); d3 = m.pushStr(&r2); out.push(m);
+        };
+        if f.meta.kind = FnKind::ExternFn && (isAggregate(&f.returns) || isReferenceType(&f.returns)) {
+            m = fnProblemPrefix(&f.name); d0 = m.pushStrView("extern fn returns non-C-ABI type "); rt = renderType(&f.returns); d1 = m.pushStr(&rt); out.push(m);
         };
     };
     for b in &f.blocks {
@@ -2083,15 +2182,17 @@ fn functionProblems(types: &List<TypeDecl>, p: &Program, funcs: &FunctionIndex, 
                 },
                 Statement::Peek { local: dl, rv: rv } => { if rv is Rvalue::Copy { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("copy cannot be peeked"); out.push(m); }; if rv is Rvalue::PackClosure { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("packclosure cannot be peeked"); out.push(m); }; if rv is Rvalue::ListOp && ((rv as Rvalue::ListOp).op is MirIntrinsic::SwapRef || (rv as Rvalue::ListOp).op is MirIntrinsic::CellReplace || (rv as Rvalue::ListOp).op is MirIntrinsic::DefineSnap) { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("swapRef/cellReplace/defineSnap cannot be peeked"); out.push(m); }; dst = localTy(f, locals, dl); if dst.ok { for w in rvalueWhy(p, funcs, f, locals, &dst.ty, &rv) { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("is ill typed: "); d1 = m.pushStr(w); out.push(m); }; }; },
                 Statement::AssignRef { local: dl, steps: steps, rv: rv } => {
-                    dst = placeWhy(p, f, locals, dl, &steps);
+                    dst = placeWhy(p, funcs, f, locals, dl, &steps);
                     if rv is Rvalue::PackClosure { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("packclosure needs a local destination"); out.push(m); };
                     if rv is Rvalue::ListOp && isListMutationIntrinsic((rv as Rvalue::ListOp).op) {
                         list = rv as Rvalue::ListOp;
                         for w in listMutationWhy(p, funcs, f, locals, dl, &steps, list.op, &list.args) { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("is ill typed: "); d1 = m.pushStr(w); out.push(m); };
                     } else if dst.ok {
                         for w in rvalueWhy(p, funcs, f, locals, &dst.ty, &rv) { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("is ill typed: "); d1 = m.pushStr(w); out.push(m); };
-                        held = heldTy(p, f, locals, dl, &steps);
+                        held = heldTy(p, funcs, f, locals, dl, &steps);
                         if size(&steps) > 0 && held.ok && isReferenceType(&held.ty) && writesNonReference(p, funcs, f, locals, &rv) { m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("is ill typed: a value that is not a reference is written where a reference is held"); out.push(m); };
+                    } else if declared(locals, dl) {
+                        m = blockProblemPrefix(&f.name, b.id); d0 = m.pushStrView("is ill typed: assignment to a place that is not there"); out.push(m);
                     };
                 },
                 Statement::Drop { local: dl } => { },

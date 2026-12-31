@@ -2,7 +2,7 @@ import std::core::types { Option, Result };
 
 import data::codec::codec { closureModeConsumes, Type, pushIntDigits };
 import data::intrinsics::intrinsics { MirIntrinsic, syscallArity, isSyncOrInteriorMutIntrinsic };
-import data::meta::meta { exportSymbolOfAttrs };
+import data::meta::meta { FnKind, exportSymbolOfAttrs };
 
 import mir::emit::debug {
     DebugInfo,
@@ -66,12 +66,14 @@ import mir::emit::values {
     operandLocalType,
     operandValue,
     slot,
+    storeAt,
     typeText,
     zeroOf
 };
 import mir::reader::reader {
     Constant,
     Operand,
+    RefStep,
     Terminator,
     MirBlock,
     Function,
@@ -94,14 +96,32 @@ import mir::support::cfg {
     termReadLocals
 };
 import mir::support::support { Res, noStrings, showInt, joinWith, isAggregate };
-fn localBorrowedIn(f: &Function, l: Int) -> Bool ~ {
+fn rvalueTakesLocalAddress(rv: &Rvalue, l: Int) -> Bool ~ {
+    if (*rv) is Rvalue::Borrow { return ((*rv) as Rvalue::Borrow).root = l; };
+    if (*rv) is Rvalue::ListOp {
+        lo = (*rv) as Rvalue::ListOp;
+        op = lo.op;
+        if (op is MirIntrinsic::RefAddr || op is MirIntrinsic::DynRefToAddr
+            || op is MirIntrinsic::CellBorrow || op is MirIntrinsic::CellBorrowMut
+            || op is MirIntrinsic::UninitGet) && size(&lo.args) > 0 {
+            return operandMentionsLocal(get(&lo.args, 0), l);
+        };
+    };
+    return false;
+};
+fn localBorrowedIn(cx: &Ctx, f: &Function, l: Int) -> Bool ~ {
     for b in &f.blocks {
         for st in &b.stmts {
-            if st is Statement::Assign && (st as Statement::Assign).rv is Rvalue::Borrow {
-                if ((st as Statement::Assign).rv as Rvalue::Borrow).root = l { return true; };
-            };
-            if st is Statement::Peek {
+            if swapRefRoot(st) = l { return true; };
+            if st is Statement::Assign {
+                sa = st as Statement::Assign;
+                if rvalueTakesLocalAddress(&sa.rv, l) { return true; };
+            } else if st is Statement::AssignRef {
+                sr = st as Statement::AssignRef;
+                if rvalueTakesLocalAddress(&sr.rv, l) { return true; };
+            } else if st is Statement::Peek {
                 prv = (st as Statement::Peek).rv;
+                if rvalueTakesLocalAddress(&prv, l) { return true; };
                 if prv is Rvalue::Use && operandMentionsLocal((prv as Rvalue::Use).o, l) { return true; };
                 if prv is Rvalue::ReadField && operandMentionsLocal((prv as Rvalue::ReadField).o, l) { return true; };
                 if prv is Rvalue::TupleIndex && operandMentionsLocal((prv as Rvalue::TupleIndex).o, l) { return true; };
@@ -114,6 +134,31 @@ fn localBorrowedIn(f: &Function, l: Int) -> Bool ~ {
                 };
             };
         };
+        if b.term is Terminator::Call {
+            tc = b.term as Terminator::Call;
+            sigIdx = 0 - 1;
+            if tc.callee is Operand::Const {
+                cv = (tc.callee as Operand::Const).value;
+                if cv is Constant::CFn {
+                    sigIdx = sigIndex(cx, &(cv as Constant::CFn).name);
+                };
+            };
+            ai = 0;
+            while ai < size(&tc.args)
+                [{ affirm ai >= 0; affirm ai <= size(tc.args); }]
+                shrinks size(tc.args) - ai
+            {
+                if operandMentionsLocal(get(&tc.args, ai), l) {
+                    passedByPtr = true;
+                    if sigIdx >= 0 && sigIdx < size(&cx.sigs) {
+                        sigRef = &get(cx.sigs, sigIdx);
+                        passedByPtr = ai < size(&(*sigRef).ptrs) && get(&(*sigRef).ptrs, ai);
+                    };
+                    if passedByPtr { return true; };
+                };
+                ai = ai + 1;
+            };
+        };
     };
     return false;
 };
@@ -122,8 +167,24 @@ fn operandMentionsLocal(o: &Operand, l: Int) -> Bool [{}] [{}] {
     if o is Operand::Move { return (o as Operand::Move).local = l; };
     return false;
 };
+fn stepsMentionZero(steps: &List<RefStep>) -> Bool [{}] [{}] {
+    for step in steps {
+        if step is RefStep::Index {
+            idxStep = step as RefStep::Index;
+            if operandMentionsLocal(&idxStep.o, 0) { return true; };
+        };
+    };
+    return false;
+};
 fn rvalueMentionsZero(rv: &Rvalue) -> Bool ~ {
-    if rv is Rvalue::Borrow && (rv as Rvalue::Borrow).root = 0 { return true; };
+    if rv is Rvalue::Borrow {
+        br = rv as Rvalue::Borrow;
+        return br.root = 0 || stepsMentionZero(&br.steps);
+    };
+    if rv is Rvalue::BinaryOp {
+        bo = rv as Rvalue::BinaryOp;
+        return operandMentionsLocal(&bo.a, 0) || operandMentionsLocal(&bo.b, 0);
+    };
     if rv is Rvalue::TakeField && (rv as Rvalue::TakeField).local = 0 { return true; };
     if rv is Rvalue::TakeTupleIndex && (rv as Rvalue::TakeTupleIndex).local = 0 { return true; };
     if rv is Rvalue::Use && operandMentionsLocal((rv as Rvalue::Use).o, 0) { return true; };
@@ -145,9 +206,16 @@ fn returnSlotDirect(entry: Bool, f: &Function) -> Bool ~ {
     for b in &f.blocks {
         for st in &b.stmts {
             if st is Statement::Drop && (st as Statement::Drop).local = 0 { return false; };
-            if st is Statement::AssignRef && (st as Statement::AssignRef).local = 0 { return false; };
+            if st is Statement::AssignRef {
+                sr = st as Statement::AssignRef;
+                if sr.local = 0 || stepsMentionZero(&sr.steps) || rvalueMentionsZero(&sr.rv) { return false; };
+            };
             if swapRefRoot(st) = 0 { return false; };
-            if st is Statement::Assign { sa = st as Statement::Assign; if rvalueMentionsZero(&sa.rv) { return false; }; };
+            if st is Statement::Assign {
+                sa = st as Statement::Assign;
+                if rvalueMentionsZero(&sa.rv) { return false; };
+                if sa.local = 0 && sa.rv is Rvalue::ListOp && (sa.rv as Rvalue::ListOp).op is MirIntrinsic::Set { return false; };
+            };
             if st is Statement::Peek { sp = st as Statement::Peek; if rvalueMentionsZero(&sp.rv) { return false; }; };
         };
         if b.term is Terminator::Call {
@@ -232,7 +300,9 @@ fn callWithFree(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Fu
                     lay = layoutIn(g, cx, wanted);
                     room = entryTemp(g, nSlots, lay.align);
                     text = typeText(g, wanted);
-                    ds = emit(g, llvmStoreText("store ", &text, &v, &room));
+                    if size((*g).error.bytes) = 0 {
+                        ds = storeAt(g, wanted, &room, &v);
+                    };
                     argVal = room;
                 };
             };
@@ -281,10 +351,10 @@ fn callWithFree(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Fu
         return finishCall(g, freeEnv, entry && dest = 0, next);
     };
     if isAggregate(returnType) {
-        // Only route sret through a scratch temp when an argument could alias `dest`:
-        // either `dest` itself is passed as an argument, or `dest`'s address was taken (`localBorrowedIn` / `lentInline`).
-        destAliased = localBorrowedIn(f, dest) || lentInline(cx, f, dest);
-        aliasesDest = destAliased && (size(args) > 0 || size(receiver.bytes) > 0);
+        // Route sret through a scratch temp whenever `dest`'s address was taken or could alias a callee argument
+        // (including 0-arg callees that may read a globally-stashed escaped pointer to `dest`).
+        destAliased = localBorrowedIn(cx, f, dest) || lentInline(cx, f, dest);
+        aliasesDest = destAliased;
         if !aliasesDest {
             for a in args {
                 if operandMentionsLocal(a, dest) { aliasesDest = true; };
@@ -407,7 +477,12 @@ fn emitTerminator(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &
         return emit(g, String::fromStr("ret void"));
     };
     tt = typeText(g, ty);
-    v = ins(g, "v", llvmLoadText(&tt, slot(0)));
+    v = if isBoolMemLocal(g, 0) {
+        sl0 = slot(0);
+        loadAt(g, &ty, &sl0)
+    } else {
+        ins(g, "v", llvmLoadText(&tt, slot(0)))
+    };
     if entry {
         returned = ins(g, "f", String::fromStr("load i1, ptr %returned"));
         result = resultStruct(tt.asStr());
@@ -573,7 +648,7 @@ fn computePeekPtrLocals(g: &mut Gen, cx: &Ctx, f: &Function) -> List<Bool> ~ {
     return out;
 };
 
-struct LocalEmitInfo { pub usedLocals: List<Bool>, pub ssaLocals: List<Bool>, pub readCounts: List<Int> };
+struct LocalEmitInfo { pub usedLocals: List<Bool>, pub ssaLocals: List<Bool>, pub boolMemLocals: List<Bool>, pub readCounts: List<Int> };
 
 fn emitOperandLocalId(o: &Operand) -> Int [{}] [{}] {
     if o is Operand::Copy { return (o as Operand::Copy).local; };
@@ -586,15 +661,17 @@ fn isOperandPointerIntrinsic(op: MirIntrinsic) -> Bool [{}] [{}] {
         || (op is MirIntrinsic::DynRefToAddr)
         || (op is MirIntrinsic::CellBorrow)
         || (op is MirIntrinsic::CellBorrowMut)
-        || (op is MirIntrinsic::CellIntoInner);
+        || (op is MirIntrinsic::CellIntoInner)
+        || (op is MirIntrinsic::UninitGet);
 };
 
-fn disqualifyRvalueAddressTaken(rv: &Rvalue, isRef: &List<Bool>, span: Int, used: &mut List<Bool>, ssaOk: &mut List<Bool>) -> Int writes(used, ssaOk) ~ {
+fn disqualifyRvalueAddressTaken(rv: &Rvalue, isRef: &List<Bool>, isBool: &List<Bool>, span: Int, used: &mut List<Bool>, ssaOk: &mut List<Bool>, boolMem: &mut List<Bool>) -> Int writes(used, ssaOk, boolMem) ~ {
     if rv is Rvalue::Borrow {
         rl = (rv as Rvalue::Borrow).root;
         if rl >= 0 && rl < span {
             if rl < size(used) { (*used).set(rl, true); };
             if !boolAt(isRef, rl) && rl < size(ssaOk) { (*ssaOk).set(rl, false); };
+            if boolAt(isBool, rl) && rl < size(boolMem) { (*boolMem).set(rl, true); };
         };
     } else if rv is Rvalue::TakeField {
         tl = (rv as Rvalue::TakeField).local;
@@ -613,12 +690,18 @@ fn disqualifyRvalueAddressTaken(rv: &Rvalue, isRef: &List<Bool>, span: Int, used
         if el >= 0 && el < span && el < size(ssaOk) { (*ssaOk).set(el, false); };
     } else if rv is Rvalue::Deref {
         dl = emitOperandLocalId(&(rv as Rvalue::Deref).o);
-        if dl >= 0 && dl < span && !boolAt(isRef, dl) && dl < size(ssaOk) { (*ssaOk).set(dl, false); };
+        if dl >= 0 && dl < span && !boolAt(isRef, dl) {
+            if dl < size(ssaOk) { (*ssaOk).set(dl, false); };
+            if boolAt(isBool, dl) && dl < size(boolMem) { (*boolMem).set(dl, true); };
+        };
     } else if rv is Rvalue::ListOp {
         lo = rv as Rvalue::ListOp;
         if size(&lo.args) > 0 && isOperandPointerIntrinsic(lo.op) {
             al = emitOperandLocalId(get(&lo.args, 0));
-            if al >= 0 && al < span && !boolAt(isRef, al) && al < size(ssaOk) { (*ssaOk).set(al, false); };
+            if al >= 0 && al < span && !boolAt(isRef, al) {
+                if al < size(ssaOk) { (*ssaOk).set(al, false); };
+                if boolAt(isBool, al) && al < size(boolMem) { (*boolMem).set(al, true); };
+            };
         };
     };
     return 0;
@@ -627,15 +710,18 @@ fn disqualifyRvalueAddressTaken(rv: &Rvalue, isRef: &List<Bool>, span: Int, used
 // Identify referenced locals (to omit dead entry allocas), single-block SSA scalar locals
 // (non-aggregate, non-param, non-return, address-untaken locals defined once via Statement::Assign
 // and read only within the same basic block after that definition — emitting zero alloca/store/load),
+// address-taken or lent Bool locals (which use i8 storage so memory reads/writes match loadAt/storeAt),
 // and per-local read counts (reused by switch-chain lowering to avoid a second full-function walk).
 fn computeLocalEmitInfo(cx: &Ctx, f: &Function, peekPtrs: &List<Bool>) -> LocalEmitInfo ~ {
     span = localSpan(&f.locals);
     if span <= 0 {
-        return LocalEmitInfo { usedLocals: [], ssaLocals: [], readCounts: [] };
+        return LocalEmitInfo { usedLocals: [], ssaLocals: [], boolMemLocals: [], readCounts: [] };
     };
     used = makeBools(span, false);
     ssaOk = makeBools(span, false);
     isRef = makeBools(span, false);
+    isBool = makeBools(span, false);
+    boolMem = makeBools(span, false);
     readCounts = makeInts(span, 0);
     defCount = makeInts(span, 0);
     defBlock = makeInts(span, 0 - 1);
@@ -644,6 +730,12 @@ fn computeLocalEmitInfo(cx: &Ctx, f: &Function, peekPtrs: &List<Bool>) -> LocalE
         if d.id >= 0 && d.id < span {
             if d.ty is Type::TRef || d.ty is Type::TMutRef {
                 isRef = safeSetBool(isRef, d.id, true);
+            };
+            if d.ty is Type::TBool {
+                isBool = safeSetBool(isBool, d.id, true);
+                if lentInline(cx, f, d.id) {
+                    boolMem = safeSetBool(boolMem, d.id, true);
+                };
             };
             if d.id > 0 && !isAggregate(&d.ty) && !boolAt(peekPtrs, d.id) {
                 ssaOk = safeSetBool(ssaOk, d.id, true);
@@ -677,6 +769,7 @@ fn computeLocalEmitInfo(cx: &Ctx, f: &Function, peekPtrs: &List<Bool>) -> LocalE
             if sr >= 0 && sr < span {
                 used = safeSetBool(used, sr, true);
                 ssaOk = safeSetBool(ssaOk, sr, false);
+                if boolAt(&isBool, sr) { boolMem = safeSetBool(boolMem, sr, true); };
             };
             if st is Statement::Assign {
                 sa = st as Statement::Assign;
@@ -691,17 +784,21 @@ fn computeLocalEmitInfo(cx: &Ctx, f: &Function, peekPtrs: &List<Bool>) -> LocalE
                         ssaOk = safeSetBool(ssaOk, d, false);
                     };
                 };
-                dq = disqualifyRvalueAddressTaken(&sa.rv, &isRef, span, &mut used, &mut ssaOk);
+                dq = disqualifyRvalueAddressTaken(&sa.rv, &isRef, &isBool, span, &mut used, &mut ssaOk, &mut boolMem);
             } else if st is Statement::Peek {
                 sp = st as Statement::Peek;
                 d = sp.local;
                 if d >= 0 && d < span { used = safeSetBool(used, d, true); ssaOk = safeSetBool(ssaOk, d, false); };
-                dq = disqualifyRvalueAddressTaken(&sp.rv, &isRef, span, &mut used, &mut ssaOk);
+                dq = disqualifyRvalueAddressTaken(&sp.rv, &isRef, &isBool, span, &mut used, &mut ssaOk, &mut boolMem);
             } else if st is Statement::AssignRef {
                 sar = st as Statement::AssignRef;
                 d = sar.local;
-                if d >= 0 && d < span { used = safeSetBool(used, d, true); ssaOk = safeSetBool(ssaOk, d, false); };
-                dq = disqualifyRvalueAddressTaken(&sar.rv, &isRef, span, &mut used, &mut ssaOk);
+                if d >= 0 && d < span {
+                    used = safeSetBool(used, d, true);
+                    ssaOk = safeSetBool(ssaOk, d, false);
+                    if boolAt(&isBool, d) { boolMem = safeSetBool(boolMem, d, true); };
+                };
+                dq = disqualifyRvalueAddressTaken(&sar.rv, &isRef, &isBool, span, &mut used, &mut ssaOk, &mut boolMem);
             } else if st is Statement::Drop {
                 d = (st as Statement::Drop).local;
                 if d >= 0 && d < span { used = safeSetBool(used, d, true); ssaOk = safeSetBool(ssaOk, d, false); };
@@ -744,7 +841,10 @@ fn computeLocalEmitInfo(cx: &Ctx, f: &Function, peekPtrs: &List<Bool>) -> LocalE
                         sigRef = &get(cx.sigs, sigIdx);
                         passedByPtr = ai < size(&(*sigRef).ptrs) && get(&(*sigRef).ptrs, ai);
                     };
-                    if passedByPtr { ssaOk = safeSetBool(ssaOk, al, false); };
+                    if passedByPtr {
+                        ssaOk = safeSetBool(ssaOk, al, false);
+                        if boolAt(&isBool, al) { boolMem = safeSetBool(boolMem, al, true); };
+                    };
                 };
                 ai = ai + 1;
             };
@@ -757,7 +857,7 @@ fn computeLocalEmitInfo(cx: &Ctx, f: &Function, peekPtrs: &List<Bool>) -> LocalE
             ssaOut = safeSetBool(ssaOut, i, true);
         };
     };
-    return LocalEmitInfo { usedLocals: used, ssaLocals: ssaOut, readCounts: readCounts };
+    return LocalEmitInfo { usedLocals: used, ssaLocals: ssaOut, boolMemLocals: boolMem, readCounts: readCounts };
 };
 
 // The lines of the blocks of a function, lowering 3+ IsVariant chains on the same enum local to LLVM `switch i32`
@@ -769,7 +869,7 @@ fn emitBodyWithDebug(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool, 
     g = newGen(f.name);
     peekPtrs = computePeekPtrLocals(&mut g, cx, f);
     linfo = computeLocalEmitInfo(cx, f, &peekPtrs);
-    g = withLocalEmitInfo(withPeekPtrs(g, peekPtrs), linfo.usedLocals, linfo.ssaLocals);
+    g = withLocalEmitInfo(withPeekPtrs(g, peekPtrs), linfo.usedLocals, linfo.ssaLocals, linfo.boolMemLocals);
     if size(f.blocks) = 0 { return g; };
     bspan = blockSpan(&f.blocks);
     bpos = blockPosMap(&f.blocks, bspan);
@@ -941,16 +1041,26 @@ fn lentInline(cx: &Ctx, f: &Function, l: Int) -> Bool ~ {
 
 // The declaration of a C function: its parameters and its result are words
 fn externDeclaration(cx: &Ctx, f: &Function) -> FnOut ~ {
+    isExt = f.meta.kind = FnKind::ExternFn;
+    if isExt && (size(&f.borrowed) > 0 || size(&f.mutBorrowed) > 0) {
+        return failedInFn(f, String::fromStr("extern fn cannot have borrowed or mutBorrowed parameters"));
+    };
     ptexts = noStrings();
     for p in f.params {
         lt = localTypeOf(f, p);
         if !lt.ok { return failedFn("Undeclared local ".thenString(showInt(p))); };
+        if isExt && (isAggregate(&lt.ty) || lt.ty is Type::TRef || lt.ty is Type::TMutRef) {
+            return failedInFn(f, String::fromStr("extern fn parameters must be non-aggregate C ABI words"));
+        };
         r = llvmType(lt.ty);
         if r is Result::Err { return failedFn((r as Result::Err).error); };
         ptexts.push((r as Result::Ok).value.toString());
     };
     ret = "void";
     if f.hasReturn {
+        if isExt && (isAggregate(&f.returns) || f.returns is Type::TRef || f.returns is Type::TMutRef) {
+            return failedInFn(f, String::fromStr("extern fn return must be a non-aggregate C ABI word"));
+        };
         r = llvmType(f.returns);
         if r is Result::Err { return failedFn((r as Result::Err).error); };
         ret = (r as Result::Ok).value;
@@ -981,6 +1091,16 @@ fn ptrParamAttrs<'a>(g: &mut Gen, cx: &Ctx, t: &Type, extra: Str<'a>) -> String 
     return out;
 };
 
+fn operandReadsExternal(cx: &Ctx, f: &Function, o: &Operand) -> Bool ~ {
+    lt = operandLocalType(f, o);
+    if !lt.ok { return false; };
+    return lt.ty is Type::TRef || lt.ty is Type::TMutRef || derefAddrElem(cx, &lt.ty).ok;
+};
+fn localReadsExternal(cx: &Ctx, f: &Function, l: Int) -> Bool ~ {
+    lt = localTypeOf(f, l);
+    if !lt.ok { return false; };
+    return lt.ty is Type::TRef || lt.ty is Type::TMutRef || derefAddrElem(cx, &lt.ty).ok;
+};
 // Local leaf purity check (only when function has no calls):
 // 2 = memory(none), 1 = memory(read), 0 = impure
 fn leafRvaluePurity(g: &mut Gen, cx: &Ctx, f: &Function, rv: &Rvalue, destLocal: Int, isPeek: Bool) -> Int ~ {
@@ -994,6 +1114,20 @@ fn leafRvaluePurity(g: &mut Gen, cx: &Ctx, f: &Function, rv: &Rvalue, destLocal:
             reads = true;
         };
     };
+    if rv is Rvalue::ReadField {
+        rf = rv as Rvalue::ReadField;
+        if operandReadsExternal(cx, f, &rf.o) { reads = true; };
+    };
+    if rv is Rvalue::TupleIndex {
+        ti = rv as Rvalue::TupleIndex;
+        if operandReadsExternal(cx, f, &ti.o) { reads = true; };
+    };
+    if rv is Rvalue::IsVariant {
+        iv = rv as Rvalue::IsVariant;
+        if operandReadsExternal(cx, f, &iv.o) { reads = true; };
+    };
+    if rv is Rvalue::TakeField && localReadsExternal(cx, f, (rv as Rvalue::TakeField).local) { reads = true; };
+    if rv is Rvalue::TakeTupleIndex && localReadsExternal(cx, f, (rv as Rvalue::TakeTupleIndex).local) { reads = true; };
     if rv is Rvalue::Deref { reads = true; };
     if rv is Rvalue::Copy {
         cl = 0 - 1;
@@ -1242,6 +1376,8 @@ fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, p
         if boolAt(&body.usedLocals, d.id) && !boolAt(&body.ssaLocals, d.id) && !lentInline(cx, f, d.id) && !(directRet && d.id = 0) {
             if boolAt(&body.peekPtrs, d.id) {
                 lines.push("    ".thenString(slot(d.id)).concatStr(" = alloca ptr"));
+            } else if boolAt(&body.boolMemLocals, d.id) {
+                lines.push("    ".thenString(slot(d.id)).concatStr(" = alloca i8"));
             } else {
                 lines.push("    ".thenString(slot(d.id)).concatStr(" = alloca ").then(get(localTexts, j)));
             };
@@ -1261,6 +1397,10 @@ fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, p
                     lines.push(llvmParamStore(regAggregateText(&mut sg, cx, lt.ty), p));
                 } else if isAggregate(lt.ty) {
                     lines.push("    ".thenString(memcpyText(slot(p), "%p.".thenString(showInt(p)), bytesIn(&mut sg, cx, lt.ty))));
+                } else if lt.ty is Type::TBool && boolAt(&body.boolMemLocals, p) {
+                    zName = "%pb.".thenString(showInt(p));
+                    lines.push("    ".thenString(&zName).concatStr(" = zext i1 %p.").then(showInt(p)).concatStr(" to i8"));
+                    lines.push("    store i8 ".thenString(&zName).concatStr(", ptr ").then(slot(p)));
                 } else {
                     lines.push(llvmParamStore(get(ptexts, k), p));
                 };
@@ -1274,7 +1414,11 @@ fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, p
         lines.push(String::fromStr("    %returned = alloca i1"));
         lines.push(String::fromStr("    store i1 false, ptr %returned"));
         if !returnsAggregate {
-            lines.push("    store ".concat(valueType).concatStr(" ").concatStr(zeroOf(valueType)).concatStr(", ptr ").then(slot(0)));
+            if f.returns is Type::TBool && boolAt(&body.boolMemLocals, 0) {
+                lines.push("    store i8 0, ptr ".thenString(slot(0)));
+            } else {
+                lines.push("    store ".concat(valueType).concatStr(" ").concatStr(zeroOf(valueType)).concatStr(", ptr ").then(slot(0)));
+            };
         };
     };
     lines.push(String::fromStr("    br label %bb0"));

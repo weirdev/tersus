@@ -24,7 +24,6 @@ import mir::support::support {
     lookupDecl,
     noStrings,
     renderType,
-    roundUp,
     showInt,
     simpleLayout,
     sizedArray,
@@ -88,33 +87,369 @@ fn emptyLayoutGraph() -> LayoutGraph ~ {
     return LayoutGraph { bounded: false, index: HashMap::new(), variantOwners: HashMap::new(), visited: HashMap::new(), pending: [], error: String::new() };
 };
 
-fn layoutRoundUp(n: Int, a: Int) -> Option<Int> ~ {
-    if a <= 1 { return Option::Some { value: n }; };
-    rem = n % a;
-    if rem = 0 { return Option::Some { value: n }; };
-    pad = a -| rem;
-    if n > 9223372036854775807 -| pad { return Option::None; };
-    return Option::Some { value: n +| pad };
+ghost fn alignOfRank(k: Int) -> Int
+    [{ affirm k >= 0; affirm k <= 4; }]
+    [{
+        affirm return >= 1;
+        affirm return <= 16;
+        affirm k = 0 => return = 1;
+        affirm k = 1 => return = 2;
+        affirm k = 2 => return = 4;
+        affirm k = 3 => return = 8;
+        affirm k = 4 => return = 16;
+    }]
+{
+    if k = 0 { return 1; };
+    if k = 1 { return 2; };
+    if k = 2 { return 4; };
+    if k = 3 { return 8; };
+    return 16;
 };
 
-fn plainAbiLayout(size: Int, align: Int) -> AbiLayout ~ {
+ghost fn maxAlign(a: Int, b: Int) -> Int
+    [{}]
+    [{
+        affirm return >= a;
+        affirm return >= b;
+        affirm b >= a => return = b;
+        affirm b <= a => return = a;
+    }]
+{
+    if b > a { return b; };
+    return a;
+};
+
+fn layoutRoundUpWithRem(n: Int, a: Int, rem: Int) -> Int
+    [{}]
+    [{
+        affirm return >= -1;
+        affirm return >= 0 => n >= 0;
+        affirm return >= 0 => a >= 1;
+        affirm return >= 0 => return >= n;
+        affirm return >= 0 => return - n < a;
+        affirm n >= 0 => a >= 1 => rem = 0 => return = n;
+        affirm n >= 0
+            => a >= 2
+            => rem > 0
+            => rem < a
+            => n <= 9223372036854775807 - (a - rem)
+            => return = n + (a - rem);
+        affirm n >= 0
+            => a >= 1
+            => rem >= 0
+            => rem < a
+            => n <= 9223372036854775807 - a
+            => return >= 0;
+    }]
+{
+    if n < 0 || a < 1 || rem < 0 || rem >= a { return -1; };
+    if a = 1 || rem = 0 { return n; };
+    pad = a - rem;
+    if n > 9223372036854775807 - pad { return -1; };
+    return n + pad;
+};
+
+fn layoutRoundUpInt(n: Int, a: Int) -> Int
+    [{}]
+    [{
+        affirm return >= -1;
+        affirm return >= 0 => n >= 0;
+        affirm return >= 0 => a >= 1;
+        affirm return >= 0 => return >= n;
+        affirm return >= 0 => return - n < a;
+    }]
+{
+    if n < 0 || a < 1 { return -1; };
+    if a = 1 { return n; };
+    return layoutRoundUpWithRem(n, a, n % a);
+};
+
+fn layoutRoundUp(n: Int, a: Int) -> Option<Int>
+    [{}]
+    [{
+        affirm (return is Option::Some) => n >= 0;
+        affirm (return is Option::Some) => a >= 1;
+        affirm (return is Option::Some) => (return as Option::Some).value >= n;
+        affirm (return is Option::Some) => (return as Option::Some).value = layoutRoundUpInt(n, a);
+    }]
+{
+    v = layoutRoundUpInt(n, a);
+    if v < 0 { return Option::None; };
+    return Option::Some { value: v };
+};
+
+fn plainAbiLayout(size: Int, align: Int) -> AbiLayout
+    [{}]
+    [{
+        affirm return.layout.size = size;
+        affirm return.layout.align = align;
+        affirm return.pointers = false;
+    }]
+{
     return AbiLayout { layout: Layout { size: size, align: align }, pointers: false };
 };
 
-fn placeLayoutField(total: &AbiLayout, field: &AbiLayout) -> Option<AbiLayout> ~ {
-    start = layoutRoundUp(total.layout.size, field.layout.align);
-    if start is Option::None { return Option::None; };
-    off = (start as Option::Some).value;
-    if field.layout.size > 9223372036854775807 -| off { return Option::None; };
+fn placeLayoutField(total: &AbiLayout, field: &AbiLayout) -> Option<AbiLayout>
+    [{}]
+    [{
+        affirm (return is Option::Some) => total.layout.size >= 0;
+        affirm (return is Option::Some) => total.layout.align >= 1;
+        affirm (return is Option::Some) => field.layout.size >= 0;
+        affirm (return is Option::Some) => field.layout.align >= 1;
+        affirm (return is Option::Some)
+            => (return as Option::Some).value.layout.align >= total.layout.align;
+        affirm (return is Option::Some)
+            => (return as Option::Some).value.layout.align >= field.layout.align;
+        affirm (return is Option::Some) => (return as Option::Some).value.layout.align >= 1;
+        affirm (return is Option::Some)
+            => (return as Option::Some).value.layout.size >= total.layout.size;
+        affirm (return is Option::Some)
+            => (return as Option::Some).value.layout.size - total.layout.size >= field.layout.size;
+        affirm (return is Option::Some)
+            => (total.pointers = true => (return as Option::Some).value.pointers = true);
+        affirm (return is Option::Some)
+            => (field.pointers = true => (return as Option::Some).value.pointers = true);
+    }]
+{
+    if total.layout.size < 0 || total.layout.align < 1 || field.layout.size < 0 || field.layout.align < 1 {
+        return Option::None;
+    };
+    off = layoutRoundUpInt(total.layout.size, field.layout.align);
+    if off < 0 { return Option::None; };
+    if field.layout.size > 9223372036854775807 - off { return Option::None; };
     align = if field.layout.align > total.layout.align { field.layout.align } else { total.layout.align };
-    return Option::Some { value: AbiLayout { layout: Layout { size: off +| field.layout.size, align: align }, pointers: total.pointers || field.pointers } };
+    return Option::Some { value: AbiLayout { layout: Layout { size: off + field.layout.size, align: align }, pointers: total.pointers || field.pointers } };
 };
 
-fn finishLayout(total: AbiLayout) -> Option<AbiLayout> ~ {
-    n = layoutRoundUp(total.layout.size, total.layout.align);
-    if n is Option::None { return Option::None; };
-    total.layout.size = (n as Option::Some).value;
-    return Option::Some { value: total };
+fn finishLayout(total: AbiLayout) -> Option<AbiLayout>
+    [{}]
+    [{
+        affirm (return is Option::Some) => total.layout.size >= 0;
+        affirm (return is Option::Some) => total.layout.align >= 1;
+        affirm (return is Option::Some)
+            => (return as Option::Some).value.layout.align = total.layout.align;
+        affirm (return is Option::Some)
+            => (return as Option::Some).value.layout.size >= total.layout.size;
+        affirm (return is Option::Some)
+            => (return as Option::Some).value.layout.size
+                = layoutRoundUpInt(total.layout.size, total.layout.align);
+    }]
+{
+    if total.layout.size < 0 || total.layout.align < 1 { return Option::None; };
+    nv = layoutRoundUpInt(total.layout.size, total.layout.align);
+    if nv < 0 { return Option::None; };
+    return Option::Some { value: AbiLayout { layout: Layout { size: nv, align: total.layout.align }, pointers: total.pointers } };
+};
+
+ghost fn lemmaRoundUpDivisiblePow2(n: Int, k: Int) -> Int
+    [{
+        affirm n >= 0;
+        affirm k >= 0;
+        affirm k <= 4;
+        affirm n <= 9223372036854775807 - alignOfRank(k);
+    }]
+    [{
+        affirm layoutRoundUpWithRem(n, alignOfRank(k), n % alignOfRank(k)) >= n;
+        affirm layoutRoundUpWithRem(n, alignOfRank(k), n % alignOfRank(k)) % alignOfRank(k) = 0;
+    }]
+{
+    a = alignOfRank(k);
+    if k < 1 {
+        affirm a = 1;
+        rem = n % 1;
+        res = layoutRoundUpWithRem(n, 1, rem);
+        affirm res = n;
+    } else if k < 2 {
+        affirm a = 2;
+        rem = n % 2;
+        res = layoutRoundUpWithRem(n, 2, rem);
+        if rem = 0 { affirm res = n; } else {
+            affirm rem > 0; affirm n <= 9223372036854775807 - (2 - rem);
+            q = n / 2; q2 = res / 2; r2 = res % 2;
+            affirm n = q * 2 + rem; affirm res = n + (2 - rem); affirm res = (q + 1) * 2;
+            affirm res = q2 * 2 + r2; affirm r2 >= 0; affirm r2 < 2; affirm q2 = q + 1; affirm r2 = 0;
+        };
+    } else if k < 3 {
+        affirm a = 4;
+        rem = n % 4;
+        res = layoutRoundUpWithRem(n, 4, rem);
+        if rem = 0 { affirm res = n; } else {
+            affirm rem > 0; affirm n <= 9223372036854775807 - (4 - rem);
+            q = n / 4; q2 = res / 4; r2 = res % 4;
+            affirm n = q * 4 + rem; affirm res = n + (4 - rem); affirm res = (q + 1) * 4;
+            affirm res = q2 * 4 + r2; affirm r2 >= 0; affirm r2 < 4; affirm q2 = q + 1; affirm r2 = 0;
+        };
+    } else if k < 4 {
+        affirm a = 8;
+        rem = n % 8;
+        res = layoutRoundUpWithRem(n, 8, rem);
+        if rem = 0 { affirm res = n; } else {
+            affirm rem > 0; affirm n <= 9223372036854775807 - (8 - rem);
+            q = n / 8; q2 = res / 8; r2 = res % 8;
+            affirm n = q * 8 + rem; affirm res = n + (8 - rem); affirm res = (q + 1) * 8;
+            affirm res = q2 * 8 + r2; affirm r2 >= 0; affirm r2 < 8; affirm q2 = q + 1; affirm r2 = 0;
+        };
+    } else {
+        affirm k = 4;
+        affirm a = 16;
+        rem = n % 16;
+        res = layoutRoundUpWithRem(n, 16, rem);
+        if rem = 0 { affirm res = n; } else {
+            affirm rem > 0; affirm n <= 9223372036854775807 - (16 - rem);
+            q = n / 16; q2 = res / 16; r2 = res % 16;
+            affirm n = q * 16 + rem; affirm res = n + (16 - rem); affirm res = (q + 1) * 16;
+            affirm res = q2 * 16 + r2; affirm r2 >= 0; affirm r2 < 16; affirm q2 = q + 1; affirm r2 = 0;
+        };
+    };
+    return 0;
+};
+
+ghost fn lemmaAlignDivides(lo: Int, hi: Int) -> Int
+    [{ affirm lo >= 0; affirm lo <= hi; affirm hi <= 4; }]
+    [{ affirm alignOfRank(lo) <= alignOfRank(hi); affirm alignOfRank(hi) % alignOfRank(lo) = 0; }]
+{
+    a = alignOfRank(lo);
+    b = alignOfRank(hi);
+    if lo < 1 {
+        affirm a = 1;
+        if hi < 1 { affirm b = 1; return 0; };
+        if hi < 2 { affirm b = 2; return 0; };
+        if hi < 3 { affirm b = 4; return 0; };
+        if hi < 4 { affirm b = 8; return 0; };
+        affirm b = 16;
+        return 0;
+    };
+    if lo < 2 {
+        affirm a = 2;
+        if hi < 2 { affirm b = 2; return 0; };
+        if hi < 3 { affirm b = 4; return 0; };
+        if hi < 4 { affirm b = 8; return 0; };
+        affirm b = 16;
+        return 0;
+    };
+    if lo < 3 {
+        affirm a = 4;
+        if hi < 3 { affirm b = 4; return 0; };
+        if hi < 4 { affirm b = 8; return 0; };
+        affirm b = 16;
+        return 0;
+    };
+    if lo < 4 {
+        affirm a = 8;
+        if hi < 4 { affirm b = 8; return 0; };
+        affirm b = 16;
+        return 0;
+    };
+    affirm a = 16;
+    affirm b = 16;
+    return 0;
+};
+
+ghost fn lemmaPowerOfTwoMax(ka: Int, kb: Int) -> Int
+    [{ affirm ka >= 0; affirm ka <= 4; affirm kb >= 0; affirm kb <= 4; }]
+    [{
+        affirm maxAlign(alignOfRank(ka), alignOfRank(kb)) = alignOfRank(maxAlign(ka, kb));
+        affirm maxAlign(alignOfRank(ka), alignOfRank(kb)) % alignOfRank(ka) = 0;
+        affirm maxAlign(alignOfRank(ka), alignOfRank(kb)) % alignOfRank(kb) = 0;
+    }]
+{
+    if kb > ka {
+        d = lemmaAlignDivides(ka, kb);
+        d2 = lemmaAlignDivides(kb, kb);
+        affirm maxAlign(ka, kb) = kb;
+        affirm alignOfRank(kb) >= alignOfRank(ka);
+        affirm maxAlign(alignOfRank(ka), alignOfRank(kb)) = alignOfRank(kb);
+    } else {
+        d = lemmaAlignDivides(kb, ka);
+        d2 = lemmaAlignDivides(ka, ka);
+        affirm maxAlign(ka, kb) = ka;
+        affirm alignOfRank(ka) >= alignOfRank(kb);
+        affirm maxAlign(alignOfRank(ka), alignOfRank(kb)) = alignOfRank(ka);
+    };
+    return 0;
+};
+
+ghost fn lemmaEnumPayloadStartEqAlign(k: Int) -> Int
+    [{ affirm k >= 0; affirm k <= 4; }]
+    [{
+        affirm layoutRoundUpWithRem(4, alignOfRank(k), 4 % alignOfRank(k))
+            = maxAlign(4, alignOfRank(k));
+        affirm maxAlign(4, alignOfRank(k)) >= 4;
+    }]
+{
+    a = alignOfRank(k);
+    m = maxAlign(4, a);
+    if k < 1 {
+        affirm a = 1; rem = 4 % 1; affirm rem = 0; r = layoutRoundUpWithRem(4, 1, rem); affirm r = 4; affirm m = 4;
+    } else if k < 2 {
+        affirm a = 2; rem = 4 % 2; affirm rem = 0; r = layoutRoundUpWithRem(4, 2, rem); affirm r = 4; affirm m = 4;
+    } else if k < 3 {
+        affirm a = 4; rem = 4 % 4; affirm rem = 0; r = layoutRoundUpWithRem(4, 4, rem); affirm r = 4; affirm m = 4;
+    } else if k < 4 {
+        affirm a = 8; rem = 4 % 8; affirm rem = 4; r = layoutRoundUpWithRem(4, 8, rem); affirm r = 8; affirm m = 8;
+    } else {
+        affirm k = 4; affirm a = 16; rem = 4 % 16; affirm rem = 4; r = layoutRoundUpWithRem(4, 16, rem); affirm r = 16; affirm m = 16;
+    };
+    return 0;
+};
+
+ghost fn lemmaNonOverlappingFieldPlacement(prevEnd: Int, fSize: Int, kf: Int, kc: Int) -> Int
+    [{
+        affirm prevEnd >= 0;
+        affirm fSize >= 0;
+        affirm kf >= 0;
+        affirm kf <= 4;
+        affirm kc >= 0;
+        affirm kc <= 4;
+        affirm prevEnd <= 9223372036854775807 - alignOfRank(kf);
+        affirm fSize
+            <= 9223372036854775807 - layoutRoundUpWithRem(prevEnd, alignOfRank(kf), prevEnd % alignOfRank(kf));
+    }]
+    [{
+        affirm layoutRoundUpWithRem(prevEnd, alignOfRank(kf), prevEnd % alignOfRank(kf)) >= prevEnd;
+        affirm layoutRoundUpWithRem(prevEnd, alignOfRank(kf), prevEnd % alignOfRank(kf)) + fSize
+            >= prevEnd + fSize;
+        affirm layoutRoundUpWithRem(prevEnd, alignOfRank(kf), prevEnd % alignOfRank(kf)) % alignOfRank(kf)
+            = 0;
+        affirm maxAlign(alignOfRank(kc), alignOfRank(kf)) % alignOfRank(kf) = 0;
+        affirm maxAlign(alignOfRank(kc), alignOfRank(kf)) % alignOfRank(kc) = 0;
+    }]
+{
+    d0 = lemmaRoundUpDivisiblePow2(prevEnd, kf);
+    d = lemmaPowerOfTwoMax(kc, kf);
+    return 0;
+};
+
+ghost fn lemmaArrayLayoutSound(len: Int, elemSlots: Int, k: Int) -> Int
+    [{
+        affirm len >= 0;
+        affirm len <= 1073741824;
+        affirm elemSlots >= 0;
+        affirm elemSlots <= 4096;
+        affirm k >= 0;
+        affirm k <= 4;
+    }]
+    [{
+        affirm (len * elemSlots) * alignOfRank(k) >= 0;
+        affirm ((len * elemSlots) * alignOfRank(k)) % alignOfRank(k) = 0;
+    }]
+{
+    a = alignOfRank(k);
+    n = len * elemSlots;
+    tot = n * a;
+    if k < 1 {
+        affirm a = 1;
+    } else if k < 2 {
+        qt = tot / 2; rt = tot % 2; affirm tot = qt * 2 + rt; affirm rt >= 0; affirm rt < 2; affirm qt = n; affirm rt = 0;
+    } else if k < 3 {
+        qt = tot / 4; rt = tot % 4; affirm tot = qt * 4 + rt; affirm rt >= 0; affirm rt < 4; affirm qt = n; affirm rt = 0;
+    } else if k < 4 {
+        qt = tot / 8; rt = tot % 8; affirm tot = qt * 8 + rt; affirm rt >= 0; affirm rt < 8; affirm qt = n; affirm rt = 0;
+    } else {
+        affirm k = 4;
+        qt = tot / 16; rt = tot % 16; affirm tot = qt * 16 + rt; affirm rt >= 0; affirm rt < 16; affirm qt = n; affirm rt = 0;
+    };
+    return 0;
 };
 
 fn resolvedLayoutIndex(types: &List<TypeDecl>, g: &LayoutGraph, t: &Type) -> Int ~ {
@@ -358,6 +693,9 @@ fn frameShapeOf(index: &HashMap<String, Int>, fl: &FrameLayouts, t: &Type) -> Fr
         elem = frameShapeOf(index, fl, &arr.elem);
         if !(elem is FrameShape::Ready) { return elem; };
         e = (elem as FrameShape::Ready).layout;
+        if arr.length < 0 || e.size < 0 || e.align < 1 || (e.size > 0 && arr.length > 9223372036854775807 / e.size) {
+            return FrameShape::Failed { error: "Layout size overflow: ".concatString(renderType(t)) };
+        };
         return FrameShape::Ready { layout: Layout { size: arr.length *| e.size, align: e.align } };
     };
     if t is Type::TTuple {
@@ -367,10 +705,25 @@ fn frameShapeOf(index: &HashMap<String, Int>, fl: &FrameLayouts, t: &Type) -> Fr
             shape = frameShapeOf(index, fl, e);
             if !(shape is FrameShape::Ready) { return shape; };
             l = (shape as FrameShape::Ready).layout;
+            if l.size < 0 || l.align < 1 {
+                return FrameShape::Failed { error: "Layout size overflow: ".concatString(renderType(t)) };
+            };
+            start = layoutRoundUp(end, l.align);
+            if start is Option::None {
+                return FrameShape::Failed { error: "Layout size overflow: ".concatString(renderType(t)) };
+            };
+            off = (start as Option::Some).value;
+            if off < 0 || l.size > 9223372036854775807 -| off {
+                return FrameShape::Failed { error: "Layout size overflow: ".concatString(renderType(t)) };
+            };
             if l.align > align { align = l.align; };
-            end = roundUp(end, l.align) +| l.size;
+            end = off +| l.size;
         };
-        return FrameShape::Ready { layout: Layout { size: roundUp(end, align), align: align } };
+        done = layoutRoundUp(end, align);
+        if done is Option::None {
+            return FrameShape::Failed { error: "Layout size overflow: ".concatString(renderType(t)) };
+        };
+        return FrameShape::Ready { layout: Layout { size: (done as Option::Some).value, align: align } };
     };
     if !(t is Type::TNamed) && !(t is Type::TVariant) { return FrameShape::Ready { layout: wordLayout() }; };
     i = frameDeclIndex(index, fl, t);
@@ -420,32 +773,60 @@ fn settledFrameShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &
     return shape;
 };
 
-fn frameFieldsShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, fields: &List<Field>) -> FrameShape ~ {
+fn frameFieldsShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, ownerName: &String, fields: &List<Field>) -> FrameShape ~ {
     align = 1;
     end = 0;
     for f in fields {
         shape = settledFrameShape(types, index, &mut *fl, &f.ty);
         if !(shape is FrameShape::Ready) { return shape; };
         l = (shape as FrameShape::Ready).layout;
+        if l.size < 0 || l.align < 1 {
+            return FrameShape::Failed { error: "Layout size overflow: ".concatString(ownerName) };
+        };
+        start = layoutRoundUp(end, l.align);
+        if start is Option::None {
+            return FrameShape::Failed { error: "Layout size overflow: ".concatString(ownerName) };
+        };
+        off = (start as Option::Some).value;
+        if off < 0 || l.size > 9223372036854775807 -| off {
+            return FrameShape::Failed { error: "Layout size overflow: ".concatString(ownerName) };
+        };
         if l.align > align { align = l.align; };
-        end = roundUp(end, l.align) +| l.size;
+        end = off +| l.size;
     };
-    return FrameShape::Ready { layout: Layout { size: roundUp(end, align), align: align } };
+    done = layoutRoundUp(end, align);
+    if done is Option::None {
+        return FrameShape::Failed { error: "Layout size overflow: ".concatString(ownerName) };
+    };
+    return FrameShape::Ready { layout: Layout { size: (done as Option::Some).value, align: align } };
 };
 
 fn frameDeclShape(types: &List<TypeDecl>, index: &HashMap<String, Int>, fl: &mut FrameLayouts, decl: &TypeDecl) -> FrameShape ~ {
-    if decl is TypeDecl::DStruct { return frameFieldsShape(types, index, &mut *fl, (decl as TypeDecl::DStruct).fields); };
+    owner = declName(decl);
+    if decl is TypeDecl::DStruct { return frameFieldsShape(types, index, &mut *fl, &owner, (decl as TypeDecl::DStruct).fields); };
     payload = 1;
     widest = 0;
     for v in (decl as TypeDecl::DEnum).variants {
-        shape = frameFieldsShape(types, index, &mut *fl, &v.fields);
+        shape = frameFieldsShape(types, index, &mut *fl, &owner, &v.fields);
         if !(shape is FrameShape::Ready) { return shape; };
         l = (shape as FrameShape::Ready).layout;
         if l.align > payload { payload = l.align; };
         if l.size > widest { widest = l.size; };
     };
     align = if payload < 4 { 4 } else { payload };
-    return FrameShape::Ready { layout: Layout { size: roundUp(roundUp(4, payload) +| widest, align), align: align } };
+    start = layoutRoundUp(4, payload);
+    if start is Option::None {
+        return FrameShape::Failed { error: "Layout size overflow: ".concatString(&owner) };
+    };
+    off = (start as Option::Some).value;
+    if off < 0 || widest < 0 || widest > 9223372036854775807 -| off {
+        return FrameShape::Failed { error: "Layout size overflow: ".concatString(&owner) };
+    };
+    done = layoutRoundUp(off +| widest, align);
+    if done is Option::None {
+        return FrameShape::Failed { error: "Layout size overflow: ".concatString(&owner) };
+    };
+    return FrameShape::Ready { layout: Layout { size: (done as Option::Some).value, align: align } };
 };
 
 fn llvmType(t: &Type) -> Result<Str<'static>, String> ~ {
@@ -517,8 +898,49 @@ fn flattenRegWords(types: &List<TypeDecl>, t: &Type, out: List<String>, depth: I
     return RegWords { ok: false, words: noStrings() };
 };
 
-fn isRegLayout(l: &Layout) -> Bool [{}] [{}] {
-    return l.align >= 8 && (l.size = 8 || l.size = 16 || l.size = 24);
+fn isRegLayout(l: &Layout) -> Bool
+    [{}]
+    [{
+        affirm return = true => l.align >= 8;
+        affirm return = true => l.size % 8 = 0;
+        affirm return = true => l.size / 8 >= 1;
+        affirm return = true => l.size / 8 <= 3;
+        affirm return = true => (l.size / 8) * 8 = l.size;
+        affirm l.align >= 8 => l.size = 8 => return = true;
+        affirm l.align >= 8 => l.size = 16 => return = true;
+        affirm l.align >= 8 => l.size = 24 => return = true;
+    }]
+{
+    if l.align < 8 { return false; };
+    if l.size = 8 { return true; };
+    if l.size = 16 { return true; };
+    if l.size = 24 { return true; };
+    return false;
+};
+
+ghost fn lemmaRegLayoutSlots(l: &Layout) -> Int
+    [{ affirm l.align >= 8; affirm l.size >= 8; affirm l.size <= 24; affirm l.size % 8 = 0; }]
+    [{
+        affirm isRegLayout(l) = true;
+        affirm l.size / 8 >= 1;
+        affirm l.size / 8 <= 3;
+        affirm (l.size / 8) * 8 = l.size;
+    }]
+{
+    q = l.size / 8;
+    r = l.size % 8;
+    affirm l.size = q * 8 + r;
+    affirm q >= 1;
+    affirm q <= 3;
+    if q < 2 {
+        affirm l.size = 8;
+    } else if q < 3 {
+        affirm l.size = 16;
+    } else {
+        affirm q = 3;
+        affirm l.size = 24;
+    };
+    return 0;
 };
 
 fn pointerRegAggregateText(types: &List<TypeDecl>, t: &Type, slots: Int) -> Option<String> ~ {
