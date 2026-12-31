@@ -326,7 +326,7 @@ Integer literals can be negative: `-1`, `[-1, 2]`.
 
 - An unconstrained integer literal defaults to `Int`. An explicit suffix or expected type can select another width. The literal must fit that type.
 - Checked `+`, `-`, `*` and `/` whose result can leave `[MIN(T), MAX(T)]` (including `9223372036854775807 + 1` and `-9223372036854775808 / -1`) are rejected at compile time by the validator rather than trapping or silently wrapping at runtime. `%` cannot overflow (with divisor proven non-zero). Use explicit wrapping (`+%`, `-%`, `*%`) or saturating (`+|`, `-|`, `*|`) operators when wrap-around or clamping semantics are intended.
-- Inside proof contexts (`affirm`, `define`, `rewrite`, `invariant`, `shrinks`), arithmetic is mathematically unbounded. Checked arithmetic in runtime and `ghost` code proves its result stays in `[-9223372036854775808, 9223372036854775807]` using bounds or preconditions (`affirm n < Int::MAX;`); inside a `ghost fn`, unnamed arithmetic temps that only feed comparisons or further exact arithmetic remain exact.
+- Inside proof contexts (`affirm`, `define`, `rewrite`, `invariant`, `shrinks`), arithmetic is mathematically unbounded. Checked arithmetic in runtime and `ghost` code proves its result stays in the range of the chosen integer type using bounds or preconditions (`affirm n < Int::MAX;`); inside a `ghost fn`, unnamed arithmetic temps that only feed comparisons or further exact arithmetic remain exact.
 
 ### Choosing the width of a calculation
 
@@ -356,6 +356,8 @@ let wrapped: U16 = x +% 1;
 let clamped: U16 = x +| 1;
 return (exact, wrapped, clamped);
 ```
+
+`const` declarations support full-width `I128` and `U128` literals, comparisons and checked casts. The constant evaluator cannot yet fold 128-bit arithmetic when an operand or result is outside the `Int` range. Ordinary functions have no such restriction.
 
 ### Stating and handling range limits
 
