@@ -152,6 +152,7 @@ def manifest(compiler):
                 python('direct_loop_guards'),
                 python('clone_elision'),
                 python('worker_wire'),
+                python('repr_c'),
                 python('source_fixtures'),
                 python('test_reports'),
                 native('test_schedule', ('testrun',)),

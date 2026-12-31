@@ -79,6 +79,7 @@ Global flags before the subcommand: `--std-root <dir>`, `--package-root <name=di
 python3 tests/integration/clone_elision.py ./tersus
 python3 tests/integration/opt_replay.py ./tersus
 python3 tests/integration/thread_launch_ir.py ./tersus
+python3 tests/integration/repr_c.py ./tersus
 ./tersus --freestanding-checked run tests/integration/freestanding_sys.tersus
 ./tersus --freestanding-checked run tests/integration/fs_freestanding.tersus
 ./tersus --freestanding-checked run tests/integration/pool_freestanding.tersus
