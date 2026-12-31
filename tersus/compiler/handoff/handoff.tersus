@@ -24,8 +24,18 @@ import data::reader::reader {
     transportNames
 };
 import mir::full::full { FullRecord, FullProgram, fullAt };
-import mir::full::read { noFull };
-import mir::full::tokens { integerAt, name, quotedAt, textAt, textStrAt, word, wordIs };
+import mir::full::read { decodeDropCondition, noFull };
+import mir::full::tokens {
+    integerAt,
+    name,
+    normalizeNumbers,
+    quotedAt,
+    textAt,
+    textStrAt,
+    word,
+    wordIs
+};
+import mir::reader::reader { lineLimit };
 
 struct ElaboratedUnit {
     pub pkg: String,
@@ -106,7 +116,7 @@ fn sortStrings(xs: List<String>) -> List<String> ~ {
     d = sortStringsInPlace(&mut xs);
     return xs;
 };
-fn applyOwnershipHandoffCore<'a>(modLabel: Str<'a>, mirRows: List<List<Token>>, hasOwnership: Bool, ast: Parsed<AstProgram>) -> HandoffResult ~ {
+fn applyOwnershipHandoffCore<'a>(modLabel: Str<'a>, mirRows: List<List<Token>>, hasOwnership: Bool, ast: Parsed<AstProgram>, text: &String, frame: &ReplyFrame) -> HandoffResult ~ {
     let Parsed { out: Option::Some { value: program }, .. } = fullAt(&mirRows) else {
         return handoffErr(String::fromStr("ownership handoff: could not read lowered proof MIR"));
     };
@@ -205,6 +215,9 @@ fn applyOwnershipHandoffCore<'a>(modLabel: Str<'a>, mirRows: List<List<Token>>, 
 
     program.ownership = ownedRows;
     program.checked = true;
+    if frame.dropCount > 0 && !attachDropConditions(text, frame, &protoEntries, &declaredSet, &mut program) {
+        return handoffErr(String::fromStr("ownership handoff: invalid Drop condition"));
+    };
     return HandoffResult { ok: true, error: String::new(), program: program };
 };
 fn renderModLabelCow(pkg: &String, hasSub: Bool, sub: &String) -> CowStr from pkg ~ {
@@ -289,7 +302,25 @@ fn formatModuleErr<'a>(label: Str<'a>, errText: &String) -> String ~ {
 // Frames borrow the reply by offset. Only the ordered framing pass advances the package cursor.
 struct ReplyFrame {
     pkg: String, hasSub: Bool, sub: String, loweringStd: List<String>, ifaceLines: List<String>,
-    mirStart: Int, mirCount: Int, ownStart: Int, ownEnd: Int, payloadError: Option<String>
+    mirStart: Int, mirCount: Int, ownStart: Int, ownEnd: Int, dropCount: Int, payloadError: Option<String>
+};
+
+fn badConditionHeader() -> Option<String> ~ {
+    return Option::Some { value: String::fromStr("ownership handoff: malformed Drop condition section") };
+};
+
+// Legacy data N allows arbitrary padding. Bound extended headers before allocating tokens.
+fn oversizedConditionHeader<'a>(line: Str<'a>) -> Bool ~ {
+    if line.bytes.len <= lineLimit() { return false; };
+    fields = 0;
+    parts = line.split(toByte(32));
+    while parts.pos <= line.bytes.len ~ {
+        if !parts.nextPart(line).isEmpty() {
+            if fields = 2 { return true; };
+            fields = fields +| 1;
+        };
+    };
+    return false;
 };
 
 fn scanPayload<'a>(tv: Str<'a>, ls: &mut Lines, frame: &mut ReplyFrame) -> Option<String> writes(ls, frame) ~ {
@@ -306,11 +337,17 @@ fn scanPayload<'a>(tv: Str<'a>, ls: &mut Lines, frame: &mut ReplyFrame) -> Optio
         if peekLine.same("ownership") {
             if ls.pos >= n { return Option::Some { value: String::fromStr("ownership handoff: missing ownership data header") }; };
             ohLine = ls.nextLine(tv);
+            if oversizedConditionHeader(ohLine) { return badConditionHeader(); };
             let Parsed { out: Option::Some { value: oh }, .. } = tokenizeMirStr(ohLine) else {
                 return Option::Some { value: String::fromStr("ownership handoff: malformed ownership data header") };
             };
-            if size(&oh) != 2 || !wordIs(&oh, 0, "data") {
+            if !wordIs(&oh, 0, "data") || (size(&oh) != 2 && size(&oh) != 4) {
                 return Option::Some { value: String::fromStr("ownership handoff: malformed ownership data count") };
+            };
+            if size(&oh) = 4 {
+                let Option::Some { value: count } = integerAt(&oh, 3) else { return badConditionHeader(); };
+                if frame.mirCount <= 0 || !wordIs(&oh, 2, "dropif") || count <= 0 || count > n - ls.pos || oh != normalizeNumbers(clone(oh)) { return badConditionHeader(); };
+                frame.dropCount = count;
             };
             let Option::Some { value: ownNV } = integerAt(&oh, 1) else {
                 return Option::Some { value: String::fromStr("ownership handoff: malformed ownership data count") };
@@ -326,6 +363,12 @@ fn scanPayload<'a>(tv: Str<'a>, ls: &mut Lines, frame: &mut ReplyFrame) -> Optio
                 dSkip = ls.nextLine(tv);
             };
             frame.ownEnd = ls.pos;
+            if frame.dropCount > 0 {
+                for i in 0..frame.dropCount {
+                    if ls.pos >= n { return badConditionHeader(); };
+                    skip = ls.nextLine(tv);
+                };
+            };
         } else {
             if peekPos >= 0 { ls.pos = peekPos; };
         };
@@ -496,7 +539,7 @@ fn scanFrames<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, checkInterfaces:
             // Lowering also reports broken compiler arenas as `mir refused`.
             // Accept only source diagnostics, after checking the optional ownership trailer.
             trailer = ReplyFrame { pkg: pkg, hasSub: hasSub, sub: sub, loweringStd: loweringStd, ifaceLines: ifaceLines,
-                mirStart: ls.pos, mirCount: 0, ownStart: 0, ownEnd: 0, payloadError: Option::None };
+                mirStart: ls.pos, mirCount: 0, ownStart: 0, ownEnd: 0, dropCount: 0, payloadError: Option::None };
             if let Option::Some { value: err } = scanPayload(tv, ls, &mut trailer) { return frameErr(err); };
             if ls.pos >= n || !tv.endsWith("end\n") { return frameErr(String::fromStr("ownership handoff: malformed lowering refusal")); };
             if trailer.ownStart != 0 && !validReplyAst(tv, trailer.ownStart, trailer.ownEnd, "ownership") {
@@ -519,7 +562,7 @@ fn scanFrames<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, checkInterfaces:
             return frameErr(String::fromStr("ownership handoff: malformed mir count"));
         };
         frame = ReplyFrame { pkg: pkg, hasSub: hasSub, sub: sub, loweringStd: loweringStd, ifaceLines: ifaceLines,
-            mirStart: ls.pos, mirCount: mirNV, ownStart: 0, ownEnd: 0, payloadError: Option::None };
+            mirStart: ls.pos, mirCount: mirNV, ownStart: 0, ownEnd: 0, dropCount: 0, payloadError: Option::None };
         err = scanPayload(tv, ls, &mut frame);
         failed = err is Option::Some;
         frame.payloadError = err;
@@ -530,7 +573,55 @@ fn scanFrames<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, checkInterfaces:
     return Result::Ok { value: false };
 };
 
+// Only the declaring unit can extend a checked candidate. Imported rows may be filtered by the handoff.
+fn attachDropConditions(text: &String, frame: &ReplyFrame, protocols: &List<TransportRow>, declared: &HashSet<String>, p: &mut FullProgram) -> Bool writes(p) ~ {
+    if frame.ownEnd < 0 || frame.ownEnd >= size(&text.bytes) || frame.dropCount <= 0 || frame.dropCount > size(&p.ownership) { return false; };
+    provider = String::new();
+    for entry in protocols {
+        if entry.key.eqStr("Drop") && size(&entry.values) = 1 { provider = clone(get(&entry.values, 0)); };
+    };
+    if provider.isEmpty() || (frame.hasSub && frame.sub.isEmpty()) { return false; };
+    tv = text.asStr();
+    ls = Lines { pos: frame.ownEnd };
+    cursor = 0;
+    for i in 0..frame.dropCount {
+        if ls.pos >= tv.bytes.len { return false; };
+        line = ls.nextLine(tv);
+        if line.bytes.len > lineLimit() { return false; };
+        let Option::Some { value: row } = tokenizeMirStr(line).out else { return false; };
+        if size(&row) < 4 || !quotedAt(&row, 0) || !wordIs(&row, 1, "dropif") || row != normalizeNumbers(clone(row)) { return false; };
+        owner = textStrAt(&row, 0);
+        if !declared.contains(&owner) { return false; };
+        // Checked AST ownership rows are unique and sorted. Conditions follow the same order.
+        while cursor < size(&p.ownership) && !owner.sameString(&get(p.ownership, cursor).name)
+            [{ affirm cursor >= 0; }]
+            shrinks size(&p.ownership) - cursor
+        { cursor = cursor + 1; };
+        if cursor < 0 || cursor >= size(&p.ownership) { return false; };
+        fact = clone(get(&p.ownership, cursor));
+        if size(&fact.tokens) != 9 || !textStrAt(&fact.tokens, 3).sameString(&provider) { return false; };
+        for j in 1..size(&row) { fact.tokens.push(clone(get(&row, j))); };
+        let Option::Some { value: desc } = decodeDropCondition(p, &fact.tokens) else { return false; };
+        // An imported declaration can still have originDef = -1. A root frame maps none to "".
+        for id in [desc.ownerDef, desc.hookDef] {
+            if id < 0 || id >= size(&p.defs) { return false; };
+            d = &get(p.defs, id);
+            if (*d).pkg != frame.pkg || (*d).modu != frame.sub { return false; };
+        };
+        fact.defId = desc.ownerDef;
+        p.ownership.set(cursor, fact);
+        cursor = cursor + 1;
+    };
+    return true;
+};
+
 fn decodeFrame(text: &String, frame: &ReplyFrame) -> HandoffResult ~ {
+    res = decodeFrameMetadata(text, frame);
+    if res.ok && frame.dropCount > 0 { return handoffErr(String::fromStr("ownership handoff: conditional Drop is not enabled")); };
+    return res;
+};
+
+fn decodeFrameMetadata(text: &String, frame: &ReplyFrame) -> HandoffResult ~ {
     tv = text.asStr();
     n = tv.bytes.len;
     mirNV = frame.mirCount;
@@ -560,7 +651,7 @@ fn decodeFrame(text: &String, frame: &ReplyFrame) -> HandoffResult ~ {
     };
     labelCow = renderModLabelCow(&frame.pkg, frame.hasSub, &frame.sub);
     lv = labelCow.asStr();
-    return applyOwnershipHandoffCore(lv, mirRows, hasOwnership, ast);
+    return applyOwnershipHandoffCore(lv, mirRows, hasOwnership, ast, text, frame);
 };
 
 // Thread creation can fail without running the closure; that frame's cell stays empty and
