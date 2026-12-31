@@ -1,22 +1,34 @@
 // Compiled as the validation module entry only for proof requests.
+import std::bitset::bitset { BitSet };
 import std::string::string { Format };
 
 import data::validator::validator {
+    ApplicationTerm,
     BigInt,
+    ExecutionBlock,
+    ExecutionEnd,
+    ExecutionState,
+    ExecutionStep,
+    ForallTemplate,
+    LimitHints,
     StepOutcome,
-    decodeWireFunction,
-    wireReadInt,
-    wireSkipWs,
+    TemplateNodeKind,
+    TermAllocator,
     ValInt,
-    smallToBig,
     ValidationOutcome,
     ValidatorBuiltin,
     ValidatorContext,
     ValidatorFn,
     ValidatorRelation,
     constantKindToTag,
+    decodeWireFunction,
     isBuiltinFn,
-    validatorBuiltinToTag
+    noLimitHints,
+    smallToBig,
+    templateWellFormed,
+    validatorBuiltinToTag,
+    wireReadInt,
+    wireSkipWs
 };
 import data::validator::verdict {
     outcomeBlock,
@@ -27,36 +39,167 @@ import data::validator::verdict {
 };
 
 import validation::batch { driverReadAll, runBatch };
-import validation::context { closeContext, integerValueIn };
-import validation::diagnosticFacts { ProofRead, ProofReadPair };
-import validation::diagnostics { ProofGoal, ProofObservation, ProofVisit, proofObservation };
+import validation::context {
+    analyzeContext,
+    closeContext,
+    integerValue,
+    integerValueIn,
+    signFacts
+};
+import validation::diagnosticFacts { ProofRead, ProofReadPair, directProofReadPair };
+import validation::diagnostics {
+    ProofObservation,
+    ProofVisit,
+    appendDeltas,
+    proofObservation
+};
 import validation::execution {
-    checkInSlices,
-    indexTo,
-    maxScopeDepth,
-    lastRung,
-    localGoal,
-    rowSplitBudgetDefault,
-    rowSplitBudgetSmallContext,
-    rowSplitMaxDepth,
-    rungAnswer,
-    satBudgetDefault,
-    satBudgetLargeContext,
-    satMaxDepth,
-    sliceBudgets,
-    matchedTemplateLimit,
-    saturationInstanceLimit,
-    zeroBinderCandidateLimit
+    assumeBooleanFact, assumeRelation, checkInSlices, contextSizes, executeStepsWithin,
+    existingApplication, indexTo, largeContextAppThreshold, lastRung, localGoal,
+    matchedTemplateLimit, maxScopeDepth, rowSplitBudgetDefault, rowSplitBudgetSmallContext,
+    rowSplitMaxDepth, rungAnswer, satBudgetDefault, satBudgetLargeContext, satMaxDepth,
+    saturationInstanceLimit, sliceBudgets, templateGuardSeeds, zeroBinderCandidateLimit
 };
 import validation::flow { sweepObserved };
-import validation::model { FactIndex, IntegerLookup, ValidatorGoal };
-import validation::relations { leastClasses, sameIn };
-import validation::slice { goalSlice, goalSliceWithRadius, nearApplications };
+import validation::joins {
+    constantTermWithValue, equalToAny, freshAlloc, nearTerms, rowMaxRangeSplits, rowMaxWriteSplits,
+    splitAtBound, splitAtWrite, writeOf
+};
+import validation::linear { linearEntails };
+import validation::model {
+    BlockedGuard, ClosedFacts, DoneKey, FactIndex, IntegerLookup, NodeTerms, RoundResult,
+    SatInstance, SatProof, SatWork, Saturated, Saturation, SignFacts, SplitResult, StepsRun,
+    TermRelation, ValidatorGoal, ValueLookup
+};
+import validation::relations { boolAt, emptyIntMap, intAt, leastClasses, sameIn };
+import validation::saturation {
+    buildTemplateInstance, closedFacts, closedHolds, generationOf, keyDone, knownClosure,
+    noBlocked, noClosed, noDoneKeys, proveBySaturation, sameClass, saturate, saturateFrames,
+    saturateRangeFacts, saturateTemplates, templateDepends, templateTerms, templateTriggers,
+    templateUsesIndex, templateWouldInstantiate
+};
+import validation::slice {
+    GoalSlice, chainWalk, expandTerm, extendGoalSlice, goalSlice, goalSliceWithRadius, goalTerms,
+    inContextOrder, indexFacts, linkConstants, nearApplications, noFactIndex, sliceReachMut,
+    termCost
+};
+import validation::state { resolveValue };
+import validation::state { booleanCheck, goalSides };
 import validation::validation { entailsGoal };
+import validation::valint { viIsZero };
 
 struct ProofWriteHint { pub sameIndex: Bool, pub readIndex: Option<Int> };
 impl Clone for ProofWriteHint { };
 impl Copy for ProofWriteHint { };
+
+struct ProofGoal { pub relation: ValidatorRelation, pub left: Int, pub right: Int };
+impl Clone for ProofGoal { };
+impl Copy for ProofGoal { };
+
+struct ResolvedVisit {
+    pub block: Int,
+    pub step: Int,
+    pub kind: Int,
+    pub nested: Bool,
+    pub outcome: StepOutcome,
+    pub goal: Option<ProofGoal>,
+    pub reads: Option<ProofReadPair>,
+    pub state: ExecutionState,
+    pub index: FactIndex,
+    pub failedSteps: List<ExecutionStep>,
+    pub factSpans: List<Int>,
+};
+
+struct OriginTag { pub block: Int, pub step: Int, pub phase: Int };
+impl Clone for OriginTag { };
+impl Copy for OriginTag { };
+
+struct TemplateSig { pub primarySymbol: Int, pub primaryBuiltin: Int, pub zeroBinder: Bool };
+impl Clone for TemplateSig { };
+impl Copy for TemplateSig { };
+
+struct EffectiveCheck {
+    pub found: Bool,
+    pub isInner: Bool,
+    pub goal: ProofGoal,
+    pub state: ExecutionState,
+    pub index: FactIndex,
+    pub factSpans: List<Int>,
+};
+
+struct TemplateGroup {
+    pub block: Int,
+    pub stepStart: Int,
+    pub stepEnd: Int,
+    pub phase: Int,
+    pub primarySymbol: Int,
+    pub primaryBuiltin: Int,
+    pub zeroBinder: Bool,
+    pub stored: Int,
+    pub matched: Int,
+    pub skipped: Int,
+};
+impl Clone for TemplateGroup { };
+impl Copy for TemplateGroup { };
+
+struct SatGroup {
+    pub kind: Int,
+    pub block: Int,
+    pub stepStart: Int,
+    pub stepEnd: Int,
+    pub phase: Int,
+    pub primarySymbol: Int,
+    pub primaryBuiltin: Int,
+    pub instances: Int,
+    pub accepted: Int,
+    pub blocked: Int,
+    pub dropped: Int,
+};
+impl Clone for SatGroup { };
+impl Copy for SatGroup { };
+
+struct SliceOriginGroup {
+    pub block: Int,
+    pub step: Int,
+    pub phase: Int,
+    pub facts: Int,
+    pub cost: Int,
+    pub eqs: Int,
+    pub apps: Int,
+    pub ords: Int,
+    pub diffs: Int,
+    pub vars: Int,
+    pub dfs: Int,
+};
+impl Clone for SliceOriginGroup { };
+impl Copy for SliceOriginGroup { };
+
+struct HubEntry {
+    pub term: Int,
+    pub weight: Int,
+    pub skipped: Bool,
+    pub defSymbol: Int,
+    pub defBuiltin: Int,
+    pub block: Int,
+    pub step: Int,
+    pub phase: Int,
+};
+impl Clone for HubEntry { };
+impl Copy for HubEntry { };
+
+struct RowTargetGroup {
+    pub kind: Int,
+    pub listTerm: Int,
+    pub block: Int,
+    pub step: Int,
+    pub phase: Int,
+    pub defSymbol: Int,
+    pub splitsUsed: Int,
+    pub attempts: Int,
+    pub skipped: Int,
+};
+impl Clone for RowTargetGroup { };
+impl Copy for RowTargetGroup { };
 
 fn knownSmallInt(context: &ValidatorContext, classes: &HashMap<Int, Int>, term: Int) -> Option<Int> {
     found = integerValueIn(classes, context.constants, term);
@@ -104,6 +247,44 @@ fn relationName(relation: ValidatorRelation) -> Str<'static> {
         ValidatorRelation::Less => { return "less"; },
         ValidatorRelation::AtMost => { return "at_most"; },
     };
+};
+
+fn phaseName(phase: Int) -> Str<'static> {
+    if phase = 1 { return "entry_precondition"; };
+    if phase = 2 { return "block_step"; };
+    if phase = 3 { return "loop_invariant"; };
+    if phase = 4 { return "inferred_invariant"; };
+    if phase = 5 { return "branch_guard"; };
+    if phase = 6 { return "branch_join"; };
+    return "initial";
+};
+
+fn builtinName(tag: Int) -> Str<'static> {
+    if tag = 0 { return "add"; };
+    if tag = 1 { return "sub"; };
+    if tag = 2 { return "mul"; };
+    if tag = 3 { return "div"; };
+    if tag = 4 { return "mod"; };
+    if tag = 5 { return "eq"; };
+    if tag = 6 { return "neq"; };
+    if tag = 7 { return "lt"; };
+    if tag = 8 { return "le"; };
+    if tag = 9 { return "gt"; };
+    if tag = 10 { return "ge"; };
+    if tag = 11 { return "list_lit"; };
+    if tag = 12 { return "size"; };
+    if tag = 13 { return "get"; };
+    if tag = 14 { return "array_lit"; };
+    if tag = 15 { return "push"; };
+    if tag = 16 { return "set"; };
+    if tag = 17 { return "pop"; };
+    if tag = 18 { return "new_array"; };
+    if tag = 19 { return "forall_eq_range"; };
+    if tag = 20 { return "forall_neq_const"; };
+    if tag = 21 { return "forall_eq_const"; };
+    if tag = 22 { return "forall_shift"; };
+    if tag = 23 { return "bit_and"; };
+    return "builtin";
 };
 
 fn jsonInt(out: &mut String, value: Int) -> Int writes(out) {
@@ -289,7 +470,1538 @@ fn jsonOptionalInt(out: &mut String, value: Option<Int>) -> Int writes(out) {
     return out.pushStrView("null");
 };
 
-fn jsonExplanation(out: &mut String, visit: &ProofVisit, goal: &ProofGoal, index: &FactIndex, facts: &ValidatorContext) -> Int writes(out) {
+fn jsonNullableSymbol(out: &mut String, sym: Int) -> Int writes(out) {
+    if sym >= 0 { return jsonInt(out, sym); };
+    return out.pushStrView("null");
+};
+
+fn jsonNullableBuiltin(out: &mut String, tag: Int) -> Int writes(out) {
+    if tag >= 0 {
+        out.pushStrView("\"");
+        out.pushStrView(builtinName(tag));
+        return out.pushStrView("\"");
+    };
+    return out.pushStrView("null");
+};
+
+// ---- Budget-crowding origin collection & attribution (inspector-only) ----
+
+fn collectStepsTemplateOrigins(steps: &List<ExecutionStep>, block: Int, phase: Int, fixedStep: Int, depth: Int, origins: &mut HashMap<Int, OriginTag>) -> Int writes(origins)
+    [{ affirm depth >= 0; }]
+    [{}]
+    shrinks depth
+{
+    for si in 0..size(steps) {
+        st = get(steps, si);
+        at = if fixedStep >= 0 { fixedStep } else { si };
+        if st is ExecutionStep::AssumeForall {
+            t = (st as ExecutionStep::AssumeForall).template;
+            origins.insert(t.id, OriginTag { block: block, step: at, phase: phase });
+        } else if (st is ExecutionStep::Scoped) && depth > 0 {
+            d0 = collectStepsTemplateOrigins((st as ExecutionStep::Scoped).steps, block, phase, at, depth - 1, origins);
+        };
+    };
+    return 0;
+};
+
+fn collectTemplateOrigins(initial: &ExecutionState, blocks: &List<ExecutionBlock>) -> HashMap<Int, OriginTag> {
+    origins = HashMap::new();
+    for ti in 0..size(initial.templates) {
+        origins.insert(get(initial.templates, ti).id, OriginTag { block: -2, step: -1, phase: 0 });
+    };
+    dLim = maxScopeDepth();
+    for bi in 0..size(blocks) {
+        blk = get(blocks, bi);
+        phase = if blk.id = -1 { 1 } else { 2 };
+        d0 = collectStepsTemplateOrigins(blk.steps, blk.id, phase, -1, dLim, &mut origins);
+        if blk.end is ExecutionEnd::Branch {
+            br = blk.end as ExecutionEnd::Branch;
+            d1 = collectStepsTemplateOrigins(br.yesSteps, blk.id, 5, -1, dLim, &mut origins);
+            d2 = collectStepsTemplateOrigins(br.noSteps, blk.id, 5, -1, dLim, &mut origins);
+        } else if blk.end is ExecutionEnd::Loop {
+            lp = blk.end as ExecutionEnd::Loop;
+            d3 = collectStepsTemplateOrigins(lp.assumptions, blk.id, 3, -1, dLim, &mut origins);
+            d4 = collectStepsTemplateOrigins(lp.checks, blk.id, 3, -1, dLim, &mut origins);
+        } else if blk.end is ExecutionEnd::LoopCfg {
+            lpc = blk.end as ExecutionEnd::LoopCfg;
+            d5 = collectStepsTemplateOrigins(lpc.assumptions, blk.id, 3, -1, dLim, &mut origins);
+            d6 = collectStepsTemplateOrigins(lpc.checks, blk.id, 3, -1, dLim, &mut origins);
+        };
+    };
+    return origins;
+};
+
+fn lookupTemplateOrigin(origins: &HashMap<Int, OriginTag>, tplId: Int) -> OriginTag {
+    idx = origins.lookupIndex(&tplId);
+    if idx >= 0 { return *origins.valueRefAt(idx); };
+    return OriginTag { block: -2, step: -1, phase: 0 };
+};
+
+fn truncateActiveSpans(spans: &List<Int>, kind: Int, lim: Int) -> List<Int> {
+    out = [];
+    total = size(spans);
+    n = total / 6;
+    for i in 0..n {
+        base = i *| 6;
+        if base >= 0 && base <= total - 6 {
+            k = get(spans, base);
+            b = get(spans, base + 1);
+            a = get(spans, base + 2);
+            if k != kind {
+                out.push(k);
+                out.push(b);
+                out.push(a);
+                out.push(get(spans, base + 3));
+                out.push(get(spans, base + 4));
+                out.push(get(spans, base + 5));
+            } else if b < lim {
+                end = if a < lim { a } else { lim };
+                if end > b {
+                    out.push(k);
+                    out.push(b);
+                    out.push(end);
+                    out.push(get(spans, base + 3));
+                    out.push(get(spans, base + 4));
+                    out.push(get(spans, base + 5));
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn resolveFactSpans(raw: &List<Int>) -> List<Int> {
+    let cur: List<Int> = [];
+    let waiting: List<List<Int>> = [];
+    let frameBases: List<Int> = [];
+    let snaps: List<List<Int>> = [];
+    let pendingExits: List<Int> = [];
+    let pendingBody: List<Int> = [];
+    let lastExits: List<List<Int>> = [];
+    let lastBody: List<List<Int>> = [];
+    let exitPool: List<List<Int>> = [];
+    let exitBases: List<Int> = [];
+    total = size(raw);
+    n = total / 6;
+    for i in 0..n {
+        base = i *| 6;
+        if base >= 0 && base <= total - 6 {
+            k = get(raw, base);
+            b = get(raw, base + 1);
+            a = get(raw, base + 2);
+            if k >= 0 && k < 7 {
+                cur.push(k);
+                cur.push(b);
+                cur.push(a);
+                cur.push(get(raw, base + 3));
+                cur.push(get(raw, base + 4));
+                cur.push(get(raw, base + 5));
+            } else if k = -1 {
+                frameBases.push(size(&waiting));
+                waiting.push(clone(cur));
+            } else if k = -2 {
+                waiting.push(clone(cur));
+            } else if k = -3 {
+                nf = size(&frameBases);
+                if nf > 0 {
+                    idx = get(&frameBases, nf - 1) +| b;
+                    if idx >= 0 && idx < size(&waiting) {
+                        cur = clone(get(&waiting, idx));
+                    };
+                };
+            } else if k = -4 {
+                cur = truncateActiveSpans(&cur, b, a);
+            } else if k = -5 {
+                snaps.push(clone(cur));
+            } else if k = -6 {
+                ns = size(&snaps);
+                if ns > 0 {
+                    cur = clone(get(&snaps, ns - 1));
+                    if b = 0 { snaps.pop(); };
+                };
+            } else if k = -7 {
+                pendingExits.push(b);
+            } else if k = -8 {
+                pendingBody.push(b);
+            } else if k = -9 {
+                nf = size(&frameBases);
+                if nf > 0 {
+                    fb = get(&frameBases, nf - 1);
+                    frameBases.pop();
+                    let nextExits: List<List<Int>> = [];
+                    for ei in 0..size(&pendingExits) {
+                        idx = fb +| get(&pendingExits, ei);
+                        if idx >= 0 && idx < size(&waiting) {
+                            nextExits.push(clone(get(&waiting, idx)));
+                        } else {
+                            nextExits.push([]);
+                        };
+                    };
+                    let nextBody: List<List<Int>> = [];
+                    for bi in 0..size(&pendingBody) {
+                        idx = fb +| get(&pendingBody, bi);
+                        if idx >= 0 && idx < size(&waiting) {
+                            nextBody.push(clone(get(&waiting, idx)));
+                        } else {
+                            nextBody.push([]);
+                        };
+                    };
+                    if fb < 0 { fb = 0; };
+                    while size(&waiting) > fb && size(&waiting) > 0 shrinks size(waiting) {
+                        waiting.pop();
+                    };
+                    lastExits = nextExits;
+                    lastBody = nextBody;
+                };
+                pendingExits = [];
+                pendingBody = [];
+            } else if k = -10 {
+                ns = size(&snaps);
+                if ns > 0 {
+                    cur = clone(get(&snaps, ns - 1));
+                    snaps.pop();
+                };
+                if b > 0 {
+                    for ei in 0..b {
+                        if ei < size(&lastExits) {
+                            waiting.push(clone(get(&lastExits, ei)));
+                        } else {
+                            waiting.push([]);
+                        };
+                    };
+                };
+            } else if k = -11 {
+                if size(&lastBody) > 0 {
+                    cur = clone(get(&lastBody, 0));
+                };
+            } else if k = -12 {
+                exitBases.push(size(&exitPool));
+                for ei in 0..size(&lastExits) {
+                    exitPool.push(clone(get(&lastExits, ei)));
+                };
+            } else if k = -13 {
+                neb = size(&exitBases);
+                if neb > 0 {
+                    eb = get(&exitBases, neb - 1);
+                    exitBases.pop();
+                    if eb < 0 { eb = 0; };
+                    let combined: List<List<Int>> = [];
+                    epLen = size(&exitPool);
+                    if eb < epLen {
+                        for pi in eb..epLen {
+                            combined.push(clone(get(&exitPool, pi)));
+                        };
+                    };
+                    for li in 0..size(&lastExits) {
+                        combined.push(clone(get(&lastExits, li)));
+                    };
+                    while size(&exitPool) > eb && size(&exitPool) > 0 shrinks size(exitPool) {
+                        exitPool.pop();
+                    };
+                    lastExits = combined;
+                };
+            } else if k = -14 {
+                if b = 1 {
+                    lastExits = [clone(cur)];
+                } else {
+                    lastExits = [];
+                };
+            };
+        };
+    };
+    return cur;
+};
+
+fn lookupFactOrigin(spans: &List<Int>, kind: Int, pos: Int) -> OriginTag {
+    total = size(spans);
+    n = total / 6;
+    for back in 0..n {
+        base = (n - 1 - back) *| 6;
+        if base >= 0 && base <= total - 6 {
+            if get(spans, base) = kind && pos >= get(spans, base + 1) && pos < get(spans, base + 2) {
+                return OriginTag { block: get(spans, base + 3), step: get(spans, base + 4), phase: get(spans, base + 5) };
+            };
+        };
+    };
+    return OriginTag { block: -2, step: -1, phase: 0 };
+};
+
+fn templateSignature(t: &ForallTemplate) -> TemplateSig {
+    zb = templateUsesIndex(t, templateDepends(t)) = false;
+    sym = -1;
+    bi = -1;
+    // Prefer a symbol appearing in the body relation's root nodes, then scan all nodes.
+    n = size(t.nodes);
+    roots = [t.body.left, t.body.right];
+    for ri in 0..size(roots) {
+        rn = get(roots, ri);
+        if rn >= 0 && rn < n {
+            nd = get(t.nodes, rn);
+            if nd.kind is TemplateNodeKind::Call {
+                if nd.function is ValidatorFn::Symbol {
+                    if sym < 0 { sym = (nd.function as ValidatorFn::Symbol).id; };
+                } else {
+                    if bi < 0 { bi = validatorBuiltinToTag((nd.function as ValidatorFn::Builtin).op); };
+                };
+            };
+        };
+    };
+    for ni in 0..n {
+        nd = get(t.nodes, ni);
+        if nd.kind is TemplateNodeKind::Call {
+            if nd.function is ValidatorFn::Symbol {
+                if sym < 0 { sym = (nd.function as ValidatorFn::Symbol).id; };
+            } else {
+                if bi < 0 { bi = validatorBuiltinToTag((nd.function as ValidatorFn::Builtin).op); };
+            };
+        };
+    };
+    return TemplateSig { primarySymbol: sym, primaryBuiltin: bi, zeroBinder: zb };
+};
+
+fn replayScopedFailure(state: ExecutionState, index: FactIndex, steps: &List<ExecutionStep>, block: Int, outerStep: Int, spans: List<Int>, depth: Int) -> EffectiveCheck
+    [{ affirm depth >= 0; }]
+    [{}]
+    shrinks depth
+{
+    curState = state;
+    curIndex = index;
+    curSpans = spans;
+    for si in 0..size(steps) {
+        st = get(steps, si);
+        bSizes = contextSizes(&curState);
+        StepsRun { result: stepped, index: nextIndex } = executeStepsWithin(clone(curState), clone(curIndex), [clone(st)], depth);
+        if stepped.outcome is StepOutcome::Unproved {
+            if st is ExecutionStep::Check {
+                gOpt = proofGoal(&curState, &st, stepped.outcome);
+                if gOpt is Option::Some {
+                    return EffectiveCheck { found: true, isInner: true, goal: (gOpt as Option::Some).value, state: curState, index: curIndex, factSpans: curSpans };
+                };
+            } else if (st is ExecutionStep::Scoped) && depth > 0 {
+                return replayScopedFailure(curState, curIndex, (st as ExecutionStep::Scoped).steps, block, outerStep, curSpans, depth - 1);
+            };
+            return EffectiveCheck { found: false, isInner: true, goal: ProofGoal { relation: ValidatorRelation::Equal, left: 0, right: 0 }, state: curState, index: curIndex, factSpans: curSpans };
+        };
+        if !(stepped.outcome is StepOutcome::Ok) {
+            return EffectiveCheck { found: false, isInner: true, goal: ProofGoal { relation: ValidatorRelation::Equal, left: 0, right: 0 }, state: curState, index: curIndex, factSpans: curSpans };
+        };
+        curState = stepped.state;
+        curIndex = nextIndex;
+        aSizes = contextSizes(&curState);
+        dSp = appendDeltas(&mut curSpans, &bSizes, &aSizes, false, block, outerStep, 2);
+    };
+    return EffectiveCheck { found: false, isInner: true, goal: ProofGoal { relation: ValidatorRelation::Equal, left: 0, right: 0 }, state: curState, index: curIndex, factSpans: curSpans };
+};
+
+fn proofGoal(state: &ExecutionState, step: &ExecutionStep, outcome: StepOutcome) -> Option<ProofGoal> {
+    if step is ExecutionStep::Check {
+        check = step as ExecutionStep::Check;
+        left = resolveValue(state, check.left);
+        right = resolveValue(state, check.right);
+        if left is ValueLookup::Found && right is ValueLookup::Found {
+            return Option::Some { value: ProofGoal { relation: check.relation, left: (left as ValueLookup::Found).term, right: (right as ValueLookup::Found).term } };
+        };
+    };
+    return Option::None;
+};
+
+fn resolveVisit(raw: &ProofVisit) -> Option<ResolvedVisit> {
+    activeSpans = resolveFactSpans(&raw.factSpans);
+    if raw.kind = 3 {
+        i = raw.step;
+        if i < 0 || i >= size(&raw.failedSteps) { return Option::None; };
+        curState = clone(raw.state);
+        curIndex = clone(raw.index);
+        spans = activeSpans;
+        phase = if raw.block = -1 { 1 } else { 2 };
+        for at in 0..i {
+            bSizes = contextSizes(&curState);
+            StepsRun { result: stepped, index: nextIndex } = executeStepsWithin(curState, curIndex, [clone(get(&raw.failedSteps, at))], maxScopeDepth());
+            if !(stepped.outcome is StepOutcome::Ok) { return Option::None; };
+            curState = stepped.state;
+            curIndex = nextIndex;
+            aSizes = contextSizes(&curState);
+            dAdd = appendDeltas(&mut spans, &bSizes, &aSizes, false, raw.block, at, phase);
+        };
+        step = get(&raw.failedSteps, i);
+        tryStep = executeStepsWithin(clone(curState), clone(curIndex), [clone(step)], maxScopeDepth());
+        outc = tryStep.result.outcome;
+        kind = if step is ExecutionStep::Scoped { 2 } else { 0 };
+        goal = proofGoal(&curState, step, outc);
+        reads = if outc is StepOutcome::Unproved { directProofReadPair(&curState, &raw.failedSteps, i) } else { Option::None };
+        failed = if outc is StepOutcome::Unproved { [clone(step)] } else { [] };
+        return Option::Some {
+            value: ResolvedVisit {
+                block: raw.block, step: i, kind: kind, nested: raw.nested, outcome: outc,
+                goal: goal, reads: reads, state: curState, index: curIndex, failedSteps: failed, factSpans: spans
+            }
+        };
+    };
+    if raw.kind = 4 {
+        return Option::Some {
+            value: ResolvedVisit {
+                block: raw.block, step: raw.step, kind: 2, nested: raw.nested, outcome: raw.outcome,
+                goal: Option::None, reads: Option::None, state: clone(raw.state), index: clone(raw.index),
+                failedSteps: clone(raw.failedSteps), factSpans: activeSpans
+            }
+        };
+    };
+    if raw.kind = 1 {
+        return Option::Some {
+            value: ResolvedVisit {
+                block: raw.block, step: raw.step, kind: 1, nested: raw.nested, outcome: raw.outcome,
+                goal: Option::None, reads: Option::None, state: clone(raw.state), index: clone(raw.index),
+                failedSteps: [], factSpans: activeSpans
+            }
+        };
+    };
+    i = raw.step;
+    if i < 0 || i >= size(&raw.failedSteps) {
+        return Option::Some {
+            value: ResolvedVisit {
+                block: raw.block, step: raw.step, kind: raw.kind, nested: raw.nested, outcome: raw.outcome,
+                goal: Option::None, reads: Option::None, state: clone(raw.state), index: clone(raw.index),
+                failedSteps: [], factSpans: activeSpans
+            }
+        };
+    };
+    step = get(&raw.failedSteps, i);
+    goal = proofGoal(&raw.state, step, raw.outcome);
+    reads = if raw.outcome is StepOutcome::Unproved { directProofReadPair(&raw.state, &raw.failedSteps, i) } else { Option::None };
+    failed = if raw.outcome is StepOutcome::Unproved { [clone(step)] } else { [] };
+    return Option::Some {
+        value: ResolvedVisit {
+            block: raw.block, step: i, kind: raw.kind, nested: raw.nested, outcome: raw.outcome,
+            goal: goal, reads: reads, state: clone(raw.state), index: clone(raw.index),
+            failedSteps: failed, factSpans: activeSpans
+        }
+    };
+};
+
+fn resolveEffectiveCheck(visit: &ResolvedVisit) -> EffectiveCheck {
+    if visit.goal is Option::Some {
+        return EffectiveCheck {
+            found: true,
+            isInner: false,
+            goal: (visit.goal as Option::Some).value,
+            state: clone(visit.state),
+            index: clone(visit.index),
+            factSpans: clone(visit.factSpans),
+        };
+    };
+    if size(&visit.failedSteps) > 0 {
+        fs = clone(get(&visit.failedSteps, 0));
+        if fs is ExecutionStep::Check {
+            gOpt = proofGoal(&visit.state, &fs, visit.outcome);
+            if gOpt is Option::Some {
+                return EffectiveCheck {
+                    found: true,
+                    isInner: true,
+                    goal: (gOpt as Option::Some).value,
+                    state: clone(visit.state),
+                    index: clone(visit.index),
+                    factSpans: clone(visit.factSpans),
+                };
+            };
+        } else if fs is ExecutionStep::Scoped {
+            return replayScopedFailure(clone(visit.state), clone(visit.index), (fs as ExecutionStep::Scoped).steps, visit.block, visit.step, clone(visit.factSpans), maxScopeDepth());
+        };
+    };
+    return EffectiveCheck {
+        found: false,
+        isInner: false,
+        goal: ProofGoal { relation: ValidatorRelation::Equal, left: 0, right: 0 },
+        state: clone(visit.state),
+        index: clone(visit.index),
+        factSpans: clone(visit.factSpans),
+    };
+};
+
+fn addTemplateGroup(groups: &mut List<TemplateGroup>, orig: OriginTag, sig: TemplateSig, isMatched: Bool, isSkipped: Bool) -> Int writes(groups) {
+    for gi in 0..size(groups) {
+        g = get(groups, gi);
+        if g.block = orig.block && g.phase = orig.phase && g.primarySymbol = sig.primarySymbol && g.primaryBuiltin = sig.primaryBuiltin && g.zeroBinder = sig.zeroBinder {
+            s0 = if orig.step >= 0 && (g.stepStart < 0 || orig.step < g.stepStart) { orig.step } else { g.stepStart };
+            s1 = if orig.step > g.stepEnd { orig.step } else { g.stepEnd };
+            groups.set(gi, TemplateGroup {
+                block: g.block,
+                stepStart: s0,
+                stepEnd: s1,
+                phase: g.phase,
+                primarySymbol: g.primarySymbol,
+                primaryBuiltin: g.primaryBuiltin,
+                zeroBinder: g.zeroBinder,
+                stored: g.stored +| 1,
+                matched: g.matched +| (if isMatched { 1 } else { 0 }),
+                skipped: g.skipped +| (if isSkipped { 1 } else { 0 }),
+            });
+            return 0;
+        };
+    };
+    groups.push(TemplateGroup {
+        block: orig.block,
+        stepStart: orig.step,
+        stepEnd: orig.step,
+        phase: orig.phase,
+        primarySymbol: sig.primarySymbol,
+        primaryBuiltin: sig.primaryBuiltin,
+        zeroBinder: sig.zeroBinder,
+        stored: 1,
+        matched: if isMatched { 1 } else { 0 },
+        skipped: if isSkipped { 1 } else { 0 },
+    });
+    return 0;
+};
+
+fn addSatGroup(groups: &mut List<SatGroup>, kind: Int, orig: OriginTag, sym: Int, bi: Int, instInc: Int, accInc: Int, blkInc: Int, dropInc: Int) -> Int writes(groups) {
+    for gi in 0..size(groups) {
+        g = get(groups, gi);
+        if g.kind = kind && g.block = orig.block && g.phase = orig.phase && g.primarySymbol = sym && g.primaryBuiltin = bi {
+            s0 = if orig.step >= 0 && (g.stepStart < 0 || orig.step < g.stepStart) { orig.step } else { g.stepStart };
+            s1 = if orig.step > g.stepEnd { orig.step } else { g.stepEnd };
+            groups.set(gi, SatGroup {
+                kind: g.kind,
+                block: g.block,
+                stepStart: s0,
+                stepEnd: s1,
+                phase: g.phase,
+                primarySymbol: g.primarySymbol,
+                primaryBuiltin: g.primaryBuiltin,
+                instances: g.instances +| instInc,
+                accepted: g.accepted +| accInc,
+                blocked: g.blocked +| blkInc,
+                dropped: g.dropped +| dropInc,
+            });
+            return 0;
+        };
+    };
+    groups.push(SatGroup {
+        kind: kind,
+        block: orig.block,
+        stepStart: orig.step,
+        stepEnd: orig.step,
+        phase: orig.phase,
+        primarySymbol: sym,
+        primaryBuiltin: bi,
+        instances: instInc,
+        accepted: accInc,
+        blocked: blkInc,
+        dropped: dropInc,
+    });
+    return 0;
+};
+
+fn addSliceOrigin(groups: &mut List<SliceOriginGroup>, orig: OriginTag, kind: Int, cost: Int) -> Int writes(groups) {
+    for gi in 0..size(groups) {
+        g = get(groups, gi);
+        if g.block = orig.block && g.step = orig.step && g.phase = orig.phase {
+            groups.set(gi, SliceOriginGroup {
+                block: g.block,
+                step: g.step,
+                phase: g.phase,
+                facts: g.facts +| 1,
+                cost: g.cost +| cost,
+                eqs: g.eqs +| (if kind = 0 { 1 } else { 0 }),
+                apps: g.apps +| (if kind = 1 { 1 } else { 0 }),
+                ords: g.ords +| (if kind = 3 { 1 } else { 0 }),
+                diffs: g.diffs +| (if kind = 4 { 1 } else { 0 }),
+                vars: g.vars +| (if kind = 5 { 1 } else { 0 }),
+                dfs: g.dfs +| (if kind = 6 { 1 } else { 0 }),
+            });
+            return 0;
+        };
+    };
+    groups.push(SliceOriginGroup {
+        block: orig.block,
+        step: orig.step,
+        phase: orig.phase,
+        facts: 1,
+        cost: cost,
+        eqs: if kind = 0 { 1 } else { 0 },
+        apps: if kind = 1 { 1 } else { 0 },
+        ords: if kind = 3 { 1 } else { 0 },
+        diffs: if kind = 4 { 1 } else { 0 },
+        vars: if kind = 5 { 1 } else { 0 },
+        dfs: if kind = 6 { 1 } else { 0 },
+    });
+    return 0;
+};
+
+fn addRowTarget(groups: &mut List<RowTargetGroup>, kind: Int, listTerm: Int, orig: OriginTag, defSym: Int, usedInc: Int, skipInc: Int) -> Int writes(groups) {
+    for gi in 0..size(groups) {
+        g = get(groups, gi);
+        if g.kind = kind && g.listTerm = listTerm {
+            groups.set(gi, RowTargetGroup {
+                kind: g.kind,
+                listTerm: g.listTerm,
+                block: g.block,
+                step: g.step,
+                phase: g.phase,
+                defSymbol: g.defSymbol,
+                splitsUsed: g.splitsUsed +| usedInc,
+                attempts: g.attempts +| 1,
+                skipped: g.skipped +| skipInc,
+            });
+            return 0;
+        };
+    };
+    groups.push(RowTargetGroup {
+        kind: kind,
+        listTerm: listTerm,
+        block: orig.block,
+        step: orig.step,
+        phase: orig.phase,
+        defSymbol: defSym,
+        splitsUsed: usedInc,
+        attempts: 1,
+        skipped: skipInc,
+    });
+    return 0;
+};
+
+struct TermDefInfo { pub sym: Int, pub bi: Int, pub orig: OriginTag };
+impl Clone for TermDefInfo { };
+impl Copy for TermDefInfo { };
+
+fn findTermDefInfo(context: &ValidatorContext, spans: &List<Int>, term: Int) -> TermDefInfo {
+    for i in 0..size(context.applications) {
+        app = get(context.applications, i);
+        if app.id = term {
+            sym = if app.function is ValidatorFn::Symbol { (app.function as ValidatorFn::Symbol).id } else { -1 };
+            bi = if app.function is ValidatorFn::Builtin { validatorBuiltinToTag((app.function as ValidatorFn::Builtin).op) } else { -1 };
+            return TermDefInfo { sym: sym, bi: bi, orig: lookupFactOrigin(spans, 1, i) };
+        };
+    };
+    return TermDefInfo { sym: -1, bi: -1, orig: OriginTag { block: -2, step: -1, phase: 0 } };
+};
+
+struct SliceAttrResult {
+    pub holds: Bool,
+    pub lastRungAdmitted: Int,
+    pub chainExtra: Int,
+    pub sliceCapped: Bool,
+    pub chainCapped: Bool,
+    pub eqCount: Int,
+    pub appCount: Int,
+    pub ordCount: Int,
+    pub diffCount: Int,
+    pub varCount: Int,
+    pub dfCount: Int,
+    pub constCount: Int,
+    pub near: ExecutionState,
+    pub groups: List<SliceOriginGroup>,
+    pub hubs: List<HubEntry>,
+};
+
+struct SliceAttrOut {
+    pub attr: SliceAttrResult,
+    pub chained: GoalSlice,
+};
+
+struct SatAttrResult {
+    pub proved: Bool,
+    pub extSliceCapped: Bool,
+    pub tplStored: Int,
+    pub tplMatched: Int,
+    pub tplSkipped: Int,
+    pub zbStored: Int,
+    pub zbCapped: Bool,
+    pub tplCapped: Bool,
+    pub tplGroups: List<TemplateGroup>,
+    pub satRounds: Int,
+    pub satInstances: Int,
+    pub satInstancesCapped: Bool,
+    pub satSplitsUsed: Int,
+    pub satSplitBudget: Int,
+    pub satSplitsCapped: Bool,
+    pub satCapped: Bool,
+    pub satGroups: List<SatGroup>,
+    pub topBlocked: List<BlockedGuard>,
+};
+
+struct RowAttrResult {
+    pub used: Int,
+    pub budget: Int,
+    pub capped: Bool,
+    pub skipped: Int,
+    pub satCapped: Bool,
+    pub tplCapped: Bool,
+    pub targets: List<RowTargetGroup>,
+};
+
+// Mirror goalSliceWithRadius to capture the exact set of terms rejected at the budget cap.
+fn collectSkippedAtSliceCap(context: &ValidatorContext, index: &FactIndex, seeds: &List<Int>, budget: Int, radius: Int) -> HashSet<Int>
+    [{ affirm radius >= 0; affirm radius <= 24; }]
+    [{}]
+{
+    metadata = ValidatorContext { equalities: [], applications: [], constants: [], orders: [], different: [], variants: [], fieldFunctions: clone(context.fieldFunctions), constructorFunctions: clone(context.constructorFunctions), constructorFields: clone(context.constructorFields), differences: [] };
+    reachedCap = size(seeds);
+    if reachedCap < 16 { reachedCap = 16; };
+    w = GoalSlice {
+        slice: metadata,
+        reached: HashSet::withCapacity(reachedCap),
+        next: [],
+        equalities: BitSet::new(),
+        applications: BitSet::new(),
+        orders: BitSet::new(),
+        different: BitSet::new(),
+        variants: BitSet::new(),
+        differences: BitSet::new(),
+        admitted: 0,
+        operations: 0,
+        capped: false,
+        includeI64Bounds: true
+    };
+    skipped = HashSet::new();
+    for s in 0..size(seeds) {
+        w.admitted = w.admitted +| termCost();
+        dReach = sliceReachMut(&mut w, context, index, get(seeds, s));
+    };
+    if size(seeds) = 2 {
+        a = get(seeds, 0);
+        b = get(seeds, 1);
+        if index.constantAt.contains(a) && index.constantAt.contains(b) {
+            light = a;
+            other = b;
+            if index.weights.lookup(b, 0) < index.weights.lookup(a, 0) { light = b; other = a; };
+            if w.admitted +| index.weights.lookup(light, 0) <= budget {
+                w = linkConstants(w, context, index, light, other);
+            } else {
+                w.capped = true;
+            };
+        };
+    };
+    hop = 0;
+    while hop < radius
+        [{ affirm hop >= 0; affirm hop <= radius; affirm radius <= 24; }]
+        shrinks radius - hop
+    {
+        frontier = mem::replace(&mut w.next, []);
+        for t in 0..size(frontier) {
+            term = get(frontier, t);
+            weight = index.weights.lookup(term, 0);
+            if w.admitted +| weight <= budget {
+                w = expandTerm(w, context, index, term);
+            } else {
+                w.capped = true;
+                if !index.constantAt.contains(term) { skipped.insert(term); };
+            };
+        };
+        hop = hop + 1;
+    };
+    return skipped;
+};
+
+fn attributeSlice(goal: ProofGoal, state: &ExecutionState, index: &FactIndex, spans: &List<Int>) -> SliceAttrOut {
+    sliced = checkInSlices(state.context, index, goal.relation, goal.left, goal.right);
+    sliceHolds = sliced.holds;
+    lastRungAdmitted = sliced.walk.admitted;
+    lastRungCapped = sliced.walk.capped && (sliceHolds = false || sliced.budget = lastRung());
+    skippedAtCap = if lastRungCapped {
+        seeds = goalTerms(localGoal(goal.relation, goal.left, goal.right));
+        collectSkippedAtSliceCap(state.context, index, &seeds, lastRung(), 8)
+    } else {
+        HashSet::new()
+    };
+    chained = if sliceHolds { sliced.walk } else { chainWalk(state.context, index, [goal.left, goal.right], lastRung(), sliced.walk) };
+    chainExtra = if sliceHolds { 0 } else { chained.admitted -| lastRungAdmitted };
+    if chainExtra < 0 { chainExtra = 0; };
+    chainCapped = if sliceHolds { false } else { chained.capped };
+    sliceCapped = lastRungCapped || chainCapped;
+    nearCtx = inContextOrder(state.context, &chained);
+    holdsAfterChain = sliceHolds || entailsGoal(&nearCtx, localGoal(goal.relation, goal.left, goal.right)) || booleanCheck(&nearCtx, goal.relation, goal.left, goal.right);
+    near = ExecutionState { context: nearCtx, locals: clone(state.locals), templates: clone(state.templates), alloc: state.alloc, localLimit: state.localLimit };
+
+    tc = termCost();
+    binCost = 1 + 2 * tc;
+    varCost = 1 + tc;
+    let sliceGroups: List<SliceOriginGroup> = [];
+    eqList = chained.equalities.toList();
+    for ei in 0..size(eqList) {
+        p = get(eqList, ei);
+        d0 = addSliceOrigin(&mut sliceGroups, lookupFactOrigin(spans, 0, p), 0, binCost);
+    };
+    appList = chained.applications.toList();
+    for ai in 0..size(appList) {
+        p = get(appList, ai);
+        cost = 1 + tc;
+        if p >= 0 && p < size(state.context.applications) {
+            cost = 1 +| (1 +| size(get(state.context.applications, p).arguments)) *| tc;
+        };
+        d1 = addSliceOrigin(&mut sliceGroups, lookupFactOrigin(spans, 1, p), 1, cost);
+    };
+    ordList = chained.orders.toList();
+    for oi in 0..size(ordList) {
+        p = get(ordList, oi);
+        d2 = addSliceOrigin(&mut sliceGroups, lookupFactOrigin(spans, 3, p), 3, binCost);
+    };
+    diffList = chained.different.toList();
+    for di in 0..size(diffList) {
+        p = get(diffList, di);
+        d3 = addSliceOrigin(&mut sliceGroups, lookupFactOrigin(spans, 4, p), 4, binCost);
+    };
+    varList = chained.variants.toList();
+    for vi in 0..size(varList) {
+        p = get(varList, vi);
+        d4 = addSliceOrigin(&mut sliceGroups, lookupFactOrigin(spans, 5, p), 5, varCost);
+    };
+    dfList = chained.differences.toList();
+    for dfi in 0..size(dfList) {
+        p = get(dfList, dfi);
+        d5 = addSliceOrigin(&mut sliceGroups, lookupFactOrigin(spans, 6, p), 6, binCost);
+    };
+
+    let hubs: List<HubEntry> = [];
+    reachedList = chained.reached.keyList();
+    for ri in 0..size(reachedList) {
+        t = get(reachedList, ri);
+        if !index.constantAt.contains(t) {
+            w = index.weights.lookup(t, 0);
+            sk = skippedAtCap.contains(t);
+            if sk || w >= 16 {
+                defInfo = findTermDefInfo(state.context, spans, t);
+                hubs.push(HubEntry {
+                    term: t,
+                    weight: w,
+                    skipped: sk,
+                    defSymbol: defInfo.sym,
+                    defBuiltin: defInfo.bi,
+                    block: defInfo.orig.block,
+                    step: defInfo.orig.step,
+                    phase: defInfo.orig.phase,
+                });
+            };
+        };
+    };
+    cCount = size(chained.slice.constants);
+    return SliceAttrOut {
+        attr: SliceAttrResult {
+            holds: holdsAfterChain,
+            lastRungAdmitted: lastRungAdmitted,
+            chainExtra: chainExtra,
+            sliceCapped: sliceCapped,
+            chainCapped: chainCapped,
+            eqCount: size(&eqList),
+            appCount: size(&appList),
+            ordCount: size(&ordList),
+            diffCount: size(&diffList),
+            varCount: size(&varList),
+            dfCount: size(&dfList),
+            constCount: cCount,
+            near: near,
+            groups: sliceGroups,
+            hubs: hubs,
+        },
+        chained: chained,
+    };
+};
+
+fn attributeTemplatesAndSat(goal: ProofGoal, state: &ExecutionState, index: &FactIndex, spans: &List<Int>, near: &ExecutionState, chained: GoalSlice, tplOrigins: &HashMap<Int, OriginTag>) -> SatAttrResult {
+    alloc = state.alloc;
+    tplStored = size(near.templates);
+    tplMatched = 0;
+    tplSkipped = 0;
+    zbStored = 0;
+    zbCapped = false;
+    tplCapped = false;
+    extSliceCapped = false;
+    let tplGroups: List<TemplateGroup> = [];
+
+    satProved = false;
+    satRounds = 0;
+    satInstances = 0;
+    satInstancesCapped = false;
+    satSplitsUsed = 0;
+    satSplitBudget = if size(near.context.applications) > largeContextAppThreshold() { satBudgetLargeContext() } else { satBudgetDefault() };
+    satSplitsCapped = false;
+    satCapped = false;
+    let satGroups: List<SatGroup> = [];
+    let topBlocked: List<BlockedGuard> = [];
+
+    if tplStored > 0 {
+        satStart = Saturation { state: clone(near), births: emptyIntMap(), done: noDoneKeys(), blocked: noBlocked(), closed: noClosed() };
+        satProof = proveBySaturation(&satStart, goal.relation, goal.left, goal.right, satMaxDepth(), satSplitBudget, noBlocked(), alloc);
+        satProved = satProof.holds;
+        satSplitsUsed = satProof.used;
+        satCapped = satProof.capped;
+        tplCapped = satProof.templateCapped;
+        replayStart = satStart;
+
+        if satProved = false {
+            gs = templateGuardSeeds(state, index, &chained);
+            zbCapped = gs.capped;
+            if zbCapped { tplCapped = true; };
+            if size(gs.seeds) > 0 || size(gs.constSeeds) > 0 {
+                extended = extendGoalSlice(chained, state.context, index, gs.seeds, gs.constSeeds, 512, 4);
+                if extended.capped { extSliceCapped = true; };
+                satNear = ExecutionState { context: inContextOrder(state.context, &extended), locals: clone(state.locals), templates: clone(state.templates), alloc: state.alloc, localLimit: state.localLimit };
+                extBudget = if size(satNear.context.applications) > largeContextAppThreshold() { satBudgetLargeContext() } else { satBudgetDefault() };
+                extStart = Saturation { state: satNear, births: emptyIntMap(), done: noDoneKeys(), blocked: noBlocked(), closed: noClosed() };
+                extProof = proveBySaturation(&extStart, goal.relation, goal.left, goal.right, satMaxDepth(), extBudget, noBlocked(), alloc);
+                satProved = extProof.holds;
+                if extProof.capped { satCapped = true; };
+                if extProof.templateCapped { tplCapped = true; };
+                if extProof.capped || extProof.templateCapped || (satProof.capped = false && satProof.templateCapped = false) {
+                    replayStart = extStart;
+                    satSplitsUsed = extProof.used;
+                    satSplitBudget = extBudget;
+                };
+            };
+        };
+        if satCapped && satSplitsUsed >= satSplitBudget && satProved = false { satSplitsCapped = true; };
+
+        // Replay saturation rounds on the active pass; caps stay strictly aligned
+        // with proveBySaturation's final-round semantics.
+        cur = replayStart;
+        curAlloc = alloc;
+        going = true;
+        lastBefore = clone(cur);
+        lastAlloc = curAlloc;
+        cappedBefore = clone(cur);
+        cappedAlloc = curAlloc;
+        hasCappedRound = false;
+        peakBefore = clone(cur);
+        peakAlloc = curAlloc;
+        peakCount = -1;
+        finalInstancesCapped = false;
+        finalTemplatesCapped = false;
+        for round in 0..12 {
+            if going {
+                roundBefore = clone(cur);
+                roundAlloc = curAlloc;
+                satRounds = satRounds +| 1;
+                st0 = clone(cur.state);
+                b0 = clone(cur.births);
+                d0 = clone(cur.done);
+                cl0 = knownClosure(&cur);
+                g0 = [];
+                w0 = [];
+                s0 = [];
+                for ap in 0..size(st0.context.applications) {
+                    app = get(st0.context.applications, ap);
+                    if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 {
+                        if generationOf(&b0, get(app.arguments, 1)) <= 1 { g0.push(clone(app)); };
+                    };
+                    if isBuiltinFn(app.function, ValidatorBuiltin::Set) && size(app.arguments) = 3 { w0.push(clone(app)); };
+                    if isBuiltinFn(app.function, ValidatorBuiltin::Push) && size(app.arguments) = 2 { w0.push(clone(app)); };
+                    if (app.function is ValidatorFn::Symbol) && size(app.arguments) >= 1 { s0.push(clone(app)); };
+                };
+                sw = SatWork { state: st0, births: b0, pending: noDoneKeys(), instances: [], alloc: freshAlloc(&st0, curAlloc), instancesCapped: false, templatesCapped: false };
+                sw = saturateTemplates(sw, &cl0, &g0, &w0, &s0, &d0);
+                sw = saturateRangeFacts(sw, &cl0, &g0, &w0, &d0);
+                sw = saturateFrames(sw, &cl0, &g0, &w0, &d0);
+                lastBefore = clone(roundBefore);
+                lastAlloc = roundAlloc;
+                if sw.templatesCapped || sw.instancesCapped {
+                    cappedBefore = clone(roundBefore);
+                    cappedAlloc = roundAlloc;
+                    hasCappedRound = true;
+                };
+                if size(sw.instances) >= peakCount {
+                    peakCount = size(sw.instances);
+                    peakBefore = roundBefore;
+                    peakAlloc = roundAlloc;
+                };
+                ctx1 = clone(sw.state.context);
+                accCount = 0;
+                blkList = noBlocked();
+                for ip in 0..size(sw.instances) {
+                    inst = get(sw.instances, ip);
+                    failing = 0;
+                    missing = TermRelation { relation: ValidatorRelation::Equal, left: 0, right: 0 };
+                    for gp in 0..size(inst.guards) {
+                        gr = get(inst.guards, gp);
+                        if failing < 2 {
+                            if closedHolds(&cl0, gr.relation, gr.left, gr.right) = false { failing = failing +| 1; missing = clone(gr); };
+                        };
+                    };
+                    if failing = 0 {
+                        ctx1 = assumeRelation(ctx1, inst.body.relation, inst.body.left, inst.body.right);
+                        if inst.body.relation is ValidatorRelation::Equal {
+                            fi0 = indexFacts(noFactIndex(), ctx1);
+                            ctx1 = assumeBooleanFact(ctx1, &fi0, inst.body.left, inst.body.right);
+                        };
+                        d0.push(clone(inst.key));
+                        accCount = accCount +| 1;
+                    } else if failing = 1 && missing.left != missing.right {
+                        if sameClass(&cl0, missing.left, missing.right) = false {
+                            blkList.push(BlockedGuard { relation: missing.relation, left: missing.left, right: missing.right, index: inst.key.index });
+                        };
+                    };
+                };
+                clNext = closedFacts(&ctx1);
+                stNext = sw.state;
+                stNext.context = ctx1;
+                stNext.alloc = sw.alloc;
+                cur = Saturation { state: stNext, births: sw.births, done: d0, blocked: blkList, closed: [clNext] };
+                curAlloc = sw.alloc;
+                finalInstancesCapped = sw.instancesCapped;
+                finalTemplatesCapped = sw.templatesCapped;
+                if accCount = 0 { going = false; };
+            };
+        };
+
+        satInstancesCapped = finalInstancesCapped || (satCapped && satSplitsCapped = false);
+        diagBefore = if finalTemplatesCapped || finalInstancesCapped {
+            lastBefore
+        } else if (satCapped || tplCapped) && hasCappedRound {
+            cappedBefore
+        } else {
+            peakBefore
+        };
+        diagAlloc = if finalTemplatesCapped || finalInstancesCapped {
+            lastAlloc
+        } else if (satCapped || tplCapped) && hasCappedRound {
+            cappedAlloc
+        } else {
+            peakAlloc
+        };
+
+        clFinal = knownClosure(&diagBefore);
+        gFinal = [];
+        wFinal = [];
+        sFinal = [];
+        for ap in 0..size(diagBefore.state.context.applications) {
+            app = get(diagBefore.state.context.applications, ap);
+            if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 {
+                if generationOf(&diagBefore.births, get(app.arguments, 1)) <= 1 { gFinal.push(clone(app)); };
+            };
+            if isBuiltinFn(app.function, ValidatorBuiltin::Set) && size(app.arguments) = 3 { wFinal.push(clone(app)); };
+            if isBuiltinFn(app.function, ValidatorBuiltin::Push) && size(app.arguments) = 2 { wFinal.push(clone(app)); };
+            if (app.function is ValidatorFn::Symbol) && size(app.arguments) >= 1 { sFinal.push(clone(app)); };
+        };
+
+        swDiag = SatWork { state: clone(diagBefore.state), births: clone(diagBefore.births), pending: noDoneKeys(), instances: [], alloc: freshAlloc(&diagBefore.state, diagAlloc), instancesCapped: false, templatesCapped: false };
+        matchedSoFar = 0;
+        zbSeen = 0;
+        tplCount = size(near.templates);
+        tplOrigById = HashMap::new();
+        tplSigById = HashMap::new();
+        for back in 0..tplCount {
+            t = get(near.templates, tplCount - 1 - back);
+            orig = lookupTemplateOrigin(tplOrigins, t.id);
+            sig = templateSignature(t);
+            tplOrigById.insert(t.id, orig);
+            tplSigById.insert(t.id, sig);
+            depends = templateDepends(t);
+            if sig.zeroBinder {
+                zbStored = zbStored +| 1;
+                zbSeen = zbSeen +| 1;
+            };
+            skippedByZb = zbCapped && sig.zeroBinder && zbSeen > zeroBinderCandidateLimit();
+            if templateWellFormed(t) {
+                atTplCap = matchedSoFar >= matchedTemplateLimit();
+                atInstCap = size(swDiag.instances) >= saturationInstanceLimit();
+                if atTplCap || atInstCap {
+                    would = templateWouldInstantiate(&swDiag.state, t, &depends, &clFinal, &gFinal, &sFinal, &diagBefore.done, &swDiag.pending, swDiag.alloc, &swDiag.births);
+                    skippedByTpl = atTplCap && would;
+                    skippedHere = skippedByTpl || skippedByZb;
+                    if skippedHere { tplSkipped = tplSkipped +| 1; };
+                    if atInstCap && would {
+                        dDrp = addSatGroup(&mut satGroups, 0, orig, sig.primarySymbol, sig.primaryBuiltin, 0, 0, 0, 1);
+                    };
+                    dTg0 = addTemplateGroup(&mut tplGroups, orig, sig, false, skippedHere);
+                } else {
+                    NodeTerms { state: fSt, terms: fTerms, found: fOk, alloc: fAl, births: fBr } = templateTerms(&swDiag.state, t, 0, [], &depends, false, swDiag.alloc, &swDiag.births, 0);
+                    swDiag.state = fSt; swDiag.alloc = fAl; swDiag.births = fBr;
+                    didMatch = false;
+                    if fOk {
+                        if sig.zeroBinder {
+                            if keyDone(&diagBefore.done, &clFinal, 0, t.id, -1) = false && keyDone(&swDiag.pending, &clFinal, 0, t.id, -1) = false {
+                                didMatch = true;
+                                matchedSoFar = matchedSoFar +| 1;
+                                swDiag.pending.push(DoneKey { kind: 0, owner: t.id, index: -1 });
+                                swDiag.instances.push(buildTemplateInstance(t, &fTerms, -1));
+                            };
+                        } else {
+                            trigs = templateTriggers(t, &depends, &fTerms, &clFinal, &gFinal, &sFinal, &swDiag.births);
+                            droppedForT = 0;
+                            for ti in 0..size(trigs) {
+                                k = get(trigs, ti);
+                                if keyDone(&diagBefore.done, &clFinal, 0, t.id, k) = false && keyDone(&swDiag.pending, &clFinal, 0, t.id, k) = false {
+                                    if size(swDiag.instances) >= saturationInstanceLimit() {
+                                        swDiag.instancesCapped = true;
+                                        droppedForT = droppedForT +| 1;
+                                    } else {
+                                        didMatch = true;
+                                        swDiag.pending.push(DoneKey { kind: 0, owner: t.id, index: k });
+                                        gen = generationOf(&swDiag.births, k) +| 1;
+                                        NodeTerms { state: nSt, terms: mTerms, found: mOk, alloc: nAl, births: nBr } = templateTerms(&swDiag.state, t, k, &fTerms, &depends, true, swDiag.alloc, &swDiag.births, gen);
+                                        swDiag.state = nSt; swDiag.alloc = nAl; swDiag.births = nBr;
+                                        if mOk { swDiag.instances.push(buildTemplateInstance(t, &mTerms, k)); };
+                                    };
+                                };
+                            };
+                            if didMatch { matchedSoFar = matchedSoFar +| 1; };
+                            if droppedForT > 0 {
+                                dDrpT = addSatGroup(&mut satGroups, 0, orig, sig.primarySymbol, sig.primaryBuiltin, 0, 0, 0, droppedForT);
+                            };
+                        };
+                    };
+                    if didMatch { tplMatched = tplMatched +| 1; };
+                    if skippedByZb { tplSkipped = tplSkipped +| 1; };
+                    dTg1 = addTemplateGroup(&mut tplGroups, orig, sig, didMatch, skippedByZb);
+                };
+            } else {
+                if skippedByZb { tplSkipped = tplSkipped +| 1; };
+                dTgBad = addTemplateGroup(&mut tplGroups, orig, sig, false, skippedByZb);
+            };
+        };
+
+        swDiag = saturateRangeFacts(swDiag, &clFinal, &gFinal, &wFinal, &diagBefore.done);
+        swDiag = saturateFrames(swDiag, &clFinal, &gFinal, &wFinal, &diagBefore.done);
+        satInstances = size(swDiag.instances);
+
+        for ip in 0..size(swDiag.instances) {
+            inst = get(swDiag.instances, ip);
+            failing = 0;
+            for gp in 0..size(inst.guards) {
+                gr = get(inst.guards, gp);
+                if failing < 2 {
+                    if closedHolds(&clFinal, gr.relation, gr.left, gr.right) = false { failing = failing +| 1; };
+                };
+            };
+            accInc = if failing = 0 { 1 } else { 0 };
+            blkInc = if failing = 1 { 1 } else { 0 };
+            if inst.key.kind = 0 {
+                oIdx = tplOrigById.lookupIndex(&inst.key.owner);
+                sIdx = tplSigById.lookupIndex(&inst.key.owner);
+                orig = if oIdx >= 0 { *tplOrigById.valueRefAt(oIdx) } else { OriginTag { block: -2, step: -1, phase: 0 } };
+                sig = if sIdx >= 0 { *tplSigById.valueRefAt(sIdx) } else { TemplateSig { primarySymbol: -1, primaryBuiltin: -1, zeroBinder: false } };
+                dSg0 = addSatGroup(&mut satGroups, 0, orig, sig.primarySymbol, sig.primaryBuiltin, 1, accInc, blkInc, 0);
+            } else {
+                defInfo = findTermDefInfo(state.context, spans, inst.key.owner);
+                sKind = if inst.key.kind = 1 { 1 } else { 2 };
+                dSg1 = addSatGroup(&mut satGroups, sKind, defInfo.orig, defInfo.sym, defInfo.bi, 1, accInc, blkInc, 0);
+            };
+        };
+
+        for bi in 0..boundedCount(5, size(cur.blocked)) {
+            if bi < size(cur.blocked) { topBlocked.push(clone(get(cur.blocked, bi))); };
+        };
+    };
+
+    return SatAttrResult {
+        proved: satProved,
+        extSliceCapped: extSliceCapped,
+        tplStored: tplStored,
+        tplMatched: tplMatched,
+        tplSkipped: tplSkipped,
+        zbStored: zbStored,
+        zbCapped: zbCapped,
+        tplCapped: tplCapped,
+        tplGroups: tplGroups,
+        satRounds: satRounds,
+        satInstances: satInstances,
+        satInstancesCapped: satInstancesCapped,
+        satSplitsUsed: satSplitsUsed,
+        satSplitBudget: satSplitBudget,
+        satSplitsCapped: satSplitsCapped,
+        satCapped: satCapped,
+        satGroups: satGroups,
+        topBlocked: topBlocked,
+    };
+};
+
+fn attributeRowSplits(goal: ProofGoal, state: &ExecutionState, spans: &List<Int>, near: &ExecutionState) -> RowAttrResult {
+    alloc = state.alloc;
+    rowDepth = rowSplitMaxDepth();
+    rowBudget = if size(near.context.applications) < largeContextAppThreshold() { rowSplitBudgetSmallContext() } else { rowSplitBudgetDefault() };
+    rowUsed = 0;
+    rowSkipped = 0;
+    rowCapped = false;
+    satCapped = false;
+    tplCapped = false;
+    let rowTargets: List<RowTargetGroup> = [];
+    if rowDepth < 1 {
+        return RowAttrResult { used: 0, budget: rowBudget, capped: false, skipped: 0, satCapped: false, tplCapped: false, targets: rowTargets };
+    };
+
+    rowAnalysis = analyzeContext(&near.context);
+    rowSigns = SignFacts { classes: emptyIntMap(), equalities: [], orders: [], zero: 0, zeroFound: false };
+    rowSignsReady = false;
+    rowGoal = localGoal(goal.relation, goal.left, goal.right);
+    rowSides = goalSides(&rowGoal);
+    rowNear = nearTerms(&near.context, &rowAnalysis.classes, &rowSides);
+    rowCount = size(near.context.applications);
+    rowTried = 0;
+    rowStopped = false;
+    for back in 0..rowCount {
+        if rowStopped = false {
+            appIdx = rowCount - 1 - back;
+            if appIdx >= 0 && appIdx < rowCount {
+                app = get(near.context.applications, appIdx);
+                if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 && rowTried < rowMaxWriteSplits() && size(near.templates) = 0 {
+                    if equalToAny(&rowAnalysis.classes, app.id, &rowNear) {
+                        k = get(app.arguments, 1);
+                        listTerm = get(app.arguments, 0);
+                        if rowSignsReady = false { rowSigns = signFacts(&near.context); rowSignsReady = true; };
+                        for sp in 0..rowCount {
+                            if rowStopped = false {
+                                setApp = get(near.context.applications, sp);
+                                w = writeOf(&near.context, &rowAnalysis.classes, &rowSigns, k, setApp);
+                                if w.written && sameIn(&rowAnalysis.classes, setApp.id, listTerm) {
+                                    defInfo = findTermDefInfo(state.context, spans, listTerm);
+                                    rKind = if w.pushed { 1 } else { 0 };
+                                    if rowUsed >= rowBudget {
+                                        rowStopped = true;
+                                        rowCapped = true;
+                                        rowSkipped = rowSkipped +| 1;
+                                        dRt0 = addRowTarget(&mut rowTargets, rKind, listTerm, defInfo.orig, defInfo.sym, 0, 1);
+                                    } else {
+                                        rowTried = rowTried +| 1;
+                                        r = splitAtWrite(near, &rowAnalysis, &rowGoal, rowDepth, rowBudget -| rowUsed, app.id, listTerm, k, &w, alloc);
+                                        rowUsed = rowUsed +| r.used;
+                                        if r.hints.rowCapped { rowCapped = true; };
+                                        if r.hints.satCapped { satCapped = true; };
+                                        if r.hints.templateCapped { tplCapped = true; };
+                                        childSkipped = if r.hints.rowCapped { 1 } else { 0 };
+                                        rowSkipped = rowSkipped +| childSkipped;
+                                        dRt1 = addRowTarget(&mut rowTargets, rKind, listTerm, defInfo.orig, defInfo.sym, r.used, childSkipped);
+                                        if r.holds { rowStopped = true; };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    rangeTried = 0;
+    for back in 0..rowCount {
+        if rowStopped = false && rangeTried < rowMaxRangeSplits() {
+            appIdx = rowCount - 1 - back;
+            if appIdx >= 0 && appIdx < rowCount {
+                app = get(near.context.applications, appIdx);
+                if isBuiltinFn(app.function, ValidatorBuiltin::Get) && size(app.arguments) = 2 {
+                    if equalToAny(&rowAnalysis.classes, app.id, &rowNear) {
+                        k = get(app.arguments, 1);
+                        listTerm = get(app.arguments, 0);
+                        for fp in 0..rowCount {
+                            fact = get(near.context.applications, fp);
+                            if isBuiltinFn(fact.function, ValidatorBuiltin::ForallEqRange) && size(fact.arguments) = 5 && rangeTried < rowMaxRangeSplits() && rowStopped = false {
+                                if sameIn(&rowAnalysis.classes, get(fact.arguments, 0), listTerm) || sameIn(&rowAnalysis.classes, get(fact.arguments, 1), listTerm) {
+                                    for side in 0..2 {
+                                        bound = get(fact.arguments, 2 + side);
+                                        if rangeTried < rowMaxRangeSplits() && rowStopped = false {
+                                            if linearEntails(&near.context, bound, k, 0) = false && linearEntails(&near.context, k, bound, -1) = false {
+                                                defInfo = findTermDefInfo(state.context, spans, listTerm);
+                                                if rowUsed >= rowBudget {
+                                                    rowStopped = true;
+                                                    rowCapped = true;
+                                                    rowSkipped = rowSkipped +| 1;
+                                                    dRt2 = addRowTarget(&mut rowTargets, 2, listTerm, defInfo.orig, defInfo.sym, 0, 1);
+                                                } else {
+                                                    rangeTried = rangeTried +| 1;
+                                                    r = splitAtBound(near, &rowGoal, rowDepth, rowBudget -| rowUsed, k, bound, alloc);
+                                                    rowUsed = rowUsed +| r.used;
+                                                    if r.hints.rowCapped { rowCapped = true; };
+                                                    if r.hints.satCapped { satCapped = true; };
+                                                    if r.hints.templateCapped { tplCapped = true; };
+                                                    childSkipped = if r.hints.rowCapped { 1 } else { 0 };
+                                                    rowSkipped = rowSkipped +| childSkipped;
+                                                    dRt3 = addRowTarget(&mut rowTargets, 2, listTerm, defInfo.orig, defInfo.sym, r.used, childSkipped);
+                                                    if r.holds { rowStopped = true; };
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return RowAttrResult {
+        used: rowUsed,
+        budget: rowBudget,
+        capped: rowCapped,
+        skipped: rowSkipped,
+        satCapped: satCapped,
+        tplCapped: tplCapped,
+        targets: rowTargets,
+    };
+};
+
+fn emitCrowdingJson(out: &mut String, goal: ProofGoal, isInner: Bool, sl: &SliceAttrResult, sa: &SatAttrResult, rw: &RowAttrResult) -> Int writes(out) {
+    sliceCapped = sl.sliceCapped || sa.extSliceCapped;
+    satCapped = sa.satCapped || rw.satCapped;
+    rowCapped = rw.capped;
+    tplCapped = sa.tplCapped || rw.tplCapped;
+
+    // ---- Emit JSON ----
+    out.pushStrView("{\"caps_hit\":[");
+    capCount = 0;
+    if sliceCapped { out.pushStrView("\"slice\""); capCount = capCount + 1; };
+    if satCapped { if capCount > 0 { out.pushStrView(","); }; out.pushStrView("\"sat\""); capCount = capCount + 1; };
+    if rowCapped { if capCount > 0 { out.pushStrView(","); }; out.pushStrView("\"row\""); capCount = capCount + 1; };
+    if tplCapped { if capCount > 0 { out.pushStrView(","); }; out.pushStrView("\"template\""); capCount = capCount + 1; };
+    out.pushStrView("]");
+
+    if isInner {
+        out.pushStrView(",\"inner_goal\":");
+        jsonGoal(out, goal.relation, goal.left, goal.right);
+    };
+
+    out.pushStrView(",\"templates\":{\"stored\":"); jsonInt(out, sa.tplStored);
+    out.pushStrView(",\"matched\":"); jsonInt(out, sa.tplMatched);
+    out.pushStrView(",\"skipped_at_cap\":"); jsonInt(out, sa.tplSkipped);
+    out.pushStrView(",\"zero_binder_stored\":"); jsonInt(out, sa.zbStored);
+    out.pushStrView(",\"zero_binder_capped\":"); jsonBool(out, sa.zbCapped);
+    out.pushStrView(",\"limit\":"); jsonInt(out, matchedTemplateLimit());
+    out.pushStrView(",\"capped\":"); jsonBool(out, tplCapped);
+    out.pushStrView(",\"by_origin\":[");
+    tplUsed = BitSet::new();
+    tplEmitLimit = boundedCount(12, size(&sa.tplGroups));
+    for rank in 0..tplEmitLimit {
+        best = -1;
+        bestScore = -1;
+        bestStored = -1;
+        for gi in 0..size(&sa.tplGroups) {
+            if tplUsed.contains(gi) = false {
+                g = get(&sa.tplGroups, gi);
+                sc = g.skipped *| 1000 +| g.matched;
+                if best < 0 || sc > bestScore || (sc = bestScore && g.stored > bestStored) {
+                    best = gi;
+                    bestScore = sc;
+                    bestStored = g.stored;
+                };
+            };
+        };
+        if best >= 0 && best < size(&sa.tplGroups) {
+            dU = tplUsed.insert(best);
+            if rank > 0 { out.pushStrView(","); };
+            g = get(&sa.tplGroups, best);
+            out.pushStrView("{\"block\":"); jsonInt(out, g.block);
+            out.pushStrView(",\"step_start\":"); jsonInt(out, g.stepStart);
+            out.pushStrView(",\"step_end\":"); jsonInt(out, g.stepEnd);
+            out.pushStrView(",\"phase\":\""); out.pushStrView(phaseName(g.phase));
+            out.pushStrView("\",\"primary_symbol\":"); jsonNullableSymbol(out, g.primarySymbol);
+            out.pushStrView(",\"primary_builtin\":"); jsonNullableBuiltin(out, g.primaryBuiltin);
+            out.pushStrView(",\"zero_binder\":"); jsonBool(out, g.zeroBinder);
+            out.pushStrView(",\"stored\":"); jsonInt(out, g.stored);
+            out.pushStrView(",\"matched\":"); jsonInt(out, g.matched);
+            out.pushStrView(",\"skipped_at_cap\":"); jsonInt(out, g.skipped);
+            out.pushStrView("}");
+        };
+    };
+    out.pushStrView("]}");
+
+    out.pushStrView(",\"saturation\":{\"rounds\":"); jsonInt(out, sa.satRounds);
+    out.pushStrView(",\"instances_generated\":"); jsonInt(out, sa.satInstances);
+    out.pushStrView(",\"instance_limit\":"); jsonInt(out, saturationInstanceLimit());
+    out.pushStrView(",\"instances_capped\":"); jsonBool(out, sa.satInstancesCapped);
+    out.pushStrView(",\"splits_used\":"); jsonInt(out, sa.satSplitsUsed);
+    out.pushStrView(",\"split_budget\":"); jsonInt(out, sa.satSplitBudget);
+    out.pushStrView(",\"splits_capped\":"); jsonBool(out, sa.satSplitsCapped);
+    out.pushStrView(",\"capped\":"); jsonBool(out, satCapped);
+    out.pushStrView(",\"by_origin\":[");
+    satUsed = BitSet::new();
+    satEmitLimit = boundedCount(12, size(&sa.satGroups));
+    for rank in 0..satEmitLimit {
+        best = -1;
+        bestScore = -1;
+        for gi in 0..size(&sa.satGroups) {
+            if satUsed.contains(gi) = false {
+                g = get(&sa.satGroups, gi);
+                sc = g.dropped *| 1000 +| g.instances;
+                if best < 0 || sc > bestScore { best = gi; bestScore = sc; };
+            };
+        };
+        if best >= 0 && best < size(&sa.satGroups) {
+            dU = satUsed.insert(best);
+            if rank > 0 { out.pushStrView(","); };
+            g = get(&sa.satGroups, best);
+            kName = if g.kind = 0 { "template" } else if g.kind = 1 { "frame" } else { "range_fact" };
+            out.pushStrView("{\"kind\":\""); out.pushStrView(kName);
+            out.pushStrView("\",\"block\":"); jsonInt(out, g.block);
+            out.pushStrView(",\"step_start\":"); jsonInt(out, g.stepStart);
+            out.pushStrView(",\"step_end\":"); jsonInt(out, g.stepEnd);
+            out.pushStrView(",\"phase\":\""); out.pushStrView(phaseName(g.phase));
+            out.pushStrView("\",\"primary_symbol\":"); jsonNullableSymbol(out, g.primarySymbol);
+            out.pushStrView(",\"primary_builtin\":"); jsonNullableBuiltin(out, g.primaryBuiltin);
+            out.pushStrView(",\"instances\":"); jsonInt(out, g.instances);
+            out.pushStrView(",\"accepted\":"); jsonInt(out, g.accepted);
+            out.pushStrView(",\"blocked\":"); jsonInt(out, g.blocked);
+            out.pushStrView(",\"dropped_at_cap\":"); jsonInt(out, g.dropped);
+            out.pushStrView("}");
+        };
+    };
+    out.pushStrView("],\"top_blocked_guards\":[");
+    for bi in 0..size(&sa.topBlocked) {
+        if bi > 0 { out.pushStrView(","); };
+        bg = get(&sa.topBlocked, bi);
+        out.pushStrView("{\"kind\":\""); out.pushStrView(relationName(bg.relation));
+        out.pushStrView("\",\"left\":"); jsonInt(out, bg.left);
+        out.pushStrView(",\"right\":"); jsonInt(out, bg.right);
+        out.pushStrView(",\"index_term\":"); jsonInt(out, bg.index);
+        out.pushStrView("}");
+    };
+    out.pushStrView("]}");
+
+    out.pushStrView(",\"slice\":{\"last_rung_admitted\":"); jsonInt(out, sl.lastRungAdmitted);
+    out.pushStrView(",\"limit\":"); jsonInt(out, lastRung());
+    out.pushStrView(",\"capped\":"); jsonBool(out, sliceCapped);
+    out.pushStrView(",\"chain_admitted\":"); jsonInt(out, sl.chainExtra);
+    out.pushStrView(",\"chain_capped\":"); jsonBool(out, sl.chainCapped);
+    out.pushStrView(",\"by_kind\":{\"equalities\":"); jsonInt(out, sl.eqCount);
+    out.pushStrView(",\"applications\":"); jsonInt(out, sl.appCount);
+    out.pushStrView(",\"orders\":"); jsonInt(out, sl.ordCount);
+    out.pushStrView(",\"different\":"); jsonInt(out, sl.diffCount);
+    out.pushStrView(",\"variants\":"); jsonInt(out, sl.varCount);
+    out.pushStrView(",\"differences\":"); jsonInt(out, sl.dfCount);
+    out.pushStrView(",\"constants\":"); jsonInt(out, sl.constCount);
+    out.pushStrView("},\"by_origin\":[");
+    slUsed = BitSet::new();
+    slEmitLimit = boundedCount(lastRung(), size(&sl.groups));
+    for rank in 0..slEmitLimit {
+        best = -1;
+        bestCost = -1;
+        for gi in 0..size(&sl.groups) {
+            if slUsed.contains(gi) = false {
+                g = get(&sl.groups, gi);
+                if best < 0 || g.cost > bestCost { best = gi; bestCost = g.cost; };
+            };
+        };
+        if best >= 0 && best < size(&sl.groups) {
+            dU = slUsed.insert(best);
+            if rank > 0 { out.pushStrView(","); };
+            g = get(&sl.groups, best);
+            out.pushStrView("{\"block\":"); jsonInt(out, g.block);
+            out.pushStrView(",\"step\":"); jsonInt(out, g.step);
+            out.pushStrView(",\"phase\":\""); out.pushStrView(phaseName(g.phase));
+            out.pushStrView("\",\"facts\":"); jsonInt(out, g.facts);
+            out.pushStrView(",\"admitted_cost\":"); jsonInt(out, g.cost);
+            out.pushStrView(",\"equalities\":"); jsonInt(out, g.eqs);
+            out.pushStrView(",\"applications\":"); jsonInt(out, g.apps);
+            out.pushStrView(",\"orders\":"); jsonInt(out, g.ords);
+            out.pushStrView(",\"different\":"); jsonInt(out, g.diffs);
+            out.pushStrView(",\"variants\":"); jsonInt(out, g.vars);
+            out.pushStrView(",\"differences\":"); jsonInt(out, g.dfs);
+            out.pushStrView("}");
+        };
+    };
+    out.pushStrView("],\"top_hubs\":[");
+    hubUsed = BitSet::new();
+    hubEmitLimit = boundedCount(6, size(&sl.hubs));
+    for rank in 0..hubEmitLimit {
+        best = -1;
+        bestScore = -1;
+        for hi in 0..size(&sl.hubs) {
+            if hubUsed.contains(hi) = false {
+                h = get(&sl.hubs, hi);
+                sc = (if h.skipped { 1000000 } else { 0 }) +| h.weight;
+                if best < 0 || sc > bestScore { best = hi; bestScore = sc; };
+            };
+        };
+        if best >= 0 && best < size(&sl.hubs) {
+            dU = hubUsed.insert(best);
+            if rank > 0 { out.pushStrView(","); };
+            h = get(&sl.hubs, best);
+            out.pushStrView("{\"term\":"); jsonInt(out, h.term);
+            out.pushStrView(",\"weight\":"); jsonInt(out, h.weight);
+            out.pushStrView(",\"skipped_by_cap\":"); jsonBool(out, h.skipped);
+            out.pushStrView(",\"defining_symbol\":"); jsonNullableSymbol(out, h.defSymbol);
+            out.pushStrView(",\"defining_builtin\":"); jsonNullableBuiltin(out, h.defBuiltin);
+            out.pushStrView(",\"block\":"); jsonInt(out, h.block);
+            out.pushStrView(",\"step\":"); jsonInt(out, h.step);
+            out.pushStrView(",\"phase\":\""); out.pushStrView(phaseName(h.phase));
+            out.pushStrView("\"}");
+        };
+    };
+    out.pushStrView("]}");
+
+    out.pushStrView(",\"row_splits\":{\"used\":"); jsonInt(out, rw.used);
+    out.pushStrView(",\"budget\":"); jsonInt(out, rw.budget);
+    out.pushStrView(",\"capped\":"); jsonBool(out, rowCapped);
+    out.pushStrView(",\"skipped_at_cap\":"); jsonInt(out, rw.skipped);
+    out.pushStrView(",\"by_target\":[");
+    rowEmitLimit = boundedCount(8, size(&rw.targets));
+    rowU = BitSet::new();
+    for rank in 0..rowEmitLimit {
+        best = -1;
+        bestScore = -1;
+        for ri in 0..size(&rw.targets) {
+            if rowU.contains(ri) = false {
+                r = get(&rw.targets, ri);
+                sc = r.skipped *| 1000 +| r.splitsUsed;
+                if best < 0 || sc > bestScore { best = ri; bestScore = sc; };
+            };
+        };
+        if best >= 0 && best < size(&rw.targets) {
+            dU = rowU.insert(best);
+            if rank > 0 { out.pushStrView(","); };
+            r = get(&rw.targets, best);
+            rkName = if r.kind = 0 { "set" } else if r.kind = 1 { "push" } else { "range_bound" };
+            out.pushStrView("{\"kind\":\""); out.pushStrView(rkName);
+            out.pushStrView("\",\"list_term\":"); jsonInt(out, r.listTerm);
+            out.pushStrView(",\"block\":"); jsonInt(out, r.block);
+            out.pushStrView(",\"step\":"); jsonInt(out, r.step);
+            out.pushStrView(",\"phase\":\""); out.pushStrView(phaseName(r.phase));
+            out.pushStrView("\",\"defining_symbol\":"); jsonNullableSymbol(out, r.defSymbol);
+            out.pushStrView(",\"splits_used\":"); jsonInt(out, r.splitsUsed);
+            out.pushStrView(",\"attempts\":"); jsonInt(out, r.attempts);
+            out.pushStrView(",\"skipped_at_cap\":"); jsonInt(out, r.skipped);
+            out.pushStrView("}");
+        };
+    };
+    return out.pushStrView("]}}");
+};
+
+fn emptySatAttr(state: &ExecutionState, near: &ExecutionState) -> SatAttrResult {
+    return SatAttrResult {
+        proved: false,
+        extSliceCapped: false,
+        tplStored: size(state.templates),
+        tplMatched: 0,
+        tplSkipped: 0,
+        zbStored: 0,
+        zbCapped: false,
+        tplCapped: false,
+        tplGroups: [],
+        satRounds: 0,
+        satInstances: 0,
+        satInstancesCapped: false,
+        satSplitsUsed: 0,
+        satSplitBudget: if size(near.context.applications) > largeContextAppThreshold() { satBudgetLargeContext() } else { satBudgetDefault() },
+        satSplitsCapped: false,
+        satCapped: false,
+        satGroups: [],
+        topBlocked: [],
+    };
+};
+
+fn emptyRowAttr(near: &ExecutionState) -> RowAttrResult {
+    return RowAttrResult {
+        used: 0,
+        budget: if size(near.context.applications) < largeContextAppThreshold() { rowSplitBudgetSmallContext() } else { rowSplitBudgetDefault() },
+        capped: false,
+        skipped: 0,
+        satCapped: false,
+        tplCapped: false,
+        targets: [],
+    };
+};
+
+fn jsonCrowdingMaybe(out: &mut String, forceEmit: Bool, goal: ProofGoal, isInner: Bool, state: &ExecutionState, index: &FactIndex, spans: &List<Int>, tplOrigins: &HashMap<Int, OriginTag>) -> Int writes(out) {
+    SliceAttrOut { attr: sl, chained: chained } = attributeSlice(goal, state, index, spans);
+    sa = if sl.holds { emptySatAttr(state, &sl.near) } else { attributeTemplatesAndSat(goal, state, index, spans, &sl.near, chained, tplOrigins) };
+    rw = if sl.holds || sa.proved { emptyRowAttr(&sl.near) } else { attributeRowSplits(goal, state, spans, &sl.near) };
+    anyCap = sl.sliceCapped || sa.extSliceCapped || sa.satCapped || rw.satCapped || rw.capped || sa.tplCapped || rw.tplCapped;
+    if forceEmit = false && anyCap = false {
+        return out.pushStrView("null");
+    };
+    return emitCrowdingJson(out, goal, isInner, &sl, &sa, &rw);
+};
+
+fn jsonCrowding(out: &mut String, forceEmit: Bool, check: &EffectiveCheck, tplOrigins: &HashMap<Int, OriginTag>) -> Int writes(out) {
+    return jsonCrowdingMaybe(out, forceEmit, check.goal, check.isInner, &check.state, &check.index, &check.factSpans, tplOrigins);
+};
+
+fn jsonExplanation(out: &mut String, visit: &ResolvedVisit, goal: &ProofGoal, index: &FactIndex, facts: &ValidatorContext) -> Int writes(out) {
     out.pushStrView(",\"explanation\":");
     if !(visit.outcome is StepOutcome::Unproved) || !(goal.relation is ValidatorRelation::Equal) { return out.pushStrView("null"); };
     classes = leastClasses(closeContext(facts));
@@ -328,7 +2040,7 @@ fn jsonExplanation(out: &mut String, visit: &ProofVisit, goal: &ProofGoal, index
     return out.pushStrView("\"}");
 };
 
-fn jsonVisit(out: &mut String, visit: &ProofVisit, deep: Bool) -> Int writes(out) {
+fn jsonVisit(out: &mut String, visit: &ResolvedVisit, deep: Bool, tplOrigins: &HashMap<Int, OriginTag>) -> Int writes(out) {
     kind = if visit.kind = 1 { "boundary" } else { if visit.kind = 2 { "scoped" } else { "step" } };
     status = "ok";
     if visit.kind = 1 { status = "reached"; };
@@ -343,10 +2055,12 @@ fn jsonVisit(out: &mut String, visit: &ProofVisit, deep: Bool) -> Int writes(out
     out.pushStrView(",\"default\":\""); out.pushStrView(status);
     out.pushStrView("\",\"limits\":"); jsonLimits(out);
     attempted = deep && (visit.outcome is StepOutcome::Unproved);
+    isUnproved = visit.outcome is StepOutcome::Unproved;
     if visit.goal is Option::Some {
         goal = (visit.goal as Option::Some).value;
         index = indexTo(clone(visit.index), visit.state);
         sliced = checkInSlices(visit.state.context, index, goal.relation, goal.left, goal.right);
+        mayHaveCrowding = isUnproved || sliced.holds = false || (sliced.budget = lastRung() && sliced.walk.capped);
         out.pushStrView(",\"goal\":"); jsonGoal(out, goal.relation, goal.left, goal.right);
         explained = jsonExplanation(out, visit, &goal, &index, &sliced.walk.slice);
         out.pushStrView(",\"candidate_relations\":"); jsonCandidates(out, goal);
@@ -362,24 +2076,53 @@ fn jsonVisit(out: &mut String, visit: &ProofVisit, deep: Bool) -> Int writes(out
             out.pushStrView(",\"deep_slice_operations\":"); jsonInt(out, retried.operations);
             out.pushStrView(",\"deep_slice_admitted\":"); jsonInt(out, retried.admitted);
             out.pushStrView(",\"deep_slice_capped\":"); jsonBool(out, retried.walk.capped);
-            if retried.holds { return out.pushStrView("},\"deep\":\"proved\"}"); };
-            return out.pushStrView("},\"deep\":\"unproved\"}");
+            out.pushStrView("}");
+            if mayHaveCrowding {
+                eff = EffectiveCheck { found: true, isInner: false, goal: goal, state: clone(visit.state), index: index, factSpans: clone(visit.factSpans) };
+                out.pushStrView(",\"crowding\":");
+                dCr = jsonCrowding(out, isUnproved, &eff, tplOrigins);
+            } else {
+                out.pushStrView(",\"crowding\":null");
+            };
+            if retried.holds { return out.pushStrView(",\"deep\":\"proved\"}"); };
+            return out.pushStrView(",\"deep\":\"unproved\"}");
         };
         out.pushStrView("}");
+        if mayHaveCrowding {
+            eff = EffectiveCheck { found: true, isInner: false, goal: goal, state: clone(visit.state), index: index, factSpans: clone(visit.factSpans) };
+            out.pushStrView(",\"crowding\":");
+            dCr = jsonCrowding(out, isUnproved, &eff, tplOrigins);
+        } else {
+            out.pushStrView(",\"crowding\":null");
+        };
     } else {
         out.pushStrView(",\"goal\":null,\"candidate_relations\":[],\"trace\":null,\"stored_facts\":"); jsonFacts(out, visit.state.context, visit.state.context, false);
+        if isUnproved {
+            eff = resolveEffectiveCheck(visit);
+            if eff.found {
+                effIdx = indexTo(eff.index, &eff.state);
+                effReady = EffectiveCheck { found: true, isInner: eff.isInner, goal: eff.goal, state: eff.state, index: effIdx, factSpans: eff.factSpans };
+                out.pushStrView(",\"crowding\":");
+                dCr = jsonCrowding(out, true, &effReady, tplOrigins);
+            } else {
+                out.pushStrView(",\"crowding\":null");
+            };
+        } else {
+            out.pushStrView(",\"crowding\":null");
+        };
     };
     if deep { return out.pushStrView(",\"deep\":\"not_applicable\"}"); };
     return out.pushStrView(",\"deep\":\"not_requested\"}");
 };
 
-fn printProofDiagnostic(observation: &ProofObservation, normal: ValidationOutcome, deep: Bool) -> Int {
+fn printProofDiagnostic(observation: &ProofObservation, normal: ValidationOutcome, deep: Bool, tplOrigins: &HashMap<Int, OriginTag>) -> Int {
+    resolved = if observation.selected is Option::Some { resolveVisit(&(observation.selected as Option::Some).value) } else { Option::None };
     status = "partial";
-    if observation.selected is Option::Some {
-        visit = &(observation.selected as Option::Some).value;
+    if resolved is Option::Some {
+        visit = &(resolved as Option::Some).value;
         if (*visit).kind != 2 && (!((*visit).outcome is StepOutcome::Unproved) || (*visit).goal is Option::Some) { status = "selected"; };
     } else if normal is ValidationOutcome::Valid {
-        status = if observation.block = -1 { "no_failure" } else { "not_reached" };
+        status = if observation.findFirst { "no_failure" } else { "not_reached" };
     };
     out = "{\"version\":1,\"coverage\":\"partial\",\"status\":\"".toString();
     out.pushStrView(status);
@@ -388,8 +2131,8 @@ fn printProofDiagnostic(observation: &ProofObservation, normal: ValidationOutcom
     out.pushStrView(",\"block\":"); jsonInt(&mut out, outcomeBlock(normal));
     out.pushStrView(",\"step\":"); jsonInt(&mut out, outcomeStep(normal));
     out.pushStrView("},\"visit\":");
-    if observation.selected is Option::Some {
-        shown = jsonVisit(&mut out, (observation.selected as Option::Some).value, deep);
+    if resolved is Option::Some {
+        shown = jsonVisit(&mut out, &(resolved as Option::Some).value, deep, tplOrigins);
     } else { out.pushStrView("null"); };
     out.pushStrView("}\n");
     return out.print();
@@ -414,9 +2157,10 @@ fn runDiagnostic(bytes: &List<Int>, at: Int) -> Int
     if !deep.ok || (deep.value != 0 && deep.value != 1) || wireSkipWs(bytes, deep.pos) = deep.pos { return malformedDiagnostic(); };
     decoded = decodeWireFunction(bytes, deep.pos, maxScopeDepth());
     if !decoded.ok || wireSkipWs(bytes, decoded.pos) < size(bytes) { return malformedDiagnostic(); };
+    tplOrigins = collectTemplateOrigins(&decoded.value.initial, &decoded.value.blocks);
     observation = proofObservation(true, block.value, step.value);
     swept = sweepObserved(decoded.value.blocks, decoded.value.entry, decoded.value.initial, &mut observation);
-    return printProofDiagnostic(observation, swept.result.outcome, deep.value = 1);
+    return printProofDiagnostic(observation, swept.result.outcome, deep.value = 1, &tplOrigins);
 };
 
 bytes = driverReadAll();

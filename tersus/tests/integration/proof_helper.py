@@ -208,6 +208,249 @@ class ProofHelperTest(unittest.TestCase):
         self.assertEqual(bad.returncode, 2)
         self.assertIn("line", bad.stderr)
 
+    def test_crowding_attribution_reports_slice_hub_and_origin(self):
+        n = 230
+        names = ["x", "y", *[f"a{i}" for i in range(n)], *[f"b{i}" for i in range(n)]]
+        params = ", ".join(f"{name}: Int" for name in names)
+        facts = ["x === y", *[f"x === a{i}" for i in range(n)], *[f"y === b{i}" for i in range(n)]]
+        body = "".join(f"  affirm {fact};\n" for fact in facts)
+        text = f"fn hubs({params}) -> Int [{{\n{body}}}] [{{ }}] {{\n  affirm x === y;\n  return 0;\n}};\nreturn 0;\n"
+        self.source.write_text(text)
+        out = self.run_cli("--no-prelude", "proof", "explain", self.source, "--json")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        doc = json.loads(out.stdout)
+        visit = doc["sites"][0]["diagnostic"]["visit"]
+        crowding = visit["crowding"]
+        self.assertIsNotNone(crowding)
+        self.assertIn("slice", crowding["caps_hit"])
+        self.assertTrue(crowding["slice"]["capped"])
+        self.assertEqual(crowding["slice"]["limit"], 1024)
+        self.assertTrue(crowding["slice"]["top_hubs"])
+        self.assertTrue(any(h["skipped_by_cap"] and h["weight"] >= 1024 for h in crowding["slice"]["top_hubs"]))
+        # B4: Template-free slice-capped failure must not scan past empty template/saturation
+        # by_origin arrays into slice.by_origin in plain-text output.
+        plain = self.run_cli("--no-prelude", "proof", "explain", self.source)
+        self.assertEqual(plain.returncode, 0, plain.stdout + plain.stderr)
+        self.assertIn('Crowding caps hit: "slice"', plain.stdout)
+        self.assertNotIn("Top template origin:", plain.stdout)
+        self.assertNotIn("Top saturation origin:", plain.stdout)
+
+    def test_crowding_attribution_pinpoints_noisy_template_callee(self):
+        # Use a guard that stays blocked across every saturation round so the final round
+        # genuinely hits the 240-instance cap under PM59 semantics (matching normal.hints).
+        ensures = "".join(
+            f"       affirm forall k in 0..size(xs): get(xs, k) = 999 => noiseProp(get(xs, k), {i}) >= 0;\n"
+            for i in range(1, 35)
+        )
+        reads = "".join(f"    affirm get(xs, {i}) >= 0;\n" for i in range(9))
+        text = (
+            "ghost fn noiseProp(x: Int, salt: Int) -> Int [{ }] [{ affirm return >= 0; }] {\n"
+            "    if x + salt >= 0 { return x + salt; };\n"
+            "    return 0;\n"
+            "};\n"
+            "ghost fn noisyHelper(xs: &List<Int>) -> ()\n"
+            "    [{ affirm size(xs) >= 12; }]\n"
+            f"    [{{\n{ensures}    }}]\n"
+            "{ return (); };\n"
+            "fn caller(xs: &List<Int>, idx: Int) -> Int\n"
+            "    [{ affirm size(xs) >= 12; affirm idx >= 0; affirm idx < size(xs);\n"
+            "       affirm forall k in 0..size(xs): get(xs, k) >= 0; }]\n"
+            "    [{ }]\n"
+            "{\n"
+            f"{reads}"
+            "    noisyHelper(xs);\n"
+            "    affirm get(xs, idx) < 0;\n"
+            "    return 0;\n"
+            "};\nreturn 0;\n"
+        )
+        self.source.write_text(text)
+        doc = self.explain("--function", "caller")
+        self.assertEqual(doc["status"], "unproved")
+        diag = doc["sites"][0]["diagnostic"]
+        self.assertTrue(diag["normal"]["hints"] & 2, diag["normal"])
+        crowding = diag["visit"]["crowding"]
+        self.assertIsNotNone(crowding)
+        self.assertIn("sat", crowding["caps_hit"])
+        self.assertTrue(crowding["saturation"]["instances_capped"])
+        self.assertEqual(crowding["saturation"]["instance_limit"], 240)
+        top_tpl = crowding["templates"]["by_origin"][0]
+        self.assertEqual(top_tpl["origin"], "calling noisyHelper")
+        self.assertEqual(top_tpl["symbol_name"], "noiseProp")
+        self.assertEqual(top_tpl["stored"], 34)
+        self.assertGreater(top_tpl["line"], 0)
+        top_sat = crowding["saturation"]["by_origin"][0]
+        self.assertEqual(top_sat["origin"], "calling noisyHelper")
+        self.assertEqual(top_sat["symbol_name"], "noiseProp")
+        self.assertGreaterEqual(top_sat["instances"], 200)
+        self.assertTrue(any(o.get("origin") == "calling noisyHelper" and o["admitted_cost"] > 0 for o in crowding["slice"]["by_origin"]))
+        plain = self.run_cli("proof", "explain", self.source, "--function", "caller")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn("Crowding caps hit:", plain.stdout)
+        self.assertIn("calling noisyHelper", plain.stdout)
+
+    def test_crowding_b1_small_rung_proved_has_null_crowding(self):
+        # Term x has > 64 weight (25 equalities = 125) while y has weight 5, so
+        # `affirm x === y;` proves at rung 64 with slice_capped=True (relative to 64).
+        n = 25
+        names = ["x", "y", *[f"a{i}" for i in range(n)]]
+        params = ", ".join(f"{name}: Int" for name in names)
+        facts = ["x === y", *[f"x === a{i}" for i in range(n)]]
+        body = "".join(f"  affirm {fact};\n" for fact in facts)
+        check_line = len(facts) + 3
+        text = f"fn smallRung({params}) -> Int [{{\n{body}}}] [{{ }}] {{\n  affirm x === y;\n  return 0;\n}};\nreturn 0;\n"
+        self.source.write_text(text)
+        out = self.run_cli("--no-prelude", "proof", "explain", self.source, "--function", "smallRung", "--at", str(check_line), "--json")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        doc = json.loads(out.stdout)
+        check_sites = [s for s in doc["sites"] if s["diagnostic"]["visit"] and s["diagnostic"]["visit"]["goal"] is not None]
+        self.assertTrue(check_sites)
+        visit = check_sites[0]["diagnostic"]["visit"]
+        self.assertEqual(visit["default"], "proved")
+        self.assertEqual(visit["trace"]["proved_rung"], 64)
+        self.assertTrue(visit["trace"]["slice_capped"])
+        self.assertIsNone(visit["crowding"])
+
+    def test_crowding_b2_merges_over_64_steps_without_dropping_orders(self):
+        # 70 separate single-step order facts in entry preconditions create > 64
+        # distinct per-step SliceOriginGroups (total weight ~700 <= 1024) that must
+        # all merge into slice.by_origin without truncating at 64 groups.
+        n = 70
+        names = ["x", "y", *[f"a{i}" for i in range(n)]]
+        params = ", ".join(f"{name}: Int" for name in names)
+        reqs = "".join(f"    affirm x <= a{i};\n" for i in range(n))
+        text = (
+            f"fn manyOrders({params}) -> Int\n"
+            f"    [{{\n{reqs}    }}]\n"
+            "    [{ }]\n"
+            "{\n"
+            "    affirm x === y;\n"
+            "    return 0;\n"
+            "};\nreturn 0;\n"
+        )
+        self.source.write_text(text)
+        out = self.run_cli("--no-prelude", "proof", "explain", self.source, "--function", "manyOrders", "--json")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        doc = json.loads(out.stdout)
+        sl = doc["sites"][0]["diagnostic"]["visit"]["crowding"]["slice"]
+        bk = sl["by_kind"]
+        bk_total = bk["equalities"] + bk["applications"] + bk["orders"] + bk["different"] + bk["variants"] + bk["differences"]
+        self.assertGreaterEqual(bk["orders"], n)
+        self.assertLessEqual(len(sl["by_origin"]), 12)
+        self.assertEqual(sum(o["facts"] for o in sl["by_origin"]), bk_total)
+        self.assertEqual(sum(o["orders"] for o in sl["by_origin"]), bk["orders"])
+
+    def test_crowding_b5_hop0_expanded_hub_not_skipped(self):
+        # x (hop-0 seed) has weight ~305 <= 1024 so it expands at hop 0; mid (hop-1
+        # frontier) has weight ~1055 > 1024 so it is skipped by cap.
+        nx, nm = 60, 210
+        names = ["x", "y", "mid", *[f"a{i}" for i in range(nx)], *[f"m{i}" for i in range(nm)]]
+        params = ", ".join(f"{name}: Int" for name in names)
+        facts = ["x === mid", *[f"x === a{i}" for i in range(nx)], *[f"mid === m{i}" for i in range(nm)]]
+        body = "".join(f"  affirm {fact};\n" for fact in facts)
+        text = f"fn hopHubs({params}) -> Int [{{\n{body}}}] [{{ }}] {{\n  affirm x === y;\n  return 0;\n}};\nreturn 0;\n"
+        self.source.write_text(text)
+        out = self.run_cli("--no-prelude", "proof", "explain", self.source, "--json")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        doc = json.loads(out.stdout)
+        cr = doc["sites"][0]["diagnostic"]["visit"]["crowding"]
+        self.assertIn("slice", cr["caps_hit"])
+        hubs = cr["slice"]["top_hubs"]
+        self.assertTrue(any(h["skipped_by_cap"] and h["weight"] >= 1000 for h in hubs), hubs)
+        self.assertTrue(any((not h["skipped_by_cap"]) and 250 <= h["weight"] <= 400 for h in hubs), hubs)
+
+    def test_crowding_attribution_reports_row_split_targets(self):
+        text = (
+            "fn rowProbe(xs: &List<Int>, i: Int, j: Int, k: Int) -> Int\n"
+            "    [{ affirm size(xs) > 4; affirm i >= 0; affirm i < size(xs);\n"
+            "       affirm j >= 0; affirm j < size(xs); affirm k >= 0; affirm k < size(xs); }]\n"
+            "    [{ }]\n"
+            "{\n"
+            "    ys = clone(xs);\n"
+            "    ys.set(i, 1);\n"
+            "    ys.set(j, 2);\n"
+            "    affirm get(ys, k) = 3;\n"
+            "    return 0;\n"
+            "};\nreturn 0;\n"
+        )
+        self.source.write_text(text)
+        doc = self.explain("--function", "rowProbe")
+        self.assertEqual(doc["status"], "unproved")
+        crowding = doc["sites"][0]["diagnostic"]["visit"]["crowding"]
+        self.assertIsNotNone(crowding)
+        self.assertGreater(crowding["row_splits"]["used"], 0)
+        self.assertTrue(crowding["row_splits"]["by_target"])
+        self.assertEqual(crowding["row_splits"]["by_target"][0]["kind"], "set")
+
+    def test_crowding_sibling_branch_isolation(self):
+        # Branch 1 calls helperA (adding 34 forall templates + order facts and succeeding);
+        # Branch 2 calls helperB (adding 34 forall templates + order facts and hitting the
+        # saturation cap on a failing check). After rewinding/restoring between sibling
+        # branches, Branch 2's crowding must attribute slice, template, and saturation
+        # pressure to helperB and never mention sibling helperA.
+        ens_a = "".join(
+            f"        affirm forall k in 0..size(xs): get(xs, k) = 888 => propA(get(xs, k), {i}) >= 0;\n"
+            for i in range(1, 35)
+        )
+        ens_b = "".join(
+            f"        affirm forall k in 0..size(xs): get(xs, k) = 999 => propB(get(xs, k), {i}) >= 0;\n"
+            for i in range(1, 35)
+        )
+        reads = "".join(f"        affirm get(xs, {i}) >= 0;\n" for i in range(9))
+        text = (
+            "ghost fn propA(x: Int, salt: Int) -> Int [{ }] [{ affirm return >= 0; }] {\n"
+            "    if x + salt >= 0 { return x + salt; };\n"
+            "    return 0;\n"
+            "};\n"
+            "ghost fn propB(x: Int, salt: Int) -> Int [{ }] [{ affirm return >= 0; }] {\n"
+            "    if x + salt >= 0 { return x + salt; };\n"
+            "    return 0;\n"
+            "};\n"
+            "ghost fn helperA(xs: &List<Int>) -> ()\n"
+            "    [{ affirm size(xs) >= 12; }]\n"
+            f"    [{{\n{ens_a}    }}]\n"
+            "{ return (); };\n"
+            "ghost fn helperB(xs: &List<Int>) -> ()\n"
+            "    [{ affirm size(xs) >= 12; }]\n"
+            f"    [{{\n{ens_b}    }}]\n"
+            "{ return (); };\n"
+            "fn branchSplit(flag: Bool, xs: &List<Int>, idx: Int) -> Int\n"
+            "    [{ affirm size(xs) >= 12; affirm idx >= 0; affirm idx < size(xs);\n"
+            "       affirm forall k in 0..size(xs): get(xs, k) >= 0; }]\n"
+            "    [{ }]\n"
+            "{\n"
+            "    if flag {\n"
+            "        helperA(xs);\n"
+            "        return 0;\n"
+            "    } else {\n"
+            f"{reads}"
+            "        helperB(xs);\n"
+            "        affirm get(xs, idx) < 0;\n"
+            "        return 1;\n"
+            "    };\n"
+            "};\nreturn 0;\n"
+        )
+        self.source.write_text(text)
+        doc = self.explain("--function", "branchSplit")
+        self.assertEqual(doc["status"], "unproved")
+        crowding = doc["sites"][0]["diagnostic"]["visit"]["crowding"]
+        self.assertIsNotNone(crowding)
+        self.assertIn("sat", crowding["caps_hit"])
+        self.assertTrue(
+            any(o.get("origin") == "calling helperB" and o["admitted_cost"] > 0 for o in crowding["slice"]["by_origin"]),
+            crowding["slice"]["by_origin"],
+        )
+        self.assertEqual(crowding["templates"]["by_origin"][0]["origin"], "calling helperB")
+        self.assertEqual(crowding["saturation"]["by_origin"][0]["origin"], "calling helperB")
+        raw_json = json.dumps(crowding)
+        self.assertNotIn("helperA", raw_json)
+        self.assertNotIn("propA", raw_json)
+        plain = self.run_cli("proof", "explain", self.source, "--function", "branchSplit")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn("Crowding caps hit:", plain.stdout)
+        self.assertIn("calling helperB", plain.stdout)
+        self.assertNotIn("helperA", plain.stdout)
+        self.assertNotIn("propA", plain.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
