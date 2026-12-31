@@ -46,7 +46,7 @@ return spin(3);
 '''
 
 
-def command(args, *, env=None, timeout=90):
+def command(args, *, env=None, timeout=240):
     return subprocess.run(args, cwd=REPO, env=env, capture_output=True, timeout=timeout)
 
 

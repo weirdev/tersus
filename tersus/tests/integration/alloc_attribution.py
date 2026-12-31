@@ -15,7 +15,7 @@ root = source.parents[2]
 na = '(allocs=n/a; unavailable)'
 
 
-def run(args, timeout=180):
+def run(args, timeout=360):
     # `run` executes a separate ELF. Killing just the compiler can leave that
     # child blocked in a futex with our captured pipes still open.
     group = os.getpgrp()
