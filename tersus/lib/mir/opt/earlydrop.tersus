@@ -19,7 +19,7 @@ import mir::ownership::common {
 };
 import mir::reader::reader {
     Program, Function, LocalDecl, MirBlock, Statement, Terminator,
-    Operand, Constant, Rvalue, TypeDecl, declIndex, dropOf, swapRefRoot
+    Operand, Constant, Rvalue, swapRefRoot
 };
 import mir::support::cfg {
     boolAt,
@@ -37,12 +37,9 @@ import mir::support::cfg {
     safeSetBool,
     safeSetInt
 };
-import mir::support::support { declaredName };
 
-// Move Drop of pure-memory unnamed temporaries (types whose transitive Drop impls are
-// solely std List/Box storage) to right after their last use in their defining block
-// (or at the start of a Call continuation block when last-used as a lent Call arg).
-// This eliminates O(N^2) return-path drop cascades and makes short-lived drop flags dead.
+// Move only elidable leaf drops to the last use of an unnamed temporary.
+// General purity alone cannot establish that a destructor is unobservable.
 
 struct TempInfo {
     pub eligible: BitSet,
@@ -64,35 +61,6 @@ fn clearSwapRefs(blocks: &List<MirBlock>, span: Int, eligible: &mut BitSet) -> I
     };
     return 0;
 };
-fn dropCanMoveEarlier(p: &Program, ix: &OptIndex, ty: &Type, budget: &mut Int) -> Bool ~ {
-    if *budget <= 0 { return false; };
-    remaining = *budget - 1;
-    *budget = remaining;
-    if ty is Type::TInt || ty is Type::TByte || ty is Type::TBool || ty is Type::TWord || ty is Type::TFloat { return true; };
-    if ty is Type::TArray { return dropCanMoveEarlier(p, ix, Box::unbox((ty as Type::TArray).elem), budget); };
-    if ty is Type::TTuple {
-        for t in &(ty as Type::TTuple).elems { if !dropCanMoveEarlier(p, ix, t, budget) { return false; }; };
-        return true;
-    };
-    if !(ty is Type::TNamed) && !(ty is Type::TVariant) { return false; };
-    n = declaredName(&p.types, ty);
-    if !n.ok { return false; };
-    di = declIndex(p, &n.text);
-    if di < 0 || di >= size(&p.types) { return false; };
-    if size(dropOf(p, &n.text).bytes) > 0 {
-        // A destructor we can omit entirely is also safe to run earlier.
-        return cloneDropIsElidable(p, &ix.own, ty);
-    };
-    d = &get(p.types, di);
-    if (*d) is TypeDecl::DStruct {
-        for field in &((*d) as TypeDecl::DStruct).fields { if !dropCanMoveEarlier(p, ix, &field.ty, budget) { return false; }; };
-    } else {
-        for v in &((*d) as TypeDecl::DEnum).variants {
-            for field in &v.fields { if !dropCanMoveEarlier(p, ix, &field.ty, budget) { return false; }; };
-        };
-    };
-    return true;
-};
 fn analyzeEarlyDropTemps(p: &Program, ix: &OptIndex, f: &Function, span: Int) -> TempInfo
     [{ affirm span >= 1; }]
     [{}] ~ {
@@ -110,8 +78,9 @@ fn analyzeEarlyDropTemps(p: &Program, ix: &OptIndex, f: &Function, span: Int) ->
     };
     for d in &f.locals {
         if d.id > 0 && d.id < span && !d.named && !isParam.contains(d.id) {
-            budget = 64;
-            if needsDropFast(p, &ix.own, &d.ty) && typePureDropFast(p, ix, &d.ty) && dropCanMoveEarlier(p, ix, &d.ty, &mut budget) {
+            // The clone gate requires scalar fields and checks the leaf body. Never infer
+            // eligibility through a container, including a user wrapper around Box.
+            if needsDropFast(p, &ix.own, &d.ty) && typePureDropFast(p, ix, &d.ty) && cloneDropIsElidable(p, &ix.own, &d.ty) {
                 eligible.insert(d.id);
             };
         };

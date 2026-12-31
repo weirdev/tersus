@@ -23,6 +23,7 @@ import data::meta::meta {
     MirAttr,
     Span,
     defaultFnMeta,
+    classifyLocalName,
     isPackElementLocalName,
     isScopedLocalName,
     localExternSymbol
@@ -310,16 +311,47 @@ fn lowerStatement(ls: LowSt, src: &List<AstNode>, s: Int) -> LowSt ~ {
     if stmt is AstStatement::StructDef || stmt is AstStatement::EnumDef || stmt is AstStatement::GenericEnumDef { return lowerTypeDef(ls, src, stmt); };
     return lowerControl(ls, src, stmt);
 };
+// Flat match and if-let wrap their setup in a synthetic block. Its scrutinee
+// belongs to the surrounding scope, just as in an unwrapped multi-arm match.
+fn matchSetupBlock(src: &List<AstNode>, xs: &List<Int>) -> Bool ~ {
+    if size(xs) = 0 { return false; };
+    first = stmtAt(src, get(xs, 0));
+    if !(first is AstStatement::Let) { return false; };
+    return classifyLocalName(true, nameText(src, (first as AstStatement::Let).n)) = LocalKind::MatchScrutinee;
+};
+fn lowerBinding(ls: LowSt, src: &List<AstNode>, n: Int, e: Int, fresh: Bool) -> LowSt ~ {
+    mark = ls.bNextLocal;
+    ls = lowerLast(ls, src, e);
+    if !ls.ok { return ls; };
+    end = ls.bNextLocal;
+    pend = clone(ls.pend);
+    t = ls.ty;
+    var = nameText(src, n);
+    if fresh {
+        ls = newLocal(ls, true, clone(var), t);
+        local = ls.root;
+        ls = bindName(ls, var, localBinding(local, t));
+    } else {
+        ls = assignTarget(ls, var, t);
+    };
+    dest = ls.root;
+    ls = finishInto(ls, dest, pend);
+    // A local invariant closes in the enclosing block expression. Move its result
+    // out before releasing the body locals, never while the invariant is open.
+    x = exprRef(src, e);
+    if x is Option::Some && *(x as Option::Some).value is AstExpression::BlockExpr {
+        if dest < 0 || dest >= size(ls.bLocals) { return lwMalformed(ls, "block destination"); };
+        if get(&ls.bLocals, dest).kind = LocalKind::MatchScrutinee { return ls; };
+        expr = (x as Option::Some).value;
+        block = &((*expr) as AstExpression::BlockExpr);
+        if !matchSetupBlock(src, listItems(src, (*block).xs)) { ls = emitScopeEndRange(ls, mark, end, -1); };
+    };
+    return ls;
+};
 fn lowerAssignment(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
     if stmt is AstStatement::Assign {
         a = stmt as AstStatement::Assign;
-        ls = lowerLast(ls, src, a.e);
-        if !ls.ok { return ls; };
-        pend = clone(ls.pend);
-        t = ls.ty;
-        ls = assignTarget(ls, nameText(src, a.n), t);
-        dest = ls.root;
-        return finishInto(ls, dest, pend);
+        return lowerBinding(ls, src, a.n, a.e, false);
     };
     if stmt is AstStatement::AssignDeref {
         d = stmt as AstStatement::AssignDeref;
@@ -332,15 +364,7 @@ fn lowerAssignment(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt 
     };
     if stmt is AstStatement::Let {
         l = stmt as AstStatement::Let;
-        ls = lowerLast(ls, src, l.e);
-        if !ls.ok { return ls; };
-        pend = clone(ls.pend);
-        t = ls.ty;
-        var = nameText(src, l.n);
-        ls = newLocal(ls, true, clone(var), t);
-        dest = ls.root;
-        ls = bindName(ls, var, localBinding(dest, t));
-        return finishInto(ls, dest, pend);
+        return lowerBinding(ls, src, l.n, l.e, true);
     };
     if stmt is AstStatement::Return { return lowerReturn(ls, src, (stmt as AstStatement::Return).e); };
     return ls;
@@ -617,9 +641,13 @@ fn withInvariant(ls: LowSt, src: &List<AstNode>, name: String, vs: Int) -> LowSt
 };
 fn lowerControl(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
     if stmt is AstStatement::Block {
+        mark = ls.bNextLocal;
         ls = enterScope(ls);
-        ls = lowerStatements(ls, src, listItems(src, (stmt as AstStatement::Block).xs));
-        return leaveScope(ls);
+        xs = listItems(src, (stmt as AstStatement::Block).xs);
+        ls = lowerStatements(ls, src, &xs);
+        ls = leaveScope(ls);
+        if matchSetupBlock(src, &xs) { return ls; };
+        return emitScopeEnd(ls, mark, -1);
     };
     if stmt is AstStatement::Break || stmt is AstStatement::Continue {
         return lowerLoopJump(ls, stmt is AstStatement::Continue);
@@ -731,9 +759,8 @@ fn emitScopeEndRange(ls: LowSt, localMark: Int, localEnd: Int, guardLocal: Int) 
     };
     return ls;
 };
-fn enterLoop(ls: LowSt, header: Int, exit: Int, hasStep: Bool) -> LowSt ~ {
+fn enterLoop(ls: LowSt, header: Int, exit: Int, hasStep: Bool, mark: Int) -> LowSt ~ {
     next = if hasStep { -1 } else { header };
-    mark = ls.bNextLocal;
     depth = size(ls.bWithScopes);
     ls.bLoopTargets.push(LoopTarget { exit: exit, next: next, localMark: mark, withDepth: depth });
     return ls;
@@ -1072,7 +1099,7 @@ fn lowerWhileLetPlan(ls: LowSt, src: &List<AstNode>, setup: Int, plan: Int, bind
     ls = terminate(ls, gotoTerm(exitB));
 
     ls = openBlock(ls, bodyB);
-    ls.bLoopTargets.push(LoopTarget { exit: exitB, next: header, localMark: initMark, withDepth: size(ls.bWithScopes) });
+    ls = enterLoop(ls, header, exitB, false, initMark);
     ls = enterScope(ls);
     ls = lowerStatements(ls, src, listItems(src, binders));
     if !ls.ok { return ls; };
@@ -1141,9 +1168,12 @@ fn lowerWhile(ls: LowSt, src: &List<AstNode>, cond: Int, vs: Int, t: Int, body: 
         last = stmtAt(src, get(body, size(body) - 1));
         if last is AstStatement::LoopStep { step = (last as AstStatement::LoopStep).s; body.pop(); };
     };
-    ls = enterLoop(ls, header, exit, step >= 0);
+    bodyMark = ls.bNextLocal;
+    ls = enterLoop(ls, header, exit, step >= 0, bodyMark);
     ls = enterScope(ls);
     ls = lowerStatements(ls, src, &body);
+    // Continue already unwinds its edge. Fallthrough must unwind before joining the step.
+    ls = emitScopeEnd(ls, bodyMark, -1);
     if step >= 0 {
         ls = openLoopStep(ls);
         if ls.bHasOpen {
@@ -1249,8 +1279,11 @@ fn lowerPackLoop(ls: LowSt, src: &List<AstNode>, indexName: String, elementName:
             ls = emitAssign(ls, elementLocal, &elementRv);
         };
     };
-    ls = enterLoop(ls, header, exit, true);
+    // A borrowed pack element aliases a parameter after unrolling.
+    bodyMark = if take { elementLocal } else { ls.bNextLocal };
+    ls = enterLoop(ls, header, exit, true, bodyMark);
     ls = lowerStatements(ls, src, &body);
+    ls = emitScopeEnd(ls, bodyMark, -1);
     ls = openLoopStep(ls);
     if ls.bHasOpen {
         one = constOp(String::fromStr("int 1"));
