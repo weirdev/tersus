@@ -11,9 +11,18 @@ import data::ast::ast {
     AstValidation,
     AstValue
 };
-import data::codec::codec { catStrS, catSStr, IntKind, catStrings, floatKindBits, floatKindIsRaw };
+import data::codec::codec {
+    catStrS,
+    catSStr,
+    IntKind,
+    catStrings,
+    decimalInIntKindRange,
+    floatKindBits,
+    floatKindIsRaw
+};
 import data::intrinsics::intrinsics { AstPrim, astRelIsEq, astRelIsOrd, astPrimWord };
 
+import elaborate::arithkind { intCommonKind, intWidenOK, intCastPrim, primitiveIntKind };
 import elaborate::builtins {
     builtinAt,
     builtinOfIndex,
@@ -32,7 +41,6 @@ import elaborate::calls {
     builtinRecord,
     checkCall,
     ctorArgTypes,
-    emitIntValue,
     inScope,
     lookupProofVar,
     lookupVar,
@@ -64,6 +72,7 @@ import elaborate::core {
 import elaborate::dyn { isDynBoxTy, isDynRefMutTy, isDynRefTy, proofDynIs, tryProofDynQuery };
 import elaborate::expr {
     stringLiteralTarget,
+    zonkNorm,
     elementTypeNamed,
     freshElementType,
     Folded,
@@ -129,6 +138,7 @@ import elaborate::state {
     sizeConst,
     storageShape,
     tyAt,
+    tyRef,
     typeError,
     undoTry,
     zonk,
@@ -583,6 +593,52 @@ fn proofDerefCall(st: St, funct: Int, args: &List<Int>) -> St ~ {
     st.ty = referent;
     return st;
 };
+fn proofIntKind(st: &St, t: Int) -> Option<IntKind> ~ {
+    tx = tyRef(st, resolve(st, t));
+    if tx is Option::Some { return intKindOfTy((tx as Option::Some).value); };
+    return Option::None;
+};
+fn proofLiteralFits(st: &St, node: Int, dst: IntKind) -> Bool ~ {
+    term = proofOf(st, node);
+    if !(term is AstProof::CTerm) { return false; };
+    v = nodeIn(&st.nodes, (term as AstProof::CTerm).v);
+    if !(v is AstNode::Value) { return false; };
+    lit = (v as AstNode::Value).value;
+    if !(lit is AstValue::VInt) { return false; };
+    text = nameText(&st.nodes, (lit as AstValue::VInt).n);
+    return decimalInIntKindRange(&text, dst);
+};
+// A widened proof term still denotes the same mathematical value. Only a bounded
+// consumer (e.g. a function parameter) needs to check its range.
+fn proofArgTy(st: &St, pt: Int, at: Int, node: Int) -> Int ~ {
+    if pt = at { return at; };
+    dst = proofIntKind(st, pt);
+    if dst is Option::None { return at; };
+    src = proofIntKind(st, at);
+    if src is Option::None { return at; };
+    k = (dst as Option::Some).value;
+    if intWidenOK((src as Option::Some).value, k) || proofLiteralFits(st, node, k) { return pt; };
+    return at;
+};
+fn proofArgTypes(st: &St, pts: &List<Int>, ats: &List<Int>, nodes: &List<Int>) -> List<Int> ~ {
+    out = [];
+    for i in 0..size(ats) {
+        at = get(ats, i);
+        if i < size(pts) && i < size(nodes) {
+            at = proofArgTy(st, get(pts, i), at, get(nodes, i));
+        };
+        out.push(at);
+    };
+    return out;
+};
+// Explicit casts check the destination even for a same-kind mathematical expression.
+fn proofIntCast(st: St, arg: Int, dst: IntKind) -> St ~ {
+    st = emitPrimTerm(st, intCastPrim(dst));
+    if st.status != 0 { return st; };
+    args = [arg];
+    st = emitFApp(st, st.nid, &args);
+    return intKindTy(st, dst);
+};
 fn proofVariantCall(st: St, p: Int, funct: Int, rec: AstBuiltin, arg: Int) -> St ~ {
     key = if rec is AstBuiltin::Is { "Is" } else if rec is AstBuiltin::Cast { "Cast" } else { "Project" };
     vname = String::new();
@@ -607,6 +663,18 @@ fn proofVariantCall(st: St, p: Int, funct: Int, rec: AstBuiltin, arg: Int) -> St
                         return typeErrorStr(st, "dynamic concrete cast 'as' is an expression operation; use 'is' in proofs");
                     };
                     return proofDynIs(st, pArgN, pArgT, &vname);
+                };
+                if rec is AstBuiltin::Cast && indexIn(&st.typeScope, &vname) < 0 {
+                    dst = primitiveIntKind(&vname);
+                    if dst is Option::Some {
+                        st = endTry(st);
+                        st = zonkNorm(st, pArgT);
+                        if st.status != 0 { return st; };
+                        if proofIntKind(&st, st.ty) is Option::None {
+                            return typeError(st, catStrS("integer cast expects an integer, got ", render(&st, st.ty)));
+                        };
+                        return proofIntCast(st, pArgN, (dst as Option::Some).value);
+                    };
                 };
             };
             st = undoTry(st, savedNextP);
@@ -691,7 +759,22 @@ fn proofCtorCall(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -
     if size(&invCtorErr.bytes) > 0 { return typeError(st, invCtorErr); };
     st = ctorArgTypes(st, ctor.args);
     ctorArgs = takeTeTypes(&mut st);
-    tyName = if hasVariant { cat3S(base, "::", clone(get(&vparts, 1))) } else { base };
+    suffix = if hasVariant { clone(get(&vparts, 1)) } else { String::new() };
+    key = clone(name);
+    if size(&ctorArgs) > 0 {
+        st = namedTy(st, clone(base), clone(ctorArgs));
+        owner = st.ty;
+        st = ensureInstance(st, owner);
+        if st.status != 0 { return st; };
+        key = instanceName(&st, owner);
+        if hasVariant { key = cat3S(key, "::", clone(suffix)); };
+    };
+    tyName = if hasVariant { cat3S(base, "::", clone(suffix)) } else { base };
+    declared = ctorInfoRef(&st, &key);
+    if declared is Option::Some {
+        fields = (declared as Option::Some).value;
+        argTys = proofArgTypes(&st, &(*fields).types, &argTys, &argNodes);
+    };
     st = namedTy(st, clone(tyName), clone(ctorArgs));
     ctorFields = namesText(&st.nodes, ctor.fs);
     st = checkConstruct(st, st.ty, &ctorFields, &argTys);
@@ -699,7 +782,7 @@ fn proofCtorCall(st: St, funct: Int, ctor: AstBuiltin::Ctor, args: &List<Int>) -
     t = st.ty;
     callee = funct;
     if hasVariant && kindOf(st, t) = TyKind::Named {
-        resolved = cat3S(instanceName(&st, t), "::", clone(get(&vparts, 1)));
+        resolved = cat3S(instanceName(&st, t), "::", suffix);
         if resolved != name {
             tArgs = clone(tyAt(st, t).args);
             st = emitCtorValue(st, resolved, &tArgs, &ctorFields);
@@ -876,7 +959,8 @@ fn intrinsicProof(st: St, name: String, index: Int, args: &List<Int>) -> St ~ {
     st = builtinIndexType(st, index);
     if st.status != 0 { return st; };
     ft = st.ty;
-    st = checkCall(st, &name, ft, &argTys);
+    effective = proofFnArgTypes(&st, ft, &argTys, &argNodes);
+    st = checkCall(st, &name, ft, &effective);
     if st.status != 0 { return st; };
     resultT = st.ty;
     if bVal is AstBuiltin::Primitive && size(&argTys) = 1 {
@@ -1027,7 +1111,8 @@ fn ghostProof(st: St, funct: Int, name: String, index: Int, args: &List<Int>) ->
         if st.status != 0 { return st; };
         listT = st.ty;
         st = simpleTy(st, TyKind::Int);
-        st = expect(st, catStrS("argument 2 of ", name), st.ty, nth(&argTys, 1));
+        indexTy = proofArgTy(&st, st.ty, nth(&argTys, 1), nth(&argNodes, 1));
+        st = expect(st, catStrS("argument 2 of ", name), st.ty, indexTy);
         st = freshVar(st);
         elementT = st.ty;
         st = listTy(st, elementT);
@@ -1047,7 +1132,8 @@ fn ghostProof(st: St, funct: Int, name: String, index: Int, args: &List<Int>) ->
         st.ty = elementT;
         return st;
     };
-    st = checkCall(st, &name, ft, &argTys);
+    effective = proofFnArgTypes(&st, ft, &argTys, &argNodes);
+    st = checkCall(st, &name, ft, &effective);
     if st.status != 0 { return st; };
     resultT = st.ty;
     st = emitBuiltinIndexTerm(st, index);
@@ -1232,8 +1318,10 @@ fn proofOrdinaryCall(st: St, funct: Int, name: String, args: &List<Int>) -> St ~
                 at = unrefOf(&st, st.ty);
                 dP4v13 = zonk(&mut st, nth(&argTys, 1));
                 bt = unrefOf(&st, st.ty);
-                st = expect(st, String::fromStr("argument 2 of Eq::eq"), at, bt);
-                if st.status != 0 { return st; };
+                if proofIntKind(&st, at) is Option::None || proofIntKind(&st, bt) is Option::None {
+                    st = expect(st, String::fromStr("argument 2 of Eq::eq"), at, bt);
+                    if st.status != 0 { return st; };
+                };
                 dP4v14 = zonk(&mut st, at);
                 t = st.ty;
                 st = satisfiesExactEq(st, t);
@@ -1291,6 +1379,7 @@ fn proofOrdinaryCall(st: St, funct: Int, name: String, args: &List<Int>) -> St ~
                                 rawWant = st.ty;
                                 want = if ai = 0 { unrefOf(&st, rawWant) } else { rawWant };
                                 got = if ai = 0 { unrefOf(&st, get(&argTys, ai)) } else { get(&argTys, ai) };
+                                got = proofArgTy(&st, want, got, nth(&argNodes, ai));
                                 st = expect(st, catStrings(catStrS("argument ", intText(ai +| 1)), catStrS(" of ", name)), want, got);
                                 if st.status != 0 { return st; };
                             };
@@ -1322,9 +1411,11 @@ fn proofOrdinaryCall(st: St, funct: Int, name: String, args: &List<Int>) -> St ~
     return proofGeneral(st, funct, &argTys, &argNodes);
 };
 
-// The arguments a proof's call gives, as expressions of their types (tLeaf t (Val (VInt 0))); st.tes
+// A bare zero would let generic argument inference narrow arbitrary Int terms as literals.
 fn zeroArguments(st: St, argTys: &List<Int>) -> St ~ {
-    st = emitIntValue(st, 0);
+    zeroName = emitName(&mut st, String::fromStr("0"));
+    zeroVal = AstNode::Value { value: AstValue::VTypedInt { n: st.nid, kind: IntKind::I64 } };
+    dZero = emitIn(&mut st, zeroVal);
     pr4a16 = st.nid; dP4v17 = emitVal(&mut st, pr4a16);
     zero = st.nid;
     stu2 = map(argTys, fn(tyId: &Int) => TE { node: zero, types: [*tyId] }); st.tes = stu2;
@@ -1401,6 +1492,7 @@ fn wrapProofParamLifetimes(st: St, argTys: &List<Int>, argNodes: &List<Int>, pts
         at = get(argTys, i);
         if i < size(pts) && i < size(argNodes) {
             ptz = resolve(&st, get(pts, i));
+            at = proofArgTy(&st, ptz, at, get(argNodes, i));
             pk = kindOf(&st, ptz);
             ak = kindOf(&st, resolve(&st, at));
             if (pk = TyKind::Ref || pk = TyKind::MutRef) && ak != TyKind::Ref && ak != TyKind::MutRef {
@@ -1469,6 +1561,40 @@ fn defaultTemplateProofCall(st: St, defName: String, owner: &String, traitSpec: 
     st.ty = t;
     return st;
 };
+fn isProofArithmetic(op: AstPrim) -> Bool ~ {
+    return op is AstPrim::Plus || op is AstPrim::Minus || op is AstPrim::Times || op is AstPrim::Div || op is AstPrim::Mod;
+};
+fn needsProofKindHint(st: &St, node: Int, at: Int, dst: IntKind) -> Bool ~ {
+    src = proofIntKind(st, at);
+    if src is Option::Some && (src as Option::Some).value != dst { return true; };
+    if dst is IntKind::I64 { return false; };
+    term = proofOf(st, node);
+    if !(term is AstProof::FApp) { return false; };
+    op = builtinPrimAt(st, proofBuiltin(st, (term as AstProof::FApp).f));
+    return op is Option::Some && isProofArithmetic((op as Option::Some).value);
+};
+// Generic dispatch uses the encoded argument type. Supply the kind at the bounded
+// call, never inside a mathematical sum (which the encoder otherwise tags Int).
+fn genericProofArgs(st: St, argTys: &List<Int>, nodes: &List<Int>, effective: &List<Int>) -> St ~ {
+    out = [];
+    for i in 0..size(nodes) {
+        node = get(nodes, i);
+        if i < size(argTys) && i < size(effective) {
+            dst = proofIntKind(&st, get(effective, i));
+            if dst is Option::Some {
+                k = (dst as Option::Some).value;
+                if needsProofKindHint(&st, node, get(argTys, i), k) {
+                    st = proofIntCast(st, node, k);
+                    if st.status != 0 { return st; };
+                    node = st.nid;
+                };
+            };
+        };
+        out.push(node);
+    };
+    st.outs = out;
+    return st;
+};
 fn ghostCall(st: St, funct: Int, name: String, argTys: &List<Int>, argNodes: &List<Int>) -> St ~ {
     invErrP = internalInvCallError(&st, &name);
     if size(&invErrP.bytes) > 0 { return typeError(st, invErrP); };
@@ -1500,8 +1626,12 @@ fn ghostCall(st: St, funct: Int, name: String, argTys: &List<Int>, argNodes: &Li
         if st.status != 0 { return st; };
         t = st.ty;
         given = nodesOf(&st.tes);
+        effective = [];
+        for a in &st.tes { effective.push(teHead(a)); };
+        st = genericProofArgs(st, argTys, argNodes, &effective);
+        if st.status != 0 { return st; };
+        all = clone(st.outs);
         st = sizeProofs(st, &given, size(argTys));
-        all = clone(argNodes);
         for n in &st.outs { all.push(n); };
         st = emitATerm(st, name);
         st = emitFApp(st, st.nid, &all);
@@ -1740,7 +1870,7 @@ fn proofGeneral(st: St, funct: Int, argTys: &List<Int>, argNodes: &List<Int>) ->
     st = inferProof(st, funct);
     if st.status != 0 { return st; };
     ft = st.ty;
-    st = checkProofBuiltinCall(st, funct, ft, argTys);
+    st = checkProofBuiltinCall(st, funct, ft, argTys, argNodes);
     if st.status != 0 { return st; };
     t = st.ty;
     if bOpt is Option::Some && (bOpt as Option::Some).value is AstBuiltin::Primitive && ((bOpt as Option::Some).value as AstBuiltin::Primitive).op is AstPrim::Not && size(argNodes) = 1 {
@@ -1758,13 +1888,27 @@ fn proofGeneral(st: St, funct: Int, argTys: &List<Int>, argNodes: &List<Int>) ->
     };
     st = comparingProof(st, funct, argTys);
     if st.status != 0 { return st; };
-    st = emitFApp(st, funct, argNodes);
+    if b < 0 && kindOf(&st, resolve(&st, ft)) = TyKind::Forall {
+        effective = proofFnArgTypes(&st, ft, argTys, argNodes);
+        st = genericProofArgs(st, argTys, argNodes, &effective);
+        if st.status != 0 { return st; };
+        all = clone(st.outs);
+        st = emitFApp(st, funct, &all);
+    } else {
+        st = emitFApp(st, funct, argNodes);
+    };
     st.ty = t;
     return st;
 };
 
+fn proofFnArgTypes(st: &St, ft: Int, ats: &List<Int>, nodes: &List<Int>) -> List<Int> ~ {
+    x = tyAt(st, resolve(st, ft));
+    if x.kind = TyKind::Forall { x = tyAt(st, nth(&x.args, 0)); };
+    if x.kind != TyKind::Fn { return clone(*ats); };
+    return proofArgTypes(st, &x.args, ats, nodes);
+};
 // checkBuiltinCall for a proof head (proofBuiltin), named "call"
-fn checkProofBuiltinCall(st: St, funct: Int, ft: Int, ats: &List<Int>) -> St ~ {
+fn checkProofBuiltinCall(st: St, funct: Int, ft: Int, ats: &List<Int>, nodes: &List<Int>) -> St ~ {
     b = proofBuiltin(st, funct);
     bOpt = builtinAt(&st, b);
     if bOpt is Option::Some {
@@ -1775,19 +1919,14 @@ fn checkProofBuiltinCall(st: St, funct: Int, ft: Int, ats: &List<Int>) -> St ~ {
                 mzD1411x1 = zonk(&mut st, nth(ats, 0));
                 t = st.ty;
                 x = tyAt(st, t);
-                if x.kind = TyKind::Array { return arrayCall(st, op, String::fromStr("call"), false, nth(&x.args, 1), ats); };
+                effective = proofFnArgTypes(&st, ft, ats, nodes);
+                if x.kind = TyKind::Array { return arrayCall(st, op, String::fromStr("call"), false, nth(&x.args, 1), &effective); };
                 shA = storageShape(&st, t);
-                if shA.isBox && kindOf(st, shA.elem) = TyKind::Array { return arrayCall(st, op, String::fromStr("call"), true, argAt(st, shA.elem, 1), ats); };
-                return checkCall(st, String::fromStr("call"), ft, ats);
+                if shA.isBox && kindOf(st, shA.elem) = TyKind::Array { return arrayCall(st, op, String::fromStr("call"), true, argAt(st, shA.elem, 1), &effective); };
+                return checkCall(st, String::fromStr("call"), ft, &effective);
             };
         };
-        isArith = bv is AstBuiltin::Primitive && (
-            ((bv as AstBuiltin::Primitive).op is AstPrim::Plus)
-            || ((bv as AstBuiltin::Primitive).op is AstPrim::Minus)
-            || ((bv as AstBuiltin::Primitive).op is AstPrim::Times)
-            || ((bv as AstBuiltin::Primitive).op is AstPrim::Div)
-            || ((bv as AstBuiltin::Primitive).op is AstPrim::Mod)
-        );
+        isArith = bv is AstBuiltin::Primitive && isProofArithmetic((bv as AstBuiltin::Primitive).op);
         isRelEq = bv is AstBuiltin::Rel && astRelIsEq((bv as AstBuiltin::Rel).r);
         isRelOrd = bv is AstBuiltin::Rel && astRelIsOrd((bv as AstBuiltin::Rel).r);
         if size(ats) = 2 && (isArith || isRelEq || isRelOrd) {
@@ -1815,11 +1954,24 @@ fn checkProofBuiltinCall(st: St, funct: Int, ft: Int, ats: &List<Int>) -> St ~ {
                 if isRelOrd { return simpleTy(st, TyKind::Bool); };
                 if floatKindOfTy(&x0) is Option::Some { return withTy(st, t0); };
                 if floatKindOfTy(&x1) is Option::Some { return withTy(st, t1); };
+                k0 = intKindOfTy(&x0);
+                k1 = intKindOfTy(&x1);
+                if k0 is Option::Some && k1 is Option::Some {
+                    a = (k0 as Option::Some).value;
+                    bKind = (k1 as Option::Some).value;
+                    if a = bKind { return withTy(st, t0); };
+                    if a is IntKind::I64 && proofLiteralFits(&st, nth(nodes, 0), bKind) { return withTy(st, t1); };
+                    if bKind is IntKind::I64 && proofLiteralFits(&st, nth(nodes, 1), a) { return withTy(st, t0); };
+                    common = intCommonKind(a, bKind);
+                    if common is Option::Some { return intKindTy(st, (common as Option::Some).value); };
+                };
+                // Even signed + U128 is defined in mathematical arithmetic.
                 return simpleTy(st, TyKind::Int);
             };
         };
     };
-    return checkCall(st, String::fromStr("call"), ft, ats);
+    effective = proofFnArgTypes(&st, ft, ats, nodes);
+    return checkCall(st, String::fromStr("call"), ft, &effective);
 };
 
 // comparing (proofHead): a CTerm head is compared as the value it is
