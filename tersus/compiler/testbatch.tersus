@@ -1,13 +1,20 @@
 import std::env { args };
-import std::process { Command, Stdio };
+import std::process { Command, Stdio, id };
 import std::sys::linux { sysClose };
 
+import compiler::bootstrap::toolchain { clangIdentity, profileBuildEnabled };
 import compiler::clioutput { writeTestOutput };
-import compiler::os { getExePath, joinPathStr, readStdinBlocking, sha256String, waitPidExit };
+import compiler::elf { auditElfPath };
+import compiler::os {
+    ensureDir, getEnvStr, getExePath, isDir, isFile, joinPath, joinPathStr, readStdinBlocking,
+    renamePath, sha256FileStd, sha256String, unlinkPath, waitPidExit
+};
+import compiler::stdcache { hashDirTree };
 import compiler::testselection { TestGroup };
 
 // Keep scheduling/reporting out of the bootstrap image. The checked-in
-// supervisor is an ordinary freestanding Tersus program, built by this binary.
+// supervisor is an ordinary freestanding Tersus program, built by this binary
+// and cached in TERSUS_CACHE_DIR across supervised `tersus test` invocations.
 fn supervisedTest(extra: &List<String>) -> Bool ~ {
     for a in extra {
         if a.eqStr("-j") || a.eqStr("--format") || a.eqStr("--failed") || a.eqStr("--slowest") ||
@@ -19,12 +26,114 @@ fn supervisedTest(extra: &List<String>) -> Bool ~ {
 fn historyPath(cache: &String, root: &String) -> String ~ {
     return joinPathStr(cache, "failed-tests-").concat(sha256String(root));
 };
+fn testrunCacheName(exe: &String, root: &String) -> String ~ {
+    pkgDir = joinPathStr(root, "tools/test");
+    stdDir = joinPathStr(root, "lib/std");
+    valDir = joinPathStr(root, "lib/validation");
+    dataDir = joinPathStr(root, "lib/data");
+    if !isDir(&pkgDir) || !isDir(&stdDir) || !isDir(&valDir) || !isDir(&dataDir) {
+        return String::new();
+    };
+    binH = sha256FileStd(exe);
+    entryPath = joinPathStr(root, "tools/testrun.tersus");
+    entryH = sha256FileStd(&entryPath);
+    rtPinPath = joinPathStr(root, "bootstrap/runtime.sha256");
+    rtH = sha256FileStd(&rtPinPath);
+    efPath = joinPathStr(root, "bootstrap/entry_fast.ll");
+    efH = sha256FileStd(&efPath);
+    if !binH.ok || !entryH.ok || !rtH.ok || !efH.ok {
+        return String::new();
+    };
+    clangEv = getEnvStr("TERSUS_CLANG");
+    clangPath = if clangEv.ok && size(&clangEv.value.bytes) > 0 { clangEv.value } else { "/usr/bin/clang".toString() };
+    clangId = clangIdentity(&clangPath);
+    if !clangId.ok { return String::new(); };
+    pkgH = hashDirTree(pkgDir);
+    stdH = hashDirTree(stdDir);
+    valH = hashDirTree(valDir);
+    dataH = hashDirTree(dataDir);
+    profTag = if profileBuildEnabled() { "prof" } else { "std" };
+    raw = "testrun-v1:".toString()
+        .concat(binH.value).concatStr(":")
+        .concat(entryH.value).concatStr(":")
+        .concat(pkgH).concatStr(":")
+        .concat(stdH).concatStr(":")
+        .concat(valH).concatStr(":")
+        .concat(dataH).concatStr(":")
+        .concat(rtH.value).concatStr(":")
+        .concat(efH.value).concatStr(":")
+        .concat(clangId.value).concatStr(":")
+        .concatStr(profTag);
+    h = sha256String(&raw);
+    if size(&h.bytes) < 16 { return String::new(); };
+    return "testrun-v1-".toString().concat(h.slice(0, 16));
+};
+fn cachedTestrunValid(path: &String) -> Bool ~ {
+    if !isFile(path) { return false; };
+    aud = auditElfPath(path);
+    return aud.ok;
+};
+fn ensureTestrunBin(exe: &String, root: &String, cache: &String, pkg: &String) -> String ~ {
+    name = testrunCacheName(exe, root);
+    if size(&name.bytes) = 0 { return String::new(); };
+    if !ensureDir(cache) { return String::new(); };
+    cached = joinPath(cache, &name);
+    if cachedTestrunValid(&cached) { return cached; };
+    if isFile(&cached) { dBad = unlinkPath(&cached); };
+    tmp = cached.clone().concatStr(".tmp.").concat(String::fromInt(id()));
+    buildArgs = [
+        "--repo-root".toString(),
+        root.clone(),
+        "--cache-dir".toString(),
+        cache.clone(),
+        "--package-root".toString(),
+        pkg.clone(),
+        "-O0".toString(),
+        "build".toString(),
+        joinPathStr(root, "tools/testrun.tersus"),
+        "-o".toString(),
+        tmp.clone(),
+    ];
+    cmd = Command::new(exe.asStr()).args(&buildArgs);
+    let Result::Ok { value: child } = cmd.spawn() else { return String::new(); };
+    (pid, writer, outFd, errFd) = child.intoRawParts();
+    rc = waitPidExit(pid);
+    if rc != 0 || !cachedTestrunValid(&tmp) {
+        dRm = unlinkPath(&tmp);
+        return String::new();
+    };
+    if !renamePath(&tmp, &cached) {
+        dRm2 = unlinkPath(&tmp);
+    };
+    return if cachedTestrunValid(&cached) { cached } else { String::new() };
+};
 fn supervise(root: &String, cache: &String, extra: &List<String>) -> Int ~ {
     exe = getExePath();
     if !exe.ok { return 2; };
     argv = args();
     stop = size(&argv) -| size(extra) -| 1;
     pkg = "testrun=".concatString(joinPathStr(root, "tools/test"));
+    cached = ensureTestrunBin(&exe.value, root, cache, &pkg);
+    if size(&cached.bytes) > 0 {
+        supArgs = [
+            clone(exe.value),
+            clone(root),
+            historyPath(cache, root),
+            "--cli-pipe".toString(),
+            String::fromInt(stop),
+        ];
+        for a in &argv { supArgs.push(clone(a)); };
+        cmdC = Command::new(cached.asStr()).args(&supArgs).stdin(Stdio::piped());
+        spawnedC = cmdC.spawn();
+        if spawnedC is Result::Ok {
+            // Keep the only stdin writer alive until the supervisor exits so CLI death reaches fd 0.
+            (pidC, writerC, outFdC, errFdC) = (spawnedC as Result::Ok).value.intoRawParts();
+            rcC = waitPidExit(pidC);
+            closedC = sysClose(writerC);
+            return if rcC < 0 { 2 } else { rcC };
+        };
+        dDrop = unlinkPath(&cached);
+    };
     pass = [
         "--repo-root".toString(),
         clone(root),

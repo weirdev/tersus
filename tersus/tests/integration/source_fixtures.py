@@ -16,12 +16,12 @@ EXAMPLES = Path('tests/fixtures/source/examples')
 
 
 def _make_runner(compiler, root, original_cache):
-    # Share immutable build products, never the developer's failure history.
+    # Share content-addressed build products and verdicts, never the developer's failure history.
     cache = root / 'cache'
     cache.mkdir()
     if original_cache:
         for path in Path(original_cache).resolve().glob('*'):
-            if path.name.startswith(('validator-', 'std-cache-')) or path.suffix == '.o':
+            if '.tmp.' not in path.name and (path.name.startswith(('validator-', 'std-cache-', 'verdicts-v2-', 'testrun-v1-')) or path.suffix == '.o'):
                 (cache / path.name).symlink_to(path)
     sub_env = dict(os.environ, TERSUS_CACHE_DIR=str(cache), TERSUS_VAL_WORKERS='1')
 
