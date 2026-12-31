@@ -141,7 +141,7 @@ class ManifestTest(unittest.TestCase):
             'parallel_passes_regression:checked', 'property_models:checked',
             'inproc_workers:checked', 'inproc_workers:fast',
             'os_linux_freestanding:checked', 'os_linux_freestanding:fast',
-            'failure_workers:checked', 'native_interfaces:fast',
+            'failure_workers:checked', 'native_interfaces:fast', 'native_lib_build:fast',
         ])
         patterns_a = buckets['integration-patterns-a']
         self.assertEqual([s.name for s in patterns_a.lanes[0].suites], [
@@ -269,10 +269,10 @@ class ManifestTest(unittest.TestCase):
             'process_freestanding', 'timers_freestanding', 'env_time_freestanding',
             'os_threads', 'io_pool_teardown_posix', 'native_threads',
         })
-        self.assertEqual(fast - checked, {'native_interfaces', 'selected_imports', 'os_threads_posix'})
+        self.assertEqual(fast - checked, {'native_interfaces', 'selected_imports', 'native_lib_build', 'os_threads_posix'})
         for suite in native:
             self.assertEqual('-O1' in suite.argv,
-                             suite.name.endswith(':checked') or suite.name in ('native_interfaces:fast', 'selected_imports:fast'))
+                             suite.name.endswith(':checked') or suite.name in ('native_interfaces:fast', 'selected_imports:fast', 'native_lib_build:fast'))
 
     def test_result_contract_matches_each_fixture_entry(self):
         for suite in self.suites:

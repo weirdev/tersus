@@ -24,7 +24,9 @@ import mir::full::handoff {
     e0ReqCheckOwnership,
     e0ReqProgram,
     e0ReqUnits,
-    e0ReqEmit
+    e0ReqUnitsWithRoots,
+    e0ReqEmit,
+    e0ReqEmitLibrary
 };
 import mir::full::read { noFull };
 import mir::full::tokens { name, pushTokenLine, textAt, textStrAt, tokenLine, word, wordIs };
@@ -217,6 +219,7 @@ enum E0Opcode {
     CheckErasure,
     ExpandRefWrites,
     Prune,
+    ValidationMono,
 };
 impl Clone for E0Opcode { };
 impl Copy for E0Opcode { };
@@ -234,14 +237,18 @@ fn e0OpcodeInt(op: E0Opcode) -> Int [{}] [{}] {
         E0Opcode::CheckErasure => { return 9; },
         E0Opcode::ExpandRefWrites => { return 10; },
         E0Opcode::Prune => { return 11; },
+        E0Opcode::ValidationMono => { return 12; },
     };
 };
 
 fn e0OpcodeShouldTrimHeap(op: Int) -> Bool [{}] [{}] {
-    return op = e0OpcodeInt(E0Opcode::LinkMergeCopies)
+    return op = e0OpcodeInt(E0Opcode::CheckSpawns)
+        || op = e0OpcodeInt(E0Opcode::LinkMergeCopies)
         || op = e0OpcodeInt(E0Opcode::ValEncode)
         || op = e0OpcodeInt(E0Opcode::FusedEmit)
-        || op = e0OpcodeInt(E0Opcode::CheckOwnership);
+        || op = e0OpcodeInt(E0Opcode::CheckOwnership)
+        || op = e0OpcodeInt(E0Opcode::ValidationMono)
+        || op = 12;
 };
 
 enum ValidatorMode {
@@ -1098,7 +1105,7 @@ fn pushLinkUnitReq(
     return 0;
 };
 
-fn finishLinkAndCheckSync(
+fn finishLinkAndCheckSyncWithRoots(
     e0: &Worker,
     libUnitsIn: List<LinkUnit>,
     libProgsIn: List<FullProgram>,
@@ -1112,7 +1119,8 @@ fn finishLinkAndCheckSync(
     coreMir: String,
     ws: &mut WorkerCacheState,
     usedCatalog: Bool,
-    prof: Bool
+    prof: Bool,
+    extraRoots: List<String>
 ) -> LinkOut ~ {
     libUnits = libUnitsIn;
     libProgs = libProgsIn;
@@ -1138,12 +1146,12 @@ fn finishLinkAndCheckSync(
         while size(&userUnits) > 0 && size(&userProgs) > 0 [{}] shrinks size(&userUnits) {
             (userUnits, lu) = listPopValue(userUnits);
             (userProgs, up) = listPopValue(userProgs);
-            revUnits.push(E0DirectUnit { pkg: lu.pkg, modu: lu.sub, hasModule: lu.hasSub, program: up });
+            revUnits.push(E0DirectUnit { pkg: lu.pkg, modu: lu.sub, hasModule: lu.hasSub, program: up, ifaceLines: [] });
         };
         while size(&libUnits) > 0 && size(&libProgs) > 0 [{}] shrinks size(&libUnits) {
             (libUnits, lu) = listPopValue(libUnits);
             (libProgs, lp) = listPopValue(libProgs);
-            revUnits.push(E0DirectUnit { pkg: lu.pkg, modu: lu.sub, hasModule: lu.hasSub, program: lp });
+            revUnits.push(E0DirectUnit { pkg: lu.pkg, modu: lu.sub, hasModule: lu.hasSub, program: lp, ifaceLines: [] });
         };
         let dirUnits: List<E0DirectUnit> = List::withCapacity(nUnits);
         while size(&revUnits) > 0 [{}] shrinks size(&revUnits) {
@@ -1157,7 +1165,7 @@ fn finishLinkAndCheckSync(
         pruneLibsD = usedCatalog && libCount > 0 && libCount < nUnits;
         dp3D = profLog(prof, "link_req_build", t2);
         t3D = monotonicMs();
-        lResp = callE0Direct(e0ReqUnits(dirUnits, libCount, true, pruneLibsD));
+        lResp = callE0Direct(e0ReqUnitsWithRoots(dirUnits, libCount, true, pruneLibsD, extraRoots));
         dp4D = profLog(prof, "e0_link", t3D);
         if !lResp.ok { return linkFailure(lResp.code = 1 && isLinkRefusal(&lResp.error), lResp.error); };
         t5D = monotonicMs();
@@ -1177,6 +1185,9 @@ fn finishLinkAndCheckSync(
             coreProg: coreProg,
             coreMir: coreMir
         };
+    };
+    if size(&extraRoots) > 0 {
+        return linkErr(String::fromStr("library link with explicit export roots requires direct in-process E0 worker"));
     };
     // A text request sent to in-process E0 is one-shot and cannot use the link cache.
     selfContainedLink = selfContainedDump || e0.directE0;
@@ -1251,6 +1262,46 @@ fn finishLinkAndCheckSync(
     };
 };
 
+fn finishLinkAndCheckSync(
+    e0: &Worker,
+    libUnitsIn: List<LinkUnit>,
+    libProgsIn: List<FullProgram>,
+    libMirsIn: List<String>,
+    libKeysIn: List<String>,
+    userUnitsIn: List<LinkUnit>,
+    userProgsIn: List<FullProgram>,
+    userMirsIn: List<String>,
+    hasCore: Bool,
+    coreProg: FullProgram,
+    coreMir: String,
+    ws: &mut WorkerCacheState,
+    usedCatalog: Bool,
+    prof: Bool
+) -> LinkOut ~ {
+    return finishLinkAndCheckSyncWithRoots(e0, libUnitsIn, libProgsIn, libMirsIn, libKeysIn, userUnitsIn, userProgsIn, userMirsIn, hasCore, coreProg, coreMir, ws, usedCatalog, prof, []);
+};
+
+fn finishLinkAndCheckCellWithRoots(
+    e0: &Worker,
+    libUnits: List<LinkUnit>,
+    libProgs: List<FullProgram>,
+    libMirs: List<String>,
+    libKeys: List<String>,
+    userUnits: List<LinkUnit>,
+    userProgs: List<FullProgram>,
+    userMirs: List<String>,
+    hasCore: Bool,
+    coreProg: FullProgram,
+    coreMir: String,
+    ws: &RefCell<WorkerCacheState>,
+    usedCatalog: Bool,
+    prof: Bool,
+    extraRoots: List<String>
+) -> LinkOut ~ {
+    g = ws.borrowMut();
+    return finishLinkAndCheckSyncWithRoots(e0, libUnits, libProgs, libMirs, libKeys, userUnits, userProgs, userMirs, hasCore, coreProg, coreMir, g.getMut(), usedCatalog, prof, extraRoots);
+};
+
 fn finishLinkAndCheckCell(
     e0: &Worker,
     libUnits: List<LinkUnit>,
@@ -1267,8 +1318,7 @@ fn finishLinkAndCheckCell(
     usedCatalog: Bool,
     prof: Bool
 ) -> LinkOut ~ {
-    g = ws.borrowMut();
-    return finishLinkAndCheckSync(e0, libUnits, libProgs, libMirs, libKeys, userUnits, userProgs, userMirs, hasCore, coreProg, coreMir, g.getMut(), usedCatalog, prof);
+    return finishLinkAndCheckCellWithRoots(e0, libUnits, libProgs, libMirs, libKeys, userUnits, userProgs, userMirs, hasCore, coreProg, coreMir, ws, usedCatalog, prof, []);
 };
 
 fn elaborateAndLinkWithPositions(f0: &Worker, e0: &Worker, req: String, hasCompilerStd: Bool, sc: &RefCell<StdLibCache>, ws: &RefCell<WorkerCacheState>, usedCatalog: Bool, closeF0Early: Bool, keepPositions: Bool) -> LinkOut ~ {
@@ -1505,7 +1555,7 @@ fn expandRefWritesInProc(prog: FullProgram) -> ParsedFull ~ {
     outProg.entry = rest.program.entry;
     return ParsedFull { refused: false, ok: true, error: String::new(), program: outProg };
 };
-fn lowerRuntimeStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> ParsedFull ~ {
+fn lowerToPostStorageWithRoots(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool, exportRoots: &HashSet<String>, includeExports: Bool) -> ParsedFull ~ {
     prof = profEnabled();
     t0 = monotonicMs();
     wg = withoutGenericProgram(prog);
@@ -1521,7 +1571,10 @@ fn lowerRuntimeStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -
         cur = er.program;
     };
     t2 = monotonicMs();
-    pruned = callE0Direct(e0ReqProgram(e0OpcodeInt(E0Opcode::Prune), cur));
+    pruneReq = e0ReqProgram(e0OpcodeInt(E0Opcode::Prune), cur);
+    pruneReq.strsA = exportRoots.elements();
+    pruneReq.flagA = includeExports;
+    pruned = callE0Direct(pruneReq);
     dp2 = profLog(prof, "lower_prune1", t2);
     if !pruned.ok { return parsedFullErr(pruned.error); };
     cur = pruned.program;
@@ -1542,6 +1595,11 @@ fn lowerRuntimeStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -
     dp4 = profLog(prof, "lower_complete", t4);
     if !completed.ok { return parsedFullErr(completed.error); };
     return ParsedFull { refused: false, ok: true, error: String::new(), program: completed.program };
+};
+
+fn lowerRuntimeStorage(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> ParsedFull ~ {
+    let emptyFns: HashSet<String> = HashSet::new();
+    return lowerToPostStorageWithRoots(e0, prog, skipGeneralErase, &emptyFns, true);
 };
 
 struct PostStorage {
@@ -1692,6 +1750,67 @@ fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: B
     dOrigins = traceTextPackOrigins(e0, &m.value, &linked);
     return parseEmitReply(&out.value);
 };
+fn lowerAndEmitLibraryFused(
+    e0: &Worker,
+    prog: FullProgram,
+    exportRoots: &HashSet<String>,
+    symbolPrefix: String,
+    exportDecls: List<String>,
+    exportSyms: List<String>
+) -> EmitOut ~ {
+    post = lowerToPostStorageWithRoots(e0, prog, false, exportRoots, false);
+    if !post.ok { return emitFailure(post.refused, post.error); };
+    cur = post.program;
+    why2 = checkEraseScope(&cur);
+    if size(&why2.bytes) > 0 { return emitErr(why2); };
+    vMode = if programHasPackClosure(&cur) { ValidatorMode::VerifyPackPruned } else { ValidatorMode::VerifyPruned };
+    if e0.directE0 {
+        feResp = callE0Direct(e0ReqEmitLibrary(
+            cur,
+            validatorModeInt(vMode),
+            true,
+            true,
+            false,
+            false,
+            false,
+            symbolPrefix,
+            String::new(),
+            exportDecls,
+            exportSyms
+        ));
+        if !feResp.ok { return emitFailure(feResp.code = 1 || feResp.code = 2, feResp.error); };
+        return EmitOut { refused: false, ok: true, error: String::new(), ir: feResp.text, hosted: feResp.hosted };
+    };
+    m = captureFullMir(&cur);
+    if !m.ok { return emitErr(m.error); };
+    optSuffix = String { bytes: List::withCapacity(256) };
+    d0 = optSuffix.pushStrView(" with-meta external-rt-state library-mode symbol-prefix ");
+    qp = quoteWire(&symbolPrefix);
+    d1 = optSuffix.pushStr(&qp);
+    for ei in 0..size(&exportDecls) {
+        if ei < size(&exportSyms) {
+            qd = quoteWire(&get(exportDecls, ei));
+            qs = quoteWire(&get(exportSyms, ei));
+            d2 = optSuffix.pushStrView(" lib-export ");
+            d3 = optSuffix.pushStr(&qd);
+            d4 = optSuffix.pushByte(toByte(32));
+            d5 = optSuffix.pushStr(&qs);
+        };
+    };
+    mN = size(&m.value.bytes);
+    sLen = size(&optSuffix.bytes);
+    rCap = if mN <= 1073741824 && sLen <= 1048576 { mN + sLen + 64 } else { mN };
+    if rCap < 0 { rCap = 0; };
+    req = String { bytes: List::withCapacity(rCap) };
+    dR0 = req.pushStrView(if programHasPackClosure(&cur) { "pass mono-ownership-emit verify-pack-pruned" } else { "pass mono-ownership-emit verify-pruned" });
+    dR1 = req.pushStr(&optSuffix);
+    dR2 = req.pushByte(toByte(10));
+    dR3 = req.pushStr(&m.value);
+    out = runE0(e0, &req, "mono-ownership-emit");
+    if !out.ok { return emitFailure(out.refused, out.error); };
+    return parseEmitReply(&out.value);
+};
+
 fn lowerAndEmitFused(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool, trustedStd: Bool) -> EmitOut ~ {
     opts = defaultEmitUnitOpts();
     opts.trustedStd = trustedStd;
@@ -1752,7 +1871,9 @@ fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> S
     };
 
     // Final prune + owned MIR 1 for emitter
-    finalPr = callE0Direct(e0ReqProgram(e0OpcodeInt(E0Opcode::Prune), cur));
+    pruneReq = e0ReqProgram(e0OpcodeInt(E0Opcode::Prune), cur);
+    pruneReq.flagA = true;
+    finalPr = callE0Direct(pruneReq);
     if !finalPr.ok { return statusErr(finalPr.error); };
     return captureEmitPrep(&finalPr.program);
 };

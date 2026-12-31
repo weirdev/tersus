@@ -126,6 +126,7 @@ def manifest(compiler):
                 *both('os_linux_freestanding'),
                 native('failure_workers', mir),
                 native('native_interfaces', mir, checked=False, entry_finish=True),
+                native('native_lib_build', mir, checked=False, entry_finish=True),
             ]),
         ]),
         Bucket('integration-patterns-a', [Lane(4, [

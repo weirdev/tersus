@@ -1,0 +1,793 @@
+// Experimental `lib-build` command (Phase 1 D3):
+// Elaborates a library package in ordinary dependency role via a synthetic internal validation carrier,
+// collects pre-merge attributed assumptions and global composition contributions, projects checked +
+// native interfaces, enforces the complete pre-filtering obligation ledger with fresh uncached validation,
+// threads explicit qualified export roots through copies/prunes/ownership/opt/emit, verifies the resulting
+// Linux x86-64 ET_REL object, and atomically publishes an immutable record into private compiler-managed state.
+import std::cell { RefCell };
+import std::core::storage { listPopValue };
+import std::core::types { Option, Result };
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+
+import data::defs::defs { DefEntry, DefKind };
+import data::meta::meta { FnKind };
+import mir::full::full { FullProgram, fnIndex };
+import mir::full::handoff { E0DirectUnit };
+import mir::full::read { noFull };
+import mir::full::tokens { textAt, wordIs };
+
+import compiler::bootstrap { Toolchain };
+import compiler::bootstrap::materialize { ObjectCompileOut, compileIrToObjectLibrary };
+import compiler::capture { CaptureOpts, captureLibraryPackageSync };
+import compiler::cliargs { CliArgs };
+import compiler::clioutput { eprintLine, eprintStr };
+import compiler::elf::reloc { auditRelocObjectPath, defaultAllowedRuntimeUndefined };
+import compiler::handoff {
+    ElaboratedUnit,
+    ResolverInventory,
+    ResolverModule,
+    ResolverPkg,
+    parseLibraryReplyText
+};
+import compiler::nativeabi::obligations {
+    AttributedAssumption, GlobalContributions, ObligationSummary, ParsedLibObligations, VerifiedBridgeEntry,
+    buildVerifiedPhysicalBridges, collectAttributedAssumptionsFromUnits, collectGlobalContributions,
+    parseExpectedObligationsFromE0, reconcileAndFilterObligations
+};
+import compiler::nativeabi::store {
+    PublishInputs, nativeExportSymbol, publishLibraryArtifact, resolverDigest
+};
+import compiler::os {
+    Worker, absPath, baseName, callF0Worker, joinPathStr, readFileAll, removeTree,
+    sha256FileStd, sha256String, startWorker
+};
+import compiler::pipeline {
+    EmitOut, FinishUnitsOut, LinkOut, ParsedFinUnits,
+    finishLinkAndCheckCellWithRoots, finishUnitsParallel, finishUnitsSeq,
+    lowerAndEmitLibraryFused, parseFinishedUnits
+};
+import compiler::proof { EncodedFrame, extractModelStorage, prepareProofView };
+import compiler::stdcache { emptyStdCache, emptyWorkerCache };
+import compiler::validate {
+    PreparedLibVal, ValInfo, encodeProgramFrames, prepareLibValidation, runValidatorFramesDetailed
+};
+
+fn trailerHas<'a>(p: &FullProgram, tag: Str<'a>, name: &String) -> Bool ~ {
+    for row in &(*p).trailer {
+        if size(row) > 2 && wordIs(row, 0, tag) {
+            for j in 2..size(row) {
+                if textAt(row, j) = *name { return true; };
+            };
+        };
+    };
+    return false;
+};
+
+struct ParsedLibNativeReply {
+    pub exportLines: List<String>,
+    pub obligationsText: String
+};
+
+fn parseSmallNonNeg(s: &String) -> Int ~ {
+    n = size(&s.bytes);
+    if n = 0 || n > 9 { return 0 - 1; };
+    v = 0;
+    for i in 0..n {
+        b = toInt(get(&s.bytes, i));
+        if b < 48 || b > 57 { return 0 - 1; };
+        v = v *| 10 +| (b - 48);
+    };
+    return v;
+};
+
+fn parseLibNativeReply(text: &String) -> Result<ParsedLibNativeReply, String> ~ {
+    n = size(&text.bytes);
+    nl0 = 0;
+    while nl0 < n && toInt(get(&text.bytes, nl0)) != 10
+        [{ affirm nl0 >= 0; affirm nl0 <= n; }]
+        shrinks n - nl0
+    {
+        nl0 = nl0 + 1;
+    };
+    cntStr = text.sub(0, nl0).toString();
+    exCount = parseSmallNonNeg(&cntStr);
+    if exCount < 0 {
+        return Result::Err { error: String::fromStr("lib-build: malformed native ABI E0 export count") };
+    };
+    pos = if nl0 < n { nl0 + 1 } else { n };
+    let exLines: List<String> = [];
+    ei = 0;
+    while ei < exCount
+        [{ affirm ei >= 0; affirm ei <= exCount; affirm pos >= 0; affirm pos <= n; }]
+        shrinks exCount - ei
+    {
+        if pos >= n {
+            return Result::Err { error: String::fromStr("lib-build: truncated native ABI E0 export lines") };
+        };
+        nl = pos;
+        while nl < n && toInt(get(&text.bytes, nl)) != 10
+            [{ affirm nl >= pos; affirm nl <= n; }]
+            shrinks n - nl
+        {
+            nl = nl + 1;
+        };
+        exLines.push(text.sub(pos, nl).toString());
+        pos = if nl < n { nl + 1 } else { n };
+        ei = ei + 1;
+    };
+    ob = if pos < n { text.sub(pos, n).toString() } else { String::new() };
+    return Result::Ok {
+        value: ParsedLibNativeReply {
+            exportLines: exLines,
+            obligationsText: ob
+        }
+    };
+};
+
+fn moveUnitsToDirect(unitsIn: List<ElaboratedUnit>) -> List<E0DirectUnit> ~ {
+    units = unitsIn;
+    let rev: List<E0DirectUnit> = List::withCapacity(size(&units));
+    while size(&units) > 0 [{}] shrinks size(&units) {
+        (units, u) = listPopValue(units);
+        rev.push(E0DirectUnit { pkg: u.pkg, modu: u.sub, hasModule: u.hasSub, program: u.program, ifaceLines: u.ifaceLines });
+    };
+    let out: List<E0DirectUnit> = List::withCapacity(size(&rev));
+    while size(&rev) > 0 [{}] shrinks size(&rev) {
+        (rev, du) = listPopValue(rev);
+        out.push(du);
+    };
+    return out;
+};
+
+struct LibBuildCfg {
+    pub ok: Bool,
+    pub error: String,
+    pub pkgDir: String,
+    pub pkgName: String,
+    pub exports: List<String>
+};
+
+fn parseLibBuildArgs(extra: &List<String>) -> LibBuildCfg ~ {
+    cfg = LibBuildCfg {
+        ok: true,
+        error: String::new(),
+        pkgDir: String::new(),
+        pkgName: String::new(),
+        exports: []
+    };
+    n = size(extra);
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; }] ~ {
+        a = get(extra, i);
+        if a.eqStr("--package") && i + 1 < n {
+            cfg.pkgName = get(extra, i + 1).clone();
+            i = i + 2;
+        } else if a.eqStr("--export") && i + 1 < n {
+            cfg.exports.push(get(extra, i + 1).clone());
+            i = i + 2;
+        } else if a.startsWith("-") {
+            cfg.ok = false;
+            cfg.error = "unknown lib-build option: ".concatString(a);
+            return cfg;
+        } else if size(&cfg.pkgDir.bytes) = 0 {
+            cfg.pkgDir = a.clone();
+            i = i + 1;
+        } else {
+            cfg.ok = false;
+            cfg.error = "unexpected lib-build argument: ".concatString(a);
+            return cfg;
+        };
+    };
+    if size(&cfg.pkgDir.bytes) = 0 {
+        cfg.ok = false;
+        cfg.error = String::fromStr("usage: tersus [options] lib-build <pkg-dir> [--package <name>] --export <qualified-decl> [--export ...]");
+        return cfg;
+    };
+    if size(&cfg.exports) = 0 {
+        cfg.ok = false;
+        cfg.error = String::fromStr("lib-build requires at least one explicit --export <qualified-decl>");
+        return cfg;
+    };
+    if size(&cfg.pkgName.bytes) = 0 {
+        pkgAbs = absPath(&cfg.pkgDir);
+        cfg.pkgName = baseName(&pkgAbs);
+    };
+    return cfg;
+};
+
+fn verifyCarrierUnit(units: &List<ElaboratedUnit>) -> Result<Int, String> ~ {
+    carrierIdx = 0 - 1;
+    for ui in 0..size(units) {
+        u = &get(*units, ui);
+        if (*u).pkg.eqStr("<native-lib-carrier>") {
+            if carrierIdx >= 0 {
+                return Result::Err { error: String::fromStr("internal error: multiple validation carriers returned") };
+            };
+            p = &(*u).program;
+            for fi in 0..size(&(*p).functions) {
+                f = &get((*p).functions, fi);
+                if size(&(*f).header) > 1 {
+                    fnm = textAt(&(*f).header, 1);
+                    if !trailerHas(p, "stubs", &fnm) && (*f).meta.kind != FnKind::BuiltinWrapper && (*f).meta.kind != FnKind::TraitStub {
+                        return Result::Err { error: "internal error: validation carrier must not declare functions: ".concatString(&fnm) };
+                    };
+                };
+            };
+            carrierIdx = ui;
+        };
+    };
+    if carrierIdx < 0 {
+        return Result::Err { error: String::fromStr("internal error: missing validation carrier unit") };
+    };
+    return Result::Ok { value: carrierIdx };
+};
+
+fn findResolverPkg<'a>(inv: &'a ResolverInventory, pkgName: &String) -> Option<&'a ResolverPkg> ~ {
+    for i in 0..size(&inv.packages) {
+        p = &get(inv.packages, i);
+        if (*p).name = *pkgName { return Option::Some { value: p }; };
+    };
+    return Option::None;
+};
+
+fn isModuleCollapsedInResolver(rp: &ResolverPkg, modu: &String, fileStem: &String) -> Bool ~ {
+    for m in &rp.modules {
+        mMatches = if size(&modu.bytes) = 0 { !m.hasMod } else { m.hasMod && m.modu = *modu };
+        if mMatches && m.collapsed && m.collapsedStem = *fileStem {
+            return true;
+        };
+    };
+    return false;
+};
+
+fn splitColonColon(s: &String) -> List<String> ~ {
+    let out: List<String> = [];
+    sv = s.asStr();
+    n = sv.bytes.len;
+    start = 0;
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm start >= 0;
+            affirm start <= i;
+            affirm n = sv.bytes.len;
+        }] ~ {
+        if toInt(sv.get(i)) = 58 && i + 1 < n && toInt(sv.get(i + 1)) = 58 {
+            out.push(sv.sub(start, i).toString());
+            i = i + 2;
+            start = i;
+        } else {
+            i = i + 1;
+        };
+    };
+    out.push(sv.sub(start, n).toString());
+    return out;
+};
+
+fn joinColonColon(xs: &List<String>, fromIdx: Int, toIdx: Int) -> String ~ {
+    out = String::new();
+    i = if fromIdx < 0 { 0 } else { fromIdx };
+    while i < toIdx && i < size(xs) [{ affirm i >= 0; }] ~ {
+        if i > fromIdx { d0 = out.pushStrView("::"); };
+        d1 = out.pushStr(&get(*xs, i));
+        i = i + 1;
+    };
+    return out;
+};
+
+// Resolve an explicit qualified export specification (`pkg$mod$file$fn` or `pkg::mod::file::fn` /
+// collapsed `pkg::mod::fn`) strictly against the target library package's dependency-role declarations.
+fn resolveQualifiedExport(
+    units: &List<ElaboratedUnit>,
+    rp: &ResolverPkg,
+    pkgName: &String,
+    spec: &String
+) -> Result<String, String> ~ {
+    hasDollar = spec.contains("$");
+    hasColon = spec.contains("::");
+    if !hasDollar && !hasColon {
+        return Result::Err { error: "export must be package-qualified (never bare): ".concatString(spec) };
+    };
+    if hasDollar && hasColon {
+        return Result::Err { error: "malformed export specification mixing '$' and '::': ".concatString(spec) };
+    };
+
+    let matches: List<String> = [];
+    let seen: HashSet<String> = HashSet::new();
+    if hasDollar {
+        for u in units {
+            if u.pkg = *pkgName {
+                p = &u.program;
+                if trailerHas(p, "declared", spec) && fnIndex(&(*p).functions, spec) >= 0 {
+                    if seen.insert(clone(*spec)) { matches.push(clone(*spec)); };
+                };
+            };
+        };
+    } else {
+        segs = splitColonColon(spec);
+        ns = size(&segs);
+        if ns < 2 || get(&segs, 0) != *pkgName {
+            return Result::Err { error: "export must belong to library package ".concatString(pkgName).concatStr(": ").concat(spec) };
+        };
+        fnLocal = clone(get(&segs, ns - 1));
+        for u in units {
+            if u.pkg = *pkgName {
+                p = &u.program;
+                for d in &(*p).defs {
+                    if d.pkg = *pkgName && d.kind = DefKind::Fn && d.displayName = fnLocal && trailerHas(p, "declared", &d.canonicalName) {
+                        matched = false;
+                        // Case 1: explicit file spelling: pkg::[mod::]file::fn
+                        if ns >= 3 {
+                            fileSeg = get(&segs, ns - 2);
+                            modPath = if ns = 3 { String::new() } else { joinColonColon(&segs, 1, ns - 2) };
+                            if d.modu = modPath && d.fileStem = fileSeg { matched = true; };
+                        };
+                        // Case 2: collapsed module spelling: pkg::[mod::]fn
+                        if !matched {
+                            modPath2 = if ns = 2 { String::new() } else { joinColonColon(&segs, 1, ns - 1) };
+                            if d.modu = modPath2 && isModuleCollapsedInResolver(rp, &d.modu, &d.fileStem) {
+                                matched = true;
+                            };
+                        };
+                        if matched && seen.insert(clone(d.canonicalName)) {
+                            matches.push(clone(d.canonicalName));
+                        };
+                    };
+                };
+            };
+        };
+    };
+
+    if size(&matches) = 0 {
+        return Result::Err { error: "exported function not found in package ".concatString(pkgName).concatStr(": ").concat(spec) };
+    };
+    if size(&matches) > 1 {
+        return Result::Err { error: "ambiguous export specification: ".concatString(spec) };
+    };
+    return Result::Ok { value: clone(get(&matches, 0)) };
+};
+
+fn libBuildIncompatibleNativeOption(cli: &CliArgs) -> String ~ {
+    if cli.checked {
+        return String::fromStr("lib-build: --freestanding-checked is incompatible with reproducible library objects");
+    };
+    if !cli.nativeBuild.optLevel.eqStr("-O2") {
+        return "lib-build: custom optimization level is incompatible with reproducible library objects: ".concatString(&cli.nativeBuild.optLevel);
+    };
+    if !cli.nativeBuild.lto.eqStr("auto") && !cli.nativeBuild.lto.eqStr("off") {
+        return "lib-build: incompatible LTO mode (lib-build requires -fno-lto): --lto=".concatString(&cli.nativeBuild.lto);
+    };
+    if size(&cli.nativeBuild.cpu.bytes) > 0 {
+        return "lib-build: --target-cpu is incompatible with portable linux-x86_64-elf library objects: ".concatString(&cli.nativeBuild.cpu);
+    };
+    if size(&cli.nativeBuild.remarks.bytes) > 0 {
+        return String::fromStr("lib-build: --opt-remarks is incompatible with lib-build");
+    };
+    if cli.nativeBuild.report {
+        return String::fromStr("lib-build: --build-info is incompatible with lib-build");
+    };
+    return String::new();
+};
+
+fn emitAuditAndPublishLibrary(
+    tc: &Toolchain,
+    val: &ValInfo,
+    pkgName: String,
+    compilerSha: String,
+    runtimeSha: String,
+    resDigest: String,
+    resolver: ResolverInventory,
+    linkedProg: FullProgram,
+    resolvedDecls: List<String>,
+    exportSyms: List<String>,
+    expectedSymSet: HashSet<String>,
+    exportRootSet: HashSet<String>,
+    exportLines: List<String>,
+    contributions: GlobalContributions,
+    assumptions: List<AttributedAssumption>,
+    obligations: ObligationSummary
+) -> Int ~ {
+    e0 = startWorker(&tc.e0Path, false);
+    if !e0.ok {
+        d = eprintStr("lib-build: could not restart emitter worker");
+        return 1;
+    };
+
+    // 6. Emit library LLVM IR with protected export roots, internalized/namespaced private helpers, no @main.
+    prefixSeed = clone(pkgName).concatStr(":").concat(&resDigest).concatStr(":").concat(&contributions.digest);
+    prefixHash = sha256String(&prefixSeed);
+    pHeadLen = if size(&prefixHash.bytes) >= 16 { 16 } else { size(&prefixHash.bytes) };
+    prefixHead = prefixHash.sub(0, pHeadLen).toString();
+    libPrefix = "lib_".concatString(&prefixHead).concatStr("_");
+    irOut = lowerAndEmitLibraryFused(&e0, linkedProg, &exportRootSet, libPrefix, resolvedDecls, exportSyms);
+    dcE0Post = e0.close();
+    if !irOut.ok {
+        d = eprintLine(&irOut.error);
+        return 1;
+    };
+    if irOut.hosted {
+        d = eprintStr("lib-build refused: Phase 1 static library object cannot carry reachable foreign extern fn");
+        return 1;
+    };
+
+    // 7. Compile isolated ET_REL object in a kernel-exclusive staging dir (ignores TERSUS_PROFILE_BUILD,
+    //    derives compileFlags directly from the exact clang argv, and binds the clang binary SHA-256).
+    clangShaRes = sha256FileStd(&tc.clangPath);
+    if !clangShaRes.ok || size(&clangShaRes.value.bytes) != 64 {
+        d = eprintStr("lib-build: could not compute clang binary SHA-256");
+        return 1;
+    };
+    clangSha = clangShaRes.value;
+    storeRoot = joinPathStr(&tc.cacheDir, "native-artifacts-v1");
+    stagingDir = joinPathStr(&storeRoot, "staging");
+    reproIr = "source_filename = \"tersus-lib.ll\"\n".concatString(&irOut.ir);
+    objStaged = compileIrToObjectLibrary(tc.clangPath.clone(), reproIr, String::fromStr("-O2"), stagingDir);
+    if !objStaged.ok {
+        d = eprintLine(&objStaged.error);
+        return 1;
+    };
+    objTmp = objStaged.objectPath;
+    stageSub = objStaged.stageDir;
+    compileFlags = objStaged.compileFlags;
+
+    // 8. Dedicated Linux x86-64 ET_REL verification (exact defined globals + exact allowed undefineds).
+    allowedUndef = defaultAllowedRuntimeUndefined();
+    aud = auditRelocObjectPath(&objTmp, &expectedSymSet, &allowedUndef);
+    if !aud.ok {
+        dRm = removeTree(&stageSub, 4);
+        d = eprintLine(&aud.error);
+        return 1;
+    };
+
+    objRd = readFileAll(&objTmp);
+    dRmTmp = removeTree(&stageSub, 4);
+    if !objRd.ok {
+        d = eprintStr("lib-build: could not read verified staged object bytes");
+        return 1;
+    };
+    objBytes = objRd.value;
+    objSha = sha256String(&objBytes);
+    objSize = size(&objBytes.bytes);
+
+    // 9. Atomically publish immutable record in private compiler-managed store.
+    pubInp = PublishInputs {
+        packageName: pkgName,
+        compilerSha: compilerSha,
+        validatorHash: clone(val.hash16),
+        verdictNs: clone(val.verdictNs),
+        runtimeSha: runtimeSha,
+        clangPath: clone(tc.clangPath),
+        clangSha: clangSha,
+        compileFlags: compileFlags,
+        objectSha: clone(objSha),
+        objectSize: objSize,
+        definedGlobals: aud.definedGlobals,
+        undefinedSymbols: aud.undefinedSymbols,
+        exportLines: exportLines,
+        resolver: resolver,
+        resolverDigest: clone(resDigest),
+        contributions: contributions,
+        assumptions: assumptions,
+        obligations: obligations
+    };
+    pubRes = publishLibraryArtifact(&storeRoot, &pubInp, &objBytes);
+    if !pubRes.ok {
+        d = eprintLine(&pubRes.error);
+        return 1;
+    };
+
+    "LIB_BUILD_OK\n".print();
+    "ARTIFACT_KEY=".print(); pubRes.artifactKey.print(); "\n".print();
+    "STORE_DIR=".print(); storeRoot.print(); "\n".print();
+    "RECORD_DIR=".print(); pubRes.recordDir.print(); "\n".print();
+    "OBJECT_PATH=".print(); pubRes.objectPath.print(); "\n".print();
+    "MANIFEST_PATH=".print(); pubRes.manifestPath.print(); "\n".print();
+    "OBJECT_SHA256=".print(); objSha.print(); "\n".print();
+    "RESOLVER_DIGEST=".print(); resDigest.print(); "\n".print();
+    "COMPOSITION_DIGEST=".print(); pubInp.contributions.digest.print(); "\n".print();
+    "LEDGER_DIGEST=".print(); pubInp.obligations.ledgerDigest.print(); "\n".print();
+    for exLine in &pubInp.exportLines {
+        exN = size(&exLine.bytes);
+        exHead = if exN >= 4 { exLine.sub(0, exN - 4).toString() } else { clone(exLine) };
+        "EXPORT ".print(); exHead.print(); "\n".print();
+    };
+    return 0;
+};
+
+fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, cli: &CliArgs, stdRoot: String) -> Int ~ {
+    e0 = e0In;
+    optErr = libBuildIncompatibleNativeOption(cli);
+    if size(&optErr.bytes) > 0 {
+        dc1 = f0.close();
+        dc2 = e0.close();
+        d = eprintLine(&optErr);
+        return 2;
+    };
+    cfg = parseLibBuildArgs(&cli.extraArgs);
+    if !cfg.ok {
+        dc1 = f0.close();
+        dc2 = e0.close();
+        d = eprintLine(&cfg.error);
+        return 2;
+    };
+
+    // 1. Dependency-role elaboration via synthetic internal validation carrier (`<native-lib-carrier>`).
+    capOpts = CaptureOpts {
+        noPrelude: false,
+        stdRoot: stdRoot,
+        pkgRoots: clone((*cli).pkgRoots),
+        catalog: String::new()
+    };
+    cap = captureLibraryPackageSync(&capOpts, &cfg.pkgDir, &cfg.pkgName);
+    if !cap.ok {
+        dc1 = f0.close();
+        dc2 = e0.close();
+        d = eprintLine(&cap.error);
+        return 1;
+    };
+
+    f0Res = callF0Worker(&f0, &cap.request);
+    dcF0 = f0.close();
+    if !f0Res.ok || (f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0) {
+        dc2 = e0.close();
+        err = if size(&f0Res.stderr.bytes) > 0 { f0Res.stderr } else { String::fromStr("elaborator failed during lib-build") };
+        d = eprintLine(&err);
+        return 1;
+    };
+
+    parsed = parseLibraryReplyText(&f0Res.stdout);
+    if !parsed.ok {
+        dc2 = e0.close();
+        d = eprintLine(&parsed.error);
+        return 1;
+    };
+
+    carrierChk = verifyCarrierUnit(&parsed.units);
+    if carrierChk is Result::Err {
+        dc2 = e0.close();
+        err = (carrierChk as Result::Err).error;
+        d = eprintLine(&err);
+        return 1;
+    };
+
+    rpOpt = findResolverPkg(&parsed.resolver, &cfg.pkgName);
+    if rpOpt is Option::None {
+        dc2 = e0.close();
+        err = "resolver inventory missing target package: ".concatString(&cfg.pkgName);
+        d = eprintLine(&err);
+        return 1;
+    };
+    rp = (rpOpt as Option::Some).value;
+
+    // 2. Resolve and deduplicate explicit qualified exports (NEVER pub/@export/extern fn).
+    let resolvedDecls: List<String> = [];
+    let seenExportDecls: HashSet<String> = HashSet::new();
+    for rawEx in &cfg.exports {
+        rEx = resolveQualifiedExport(&parsed.units, rp, &cfg.pkgName, rawEx);
+        if rEx is Result::Err {
+            dc2 = e0.close();
+            err = (rEx as Result::Err).error;
+            d = eprintLine(&err);
+            return 1;
+        };
+        canon = (rEx as Result::Ok).value;
+        if !seenExportDecls.insert(clone(canon)) {
+            dc2 = e0.close();
+            err = "duplicate --export declaration: ".concatString(&canon);
+            d = eprintLine(&err);
+            return 1;
+        };
+        resolvedDecls.push(canon);
+    };
+    dSortEx = sortStringsInPlace(&mut resolvedDecls);
+
+    // 3. Compute exact runtime/compiler identities & export native symbols.
+    rtShaRes = sha256FileStd(&tc.runtimeObj);
+    if !rtShaRes.ok {
+        dc2 = e0.close();
+        d = eprintStr("lib-build: could not hash runtime object for compatibility binding");
+        return 1;
+    };
+    runtimeSha = rtShaRes.value;
+    compShaRes = e0.exeIdentity().digest;
+    if !compShaRes.ok {
+        dc2 = e0.close();
+        d = eprintStr("lib-build: could not hash active compiler binary");
+        return 1;
+    };
+    compilerSha = compShaRes.value;
+
+    let exportSyms: List<String> = [];
+    let expectedSymSet: HashSet<String> = HashSet::new();
+    let exportRootSet: HashSet<String> = HashSet::new();
+    for decl in &resolvedDecls {
+        sym = nativeExportSymbol(decl);
+        exportSyms.push(clone(sym));
+        expectedSymSet.insert(sym);
+        exportRootSet.insert(clone(decl));
+    };
+
+    // 4. Finish units + link with explicit export roots threaded through copies.
+    let workUnits: List<ElaboratedUnit> = clone(parsed.units);
+    finAll = if size(&workUnits) < 4 {
+        finishUnitsSeq(&e0, &mut workUnits, false)
+    } else {
+        finishUnitsParallel(&e0, &mut workUnits)
+    };
+    if !finAll.ok {
+        dc2 = e0.close();
+        d = eprintLine(&finAll.error);
+        return 1;
+    };
+    if !finAll.hasProgs {
+        dc2 = e0.close();
+        d = eprintStr("lib-build requires direct E0 finish-lowered");
+        return 1;
+    };
+
+    sc = RefCell::new(emptyStdCache());
+    ws = RefCell::new(emptyWorkerCache());
+    let emptyFinMirs: List<String> = [];
+    pf = parseFinishedUnits(&workUnits, &emptyFinMirs, finAll.progs, true, cap.hasStd, false, &sc);
+    ParsedFinUnits {
+        ok: pfOk, error: pfError,
+        libUnits: libUnits, libProgs: libProgs, libMirs: libMirs, libKeys: libKeys,
+        userUnits: pfUserUnits, userProgs: pfUserProgs, userMirs: pfUserMirs,
+        hasCore: hasCore, coreProg: coreProg, coreMir: coreMir,
+        returnedStd: pfReturnedStd, neededStd: pfNeededStd
+    } = pf;
+    if !pfOk {
+        dc2 = e0.close();
+        d = eprintLine(&pfError);
+        return 1;
+    };
+
+    // Protect all explicit exports AND every function declared in the target library package during
+    // pre-validation link/prune so no uncalled library function or generic can ever be silently dropped
+    // before obligation enumeration and validation (while still pruning unreachable std library code).
+    let linkRoots: List<String> = [];
+    let seenLinkRoots: HashSet<String> = HashSet::new();
+    for rd in &resolvedDecls {
+        if seenLinkRoots.insert(clone(rd)) { linkRoots.push(clone(rd)); };
+    };
+    for u in &parsed.units {
+        if u.pkg = cfg.pkgName {
+            for f in &u.program.functions {
+                if size(&f.header) > 1 {
+                    fnm = textAt(&f.header, 1);
+                    if !trailerHas(&u.program, "stubs", &fnm) && seenLinkRoots.insert(clone(fnm)) {
+                        linkRoots.push(fnm);
+                    };
+                };
+            };
+        };
+    };
+
+    linked = finishLinkAndCheckCellWithRoots(
+        &e0, libUnits, libProgs, libMirs, libKeys,
+        pfUserUnits, pfUserProgs, pfUserMirs,
+        hasCore, coreProg, coreMir,
+        &ws, true, false, linkRoots
+    );
+    if !linked.ok {
+        dc2 = e0.close();
+        d = eprintLine(&linked.error);
+        return 1;
+    };
+
+    // 5. Compute resolver digest + collect attributed assumptions + validate physical core storage (if present)
+    //    + run E0 op 12 (interface projection, contract encoding, validation mono, obligation enumeration)
+    //    + complete pre-filtering obligation ledger + fresh uncached validation.
+    resDigest = resolverDigest(&parsed.resolver);
+    assumptions = collectAttributedAssumptionsFromUnits(&parsed.units);
+
+    let verifiedBridges: HashMap<String, VerifiedBridgeEntry> = HashMap::new();
+    if linked.hasCore {
+        corePrep = extractModelStorage(linked.coreProg.clone());
+        if !corePrep.ok {
+            dc2 = e0.close();
+            d = eprintLine(&corePrep.error);
+            return 1;
+        };
+        sEncRes = encodeProgramFrames(&e0, corePrep.view.clone(), true, true);
+        if sEncRes is Result::Err {
+            dc2 = e0.close();
+            err = (sEncRes as Result::Err).error;
+            d = eprintLine(&err);
+            return 1;
+        };
+        sFrames = (sEncRes as Result::Ok).value;
+        let sNames: List<String> = [];
+        for sf in &sFrames { sNames.push(clone(sf.name)); };
+        sVal = runValidatorFramesDetailed(&val.path, &val.hash16, &val.verdictNs, &tc.cacheDir, sFrames, false, false, false, &e0, true, String::new(), false, &corePrep.view, false, false);
+        if !sVal.ok {
+            dc2 = e0.close();
+            d = eprintLine(&sVal.error);
+            return 1;
+        };
+        vbRes = buildVerifiedPhysicalBridges(&corePrep.view, &sNames);
+        if vbRes is Result::Err {
+            dc2 = e0.close();
+            err = (vbRes as Result::Err).error;
+            d = eprintLine(&err);
+            return 1;
+        };
+        verifiedBridges = (vbRes as Result::Ok).value;
+    };
+
+    prep = prepareProofView(linked.linkedProg.clone());
+    if !prep.ok {
+        dc2 = e0.close();
+        d = eprintLine(&prep.error);
+        return 1;
+    };
+    let unitsForContrib: List<ElaboratedUnit> = clone(parsed.units);
+    srcDirectUnits = moveUnitsToDirect(parsed.units);
+    preparedRes = prepareLibValidation(
+        &e0, prep.view, linked.linkedProg.clone(), prep.mono,
+        clone(cfg.pkgName), clone(runtimeSha), clone(resolvedDecls), clone(exportSyms), srcDirectUnits
+    );
+    if preparedRes is Result::Err {
+        dc2 = e0.close();
+        err = (preparedRes as Result::Err).error;
+        d = eprintLine(&err);
+        return 1;
+    };
+    prepVal = (preparedRes as Result::Ok).value;
+    replyParsedRes = parseLibNativeReply(&prepVal.replyText);
+    if replyParsedRes is Result::Err {
+        dc2 = e0.close();
+        err = (replyParsedRes as Result::Err).error;
+        d = eprintLine(&err);
+        return 1;
+    };
+    nativeReply = (replyParsedRes as Result::Ok).value;
+    parsedOblig = parseExpectedObligationsFromE0(&nativeReply.obligationsText);
+    contributions = collectGlobalContributions(&unitsForContrib, &linked.linkedProg, &parsedOblig.linkedConversions, &cfg.pkgName);
+
+    rawEncRes = encodeProgramFrames(&e0, prepVal.program, false, false);
+    if rawEncRes is Result::Err {
+        dc2 = e0.close();
+        err = (rawEncRes as Result::Err).error;
+        d = eprintLine(&err);
+        return 1;
+    };
+    rawFrames = (rawEncRes as Result::Ok).value;
+    reconciled = reconcileAndFilterObligations(&linked.linkedProg, &parsedOblig.expected, rawFrames, &verifiedBridges, linked.hasCore);
+    if !reconciled.ok {
+        dc2 = e0.close();
+        d = eprintLine(&reconciled.error);
+        return 1;
+    };
+
+    vRes = runValidatorFramesDetailed(&val.path, &val.hash16, &val.verdictNs, &tc.cacheDir, reconciled.framesToCheck, false, false, false, &e0, prep.mono, String::new(), false, &linked.linkedProg, false, false);
+    if !vRes.ok {
+        dc2 = e0.close();
+        d = eprintLine(&vRes.error);
+        return 1;
+    };
+
+    // Restart E0 before erase + fused library LLVM IR emission.
+    dcE0Pre = e0.close();
+    return emitAuditAndPublishLibrary(
+        tc,
+        val,
+        cfg.pkgName,
+        compilerSha,
+        runtimeSha,
+        resDigest,
+        parsed.resolver,
+        linked.linkedProg,
+        resolvedDecls,
+        exportSyms,
+        expectedSymSet,
+        exportRootSet,
+        nativeReply.exportLines,
+        contributions,
+        assumptions,
+        reconciled.summary
+    );
+};

@@ -40,8 +40,10 @@ import mir::emit::types {
     bytesIn,
     closeTypes,
     contextOf,
+    contextOfWithNativeExports,
     contextOfWithOpts,
     dropSymbol,
+    emitFnSymbolIn,
     functionSymbolIn,
     globalWith,
     helperLinkage,
@@ -70,7 +72,7 @@ import mir::emit::values {
     staticRecCollision,
     appendDebugLocation
 };
-import mir::opt::opt { optimizeProgram, optimizeProgramWithLocations };
+import mir::opt::opt { optimizeProgram, optimizeProgramWithLocations, optimizeProgramWithRoots };
 import mir::reader::reader { Constant, Operand, TypeDecl, Function, Program, Statement, Rvalue };
 import mir::support::support {
     noStrings,
@@ -83,7 +85,7 @@ import mir::support::support {
 
 // Keep this before emit.tersus in file order so its derived Clone is available to EmitWireOpts.
 // Structured LLVM emission options: symbol prefixing for multi-unit seeds, custom entry symbol,
-// external @tersus_rt_state for secondary units, declaration omission, and runtime-unit mode.
+// external @tersus_rt_state for secondary units, declaration omission, runtime-unit mode, and library mode.
 struct EmitOpts {
     pub symbolPrefix: String,
     pub entrySymbol: String,
@@ -91,7 +93,10 @@ struct EmitOpts {
     pub omitDecls: Bool,
     pub runtimeUnit: Bool,
     pub trustedStd: Bool,
-    pub profileSource: String
+    pub profileSource: String,
+    pub libraryMode: Bool,
+    pub nativeExportDecls: List<String>,
+    pub nativeExportSyms: List<String>
 };
 
 impl Clone for EmitOpts { };
@@ -103,7 +108,10 @@ fn defaultEmitOpts() -> EmitOpts [{}] [{}] {
         omitDecls: false,
         runtimeUnit: false,
         trustedStd: false,
-        profileSource: String::new()
+        profileSource: String::new(),
+        libraryMode: false,
+        nativeExportDecls: [],
+        nativeExportSyms: []
     };
 };
 
@@ -738,7 +746,7 @@ fn emitFunctionsStripe(opt: &Program, cx: &Ctx, opts: &EmitOpts, order: &List<In
                 if (*f).meta.kind = FnKind::ExternFn || isSkippedRuntimeExport(opts, f) {
                     if !hasErr { items.push(EmitSlot { idx: fi, chunk: String::new() }); };
                 } else {
-                    r = emitFunction(cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, &mut wPool, false);
+                    r = emitFunction(cx, false, emitFnSymbolIn(cx, f), f, &mut wPool, false);
                     if !r.ok {
                         hasErr = true;
                         bestFi = fi;
@@ -815,16 +823,70 @@ fn optimizeOwnedForEmit(program: &Program) -> Program ~ {
     return optimized;
 };
 fn irWithOpts(program: &Program, opts: &EmitOpts) -> EmitResult ~ {
+    if opts.libraryMode {
+        nEx = size(&opts.nativeExportDecls);
+        if nEx = 0 || nEx != size(&opts.nativeExportSyms) {
+            return failedEntry(String::fromStr("library emit requires a non-empty matched export list"));
+        };
+        let protectedRoots: HashSet<String> = HashSet::new();
+        for ei in 0..nEx {
+            dName = &get(opts.nativeExportDecls, ei);
+            sName = &get(opts.nativeExportSyms, ei);
+            if size(&(*dName).bytes) = 0 || size(&(*sName).bytes) = 0 {
+                return failedEntry(String::fromStr("library emit requires non-empty export declaration and symbol"));
+            };
+            protectedRoots.insert(clone(*dName));
+        };
+        prof = profIsEnabled();
+        spOpt = profStart(prof);
+        optimized = optimizeProgramWithRoots(clone(program), &protectedRoots);
+        dpOpt = profEnd(String::fromStr("PROF:E0"), String::fromStr("ir_opt"), &spOpt);
+        return assembleOwnedIr(&optimized, opts);
+    };
     optimized = if size(&opts.profileSource.bytes) = 0 { optimizeOwnedForEmit(program) } else { optimizeProgramWithLocations(clone(program), true) };
     return assembleOwnedIr(&optimized, opts);
 };
 
 // The whole IR of a prepared program, in original function order.
 fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
+    let nativeExports: HashMap<String, String> = HashMap::new();
+    if opts.libraryMode {
+        nEx = size(&opts.nativeExportDecls);
+        if nEx = 0 || nEx != size(&opts.nativeExportSyms) {
+            return failedEntry(String::fromStr("library emit requires a non-empty matched export list"));
+        };
+        let seenSyms: HashSet<String> = HashSet::new();
+        for ei in 0..nEx {
+            dName = &get(opts.nativeExportDecls, ei);
+            sName = &get(opts.nativeExportSyms, ei);
+            if size(&(*dName).bytes) = 0 || size(&(*sName).bytes) = 0 {
+                return failedEntry(String::fromStr("library emit requires non-empty export declaration and symbol"));
+            };
+            if HashMap::contains(&nativeExports, dName) {
+                return failedEntry("duplicate library export declaration: ".thenString(dName));
+            };
+            if HashSet::contains(&seenSyms, sName) {
+                return failedEntry("duplicate library export symbol: ".thenString(sName));
+            };
+            seenSyms.insert(clone(*sName));
+            nativeExports.insert(clone(*dName), clone(*sName));
+        };
+        let presentFns: HashSet<String> = HashSet::new();
+        for fi in 0..size(&opt.functions) {
+            f = &get(opt.functions, fi);
+            presentFns.insert(clone((*f).name));
+        };
+        for ei in 0..nEx {
+            dName = &get(opts.nativeExportDecls, ei);
+            if !HashSet::contains(&presentFns, dName) {
+                return failedEntry("library export missing from optimized program: ".thenString(dName));
+            };
+        };
+    };
     prof = profIsEnabled();
     spCtx = profStart(prof);
     hosted = programHasExternFn(opt);
-    cx = contextOfWithOpts(opt, &opts.symbolPrefix, opts.runtimeUnit);
+    cx = contextOfWithNativeExports(opt, &opts.symbolPrefix, opts.runtimeUnit || opts.libraryMode, opts.libraryMode, nativeExports);
     declLines = declarationsFor(opt, opts);
     externDeclLines = noStrings();
     dpCtx = profEnd(String::fromStr("PROF:E0"), String::fromStr("ir_ctx"), &spCtx);
@@ -910,7 +972,7 @@ fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
         for fi in 0..size(&opt.functions) {
             f = &get(opt.functions, fi);
             if (*f).meta.kind != FnKind::ExternFn && !isSkippedRuntimeExport(opts, f) {
-                r = emitFunctionWithDebug(&cx, false, mangleFnSymbol(&opts.symbolPrefix, &opt.defs, f), f, &mut pool, false, &mut dbg);
+                r = emitFunctionWithDebug(&cx, false, emitFnSymbolIn(&cx, f), f, &mut pool, false, &mut dbg);
                 if !r.ok { return failedEntry(r.error); };
                 for l in &r.lines { fnLines.push(clone(l)); };
                 fnLines.push(String::new());
@@ -924,7 +986,8 @@ fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
     mLines = noStrings();
     eLines = noStrings();
     printRoots = noTypes();
-    if !opts.runtimeUnit {
+    omitEntry = opts.runtimeUnit || opts.libraryMode;
+    if !omitEntry {
         m = emitFunctionWithDebug(&cx, true, &mainSym, opt.entry, &mut pool, false, &mut dbg);
         if !m.ok { return failedEntry(m.error); };
         mLines = m.lines;
@@ -939,7 +1002,7 @@ fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
     hasPool = size(&pool.lines) > 0 || size(&pool.statics) > 0;
     lines = noStrings();
     hasHeader = dbg.enabled || size(&declLines) > 0 || size(&externDeclLines) > 0 || hasPool;
-    if !opts.runtimeUnit && hasHeader { lines.push(String::fromStr("; @tersus-hdr-begin")); };
+    if !omitEntry && hasHeader { lines.push(String::fromStr("; @tersus-hdr-begin")); };
     for l in &declLines { lines.push(clone(l)); };
     for l in &externDeclLines { lines.push(clone(l)); };
     if size(&externDeclLines) > 0 { lines.push(String::new()); };
@@ -948,9 +1011,9 @@ fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
     if hasPool { lines.push(String::new()); };
     // Each split translation unit needs the compile unit and any inline scopes its functions reference.
     dDebug = emitDebugMetadata(&dbg, &mut lines);
-    if !opts.runtimeUnit && hasHeader { lines.push(String::fromStr("; @tersus-hdr-end")); };
+    if !omitEntry && hasHeader { lines.push(String::fromStr("; @tersus-hdr-end")); };
     for l in &fnLines { lines.push(clone(l)); };
-    if !opts.runtimeUnit {
+    if !omitEntry {
         for l in &mLines { lines.push(clone(l)); };
         lines.push(String::new());
     };
@@ -965,7 +1028,7 @@ fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
     for l in threadTrampolineFunctions(&mut hg, &cx, opt) { lines.push(clone(l)); };
     for l in onceTrampolineFunctions(&mut hg, &cx, opt) { lines.push(clone(l)); };
     if size(&hg.error.bytes) > 0 { return failedEntry(hg.error); };
-    if !opts.runtimeUnit {
+    if !omitEntry {
         for l in &eLines { lines.push(clone(l)); };
         lines.push(String::new());
     };

@@ -1,0 +1,118 @@
+// E0 op 12 unified native ABI interface projection, two-role contract encoding verification,
+// validation monomorphization, and pre-filter obligation enumeration.
+import std::core::types { Option, Result };
+
+import data::codec::codec { pushIntDigits };
+
+import mir::encode::nativeabi { checkNativeContractEncodingWithExpected };
+import mir::encode::request { enumerateLibObligationsDirect, prepareValidationProgDirect };
+import mir::full::full { fnIndex };
+import mir::full::handoff { E0DirectReq, E0DirectResp, E0DirectUnit, emptyE0DirectResp };
+import mir::nativeabi::interfaces {
+    computeUnitGraphReadersForUnits, projectNativeInterfaceWithReaders, trailerHas
+};
+
+fn libNativeErr(msg: String) -> E0DirectResp ~ {
+    resp = emptyE0DirectResp();
+    resp.ok = false;
+    resp.code = 1;
+    resp.error = msg;
+    return resp;
+};
+
+fn projectAndFormatLibExports(
+    srcUnits: &List<E0DirectUnit>,
+    pkgName: &String,
+    runtimeSha: &String,
+    decls: &List<String>,
+    syms: &List<String>
+) -> Result<String, String> ~ {
+    if size(decls) != size(syms) {
+        return Result::Err { error: String::fromStr("lib-build: mismatched export declarations and symbols") };
+    };
+    worldReaders = computeUnitGraphReadersForUnits(srcUnits, true);
+    inputReaders = computeUnitGraphReadersForUnits(srcUnits, false);
+    out = String { bytes: List::withCapacity(2048) };
+    d0 = pushIntDigits(&mut out, size(decls));
+    d1 = out.pushByte(toByte(10));
+    for i in 0..size(decls) {
+        decl = get(decls, i);
+        sym = get(syms, i);
+        foundUnit = false;
+        for u in srcUnits {
+            if !foundUnit && u.pkg = *pkgName && trailerHas(&u.program, "declared", decl) && fnIndex(&u.program.functions, decl) >= 0 {
+                foundUnit = true;
+                projRes = projectNativeInterfaceWithReaders(u, &worldReaders, &inputReaders, decl, sym, runtimeSha);
+                if projRes is Result::Err {
+                    return Result::Err { error: (projRes as Result::Err).error };
+                };
+                pi = (projRes as Result::Ok).value;
+                cRes = checkNativeContractEncodingWithExpected(
+                    &pi.checked.arena, &pi.checked.params, pi.checked.requiresNode, pi.checked.ensuresNode, &pi.reqDefs, &pi.ensDefs
+                );
+                if cRes is Result::Err {
+                    return Result::Err { error: (cRes as Result::Err).error };
+                };
+                d2 = out.pushStr(&pi.expectation.declaration);
+                d3 = out.pushByte(toByte(32));
+                d4 = out.pushStr(&pi.native.symbol);
+                d5 = out.pushByte(toByte(32));
+                d6 = out.pushStr(&pi.expectation.contractFingerprint);
+                d7 = out.pushByte(toByte(32));
+                d8 = out.pushStr(&pi.expectation.nativeFingerprint);
+                d9 = out.pushByte(toByte(32));
+                d10 = out.pushByte(toByte(if pi.checked.readsWorld { 49 } else { 48 }));
+                d11 = out.pushByte(toByte(32));
+                d12 = out.pushByte(toByte(if pi.checked.readsInput { 49 } else { 48 }));
+                d13 = out.pushByte(toByte(10));
+            };
+        };
+        if !foundUnit {
+            return Result::Err { error: "lib-build: could not locate declaring unit for ".concatString(decl) };
+        };
+    };
+    return Result::Ok { value: out };
+};
+
+fn prepareLibNativeAbiDirect(reqIn: E0DirectReq) -> E0DirectResp ~ {
+    E0DirectReq {
+        op: dOp,
+        program: view,
+        units: srcUnits,
+        flagA: mono,
+        flagB: dFb,
+        flagC: dFc,
+        flagD: dFd,
+        flagE: dFe,
+        modeInt: dMi,
+        strA: pkgName,
+        strB: runtimeSha,
+        erasure: dEr,
+        packOriginSource: packOpt,
+        strsA: decls,
+        strsB: syms
+    } = reqIn;
+    let Option::Some { value: linkedBox } = packOpt else {
+        return libNativeErr(String::fromStr("lib-build: missing linked program for native ABI preparation"));
+    };
+    linked = Box::unbox(linkedBox);
+
+    projRes = projectAndFormatLibExports(&srcUnits, &pkgName, &runtimeSha, &decls, &syms);
+    if projRes is Result::Err { return libNativeErr((projRes as Result::Err).error); };
+    out = (projRes as Result::Ok).value;
+
+    preparedOut = prepareValidationProgDirect(view, mono);
+    if size(&preparedOut.error.bytes) > 0 { return libNativeErr(preparedOut.error); };
+    prepared = preparedOut.program;
+
+    obRes = enumerateLibObligationsDirect(&linked, &prepared, &decls);
+    if obRes is Result::Err { return libNativeErr((obRes as Result::Err).error); };
+    dOb = out.pushStr(&(obRes as Result::Ok).value);
+
+    resp = emptyE0DirectResp();
+    resp.ok = true;
+    resp.code = 0;
+    resp.program = prepared;
+    resp.text = out;
+    return resp;
+};

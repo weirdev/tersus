@@ -33,14 +33,17 @@ import elaborate::libraries { Catalog, libIndex, readBuiltinsWith, readCatalogWi
 import elaborate::load {
     LFile,
     LS,
+    Layout,
     Loaded,
     ModId,
     PMod,
     RImp,
     StdCache,
+    collapsedFile,
     dependenciesOf,
     emptyMod,
     entryIsStdPackage,
+    layoutId,
     layoutNames,
     lsTakeFromStdCache,
     newStdCache,
@@ -105,10 +108,10 @@ fn answerLoadFromCached(snap: Snap, wire: Wire, ls: LS, seen: HashMap<String, As
     } else {
         if next.ok || size(next.words) != 0 { return LoadOutcome { code: malformed(), seen: catalog.seen, std: std }; };
     };
-    if !snap.kind.eqStr("graph") && !snap.kind.eqStr("package") && !snap.kind.eqStr("tests") && !snap.kind.startsWith("proof-test:") { return LoadOutcome { code: malformed(), seen: catalog.seen, std: std }; };
+    if !snap.kind.eqStr("graph") && !snap.kind.eqStr("package") && !snap.kind.eqStr("library") && !snap.kind.eqStr("tests") && !snap.kind.startsWith("proof-test:") { return LoadOutcome { code: malformed(), seen: catalog.seen, std: std }; };
     // A package load over the exact installed std, entered outside it, may start from the std the last such request
     // parsed; everything else starts from an empty LS.
-    eligible = keepStdCache && !snap.kind.eqStr("graph") && snap.hasStd && snap.std.eqStr("<std>") && !entryIsStdPackage(&snap);
+    eligible = keepStdCache && !snap.kind.eqStr("graph") && !snap.kind.eqStr("library") && snap.hasStd && snap.std.eqStr("<std>") && !entryIsStdPackage(&snap);
     hit = eligible && stdCacheMatches(&std, &snap);
     start = if hit { lsTakeFromStdCache(&mut std) } else { ls };
     loaded = loadEntry(start, &snap);
@@ -124,6 +127,9 @@ fn answerLoadFromCached(snap: Snap, wire: Wire, ls: LS, seen: HashMap<String, As
     tableVal = (table.out as Option::Some).value;
     if snap.kind.eqStr("graph") {
         code = answerGraph(loaded, &snap);
+    } else if snap.kind.eqStr("library") {
+        let noDecls: HashMap<String, List<FileDecl>> = HashMap::new();
+        (code, retLsLib) = answerLibrary(loaded, &snap, &tableVal, &tableKey, &catalog, &wire, &noDecls, &mut std.validIfaces);
     } else if eligible && (hit || loadedOk) && !loadedIsStdName {
         (code, retLs) = answerPackageReturningLs(loaded, &snap, &tableVal, &tableKey, &catalog, &wire, &std.fileDecls, &mut std.validIfaces);
         if hit {
@@ -1267,6 +1273,74 @@ fn feRunPool5(
         fn(self) -> Int ~ => feRunDagCoord(ls, dag, catalog, wire, t, compiled, compiledIdx, inDegree, readyCached, readyUncached, started, done, savedStatus, savedWave, printedUntil, remaining, workCh, doneCh)
     );
     return rcCoord;
+};
+
+fn printResolverMod(ls: &LS, layout: &Layout, hasMod: Bool, modName: &String) -> Int ~ {
+    id = layoutId(layout, hasMod, modName);
+    key = modKey(&id);
+    pIdx = ls.parsed.lookupIndex(&key);
+    if pIdx < 0 { return 0; };
+    pm = ls.parsed.valueRefAt(pIdx);
+    col = collapsedFile(layout, hasMod, modName);
+    "mod".print(); printModId(&id); " ".print();
+    if col.ok { "true ".print(); printQuoted(&col.entry.stem); } else { "false none".print(); };
+    printIntWord(size(&(*pm).files)); "\n".print();
+    for f in &(*pm).files {
+        sortedNames = sortNames(clone(f.names));
+        "file ".print(); printQuoted(&f.entry.stem);
+        printIntWord(size(&sortedNames)); printWords(&sortedNames);
+        printIntWord(size(&f.reexports)); "\n".print();
+        for re in &f.reexports {
+            "reexport ".print(); printQuoted(&re.localName);
+            printModId(&re.originMod); " ".print();
+            printQuoted(&re.originFile); " ".print();
+            printQuoted(&re.originName); "\n".print();
+        };
+    };
+    return 0;
+};
+
+fn printResolverInventory(ls: &LS) -> Int ~ {
+    allNames = sortNames(layoutNames(ls));
+    let pkgNames: List<String> = [];
+    for name in &allNames {
+        if !name.eqStr("<native-lib-carrier>") { pkgNames.push(clone(name)); };
+    };
+    "resolver".print(); printIntWord(size(&pkgNames)); "\n".print();
+    for name in &pkgNames {
+        lIdx = ls.layouts.lookupIndex(name);
+        if lIdx >= 0 {
+            layout = ls.layouts.valueRefAt(lIdx);
+            let rootStems: List<String> = [];
+            for rf in &(*layout).rootFiles { rootStems.push(clone(rf.stem)); };
+            rootStems = sortNames(rootStems);
+            sortedMods = sortNames(clone((*layout).modNames));
+            sortedCore = sortNames(clone((*layout).coreModules));
+            "pkg ".print(); printQuoted(&(*layout).name); " ".print(); printQuoted(&(*layout).root); " ".print();
+            if (*layout).noPrelude { "true".print(); } else { "false".print(); };
+            printIntWord(size(&sortedCore)); printWords(&sortedCore);
+            printIntWord(size(&rootStems)); printWords(&rootStems);
+            printIntWord(size(&sortedMods)); printWords(&sortedMods);
+            "\n".print();
+            d0 = printResolverMod(ls, layout, false, String::new());
+            for mn in &sortedMods {
+                d1 = printResolverMod(ls, layout, true, mn);
+            };
+        };
+    };
+    "end-resolver\n".print();
+    return 0;
+};
+
+fn answerLibrary(loaded: Loaded, snap: &Snap, table: &AstProgram, tableKey: &String, catalog: &Catalog, wire: &Wire, cachedDecls: &HashMap<String, List<FileDecl>>, validIfaces: &mut HashSet<String>) -> (Int, LS) ~ {
+    if !loaded.ok {
+        message = clone(loaded.msg);
+        if !loaded.ls.ok { message = clone(loaded.ls.msg); };
+        "notLoaded ".print(); printQuoted(&message); "\n".print();
+        return (0, loaded.ls);
+    };
+    dR = printResolverInventory(&loaded.ls);
+    return answerPackageReturningLs(loaded, snap, table, tableKey, catalog, wire, cachedDecls, validIfaces);
 };
 
 fn answerPackageReturningLs(loaded: Loaded, snap: &Snap, table: &AstProgram, tableKey: &String, catalog: &Catalog, wire: &Wire, cachedDecls: &HashMap<String, List<FileDecl>>, validIfaces: &mut HashSet<String>) -> (Int, LS) ~ {
