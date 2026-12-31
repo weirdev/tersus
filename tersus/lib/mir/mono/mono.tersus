@@ -45,6 +45,8 @@ import mir::mono::functions {
     monoReturn,
     monoLocal,
     monoMatch,
+    monoMatchSizes,
+    monoCollectPackClosureTargets,
     monoFunctionIndex,
     monoRedirectWith,
     monoInstantiateWithDefs,
@@ -147,7 +149,7 @@ fn pushMonoDoneIdx(m: &mut HashMap<String, List<Int>>, k: &String, pos: Int) -> 
     };
     return 0;
 };
-fn monoBuild(defs: &List<DefEntry>, originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, genericsOnly: &List<FullFunction>, genericIdx: &HashMap<String, Int>, dropCtx: &MonoDropCtx, pending: List<MonoKey>, done: MonoDone, observe: Bool) -> MonoDone ~ {
+fn monoBuild(defs: &List<DefEntry>, originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, genericsOnly: &List<FullFunction>, genericIdx: &HashMap<String, Int>, dropCtx: &MonoDropCtx, packTargets: &HashSet<String>, pending: List<MonoKey>, done: MonoDone, observe: Bool) -> MonoDone ~ {
     allocTrait = defNameByLangItem(defs, LangItem::Allocator);
     typeDefIdx = defTypeIndexMap(defs);
     allocImplMap = defLangTraitImplMap(defs, LangItem::Allocator);
@@ -159,7 +161,7 @@ fn monoBuild(defs: &List<DefEntry>, originals: &List<FullFunction>, fnIdx: &Hash
             if idx >= 0 && idx < size(originals) {
                 orig = &get(*originals, idx);
                 baseFnName = if (*orig).defId >= 0 && (*orig).defId < size(defs) { defBaseName(defs, (*orig).defId) } else { full::tokens::textAt(&(*orig).header, 1) };
-                inst = monoInstantiateWithDefs(orig, &key, &dropCtx.skipTypeRegs, &allocTrait, defs, &typeDefIdx, &allocImplMap);
+                inst = monoInstantiateWithDefs(orig, &key, &dropCtx.skipTypeRegs, &allocTrait, defs, &typeDefIdx, &allocImplMap, packTargets);
                 if size(done.error.bytes) = 0 && size(inst.error.bytes) > 0 { done.error = clone(inst.error); };
                 redirect = monoRedirectWith(defs, inst.function, genericsOnly, genericIdx, &dropCtx.skipTypeRegs, observe);
                 if size(done.error.bytes) = 0 && size(redirect.error.bytes) > 0 { done.error = clone(redirect.error); };
@@ -227,77 +229,40 @@ fn monoFinalFunctions(plain: List<FullFunction>, done: &List<MonoInstance>, err:
     return kept;
 };
 
-// The size arguments a pattern's size parameters stand for in an actual type (`size p "n"` against `size c 3`)
-fn monoMatchSizes(bs: List<MonoBinding>, pat: &List<Token>, actual: &List<Token>) -> List<MonoBinding> ~ {
-    if size(pat) = 0 || size(actual) = 0 { return bs; };
-    if full::tokens::isRefAt(pat, 0) { return monoMatchSizes(bs, full::tokens::unwrapRefTokens(pat), actual); };
-    if full::tokens::isRefAt(actual, 0) { return monoMatchSizes(bs, pat, full::tokens::unwrapRefTokens(actual)); };
-    p0 = full::tokens::textStrAt(pat, 0); a0 = full::tokens::textStrAt(actual, 0);
-    if !p0.same(a0) { return bs; };
-    if full::tokens::wordIs(pat, 0, "array") {
-        pe = full::tokens::typeEnd(pat, 1); ae = full::tokens::typeEnd(actual, 1);
-        if pe < 0 || ae < 0 { return bs; };
-        bs = monoMatchSizes(bs, full::tokens::sliceTokens(pat, 1, pe), full::tokens::sliceTokens(actual, 1, ae));
-        if full::tokens::wordIs(pat, pe, "p") && full::tokens::wordIs(actual, ae, "c") { bs = monoBind(bs, full::tokens::textAt(pat, pe +| 1), [full::tokens::word(full::tokens::textAt(actual, ae +| 1))]); };
-        return bs;
-    };
-    if full::tokens::wordIs(pat, 0, "tuple") {
-        n = full::tokens::numberAt(pat, 1);
-        if n < 0 || n != full::tokens::numberAt(actual, 1) { return bs; };
-        p = 2; a = 2;
-        for i in 0..n {
-            pe = full::tokens::typeEnd(pat, p); ae = full::tokens::typeEnd(actual, a);
-            if pe < 0 || ae < 0 { return bs; };
-            bs = monoMatchSizes(bs, full::tokens::sliceTokens(pat, p, pe), full::tokens::sliceTokens(actual, a, ae));
-            p = pe; a = ae;
-        };
-        return bs;
-    };
-    if !full::tokens::wordIs(pat, 0, "named") { return bs; };
-    p1 = full::tokens::textStrAt(pat, 1); a1 = full::tokens::textStrAt(actual, 1);
-    if !p1.same(a1) { return bs; };
-    n = full::tokens::numberAt(pat, 2);
-    if n < 0 || n != full::tokens::numberAt(actual, 2) { return bs; };
-    p = 3; a = 3;
-    for i in 0..n {
-        pe = full::tokens::argEnd(pat, p); ae = full::tokens::argEnd(actual, a);
-        if pe < 0 || ae < 0 { return bs; };
-        if full::tokens::wordIs(pat, p, "size") && full::tokens::wordIs(pat, p +| 1, "p") && full::tokens::wordIs(actual, a, "size") && full::tokens::wordIs(actual, a +| 1, "c") {
-            bs = monoBind(bs, full::tokens::textAt(pat, p +| 2), [full::tokens::word(full::tokens::textAt(actual, a +| 2))]);
-        };
-        if full::tokens::wordIs(pat, p, "type") && full::tokens::wordIs(actual, a, "type") { bs = monoMatchSizes(bs, full::tokens::sliceTokens(pat, p +| 1, pe), full::tokens::sliceTokens(actual, a +| 1, ae)); };
-        if full::tokens::wordIs(pat, p, "interface") && full::tokens::wordIs(actual, a, "interface")
-            && full::tokens::wordIs(pat, p +| 1, "itrait") && full::tokens::wordIs(actual, a +| 1, "itrait") {
-            pTr = full::tokens::textStrAt(pat, p +| 2); aTr = full::tokens::textStrAt(actual, a +| 2);
-            naP = full::tokens::numberAt(pat, p +| 3); naA = full::tokens::numberAt(actual, a +| 3);
-            if pTr.same(aTr) && naP >= 0 && naP = naA {
-                pp = p +| 4; aa = a +| 4;
-                for k in 0..naP {
-                    ppe = full::tokens::typeEnd(pat, pp); aae = full::tokens::typeEnd(actual, aa);
-                    if ppe > pp && aae > aa {
-                        bs = monoMatchSizes(bs, full::tokens::sliceTokens(pat, pp, ppe), full::tokens::sliceTokens(actual, aa, aae));
-                        pp = ppe; aa = aae;
-                    };
-                };
-                neP = full::tokens::numberAt(pat, pp); neA = full::tokens::numberAt(actual, aa);
-                if neP >= 0 && neP = neA {
-                    pp = pp +| 1; aa = aa +| 1;
-                    for k in 0..neP {
-                        ppe = full::tokens::typeEnd(pat, pp +| 1); aae = full::tokens::typeEnd(actual, aa +| 1);
-                        if ppe > pp +| 1 && aae > aa +| 1 {
-                            pEqN = full::tokens::textStrAt(pat, pp); aEqN = full::tokens::textStrAt(actual, aa);
-                            if pEqN.same(aEqN) {
-                                bs = monoMatchSizes(bs, full::tokens::sliceTokens(pat, pp +| 1, ppe), full::tokens::sliceTokens(actual, aa +| 1, aae));
-                            };
-                            pp = ppe; aa = aae;
-                        };
-                    };
-                };
-            };
-        };
-        p = pe; a = ae;
-    };
-    return bs;
+ghost fn lemmaRoleFixpointStep(pendingKeys: Int, round: Int, maxRounds: Int) -> Bool
+    [{
+        affirm pendingKeys >= 0;
+        affirm round >= 0;
+        affirm maxRounds > 0;
+        affirm round < maxRounds;
+    }]
+    [{
+        affirm return = (pendingKeys = 0);
+        affirm return => pendingKeys = 0;
+        affirm !return => round + 1 <= maxRounds;
+    }]
+{
+    if pendingKeys = 0 { return true; };
+    affirm round + 1 <= maxRounds;
+    return false;
+};
+ghost fn lemmaRoleLoopExitSound(converged: Bool, hasErr: Bool, round: Int, maxRounds: Int) -> Bool
+    [{
+        affirm round >= 0;
+        affirm maxRounds > 0;
+        affirm round <= maxRounds;
+    }]
+    [{
+        affirm !converged => (!hasErr => (round >= maxRounds => round = maxRounds));
+        affirm !converged => (!hasErr => (round = maxRounds => return = true));
+        affirm converged => return = false;
+        affirm hasErr => return = false;
+    }]
+{
+    if converged { return false; };
+    if hasErr { return false; };
+    if round = maxRounds { return true; };
+    return false;
 };
 fn emptyIntMap() -> HashMap<String, Int> ~ { return HashMap::new(); };
 fn emptyTokenMap() -> HashMap<String, List<Token>> ~ { return HashMap::new(); };
@@ -1184,7 +1149,8 @@ fn monomorphizeWith(program: FullProgram, observe: Bool, eraseBlocks: Bool) -> M
             for need in redirected.needs { pending.push(clone(need)); };
         };
     };
-    done = monoBuild(&program.defs, &genericsOnly, &genericIdx, &genericsOnly, &genericIdx, &dropCtx, pending, emptyMonoDone(unavailable), observe);
+    packTargets = monoCollectPackClosureTargets(&program.entry, &program.functions);
+    done = monoBuild(&program.defs, &genericsOnly, &genericIdx, &genericsOnly, &genericIdx, &dropCtx, &packTargets, pending, emptyMonoDone(unavailable), observe);
     if size(monoErr.bytes) = 0 && size(done.error.bytes) > 0 { monoErr = clone(done.error); };
     if size(monoErr.bytes) > 0 { return MonoResult { ok: false, error: monoErr, program: program, generatedFnDefs: [], origins: [] }; };
     ownership = monoStripOwnershipLifetimes(clone(program.ownership));
@@ -1197,10 +1163,13 @@ fn monomorphizeWith(program: FullProgram, observe: Bool, eraseBlocks: Bool) -> M
     program.entry = mainFn;
     program.functions = [];
     rewritten = program;
-    // MirMono discovers implicit drops in at most four rounds; preserve that boundary.
+    // Run implicit Drop/Clone/Deref role discovery to fixpoint; fail closed if a recursive Drop chain never converges.
     owners = []; let roleDone: HashSet<String> = HashSet::new(); roleTags = ["0", "1", "2"];
+    maxRoleRounds = 256;
     round = 0;
-    while round < 4 [{ affirm round >= 0; affirm round <= 4; }] ~ {
+    roleConverged = false;
+    while !roleConverged && size(&done.error.bytes) = 0 && round < maxRoleRounds
+        [{ affirm round >= 0; affirm round <= maxRoleRounds; }] ~ {
         acc = monoNamedClone(&baseLocalsAcc);
         for ii in 0..size(&done.items) { acc = monoNamedAddFnLocals(&(*(&get(done.items, ii))).function, acc); };
         acc = monoNamedAddFnReturn(&rewritten.entry, acc);
@@ -1243,11 +1212,15 @@ fn monomorphizeWith(program: FullProgram, observe: Bool, eraseBlocks: Bool) -> M
                 };
             };
         };
-        if size(keys) = 0 { round = 4; }
-        else {
-            done = monoBuild(&rewritten.defs, &genericsOnly, &genericIdx, &genericsOnly, &genericIdx, &dropCtx, keys, done, observe);
+        if size(keys) = 0 {
+            roleConverged = true;
+        } else {
+            done = monoBuild(&rewritten.defs, &genericsOnly, &genericIdx, &genericsOnly, &genericIdx, &dropCtx, &packTargets, keys, done, observe);
             round = round + 1;
         };
+    };
+    if !roleConverged && size(&done.error.bytes) = 0 {
+        done.error = String::fromStr("MirMono: implicit Drop/Clone/Deref role specialization did not converge within 256 rounds");
     };
     retargeted = monoRetarget(&ownership, &owners);
     rewritten.ownership = retargeted;

@@ -3,7 +3,7 @@ import std::core::types { Option };
 import std::word { toByte, toInt };
 
 import data::arena::arena { remapNode };
-import data::ast::ast { AstBuiltin, AstName, AstNode };
+import data::ast::ast { AstBuiltin, AstName, AstNode, AstOptName };
 import data::codec::codec {
     Token,
     isRegionParamName,
@@ -42,6 +42,7 @@ import mir::full::records {
     envEntries,
     envStart,
     keyOrder,
+    nodeAt,
     orderEntries,
     payloadSlots
 };
@@ -84,6 +85,7 @@ import mir::mono::functions {
     MonoCall,
     MonoRedirect,
     monoArgumentType,
+    monoCollectPackClosureTargets,
     monoFind,
     monoFunctionIndex,
     monoInstanceTieBreak,
@@ -94,7 +96,9 @@ import mir::mono::functions {
     monoReturn,
     monoSection,
     monoSectionContains,
-    monoSectionTokens
+    monoSectionTokens,
+    monoTargetUsesTypeParam,
+    monoTrailingSizeParamCount
 };
 import mir::mono::tokens {
     MonoBinding,
@@ -114,7 +118,7 @@ struct ValidationMonoOut { pub program: FullProgram, pub error: String };
 impl Clone for ValidationInstance { };
 struct ValidationRole { pub owner: String, pub role: Int, pub key: MonoKey };
 impl Clone for ValidationRole { };
-struct Work { pub seen: HashSet<String>, pub copies: List<ValidationInstance>, pub arena: List<AstNode> };
+struct Work { pub seen: HashSet<String>, pub copies: List<ValidationInstance>, pub arena: List<AstNode>, pub error: String };
 struct RenamedPayload { pub arena: List<AstNode>, pub root: Int };
 struct RenamedRow { pub arena: List<AstNode>, pub row: List<Token> };
 struct InstResult { pub function: FullFunction, pub arena: List<AstNode> };
@@ -182,7 +186,7 @@ fn headerHasParamIn<'a, 'b>(header: &List<Token>, sec: Str<'a>, pid: Str<'b>) ->
     n = numberAt(header, p +| 1);
     return monoSectionContains(header, p, n, pid);
 };
-fn callTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<Token>>, dest: &String, parameters: &List<String>) -> List<List<Token>> ~ {
+fn callTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<Token>>, dest: &String, parameters: &List<String>, err: &mut String) -> List<List<Token>> ~ {
     found = []; params = monoSection(&target.header, "params");
     for i in 0..size(params) {
         if i < size(args) {
@@ -211,7 +215,13 @@ fn callTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<Toke
     types = [];
     for parameter in parameters {
         ty = monoLookup(&found, parameter);
-        if size(ty) = 0 { ty = [word(String::fromStr("int"))]; };
+        if size(ty) = 0 {
+            if !parameter.startsWith("..") && size(&(*err).bytes) = 0 && monoTargetUsesTypeParam(target, parameter) {
+                targetName = textAt(&target.header, 1);
+                *err = "ValidationMono: unresolved type parameter '".concatString(parameter).concatStr("' in call to '").concat(&targetName).concatStr("'");
+            };
+            ty = [word(String::fromStr("int"))];
+        };
         types.push(ty);
     };
     return types;
@@ -244,7 +254,8 @@ fn redirectCall(caller: &FullFunction, originals: &List<FullFunction>, fnIdx: &H
         };
         at = end;
     };
-    key = MonoKey { name: callee.toString(), types: callTypes(caller, target, &args, textAt(line, at), &typeParams), sizes: sizes };
+    callErr = String::new();
+    key = MonoKey { name: callee.toString(), types: callTypes(caller, target, &args, textAt(line, at), &typeParams, &mut callErr), sizes: sizes };
     out = [
         word(String::fromStr("call")),
         word(String::fromStr("const")),
@@ -254,7 +265,7 @@ fn redirectCall(caller: &FullFunction, originals: &List<FullFunction>, fnIdx: &H
     ];
     for a in &args { out = appendTokens(out, a); };
     out = appendTokens(out, sliceTokens(line, at, size(line)));
-    return MonoCall { line: out, needs: [key], originComplete: false, error: String::new() };
+    return MonoCall { line: out, needs: [key], originComplete: false, error: callErr };
 };
 fn redirectPackClosure(caller: &FullFunction, originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, line: &List<Token>) -> MonoCall ~ {
     unchanged = MonoCall { line: clone(line), needs: [], originComplete: false, error: String::new() };
@@ -271,13 +282,20 @@ fn redirectPackClosure(caller: &FullFunction, originals: &List<FullFunction>, fn
     if ns = 0 && size(typeParams) = 0 { return unchanged; };
     capId = textAt(line, 4);
     capTy = monoLocal(caller, &capId);
-    params = monoSection(&tail, "params");
+    params = monoSection(&(*target).header, "params");
+    bP = monoFind(&(*target).header, "borrowed");
+    bN = if bP >= 0 { numberAt(&(*target).header, bP +| 1) } else { 0 };
+    mbP = monoFind(&(*target).header, "mutborrowed");
+    mbN = if mbP >= 0 { numberAt(&(*target).header, mbP +| 1) } else { 0 };
+    userParams = size(&params);
     found = [];
+    sizeFound = [];
     if size(&params) > 0 {
         p0 = get(&params, 0);
         p0Ty = monoLocal(target, &p0);
         if isRefAt(&p0Ty, 0) { p0Ty = unwrapRefTokens(&p0Ty); };
         found = typeMatch(found, &p0Ty, &capTy);
+        if ns > 0 { sizeFound = matchSizes(sizeFound, &p0Ty, &capTy); };
     };
     destId = textAt(line, 1);
     destTy = monoLocal(caller, &destId);
@@ -288,11 +306,17 @@ fn redirectPackClosure(caller: &FullFunction, originals: &List<FullFunction>, fn
         if argc >= 0 {
             for i in 0..argc {
                 e = typeEnd(&destTy, pos);
-                if i < size(&params) - 1 && e > pos {
+                if i +| 1 < userParams && i < size(&params) - 1 && e > pos {
                     pi = get(&params, i + 1);
                     pTy = monoLocal(target, &pi);
                     aTy = sliceTokens(&destTy, pos, e);
+                    piV = pi.asStr();
+                    pBorr = monoSectionContains(&(*target).header, bP, bN, piV) || monoSectionContains(&(*target).header, mbP, mbN, piV);
+                    if pBorr && isRefAt(&aTy, 0) {
+                        aTy = unwrapRefTokens(&aTy);
+                    };
                     found = typeMatch(found, &pTy, &aTy);
+                    if ns > 0 { sizeFound = matchSizes(sizeFound, &pTy, &aTy); };
                 };
                 pos = e;
             };
@@ -301,21 +325,43 @@ fn redirectPackClosure(caller: &FullFunction, originals: &List<FullFunction>, fn
                 rTy = sliceTokens(&destTy, pos, re);
                 trTy = monoReturn(target);
                 found = typeMatch(found, &trTy, &rTy);
+                if ns > 0 { sizeFound = matchSizes(sizeFound, &trTy, &rTy); };
             };
         };
     };
+    err = String::new();
     types = [];
     for parameter in &typeParams {
         ty = monoLookup(&found, parameter);
-        if size(ty) = 0 { ty = [word(String::fromStr("int"))]; };
+        if size(ty) = 0 {
+            if !parameter.startsWith("..") && size(&err.bytes) = 0 && monoTargetUsesTypeParam(target, parameter) {
+                targetName = textAt(&(*target).header, 1);
+                err = "ValidationMono: unresolved type parameter '".concatString(parameter).concatStr("' in packclosure thunk '").concat(&targetName).concatStr("'");
+            };
+            ty = [word(String::fromStr("int"))];
+        };
         types.push(ty);
     };
-    key = MonoKey { name: callee.toString(), types: types, sizes: [] };
+    sizes = [];
+    if ns > 0 {
+        for sp in &spAll {
+            if !isRegionParamName(sp) && !isLifetimeParamName(sp) {
+                sv = monoLookup(&sizeFound, sp);
+                if size(&sv) > 0 {
+                    sizes.push(textAt(&sv, 0));
+                } else if size(&err.bytes) = 0 {
+                    targetName = textAt(&(*target).header, 1);
+                    err = "ValidationMono: unresolved size parameter '".concatString(sp).concatStr("' in packclosure thunk '").concat(&targetName).concatStr("'");
+                };
+            };
+        };
+    };
+    key = MonoKey { name: callee.toString(), types: types, sizes: sizes };
     out = clone(line); out.set(7, name(instanceLabel(&key)));
-    return MonoCall { line: out, needs: [key], originComplete: false, error: String::new() };
+    return MonoCall { line: out, needs: [key], originComplete: false, error: err };
 };
 fn redirect(f: FullFunction, originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>) -> MonoRedirect ~ {
-    blocks = []; needs = [];
+    blocks = []; needs = []; err = String::new();
     for bi in 0..size(&f.blocks) {
         b = &get(f.blocks, bi);
         n = size(&(*b).lines);
@@ -326,6 +372,7 @@ fn redirect(f: FullFunction, originals: &List<FullFunction>, fnIdx: &HashMap<Str
                 row = &get((*b).lines, i);
                 if wordIs(row, 0, "assign") && wordIs(row, 2, "packclosure") {
                     pr = redirectPackClosure(&f, originals, fnIdx, row);
+                    if size(&err.bytes) = 0 && size(&pr.error.bytes) > 0 { err = pr.error; };
                     for k in &pr.needs { needs.push(clone(k)); };
                     rows.push(pr.line);
                 } else {
@@ -333,12 +380,14 @@ fn redirect(f: FullFunction, originals: &List<FullFunction>, fnIdx: &HashMap<Str
                 };
             };
             result = redirectCall(&f, originals, fnIdx, last(&(*b).lines));
+            if size(&err.bytes) = 0 && size(&result.error.bytes) > 0 { err = result.error; };
             for k in &result.needs { needs.push(clone(k)); };
             rows.push(result.line);
             blocks.push(FullBlock { id: (*b).id, lines: rows });
         };
     };
-    return MonoRedirect { function: FullFunction { blocks: blocks, ..f }, needs: needs, unavailable: [], error: String::new() };
+    f.blocks = blocks;
+    return MonoRedirect { function: f, needs: needs, unavailable: [], error: err };
 };
 fn rewritableEnvBases(shared: &List<List<Token>>) -> List<List<EnvEntry>> ~ {
     index = [];
@@ -400,6 +449,12 @@ fn builtinRenamed(arena: &List<AstNode>, b: &AstBuiltin, names: &List<MonoBindin
     if b is AstBuiltin::Cast { n = (b as AstBuiltin::Cast).n; };
     if b is AstBuiltin::Project { n = (b as AstBuiltin::Project).n; };
     if b is AstBuiltin::Ctor { n = (b as AstBuiltin::Ctor).n; };
+    if b is AstBuiltin::FieldBuiltin {
+        onode = nodeAt(arena, (b as AstBuiltin::FieldBuiltin).owner);
+        if onode is AstNode::OptName && ((onode as AstNode::OptName).value is AstOptName::SomeName) {
+            n = ((onode as AstNode::OptName).value as AstOptName::SomeName).n;
+        };
+    };
     if n < 0 { return String::new(); };
     old = nameValue(arena, n);
     rep = monoRenameLookup(names, &old);
@@ -456,6 +511,12 @@ fn renamePayloadRoot(arena: List<AstNode>, root: Int, names: &List<MonoBinding>)
                         if rb is AstBuiltin::Cast { updated = AstBuiltin::Cast { n: nameId }; };
                         if rb is AstBuiltin::Project { pr = rb as AstBuiltin::Project; updated = AstBuiltin::Project { n: nameId, f: pr.f }; };
                         if rb is AstBuiltin::Ctor { ct = rb as AstBuiltin::Ctor; updated = AstBuiltin::Ctor { n: nameId, args: ct.args, fs: ct.fs }; };
+                        if rb is AstBuiltin::FieldBuiltin {
+                            fb = rb as AstBuiltin::FieldBuiltin;
+                            optId = size(arena);
+                            arena.push(AstNode::OptName { value: AstOptName::SomeName { n: nameId } });
+                            updated = AstBuiltin::FieldBuiltin { owner: optId, n: fb.n };
+                        };
                         newId = size(arena);
                         arena.push(AstNode::Builtin { value: updated });
                         if id >= 0 && id < size(mapping) { mapping.set(id, newId); };
@@ -490,7 +551,7 @@ fn renameRowPayloads(arena: List<AstNode>, row: List<Token>, names: &List<MonoBi
     };
     return RenamedRow { arena: arena, row: row };
 };
-fn instantiate(f: FullFunction, key: &MonoKey, shared: &List<List<EnvEntry>>, arena: List<AstNode>) -> InstResult ~ {
+fn instantiate(f: FullFunction, key: &MonoKey, shared: &List<List<EnvEntry>>, packTargets: &HashSet<String>, arena: List<AstNode>) -> InstResult ~ {
     tail = headerTail(&f.header);
     params = monoSection(&f.header, "params"); typeParams = monoSection(&tail, "typeparams"); sizeParamsAll = monoSection(&tail, "sizeparams");
     sizeParams = []; regionParams = [];
@@ -504,8 +565,9 @@ fn instantiate(f: FullFunction, key: &MonoKey, shared: &List<List<EnvEntry>>, ar
         if isLifetimeParamName(rp) { sizes.push(MonoBinding { name: clone(rp), tokens: [word(String::fromStr("lscoped"))] }); }
         else { sizes.push(MonoBinding { name: clone(rp), tokens: [word(String::fromStr("rsys"))] }); };
     };
+    nTrail = monoTrailingSizeParamCount(&f, packTargets);
     for i in 0..size(params) {
-        if i < size(params) -| size(sizeParams) { kept.push(clone(get(&params, i))); }
+        if i < size(params) -| nTrail { kept.push(clone(get(&params, i))); }
         else { removed.push(clone(get(&params, i))); };
     };
     for i in 0..size(typeParams) {
@@ -561,18 +623,21 @@ fn identity(key: &MonoKey) -> String ~ {
     for s in &key.sizes { ts.push(word(clone(s))); };
     return tokenLine(&ts);
 };
-fn build(originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, pending: List<MonoKey>, work: Work, shared: &List<List<EnvEntry>>) -> Work ~ {
+fn build(originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, packTargets: &HashSet<String>, pending: List<MonoKey>, work: Work, shared: &List<List<EnvEntry>>) -> Work ~ {
     i = 0;
     while i < size(&pending) [{ affirm i >= 0; }] ~ {
         key = clone(get(&pending, i)); id = identity(&key);
         if !work.seen.contains(&id) {
             idx = fnIdx.lookup(&key.name, 0 - 1);
             if idx >= 0 && idx < size(originals) {
-                inst = instantiate(clone(*(&get(*originals, idx))), &key, shared, work.arena);
+                curArena = mem::replace(&mut work.arena, []);
+                inst = instantiate(clone(*(&get(*originals, idx))), &key, shared, packTargets, curArena);
                 rewritten = redirect(inst.function, originals, fnIdx);
+                if size(&work.error.bytes) = 0 && size(&rewritten.error.bytes) > 0 { work.error = rewritten.error; };
                 for k in &rewritten.needs { pending.push(clone(k)); };
                 work.seen.insert(id);
-                work.copies.push(ValidationInstance { key: key, function: rewritten.function }); p4t4 = mem::replace(&mut work.copies, []); work = Work { seen: work.seen, copies: p4t4, arena: inst.arena };
+                work.copies.push(ValidationInstance { key: key, function: rewritten.function });
+                work.arena = inst.arena;
             };
         };
         i = i + 1;
@@ -947,7 +1012,20 @@ fn eraseRegionCallsInFn(allocTrait: &String, f: FullFunction, err: &mut String) 
         };
         blocks.push(FullBlock { id: (*b).id, lines: newLines });
     };
-    return FullFunction { header: header, locals: locals, blocks: blocks, ..f };
+    if hasRenames {
+        emptyShared = [];
+        f.env = valStripImplicitRegionTokensOwned(renameEnv(&f.env, [], &renames, &emptyShared));
+        newLoops = [];
+        for lp in &f.loops {
+            lt = valStripImplicitRegionTokensOwned(renameEnv(&lp.tokens, [], &renames, &emptyShared));
+            newLoops.push(FullRecord { name: clone(lp.name), defId: lp.defId, tokens: lt });
+        };
+        f.loops = newLoops;
+    };
+    f.header = header;
+    f.locals = locals;
+    f.blocks = blocks;
+    return f;
 };
 fn eraseRegionsForValidation(p: FullProgram) -> ValidationMonoOut ~ {
     allocTrait = defNameByLangItem(&p.defs, LangItem::Allocator);
@@ -1298,6 +1376,24 @@ fn originalNamesBorrowed(
     for item in &named { out.insertIfAbsentBorrowed(&item.name, clone(item.tokens)); };
     return out;
 };
+ghost fn lemmaValRoleExitSound(converged: Bool, hasErr: Bool, round: Int, maxRounds: Int) -> Bool
+    [{
+        affirm round >= 0;
+        affirm maxRounds > 0;
+        affirm round <= maxRounds;
+    }]
+    [{
+        affirm !converged => (!hasErr => (round >= maxRounds => round = maxRounds));
+        affirm !converged => (!hasErr => (round = maxRounds => return = true));
+        affirm converged => return = false;
+        affirm hasErr => return = false;
+    }]
+{
+    if converged { return false; };
+    if hasErr { return false; };
+    if round = maxRounds { return true; };
+    return false;
+};
 fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
     anyGeneric = false;
     fnIdx = emptyIntMap();
@@ -1313,10 +1409,12 @@ fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
         };
     };
     if !anyGeneric { return ValidationMonoOut { program: completeInstances(p), error: String::new() }; };
+    packTargets = monoCollectPackClosureTargets(&p.entry, &p.functions);
     named = originalNames(&p);
     shared = rewritableEnvBases(&p.shared);
     origEntry = mem::replace(&mut p.entry, noFunction());
     main = redirect(origEntry, &originals, &fnIdx);
+    redirectErr = clone(main.error);
     pending = main.needs;
     origAll = mem::replace(&mut p.functions, []);
     revAll = List::withCapacity(size(&origAll));
@@ -1331,6 +1429,7 @@ fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
         revAll = revAll2;
         if !generic(&f) {
             redirected = redirect(f, &originals, &fnIdx);
+            if size(&redirectErr.bytes) = 0 && size(&redirected.error.bytes) > 0 { redirectErr = redirected.error; };
             for k in &redirected.needs { pending.push(clone(k)); };
             plain.push(redirected.function);
         } else if hasMirModelAttr(&f.meta.attrs) {
@@ -1341,7 +1440,17 @@ fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
     startArena = mem::replace(&mut p.arena, []);
     p.entry = main.function;
     base = p;
-    work = build(&originals, &fnIdx, pending, Work { seen: HashSet::new(), copies: [], arena: startArena }, &shared);
+    if size(&redirectErr.bytes) > 0 {
+        base.ownership = ownership;
+        base.arena = startArena;
+        return ValidationMonoOut { program: base, error: redirectErr };
+    };
+    work = build(&originals, &fnIdx, &packTargets, pending, Work { seen: HashSet::new(), copies: [], arena: startArena, error: String::new() }, &shared);
+    if size(&work.error.bytes) > 0 {
+        base.ownership = ownership;
+        base.arena = work.arena;
+        return ValidationMonoOut { program: base, error: work.error };
+    };
     ownershipIdx = emptyIntMap();
     nOwn = size(&ownership);
     for i in 0..nOwn {
@@ -1355,48 +1464,74 @@ fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
         };
     };
     owners = []; let roleDone: HashSet<String> = HashSet::new(); roleTags = ["0", "1", "2"];
+    maxRoleRounds = 256;
     round = 0;
-    while round < 5 [{ affirm round >= 0; affirm round <= 5; }] ~ {
+    roleConverged = false;
+    roleErr = String::new();
+    while !roleConverged && size(&roleErr.bytes) = 0 && round < maxRoleRounds
+        [{ affirm round >= 0; affirm round <= maxRoleRounds; }] ~ {
         roundErr = String::new();
         winMap = winnerCopyIndexMap(&work.copies, &mut roundErr);
-        curTypes = completedTypesBorrowed(&base, &plain, &work.copies, &winMap, &named);
-        held = originalNamesBorrowed(&base.entry, &plain, &work.copies, &winMap, &curTypes);
-        pending = [];
-        for d in &curTypes {
-            at = ownershipIdx.lookup(&d.name, 0 - 1);
-            if at >= 0 && at < nOwn {
-                row = &get(ownership, at);
-                ltPos = 0;
-                nBytes = size(&d.name.bytes);
-                while ltPos < nBytes && get(&d.name.bytes, ltPos) != toByte(60)
-                    [{ affirm ltPos >= 0; affirm ltPos <= nBytes; }]
-                    shrinks nBytes - ltPos
-                {
-                    ltPos = ltPos + 1;
-                };
-                dBase = if ltPos < nBytes { d.name.sub(0, ltPos) } else { d.name.asStr() };
-                isModelType = modelStructNames.contains(&dBase);
-                for role in 0..3 {
-                    rt = get(&roleTags, role);
-                    capTag = size(&d.name.bytes) +| rt.bytes.len +| 1;
-                    if capTag < 0 { capTag = 0; };
-                    tag = String { bytes: List::withCapacity(capTag) };
-                    dt0 = tag.pushStr(&d.name);
-                    dt1 = tag.pushByte(toByte(10));
-                    dt2 = tag.pushStrView(rt);
-                    isModelDrop = role = 0 && isModelType;
-                    if !roleDone.contains(&tag) && !isModelDrop {
-                        for key in roleKey(&originals, &fnIdx, row, role, &held, &named) {
-                            roleDone.insertBorrowed(&tag);
-                            owners.push(ValidationRole { owner: clone(d.name), role: role, key: clone(key) });
-                            if !work.seen.contains(identity(key)) { pending.push(clone(key)); };
+        if size(&roundErr.bytes) > 0 {
+            roleErr = roundErr;
+        } else {
+            curTypes = completedTypesBorrowed(&base, &plain, &work.copies, &winMap, &named);
+            held = originalNamesBorrowed(&base.entry, &plain, &work.copies, &winMap, &curTypes);
+            pending = [];
+            for d in &curTypes {
+                at = ownershipIdx.lookup(&d.name, 0 - 1);
+                if at >= 0 && at < nOwn {
+                    row = &get(ownership, at);
+                    ltPos = 0;
+                    nBytes = size(&d.name.bytes);
+                    while ltPos < nBytes && get(&d.name.bytes, ltPos) != toByte(60)
+                        [{ affirm ltPos >= 0; affirm ltPos <= nBytes; }]
+                        shrinks nBytes - ltPos
+                    {
+                        ltPos = ltPos + 1;
+                    };
+                    dBase = if ltPos < nBytes { d.name.sub(0, ltPos) } else { d.name.asStr() };
+                    isModelType = modelStructNames.contains(&dBase);
+                    for role in 0..3 {
+                        rt = get(&roleTags, role);
+                        capTag = size(&d.name.bytes) +| rt.bytes.len +| 1;
+                        if capTag < 0 { capTag = 0; };
+                        tag = String { bytes: List::withCapacity(capTag) };
+                        dt0 = tag.pushStr(&d.name);
+                        dt1 = tag.pushByte(toByte(10));
+                        dt2 = tag.pushStrView(rt);
+                        isModelDrop = role = 0 && isModelType;
+                        if !roleDone.contains(&tag) && !isModelDrop {
+                            for key in roleKey(&originals, &fnIdx, row, role, &held, &named) {
+                                roleDone.insertBorrowed(&tag);
+                                owners.push(ValidationRole { owner: clone(d.name), role: role, key: clone(key) });
+                                if !work.seen.contains(identity(key)) { pending.push(clone(key)); };
+                            };
                         };
                     };
                 };
             };
+            if size(pending) = 0 {
+                roleConverged = true;
+            } else {
+                work = build(&originals, &fnIdx, &packTargets, pending, work, &shared);
+                if size(&work.error.bytes) > 0 { roleErr = clone(work.error); };
+                round = round + 1;
+            };
         };
-        if size(pending) = 0 || round = 4 { round = 5; }
-        else { work = build(&originals, &fnIdx, pending, work, &shared); round = round + 1; };
+    };
+    if size(&roleErr.bytes) > 0 {
+        base.ownership = ownership;
+        base.arena = work.arena;
+        return ValidationMonoOut { program: base, error: roleErr };
+    };
+    if !roleConverged {
+        base.ownership = ownership;
+        base.arena = work.arena;
+        return ValidationMonoOut {
+            program: base,
+            error: String::fromStr("ValidationMono: implicit Drop/Clone/Deref role specialization did not converge within 256 rounds")
+        };
     };
     originals = [];
     defs = mem::replace(&mut base.defs, []);

@@ -3,12 +3,14 @@ import std::core::storage { listPopValue, listReplace };
 import std::core::types { Option };
 
 import data::ast::ast {
+    AstBody,
     AstNode,
     AstOptTermination,
     AstTermination,
     AstProof,
     AstExpression,
     AstValue,
+    AstValueField,
     AstValidation,
     AstRule,
     AstStatement
@@ -79,21 +81,77 @@ fn listIds(nodes: &List<AstNode>, root: Int, kind: Int) -> List<Int> ~ {
     return out;
 };
 fn addTexts(a: List<String>, b: &List<String>) -> List<String> ~ { for n in b { a.push(clone(n)); }; return a; };
-fn proofRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
-    n = nodeAt(nodes, id); if !(n is AstNode::Proof) { return []; }; p = (n as AstNode::Proof).value;
-    if p is AstProof::ATerm { return [nameValue(nodes, (p as AstProof::ATerm).n)]; };
-    if p is AstProof::CTerm { return valueFnRef(nodes, (p as AstProof::CTerm).v); };
-    if p is AstProof::FApp { v = p as AstProof::FApp; return addTexts(proofRefs(nodes, v.f), proofListRefs(nodes, v.xs)); };
-    if p is AstProof::Forall { v = p as AstProof::Forall; return addTexts(proofListRefs(nodes, v.gs), proofRefs(nodes, v.b)); };
-    if p is AstProof::Implies { v = p as AstProof::Implies; return addTexts(proofRefs(nodes, v.lhs), proofRefs(nodes, v.rhs)); };
-    if p is AstProof::TupleIndex { return proofRefs(nodes, (p as AstProof::TupleIndex).target); };
-    if p is AstProof::StringLit { return []; };
-    return [];
+fn proofRefsInto(nodes: &List<AstNode>, id: Int, out: &mut List<String>) -> Int writes(out) ~ {
+    n = nodeAt(nodes, id); if !(n is AstNode::Proof) { return 0; }; p = (n as AstNode::Proof).value;
+    if p is AstProof::ATerm { out.push(nameValue(nodes, (p as AstProof::ATerm).n)); return 0; };
+    if p is AstProof::CTerm { for x in valueFnRef(nodes, (p as AstProof::CTerm).v) { out.push(clone(x)); }; return 0; };
+    if p is AstProof::FApp {
+        v = p as AstProof::FApp;
+        d0 = proofRefsInto(nodes, v.f, out);
+        return proofListRefsInto(nodes, v.xs, out);
+    };
+    if p is AstProof::Forall {
+        v = p as AstProof::Forall;
+        d0 = proofListRefsInto(nodes, v.gs, out);
+        return proofRefsInto(nodes, v.b, out);
+    };
+    if p is AstProof::Implies {
+        v = p as AstProof::Implies;
+        d0 = proofRefsInto(nodes, v.lhs, out);
+        return proofRefsInto(nodes, v.rhs, out);
+    };
+    if p is AstProof::TupleIndex { return proofRefsInto(nodes, (p as AstProof::TupleIndex).target, out); };
+    return 0;
 };
-fn proofListRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ { out = []; for p in listIds(nodes, id, 27) { out = addTexts(out, proofRefs(nodes, p)); }; return out; };
+fn proofListRefsInto(nodes: &List<AstNode>, id: Int, out: &mut List<String>) -> Int writes(out) ~ {
+    at = id;
+    while at >= 0 && at < size(nodes) [{}] ~ {
+        n = get(nodes, at); if nodeKind(n) != 27 { return 0; };
+        (h, t) = nodeConsPair(n); if h < 0 { return 0; };
+        d0 = proofRefsInto(nodes, h, out);
+        at = t;
+    };
+    return 0;
+};
+fn proofRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
+    let out: List<String> = [];
+    d0 = proofRefsInto(nodes, id, &mut out);
+    return out;
+};
+fn proofListRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
+    let out: List<String> = [];
+    d0 = proofListRefsInto(nodes, id, &mut out);
+    return out;
+};
 fn valueFnRef(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
     n = nodeAt(nodes, id); if !(n is AstNode::Value) { return []; }; v = (n as AstNode::Value).value;
     if v is AstValue::VFnRef { return [nameValue(nodes, (v as AstValue::VFnRef).n)]; };
+    if v is AstValue::VList {
+        out = [];
+        for elem in listIds(nodes, (v as AstValue::VList).xs, 23) { out = addTexts(out, valueFnRef(nodes, elem)); };
+        return out;
+    };
+    if v is AstValue::VData {
+        out = [];
+        for fld in listIds(nodes, (v as AstValue::VData).xs, 30) {
+            fnNode = nodeAt(nodes, fld);
+            if fnNode is AstNode::ValueField {
+                out = addTexts(out, valueFnRef(nodes, (fnNode as AstNode::ValueField).value.v));
+            };
+        };
+        return out;
+    };
+    if v is AstValue::VFunct {
+        vf = v as AstValue::VFunct;
+        bn = nodeAt(nodes, vf.body);
+        if !(bn is AstNode::Body) || !((bn as AstNode::Body).value is AstBody::NativeFunct) { return []; };
+        nf = (bn as AstNode::Body).value as AstBody::NativeFunct;
+        out = addTexts(validationsRefs(nodes, vf.ins, true), validationsRefs(nodes, vf.outs, true));
+        out = addTexts(out, proofListRefs(nodes, vf.exports));
+        out = addTexts(out, optTerminationRefs(nodes, nf.term));
+        out = addTexts(out, statementsRefs(nodes, nf.stmts));
+        return out;
+    };
     return [];
 };
 fn exprRefs(nodes: &List<AstNode>, id: Int) -> List<String> ~ {
@@ -233,6 +291,8 @@ struct ReachIndex {
     pub exactImpls: HashMap<String, List<String>>,
     pub baseImpls: HashMap<String, List<String>>,
     pub blanketChecks: HashMap<String, List<String>>,
+    pub sharedHasAlias: List<Bool>,
+    pub hasSharedAliases: Bool,
     pub listRole: String,
     pub boxRole: String
 };
@@ -245,6 +305,37 @@ fn pushImplName(m: &mut HashMap<String, List<String>>, owner: &String, fnName: S
         (*m).insert(clone(*owner), [fnName]);
     };
     return 0;
+};
+struct SharedAliasFlags {
+    pub flags: List<Bool>,
+    pub hasAny: Bool
+};
+fn tableHasFnAlias(table: &List<Token>, fns: &HashMap<String, Int>) -> Bool ~ {
+    nEnt = numberAt(table, 1);
+    if nEnt <= 0 { return false; };
+    pos = 2;
+    for ei in 0..nEnt [{ affirm pos >= 0; }] {
+        if pos >= size(table) { return false; };
+        end = operandEnd(table, pos +| 1);
+        if end < 0 { return false; };
+        if wordIs(table, pos +| 1, "const") && wordIs(table, pos +| 2, "fn") && pos +| 3 < end && pos +| 3 < size(table) {
+            aliasView = textStrAt(table, pos);
+            tgtView = textStrAt(table, pos +| 3);
+            if !aliasView.same(tgtView) && fns.contains(&tgtView) { return true; };
+        };
+        pos = end;
+    };
+    return false;
+};
+fn buildSharedAliasFlags(shared: &List<List<Token>>, fns: &HashMap<String, Int>) -> SharedAliasFlags ~ {
+    let flags: List<Bool> = List::withCapacity(size(shared));
+    hasAny = false;
+    for si in 0..size(shared) {
+        has = tableHasFnAlias(&get(*shared, si), fns);
+        if has { hasAny = true; };
+        flags.push(has);
+    };
+    return SharedAliasFlags { flags: flags, hasAny: hasAny };
 };
 fn buildReachIndex(p: &FullProgram) -> ReachIndex ~ {
     fns = emptyIndexMap(); exactImpls = emptyListMap(); baseImpls = emptyListMap();
@@ -348,10 +439,13 @@ fn buildReachIndex(p: &FullProgram) -> ReachIndex ~ {
         rec = &get(p.generics, gi);
         genericDecls.insertIfAbsentBorrowed(&(*rec).name, gi);
     };
+    sat = buildSharedAliasFlags(&p.shared, &fns);
     return ReachIndex {
         fns: fns, types: types, genericDecls: genericDecls, invariants: invariants, ownership: ownership,
         ownerByCtor: ownerByCtor, baseOfType: baseOfType, invariantState: invariantState, exactImpls: exactImpls, baseImpls: baseImpls,
         blanketChecks: blanketChecks,
+        sharedHasAlias: sat.flags,
+        hasSharedAliases: sat.hasAny,
         listRole: defNameByLangItem(&p.defs, LangItem::ListLiteral), boxRole: defNameByLangItem(&p.defs, LangItem::Box)
     };
 };
@@ -360,6 +454,45 @@ fn buildReachIndex(p: &FullProgram) -> ReachIndex ~ {
 fn addKeptIndices(a: List<Int>, b: &List<String>, idx: &ReachIndex) -> List<Int> ~ {
     for n in b { i = HashMap::lookup(&idx.fns, n, 0 - 1); if i >= 0 { a.push(i); }; };
     return a;
+};
+fn scanEnvTableAliases(a: List<Int>, refs: &List<String>, table: &List<Token>, at: Int, idx: &ReachIndex) -> List<Int> ~ {
+    nEnt = numberAt(table, at +| 1);
+    if at < 0 || nEnt <= 0 || at > size(table) - 2 { return a; };
+    pos = at + 2;
+    for ei in 0..nEnt [{ affirm pos >= 0; }] {
+        if pos >= size(table) { return a; };
+        end = operandEnd(table, pos +| 1);
+        if end < 0 { return a; };
+        if wordIs(table, pos +| 1, "const") && wordIs(table, pos +| 2, "fn") && pos +| 3 < end && pos +| 3 < size(table) {
+            aliasView = textStrAt(table, pos);
+            tgtView = textStrAt(table, pos +| 3);
+            if !aliasView.same(tgtView) {
+                matched = false;
+                for rn in refs { if rn.eqStr(aliasView) { matched = true; break; }; };
+                if matched {
+                    fi = idx.fns.lookup(&tgtView, 0 - 1);
+                    if fi >= 0 { a.push(fi); };
+                };
+            };
+        };
+        pos = end;
+    };
+    return a;
+};
+fn addEnvAliasIndices(a: List<Int>, refs: &List<String>, row: &List<Token>, shared: &List<List<Token>>, idx: &ReachIndex) -> List<Int> ~ {
+    if size(refs) = 0 { return a; };
+    at = envStart(row);
+    if at < 0 || at >= size(row) { return a; };
+    if idx.hasSharedAliases && !wordIs(row, at, "none") {
+        sidOpt = integerAt(row, at);
+        if sidOpt is Option::Some {
+            sid = (sidOpt as Option::Some).value;
+            if sid >= 0 && sid < size(&idx.sharedHasAlias) && sid < size(shared) && get(&idx.sharedHasAlias, sid) {
+                a = scanEnvTableAliases(a, refs, &get(*shared, sid), 0, idx);
+            };
+        };
+    };
+    return scanEnvTableAliases(a, refs, row, at, idx);
 };
 fn functionRefsWith(p: &FullProgram, idx: &ReachIndex, f: &FullFunction) -> List<Int> ~ {
     out = [];
@@ -374,23 +507,41 @@ fn functionRefsWith(p: &FullProgram, idx: &ReachIndex, f: &FullFunction) -> List
         for ri in 0..size(&(*b).lines) {
             row = &get((*b).lines, ri);
             if wordIs(row, 0, "ghost") {
-                if wordIs(row, 1, "validation") || wordIs(row, 1, "axiom") || wordIs(row, 1, "proof") { out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(row, envEnd(row, 2)).unwrapOr(0), true), idx); };
+                if wordIs(row, 1, "validation") || wordIs(row, 1, "axiom") || wordIs(row, 1, "proof") {
+                    gRefs = payloadRefs(&p.arena, integerAt(row, envEnd(row, 2)).unwrapOr(0), true);
+                    out = addKeptIndices(out, &gRefs, idx);
+                    out = addEnvAliasIndices(out, &gRefs, row, &p.shared, idx);
+                };
             } else {
                 if wordIs(row, 0, "assign") || wordIs(row, 0, "peek") || wordIs(row, 0, "assignref") || wordIs(row, 0, "call") || wordIs(row, 0, "switch") { out = addKeptIndices(out, runtimeRefs(row), idx); };
             };
         };
     };
-    out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(&f.spec, 2).unwrapOr(0), true), idx);
-    out = addKeptIndices(out, payloadRefs(&p.arena, integerAt(&f.spec, 4).unwrapOr(0), true), idx);
+    reqRefs = payloadRefs(&p.arena, integerAt(&f.spec, 2).unwrapOr(0), true);
+    out = addKeptIndices(out, &reqRefs, idx);
+    out = addEnvAliasIndices(out, &reqRefs, &f.env, &p.shared, idx);
+    ensRefs = payloadRefs(&p.arena, integerAt(&f.spec, 4).unwrapOr(0), true);
+    out = addKeptIndices(out, &ensRefs, idx);
+    out = addEnvAliasIndices(out, &ensRefs, &f.env, &p.shared, idx);
     if !wordIs(&f.spec, 6, "none") {
         tId = integerAt(&f.spec, 6);
-        if tId is Option::Some { out = addKeptIndices(out, payloadRefs(&p.arena, (tId as Option::Some).value, true), idx); };
+        if tId is Option::Some {
+            termRefs = payloadRefs(&p.arena, (tId as Option::Some).value, true);
+            out = addKeptIndices(out, &termRefs, idx);
+            out = addEnvAliasIndices(out, &termRefs, &f.env, &p.shared, idx);
+        };
     };
     for li in 0..size(&f.loops) {
         lp = &get(f.loops, li);
-        out = addKeptIndices(out, payloadRefs(&p.arena, loopInvariant(&(*lp).tokens), true), idx);
+        invRefs = payloadRefs(&p.arena, loopInvariant(&(*lp).tokens), true);
+        out = addKeptIndices(out, &invRefs, idx);
+        out = addEnvAliasIndices(out, &invRefs, &(*lp).tokens, &p.shared, idx);
         ltId = loopTermination(&(*lp).tokens);
-        if ltId is Option::Some { out = addKeptIndices(out, payloadRefs(&p.arena, (ltId as Option::Some).value, true), idx); };
+        if ltId is Option::Some {
+            ltRefs = payloadRefs(&p.arena, (ltId as Option::Some).value, true);
+            out = addKeptIndices(out, &ltRefs, idx);
+            out = addEnvAliasIndices(out, &ltRefs, &(*lp).tokens, &p.shared, idx);
+        };
     };
     return out;
 };
@@ -956,8 +1107,21 @@ fn listImage(ts: &List<Token>, p: Int, list: &String, box: &String) -> List<Toke
     };
     if w.same("array") { at = typeEnd(ts, p +| 1); inner = listImage(ts, p +| 1, list, box); sizeTokens = sliceTokens(ts, at, end); return appendTokens(appendTokens([word(String::fromStr("array"))], &inner), &sizeTokens); };
     if (w.same("lref") || w.same("lmutref")) && p >= 0 && p < size(ts) - 2 { inner = listImage(ts, p +| 2, list, box); return appendTokens([word(w.toString()), clone(get(ts, p + 1))], &inner); };
-    if w.same("addr") || w.same("uninit") || w.same("ref") || w.same("sref") || w.same("mutref") { inner = listImage(ts, p +| 1, list, box); return appendTokens([word(w.toString())], &inner); };
-    if (w.same("lref") || w.same("lmutref")) && p < size(ts) - 2 { innerL = listImage(ts, p +| 2, list, box); return appendTokens(sliceTokens(ts, p, p +| 2), &innerL); };
+    if w.same("addr") || w.same("uninit") || w.same("ref") || w.same("sref") || w.same("mutref") || w.same("block") { inner = listImage(ts, p +| 1, list, box); return appendTokens([word(w.toString())], &inner); };
+    if w.same("blockr") { at = typeEnd(ts, p +| 1); inner = listImage(ts, p +| 1, list, box); regTokens = sliceTokens(ts, at, end); return appendTokens(appendTokens([word(String::fromStr("blockr"))], &inner), &regTokens); };
+    if w.same("tuple") {
+        n = numberAt(ts, p +| 1);
+        outT = sliceTokens(ts, p, p +| 2);
+        at = p +| 2;
+        if n > 0 {
+            for i in 0..n {
+                elemImg = listImage(ts, at, list, box);
+                outT = appendTokens(outT, &elemImg);
+                at = typeEnd(ts, at);
+            };
+        };
+        return outT;
+    };
     if w.same("proj") {
         se = typeEnd(ts, p +| 1);
         if se > p +| 1 && se < size(ts) - 2 {
@@ -1218,8 +1382,71 @@ struct WorkQueue { pub seen: HashSet<String>, pub items: List<String> };
 // that reaches this queue resolves to a function index (functionRefsWith, implRefsWith,
 // factRefsWith and the invariant refs all filter on idx.fns), so no name is lost by indexing.
 struct FnQueue { pub seen: BitSet, pub items: List<Int> };
-fn enqueueFns(q: FnQueue, ns: &List<Int>, limit: Int) -> FnQueue ~ {
-    for k in ns {
+ghost fn lemmaWorklistMonotone(before: Int, after: Int, cap: Int) -> Bool
+    [{ affirm before >= 0; affirm after >= before; affirm after <= cap; }]
+    [{ affirm after >= before; affirm cap - after <= cap - before; affirm return = true; }]
+{
+    affirm cap - after <= cap - before;
+    return true;
+};
+ghost fn lemmaWorklistClosureSound(fi: Int, fnCount: Int, ti: Int, tyCount: Int, more: Bool) -> Bool
+    [{
+        affirm fi >= 0;
+        affirm fnCount >= 0;
+        affirm ti >= 0;
+        affirm tyCount >= 0;
+        affirm fi < fnCount => more = true;
+        affirm ti < tyCount => more = true;
+    }]
+    [{
+        affirm !more => fi >= fnCount;
+        affirm !more => ti >= tyCount;
+        affirm more => return = false;
+        affirm !more => return = true;
+    }]
+{
+    if fi < fnCount {
+        affirm more = true;
+        return false;
+    };
+    if ti < tyCount {
+        affirm more = true;
+        return false;
+    };
+    if more { return false; };
+    return true;
+};
+ghost fn lemmaInvariantBaseClosureParity(hasExact: Bool, hasBase: Bool) -> Bool
+    [{}]
+    [{
+        affirm hasExact => return = true;
+        affirm hasBase => return = true;
+        affirm !hasExact => (!hasBase => return = false);
+    }]
+{
+    if hasExact { return true; };
+    if hasBase { return true; };
+    return false;
+};
+ghost fn lemmaVariantOwnerEnqueueGrowth(oldLen: Int, ownerDistinct: Bool, inserted: Bool) -> Int
+    [{ affirm oldLen >= 0; affirm oldLen < 281474976710656; }]
+    [{
+        affirm return >= oldLen;
+        affirm ownerDistinct => (inserted => return = oldLen + 1);
+        affirm !ownerDistinct => return = oldLen;
+        affirm !inserted => return = oldLen;
+    }]
+{
+    if ownerDistinct {
+        if inserted { return oldLen + 1; };
+    };
+    return oldLen;
+};
+fn enqueueFns(q: FnQueue, ns: &List<Int>, limit: Int) -> FnQueue
+    [{}]
+    [{ affirm size(return.items) >= size(q.items); }] ~ {
+    startN = size(&q.items);
+    for k in ns [{ affirm size(q.items) >= startN; }] {
         i = k;
         if i >= 0 && i < limit && q.seen.insert(i) {
             q.items.push(i);
@@ -1227,8 +1454,11 @@ fn enqueueFns(q: FnQueue, ns: &List<Int>, limit: Int) -> FnQueue ~ {
     };
     return q;
 };
-fn enqueueNames(q: WorkQueue, ns: &List<String>) -> WorkQueue ~ {
-    for n in ns {
+fn enqueueNames(q: WorkQueue, ns: &List<String>) -> WorkQueue
+    [{}]
+    [{ affirm size(return.items) >= size(q.items); }] ~ {
+    startN = size(&q.items);
+    for n in ns [{ affirm size(q.items) >= startN; }] {
         if q.seen.insertBorrowed(n) {
             q.items.push(clone(n));
         };
@@ -1325,6 +1555,12 @@ fn liveRootsWithExtra(p: &FullProgram, idx: &ReachIndex, extraFnRoots: &HashSet<
         while ti < size(&tyQ.items)
             [{ affirm ti >= 0; affirm nInvs = size(p.invariants); affirm nTypes = size(p.types); }] ~ {
             n = clone(get(&tyQ.items, ti)); ti = ti + 1;
+            // Narrowed `variant "E::V"` types enqueue their owning enum declaration so its impls, fields, and Drop survive pruning.
+            ownIdx = idx.ownerByCtor.lookupIndex(&n);
+            if ownIdx >= 0 {
+                ownTy = idx.ownerByCtor.valueRefAt(ownIdx);
+                if *ownTy != n && tyQ.seen.insertBorrowed(ownTy) { tyQ.items.push(clone(*ownTy)); };
+            };
             if idx.invariantState.size() > 0 {
                 // Keep the proof-state declaration even when only the handle survives linking.
                 base = idx.baseOfType.lookupRefOr(&n, &n);
@@ -1347,6 +1583,20 @@ fn liveRootsWithExtra(p: &FullProgram, idx: &ReachIndex, extraFnRoots: &HashSet<
                 refs = payloadRefs(&p.arena, integerAt(&get(p.invariants, i).tokens, 2).unwrapOr(0), true);
                 invIdx = addKeptIndices([], &refs, idx);
                 fnQ = enqueueFns(fnQ, &invIdx, nFns);
+            };
+            // Keep functions referenced by a generic struct's base invariant whenever any specialization is live.
+            btI = idx.baseOfType.lookupIndex(&n);
+            baseInvIdx = if btI >= 0 {
+                bRef = idx.baseOfType.valueRefAt(btI);
+                if *bRef != n { idx.invariants.lookup(bRef, 0 - 1) } else { 0 - 1 }
+            } else {
+                bv = pruneBaseView(&n);
+                if bv.bytes.len != size(&n.bytes) { idx.invariants.lookup(&bv, 0 - 1) } else { 0 - 1 }
+            };
+            if baseInvIdx >= 0 && baseInvIdx < nInvs && baseInvIdx != i {
+                bRefs = payloadRefs(&p.arena, integerAt(&get(p.invariants, baseInvIdx).tokens, 2).unwrapOr(0), true);
+                bInvIdx = addKeptIndices([], &bRefs, idx);
+                fnQ = enqueueFns(fnQ, &bInvIdx, nFns);
             };
             i = HashMap::lookup(&idx.types, &n, 0 - 1);
             if i >= 0 && i < nTypes {
@@ -1433,7 +1683,10 @@ fn pruneProgramWithRoots(p: FullProgram, extraFnRoots: &HashSet<String>, extraTy
             ty = types.elementRef(ti);
             btIdx = idx.baseOfType.lookupIndex(ty);
             if btIdx >= 0 { baseTypes.insertBorrowed(idx.baseOfType.valueRefAt(btIdx)); }
-            else { baseTypes.insertBorrowed(ty); };
+            else {
+                bv = pruneBaseView(ty);
+                baseTypes.insertBorrowed(&bv);
+            };
         };
     };
     origTypes = mem::replace(&mut p.types, []);
