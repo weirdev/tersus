@@ -12,6 +12,7 @@ import data::codec::codec {
     intKindMaxDecimal,
     intKindMinDecimal,
     intKindName,
+    intKindSigned,
     intKindSuffix,
     intKindTag,
     parseInt,
@@ -24,6 +25,7 @@ import data::meta::meta { stripLocalPrefix };
 
 import elaborate::checkghost { isGhostTy };
 import elaborate::common::common { TyKind };
+import elaborate::consteval { ConstVal, evalConstExpr };
 import elaborate::core {
     baseNameOf,
     ctorInfo,
@@ -34,7 +36,18 @@ import elaborate::core {
     splitVariantName,
     typeCtors
 };
-import elaborate::expr { derefTarget, implementsMarker, stringLiteralTarget, unwrapVariantOwnerTy };
+import elaborate::expplace {
+    concreteOwnerTyForConst,
+    findImplAssocConstVal,
+    lookupBlanketAssocConstVal
+};
+import elaborate::expr {
+    derefTarget,
+    implementsMarker,
+    stringLiteralTarget,
+    unwrapVariantOwnerTy,
+    implementsMarkerStr
+};
 import elaborate::records {
     flatBindings,
     listItems,
@@ -48,11 +61,13 @@ import elaborate::state {
     CtorInfo,
     Refs,
     St,
+    TraitLookup,
     Ty,
     addTyIn,
     expect,
     fail,
     failIn,
+    findConstTraitInSuper,
     firstText,
     freshLifetime,
     indexIn,
@@ -68,11 +83,13 @@ import elaborate::state {
     protocolIs,
     render,
     resolve,
+    resolveShorthandConstTrait,
+    traitDeclaresConst,
     tyAt,
     typeError,
     typeErrorIn,
-    typeErrorStr,
-    cat3S
+    cat3S,
+    failInStr
 };
 
 // Structural pattern elaboration, Maranget matrix usefulness/witness checking, and checked Decision DAG builder.
@@ -80,6 +97,36 @@ import elaborate::state {
 
 fn patternCoverageBudget() -> Int [{}] [{}] { return 8192; };
 fn patternEmissionBudget() -> Int [{}] [{}] { return 512; };
+
+fn patSplitLastColons(name: &String) -> (String, String) ~ {
+    n = size(&name.bytes);
+    depth = 0;
+    lastColon = 0 - 1;
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm lastColon >= -1; affirm lastColon <= n; }] ~ {
+        b = toInt(get(&name.bytes, i));
+        if b = 60 { depth = depth +| 1; }
+        else if b = 62 && depth > 0 { depth = depth -| 1; }
+        else if depth = 0 && b = 58 && i + 1 < n && toInt(get(&name.bytes, i + 1)) = 58 { lastColon = i; i = i + 1; };
+        i = i + 1;
+    };
+    if lastColon <= 0 || lastColon >= n - 2 { return (String::new(), String::new()); };
+    return (name.slice(0, lastColon), name.slice(lastColon + 2, n));
+};
+
+fn isConstPatCtorCandidate(st: &St, ctorNode: Int) -> Bool ~ {
+    sp = nameText(&st.nodes, ctorNode);
+    if st.consts.contains(&sp) { return true; };
+    if st.ctors.contains(&sp) { return false; };
+    (qOwner, qItem) = patSplitLastColons(&sp);
+    if size(&qOwner.bytes) = 0 { return false; };
+    gi = st.generics.lookupIndex(&qOwner);
+    if gi >= 0 {
+        g = st.generics.valueRefAt(gi);
+        if (*g).isEnum && indexIn(&(*g).variantNames, &sp) >= 0 { return false; };
+    };
+    return true;
+};
 
 fn patIntMin() -> Int [{}] [{ affirm return = -9223372036854775808; }] { return -9223372036854775808; };
 fn patIntMax() -> Int [{}] [{ affirm return = 9223372036854775807; }] { return 9223372036854775807; };
@@ -263,7 +310,7 @@ fn resolveSeqSlotType(st: St, rawTy: Int) -> SlotResolve ~ {
         t = st.ty;
         rounds = rounds +| 1;
     };
-    st = typeErrorStr(st, "too many Deref steps in pattern");
+    dErr = patErrStrIn(&mut st, "too many Deref steps in pattern");
     return SlotResolve { st: st, ty: -1, peeledShared: peeledShared, peeledMut: peeledMut };
 };
 
@@ -509,7 +556,7 @@ fn resolveSlotType(st: St, rawTy: Int, wantKind: Int, targetBase: &String) -> Sl
         t = st.ty;
         rounds = rounds +| 1;
     };
-    st = typeErrorStr(st, "too many Deref steps in pattern");
+    dErr = patErrStrIn(&mut st, "too many Deref steps in pattern");
     return SlotResolve { st: st, ty: -1, peeledShared: peeledShared, peeledMut: peeledMut };
 };
 
@@ -562,7 +609,8 @@ fn checkBareVariantOnBind(st: St, rawTy: Int, rawName: &String, line: Int, col: 
     cand = cat3S(family, "::", rawName);
     if indexIn(declared, &cand) >= 0 {
         st.curLine = line; st.curCol = col;
-        return typeError(st, bareVariantError(rawName, &base));
+        dErr = typeErrorIn(&mut st, bareVariantError(rawName, &base));
+        return st;
     };
     return st;
 };
@@ -726,7 +774,7 @@ fn elaborateScalarPat(st: St, pool: &mut List<TPat>, nd: &AstNode, rawSlotTy: In
         hiText = nameText(&st.nodes, pr.hi);
         return elaborateScalarIntPat(st, pool, rawSlotTy, slotGhost, inGhostFn, &loText, &hiText, true, pr.inclusive, true, pr.kind, pr.line, pr.col);
     };
-    if !(*nd is AstNode::PatBool) { st = fail(st, String::fromStr("malformed scalar pattern")); st.nid = -1; return st; };
+    if !(*nd is AstNode::PatBool) { dErr = failInStr(&mut st, "malformed scalar pattern"); st.nid = -1; return st; };
     pb = (*nd) as AstNode::PatBool;
     oldLine = st.curLine; oldCol = st.curCol;
     st.curLine = pb.line; st.curCol = pb.col;
@@ -738,9 +786,9 @@ fn elaborateScalarPat(st: St, pool: &mut List<TPat>, nd: &AstNode, rawSlotTy: In
     if st.status = 0 {
         hereGhost = slotGhost || isGhostTy(&st, t);
         if kindOf(&st, t) != TyKind::Bool {
-            st = typeError(st, catStrS("cannot match Bool pattern against ", render(&st, t)));
+            em = catStrS("cannot match Bool pattern against ", render(&st, t)); dErr = typeErrorIn(&mut st, em);
         } else if hereGhost && !inGhostFn {
-            st = typeErrorStr(st, "a ghost value cannot control runtime branching");
+            dErr = patErrStrIn(&mut st, "a ghost value cannot control runtime branching");
         } else {
             st.curLine = oldLine; st.curCol = oldCol;
             id = size(pool);
@@ -767,6 +815,435 @@ fn isPatAtNamed(nodes: &List<AstNode>, patNode: Int, rawName: &String) -> Bool ~
     return false;
 };
 
+struct ResolvedConstPat {
+    pub found: Bool,
+    pub ambiguous: Bool,
+    pub isGenericParam: Bool,
+    pub ty: Int,
+    pub valNode: Int,
+};
+
+fn noResolvedConstPat() -> ResolvedConstPat [{}] [{}] {
+    return ResolvedConstPat { found: false, ambiguous: false, isGenericParam: false, ty: -1, valNode: -1 };
+};
+
+fn patErrIn(st: &mut St, msg: String) -> Int writes(st) ~ {
+    d = typeErrorIn(st, msg);
+    (*st).nid = -1;
+    return 0;
+};
+fn patErrStrIn(st: &mut St, msg: Str<'static>) -> Int writes(st) ~ {
+    return patErrIn(st, String::fromStr(msg));
+};
+fn patFailStrIn(st: &mut St, msg: Str<'static>) -> Int writes(st) ~ {
+    d = failIn(st, String::fromStr(msg));
+    (*st).nid = -1;
+    return 0;
+};
+fn patGhostErrIn(st: &mut St, hereGhost: Bool, inGhostFn: Bool) -> Bool writes(st) ~ {
+    if hereGhost && !inGhostFn {
+        d = patErrStrIn(st, "a ghost value cannot control runtime branching");
+        return true;
+    };
+    return false;
+};
+
+fn resolveConstPat(st: St, rawName: &String) -> (St, ResolvedConstPat) ~ {
+    res = noResolvedConstPat();
+    done = false;
+    cIdx = st.consts.lookupIndex(rawName);
+    if cIdx >= 0 {
+        ci = st.consts.valueRefAt(cIdx);
+        if (*ci).valNode >= 0 {
+            res = ResolvedConstPat { found: true, ambiguous: false, isGenericParam: false, ty: (*ci).ty, valNode: (*ci).valNode };
+            done = true;
+        };
+    };
+    if !done {
+        (qOwner0, qItem) = patSplitLastColons(rawName);
+        if size(&qOwner0.bytes) > 0 && size(&qItem.bytes) > 0 {
+            qOwner = qOwner0;
+            qTrait = String::new();
+            if qOwner.eqStr("Self") && size(&st.currentImplOwner.bytes) > 0 {
+                qOwner = clone(st.currentImplOwner);
+                if size(&st.currentImplTrait.bytes) > 0 {
+                    baseCurC = baseNameOf(&st.currentImplTrait).toString();
+                    if traitDeclaresConst(&st, &baseCurC, &qItem, 1) {
+                        qTrait = clone(st.currentImplTrait);
+                    } else {
+                        supC = findConstTraitInSuper(&st, &baseCurC, &qItem, 16);
+                        if supC is TraitLookup::Found { qTrait = (supC as TraitLookup::Found).name; }
+                        else { qTrait = clone(st.currentImplTrait); };
+                    };
+                };
+            };
+            if size(&qTrait.bytes) = 0 {
+                inhKey = catStrings(catSStr(clone(qOwner), "::"), clone(qItem));
+                icIdx = st.consts.lookupIndex(&inhKey);
+                if icIdx >= 0 {
+                    ci = st.consts.valueRefAt(icIdx);
+                    if (*ci).valNode >= 0 {
+                        res = ResolvedConstPat { found: true, ambiguous: false, isGenericParam: false, ty: (*ci).ty, valNode: (*ci).valNode };
+                        done = true;
+                    };
+                };
+            };
+            if !done && (indexIn(&st.typeScope, &qOwner) >= 0 || (qOwner.eqStr("Self") && st.inTrait)) {
+                res = ResolvedConstPat { found: false, ambiguous: false, isGenericParam: true, ty: -1, valNode: -1 };
+                done = true;
+            };
+            if !done {
+                ownerBase = baseNameOf(&qOwner).toString();
+                st = concreteOwnerTyForConst(st, &ownerBase);
+                ownerConstTy = st.ty;
+                trRes2 = clone(qTrait);
+                if size(&trRes2.bytes) = 0 {
+                    trLook2 = resolveShorthandConstTrait(&st, ownerConstTy, &qItem);
+                    if trLook2 is TraitLookup::Ambiguous {
+                        res = ResolvedConstPat { found: false, ambiguous: true, isGenericParam: false, ty: -1, valNode: -1 };
+                        done = true;
+                    } else if trLook2 is TraitLookup::Found {
+                        trRes2 = (trLook2 as TraitLookup::Found).name;
+                    };
+                };
+                if !done && size(&trRes2.bytes) > 0 {
+                    (hitAc, acTy, acVal) = findImplAssocConstVal(&st, &trRes2, &ownerBase, &qItem, true);
+                    if !hitAc && !ownerBase.eqStr("$blanket") {
+                        (st, hitAc, acTy, acVal) = lookupBlanketAssocConstVal(st, &trRes2, ownerConstTy, &qItem);
+                    };
+                    if st.status = 0 && hitAc && acVal >= 0 {
+                        res = ResolvedConstPat { found: true, ambiguous: false, isGenericParam: false, ty: acTy, valNode: acVal };
+                    };
+                } else if !done && !ownerBase.eqStr("$blanket") {
+                    let bCandidates: List<String> = [];
+                    for ei in 0..st.implAssocConsts.size() {
+                        e = st.implAssocConsts.entryRef(ei);
+                        if (*e).key.1.eqStr("$blanket") {
+                            for ici in 0..size(&(*e).value) {
+                                if ici < size(&(*e).value) && get((*e).value, ici).name = qItem {
+                                    bt = baseNameOf(&(*e).key.0).toString();
+                                    if indexIn(&bCandidates, &bt) < 0 { bCandidates.push(bt); };
+                                };
+                            };
+                        };
+                    };
+                    hitCount = 0;
+                    bestTy = -1;
+                    bestVal = -1;
+                    for bi in 0..size(&bCandidates) {
+                        if st.status = 0 {
+                            candTr = clone(get(&bCandidates, bi));
+                            (st, bHit, bTy, bVal) = lookupBlanketAssocConstVal(st, &candTr, ownerConstTy, &qItem);
+                            if st.status = 0 && bHit && bVal >= 0 {
+                                hitCount = hitCount +| 1;
+                                bestTy = bTy;
+                                bestVal = bVal;
+                            };
+                        };
+                    };
+                    if st.status = 0 {
+                        if hitCount > 1 {
+                            res = ResolvedConstPat { found: false, ambiguous: true, isGenericParam: false, ty: -1, valNode: -1 };
+                        } else if hitCount = 1 {
+                            res = ResolvedConstPat { found: true, ambiguous: false, isGenericParam: false, ty: bestTy, valNode: bestVal };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return (st, res);
+};
+
+fn extractConstIntOrd(cv: &ConstVal) -> (Bool, IntKind, Int) ~ {
+    if *cv is ConstVal::CVInt { return (true, IntKind::I64, ((*cv) as ConstVal::CVInt).v); };
+    if *cv is ConstVal::CVByte { return (true, IntKind::U8, ((*cv) as ConstVal::CVByte).v); };
+    if *cv is ConstVal::CVWord {
+        w = (*cv) as ConstVal::CVWord;
+        return (true, w.kind, w.v);
+    };
+    if *cv is ConstVal::CVU64 {
+        u = (*cv) as ConstVal::CVU64;
+        return (true, u.kind, u64ToOrdInt(u.v));
+    };
+    return (false, IntKind::I64, 0);
+};
+
+fn extractConstStr(st: &St, cv: &ConstVal) -> Option<String> ~ {
+    if *cv is ConstVal::CVStr {
+        return Option::Some { value: clone(((*cv) as ConstVal::CVStr).v) };
+    };
+    if *cv is ConstVal::CVStruct {
+        sv = (*cv) as ConstVal::CVStruct;
+        tgt = stringLiteralTarget(st);
+        if tgt.ok && tgt.isStr && baseNameOf(&sv.owner).same(tgt.provider.asStr()) && size(&sv.fields) = 1 && get(&sv.fields, 0) is ConstVal::CVStr {
+            return Option::Some { value: clone((get(&sv.fields, 0) as ConstVal::CVStr).v) };
+        };
+    };
+    return Option::None;
+};
+
+fn elaborateConstValPat(
+    st: St, pool: &mut List<TPat>, rawName: &String, cty: Int, valNode: Int,
+    rawSlotTy: Int, slotGhost: Bool, inGhostFn: Bool, line: Int, col: Int
+) -> St ~ {
+    oldLine = st.curLine; oldCol = st.curCol;
+    st.curLine = line; st.curCol = col;
+    st.nid = -1;
+    ev = evalConstExpr(&st, valNode);
+    if !ev.ok {
+        d = patErrIn(&mut st, catStrings(catSStr(catStrS("cannot evaluate constant '", clone(*rawName)), "' in pattern: "), ev.err));
+    } else {
+        ctyR = resolve(&st, cty);
+        empty = String::new();
+        if ev.val is ConstVal::CVBool {
+            sr = resolveSlotType(st, rawSlotTy, 2, &empty);
+            st = sr.st;
+            if st.status = 0 {
+                t = sr.ty;
+                hereGhost = slotGhost || isGhostTy(&st, t);
+                if kindOf(&st, t) != TyKind::Bool {
+                    em = catStrings(catSStr(catStrS("cannot match Bool constant '", clone(*rawName)), "' against "), render(&st, t)); d = patErrIn(&mut st, em);
+                } else if !patGhostErrIn(&mut st, hereGhost, inGhostFn) {
+                    st.curLine = oldLine; st.curCol = oldCol;
+                    idx = size(pool);
+                    (*pool).push(TPat::BoolLit { v: (ev.val as ConstVal::CVBool).v, isGhost: hereGhost, line: line, col: col });
+                    st.nid = idx;
+                };
+            };
+        } else {
+            (isInt, cKind, ordVal) = extractConstIntOrd(&ev.val);
+            if isInt {
+                if !isSupportedPatIntKind(cKind) {
+                    em = catStrings(catSStr(catStrS("constant '", clone(*rawName)), "' of type "), catSStr(render(&st, ctyR), " cannot be used as a pattern")); d = patErrIn(&mut st, em);
+                } else {
+                    sr = resolveSlotType(st, rawSlotTy, 3, &empty);
+                    st = sr.st;
+                    if st.status = 0 {
+                        t = sr.ty;
+                        scrutTyV = tyAt(&st, t);
+                        scrutKindOpt = intKindOfTy(&scrutTyV);
+                        if scrutKindOpt is Option::None || (scrutKindOpt as Option::Some).value != cKind {
+                            em = catStrings(catSStr(catStrings(catSStr(catStrS("cannot match ", intKindName(cKind).toString()), " constant '"), clone(*rawName)), "' against "), render(&st, t)); d = patErrIn(&mut st, em);
+                        } else {
+                            hereGhost = slotGhost || isGhostTy(&st, t);
+                            if !patGhostErrIn(&mut st, hereGhost, inGhostFn) {
+                                st.curLine = oldLine; st.curCol = oldCol;
+                                idx = size(pool);
+                                (*pool).push(TPat::IntRange { lo: ordVal, hi: ordVal, kind: cKind, isPoint: true, isGhost: hereGhost, line: line, col: col });
+                                st.nid = idx;
+                            };
+                        };
+                    };
+                };
+            } else {
+                strOpt = extractConstStr(&st, &ev.val);
+                if strOpt is Option::Some {
+                    sr = resolveSlotType(st, rawSlotTy, 5, &empty);
+                    st = sr.st;
+                    if st.status = 0 {
+                        t = sr.ty;
+                        info = strSlotShape(&st, t);
+                        if info.kind = 0 {
+                            em = catStrings(catSStr(catStrS("cannot match string constant '", clone(*rawName)), "' against "), render(&st, t)); d = patErrIn(&mut st, em);
+                        } else {
+                            hereGhost = slotGhost || isGhostTy(&st, t);
+                            if !patGhostErrIn(&mut st, hereGhost, inGhostFn) {
+                                st.curLine = oldLine; st.curCol = oldCol;
+                                idx = size(pool);
+                                (*pool).push(TPat::StrLit {
+                                    text: (strOpt as Option::Some).value,
+                                    strKind: info.kind,
+                                    typeName: info.typeName,
+                                    fieldName: info.fieldName,
+                                    isGhost: hereGhost,
+                                    line: line,
+                                    col: col,
+                                });
+                                st.nid = idx;
+                            };
+                        };
+                    };
+                } else {
+                    em = catStrings(catSStr(catStrS("constant '", clone(*rawName)), "' of type "), catSStr(render(&st, ctyR), " cannot be used as a pattern")); d = patErrIn(&mut st, em);
+                };
+            };
+        };
+    };
+    return st;
+};
+
+fn resolveConstRangeEndpoint(st: St, optId: Int, mode: Int, scrutKind: IntKind, scrutTy: Int) -> (St, Bool, Int, String) ~ {
+    ok = false;
+    outOrd = 0;
+    outDisp = String::new();
+    ond = nodeIn(&st.nodes, optId);
+    if !(ond is AstNode::OptName) || !((ond as AstNode::OptName).value is AstOptName::SomeName) {
+        d = patFailStrIn(&mut st, "malformed const range endpoint");
+    } else {
+        epName = nameText(&st.nodes, ((ond as AstNode::OptName).value as AstOptName::SomeName).n);
+        if mode = 1 || mode = 2 {
+            (st, res) = resolveConstPat(st, &epName);
+            if st.status = 0 {
+                if res.ambiguous {
+                    d = patErrIn(&mut st, catStrS("ambiguous associated constant ", epName));
+                } else if res.isGenericParam {
+                    d = patErrIn(&mut st, catSStr(catStrS("generic associated constant '", epName), "' cannot be used as a range pattern endpoint"));
+                } else if !res.found {
+                    d = patErrIn(&mut st, catSStr(catStrS("unknown constant '", epName), "' in range pattern"));
+                } else {
+                    ev = evalConstExpr(&st, res.valNode);
+                    if !ev.ok {
+                        d = patErrIn(&mut st, catStrings(catSStr(catStrS("cannot evaluate constant '", epName), "' in range pattern: "), ev.err));
+                    } else if !(extractConstStr(&st, &ev.val) is Option::None) {
+                        d = patErrStrIn(&mut st, "range patterns are only supported for integer types, not strings");
+                    } else {
+                        (isInt, cKind, ordVal) = extractConstIntOrd(&ev.val);
+                        if !isInt || !isSupportedPatIntKind(cKind) {
+                            ctyR = resolve(&st, res.ty);
+                            em = catStrings(catSStr(catStrS("constant '", epName), "' of type "), catSStr(render(&st, ctyR), " cannot be used as a range pattern endpoint")); d = patErrIn(&mut st, em);
+                        } else if cKind != scrutKind {
+                            em = catStrings(catSStr(catStrings(catSStr(catStrS("cannot match ", intKindName(cKind).toString()), " constant '"), epName), "' in range pattern against "), render(&st, scrutTy)); d = patErrIn(&mut st, em);
+                        } else if mode = 2 {
+                            if !intKindSigned(cKind) {
+                                d = patErrIn(&mut st, catStrS("negative range endpoint is not valid for unsigned type ", intKindName(cKind).toString()));
+                            } else if ordVal <= patDomainMin(cKind) {
+                                d = patErrIn(&mut st, catStrings(catSStr(catStrS("negating constant '", epName), "' overflows "), intKindName(cKind).toString()));
+                            } else {
+                                ok = true; outOrd = 0 -| ordVal; outDisp = catStrS("-", epName);
+                            };
+                        } else {
+                            ok = true; outOrd = ordVal; outDisp = epName;
+                        };
+                    };
+                };
+            };
+        } else {
+            modeOk = true;
+            if mode >= 4 {
+                ekOpt = intKindFromTag(mode -| 4);
+                if ekOpt is Option::None {
+                    d = patFailStrIn(&mut st, "invalid integer pattern kind tag");
+                    modeOk = false;
+                } else {
+                    ek = (ekOpt as Option::Some).value;
+                    if !isSupportedPatIntKind(ek) {
+                        d = patErrIn(&mut st, catStrS("128-bit integer patterns are not supported for ", intKindName(ek).toString()));
+                        modeOk = false;
+                    } else if ek != scrutKind {
+                        em = catStrings(catSStr(catStrS("cannot match ", intKindName(ek).toString()), " range pattern against "), render(&st, scrutTy)); d = patErrIn(&mut st, em);
+                        modeOk = false;
+                    };
+                };
+            };
+            if modeOk {
+                if !decimalInIntKindRange(&epName, scrutKind) {
+                    d = patErrIn(&mut st, patOutOfRangeError(&epName, scrutKind));
+                } else if isUnsigned64Kind(scrutKind) {
+                    pu = parseU64(&epName);
+                    if pu.out is Option::None { d = patErrIn(&mut st, patOutOfRangeError(&epName, scrutKind)); }
+                    else { ok = true; outOrd = u64ToOrdInt((pu.out as Option::Some).value); outDisp = epName; };
+                } else {
+                    pi = parseInt(&epName);
+                    if pi.out is Option::None { d = patErrIn(&mut st, patOutOfRangeError(&epName, scrutKind)); }
+                    else { ok = true; outOrd = (pi.out as Option::Some).value; outDisp = epName; };
+                };
+            };
+        };
+    };
+    return (st, ok, outOrd, outDisp);
+};
+
+fn elaborateConstRangePat(
+    st: St, pool: &mut List<TPat>, nd: &AstNode, rawSlotTy: Int, slotGhost: Bool, inGhostFn: Bool
+) -> St ~ {
+    st.nid = -1;
+    if !(*nd is AstNode::PatConstRange) {
+        d = patFailStrIn(&mut st, "malformed const range pattern");
+    } else {
+        pcr = (*nd) as AstNode::PatConstRange;
+        oldLine = st.curLine; oldCol = st.curCol;
+        st.curLine = pcr.line; st.curCol = pcr.col;
+        empty = String::new();
+        sr = resolveSlotType(st, rawSlotTy, 3, &empty);
+        st = sr.st;
+        if st.status = 0 {
+            t = sr.ty;
+            scrutTyV = tyAt(&st, t);
+            scrutKindOpt = intKindOfTy(&scrutTyV);
+            if scrutKindOpt is Option::None {
+                if strSlotShape(&st, t).kind > 0 {
+                    d = patErrStrIn(&mut st, "range patterns are only supported for integer types, not strings");
+                } else {
+                    em = catStrS("range patterns are only supported for integer types, not ", render(&st, t)); d = patErrIn(&mut st, em);
+                };
+            } else {
+                scrutKind = (scrutKindOpt as Option::Some).value;
+                if !isSupportedPatIntKind(scrutKind) {
+                    d = patErrIn(&mut st, catStrS("128-bit integer patterns are not supported for ", intKindName(scrutKind).toString()));
+                } else {
+                    loOrd = patDomainMin(scrutKind);
+                    hiOrd = patDomainMax(scrutKind);
+                    loDisp = String::new();
+                    hiDisp = String::new();
+                    epsOk = true;
+                    if pcr.loMode > 0 {
+                        (st, okL, lOrd, lDisp) = resolveConstRangeEndpoint(st, pcr.lo, pcr.loMode, scrutKind, t);
+                        if !okL || st.status != 0 { epsOk = false; } else { loOrd = lOrd; loDisp = lDisp; };
+                    };
+                    if epsOk && pcr.hiMode > 0 {
+                        (st, okH, hOrd, hDisp) = resolveConstRangeEndpoint(st, pcr.hi, pcr.hiMode, scrutKind, t);
+                        if !okH || st.status != 0 { epsOk = false; } else { hiOrd = hOrd; hiDisp = hDisp; };
+                    };
+                    if epsOk {
+                        cLo = loOrd;
+                        cHi = hiOrd;
+                        isPoint = false;
+                        rngOk = true;
+                        if pcr.loMode = 0 {
+                            cLo = patDomainMin(scrutKind);
+                            if pcr.inclusive {
+                                cHi = hiOrd;
+                            } else if hiOrd <= cLo {
+                                d = patErrStrIn(&mut st, "empty or inverted integer range pattern (upper bound is at domain minimum)");
+                                rngOk = false;
+                            } else {
+                                cHi = hiOrd -| 1;
+                            };
+                        } else if pcr.hiMode = 0 {
+                            cLo = loOrd;
+                            cHi = patDomainMax(scrutKind);
+                        } else if pcr.inclusive {
+                            if loOrd > hiOrd {
+                                d = patErrIn(&mut st, catStrings(catSStr(catStrS("empty or inverted inclusive range pattern ", loDisp), "..="), hiDisp));
+                                rngOk = false;
+                            } else {
+                                cLo = loOrd; cHi = hiOrd;
+                                isPoint = pcr.loMode = 2 && pcr.hiMode = 2 && loOrd = hiOrd;
+                            };
+                        } else if loOrd >= hiOrd {
+                            d = patErrStrIn(&mut st, "empty or inverted integer range pattern (expected lo < hi in lo..hi)");
+                            rngOk = false;
+                        } else {
+                            cLo = loOrd; cHi = hiOrd -| 1;
+                        };
+                        if rngOk {
+                            hereGhost = slotGhost || isGhostTy(&st, t);
+                            if !patGhostErrIn(&mut st, hereGhost, inGhostFn) {
+                                st.curLine = oldLine; st.curCol = oldCol;
+                                idx = size(pool);
+                                (*pool).push(TPat::IntRange { lo: cLo, hi: cHi, kind: scrutKind, isPoint: isPoint, isGhost: hereGhost, line: pcr.line, col: pcr.col });
+                                st.nid = idx;
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return st;
+};
+
 fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotGhost: Bool, slotMode: Int, rootElemModes: &List<Int>, inGhostFn: Bool, seenBinders: &mut HashSet<String>) -> St ~ {
     nd = nodeIn(&st.nodes, patId);
     if nd is AstNode::PatWild {
@@ -779,11 +1256,22 @@ fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotG
         oldLine = st.curLine; oldCol = st.curCol;
         st.curLine = pb.line; st.curCol = pb.col;
         fullName = nameText(&st.nodes, pb.name);
+        if !fullName.startsWith("$local ") {
+            (st, cRes) = resolveConstPat(st, &fullName);
+            if st.status != 0 { return st; };
+            if cRes.found {
+                st.curLine = oldLine; st.curCol = oldCol;
+                return elaborateConstValPat(st, pool, &fullName, cRes.ty, cRes.valNode, rawSlotTy, slotGhost, inGhostFn, pb.line, pb.col);
+            };
+            dErr = typeErrorIn(&mut st, catSStr(catStrS("constant '", fullName), "' is not yet defined before this pattern (declare the const earlier or in an imported module)"));
+            return st;
+        };
         rawName = stripLocalPrefix(&fullName);
         st = checkBareVariantOnBind(st, rawSlotTy, &rawName, pb.line, pb.col);
         if st.status != 0 { return st; };
         if (*seenBinders).contains(&rawName) {
-            return typeError(st, catStrS("a pattern repeats a field or binding: ", rawName));
+            dErr = typeErrorIn(&mut st, catStrS("a pattern repeats a field or binding: ", rawName));
+            return st;
         };
         dIns = (*seenBinders).insert(rawName);
         resolvedTy = resolve(&st, rawSlotTy);
@@ -808,20 +1296,22 @@ fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotG
         st = sr.st;
         if st.status != 0 { return st; };
         if kindOf(&st, t) != TyKind::Tuple {
-            return typeError(st, catStrS("cannot match tuple pattern against ", render(&st, t)));
+            em = catStrS("cannot match tuple pattern against ", render(&st, t)); dErr = typeErrorIn(&mut st, em);
+            return st;
         };
         itemIds = patItems(&st.nodes, pt.items);
         elemTys = clone(tyAt(&st, t).args);
         if size(&itemIds) != size(&elemTys) {
             msg = cat3S(catStrS("tuple pattern has ", intText(size(&itemIds))), " elements, expected ", intText(size(&elemTys)));
-            return typeError(st, msg);
+            dErr = typeErrorIn(&mut st, msg);
+            return st;
         };
         hereGhost = slotGhost || isGhostTy(&st, t);
         let noModes: List<Int> = [];
         useRootModes = size(rootElemModes) = size(&itemIds);
         let elems: List<Int> = List::withCapacity(size(&itemIds));
         for i in 0..size(&itemIds) {
-            if i >= size(&elemTys) { return fail(st, String::fromStr("malformed tuple element types")); };
+            if i >= size(&elemTys) { dErr = failInStr(&mut st, "malformed tuple element types"); return st; };
             ety = get(&elemTys, i);
             eg = hereGhost || isGhostTy(&st, ety);
             em = if useRootModes { get(rootElemModes, i) } else { childMode };
@@ -836,7 +1326,32 @@ fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotG
         return st;
     };
     if nd is AstNode::PatCtor || nd is AstNode::FlatPattern {
+        if nd is AstNode::PatCtor {
+            pc = nd as AstNode::PatCtor;
+            pfs = patFields(&st.nodes, pc.fields);
+            if !pc.hasRest && size(&pfs) = 0 && isConstPatCtorCandidate(&st, pc.ctor) {
+                sp = nameText(&st.nodes, pc.ctor);
+                (st, cRes) = resolveConstPat(st, &sp);
+                if st.status != 0 { return st; };
+                if cRes.ambiguous {
+                    st.curLine = pc.line; st.curCol = pc.col;
+                    dErr = typeErrorIn(&mut st, catStrS("ambiguous associated constant ", sp));
+                    return st;
+                };
+                if cRes.isGenericParam {
+                    st.curLine = pc.line; st.curCol = pc.col;
+                    dErr = typeErrorIn(&mut st, catSStr(catStrS("generic associated constant '", sp), "' cannot be used as a pattern"));
+                    return st;
+                };
+                if cRes.found {
+                    return elaborateConstValPat(st, pool, &sp, cRes.ty, cRes.valNode, rawSlotTy, slotGhost, inGhostFn, pc.line, pc.col);
+                };
+            };
+        };
         return elaborateCtorPat(st, pool, patId, &nd, rawSlotTy, slotGhost, slotMode, inGhostFn, seenBinders);
+    };
+    if nd is AstNode::PatConstRange {
+        return elaborateConstRangePat(st, pool, &nd, rawSlotTy, slotGhost, inGhostFn);
     };
     if nd is AstNode::PatBool || nd is AstNode::PatInt || nd is AstNode::PatIntRange || nd is AstNode::PatIntRangeIncl || nd is AstNode::PatTypedInt || nd is AstNode::PatTypedIntRange {
         return elaborateScalarPat(st, pool, &nd, rawSlotTy, slotGhost, inGhostFn);
@@ -851,13 +1366,14 @@ fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotG
     if nd is AstNode::PatStr {
         return elaborateStrPat(st, pool, &nd, rawSlotTy, slotGhost, inGhostFn);
     };
-    return fail(st, String::fromStr("malformed pattern"));
+    dErr = failInStr(&mut st, "malformed pattern");
+    return st;
 };
 
 fn elaborateAtPat(
     st: St, pool: &mut List<TPat>, nd: &AstNode, rawSlotTy: Int, slotGhost: Bool, slotMode: Int, inGhostFn: Bool, seenBinders: &mut HashSet<String>
 ) -> St ~ {
-    if !((*nd) is AstNode::PatAt) { return fail(st, String::fromStr("malformed pattern")); };
+    if !((*nd) is AstNode::PatAt) { dErr = failInStr(&mut st, "malformed pattern"); return st; };
     pa = (*nd) as AstNode::PatAt;
     oldLine = st.curLine; oldCol = st.curCol;
     st.curLine = pa.line; st.curCol = pa.col;
@@ -866,7 +1382,8 @@ fn elaborateAtPat(
     st = checkBareVariantOnBind(st, rawSlotTy, &rawName, pa.line, pa.col);
     if st.status != 0 { return st; };
     if !(*seenBinders).insert(clone(rawName)) {
-        return typeError(st, catStrS("a pattern repeats a field or binding: ", rawName));
+        dErr = typeErrorIn(&mut st, catStrS("a pattern repeats a field or binding: ", rawName));
+        return st;
     };
     resolvedTy = resolve(&st, rawSlotTy);
     g = slotGhost || isGhostTy(&st, resolvedTy);
@@ -889,7 +1406,7 @@ fn elaborateAtPat(
                 ib = patBinderInfo(pool, get(&innerIds, ibi));
                 if ib.ok {
                     ibTy = resolve(&st, ib.ty);
-                    st = implementsMarker(st, String::fromStr("Copy"), ibTy);
+                    st = implementsMarkerStr(st, "Copy", ibTy);
                     if st.status != 0 { return st; };
                     if !st.ok || kindOf(&st, ibTy) = TyKind::MutRef {
                         st.curLine = ib.line; st.curCol = ib.col;
@@ -899,25 +1416,27 @@ fn elaborateAtPat(
                         } else {
                             cat3S(catStrings(catSStr(catStrS("cannot bind '", rawName), "' under '&mut' alongside non-Copy inner binding '"), ibRaw), "' (mutable borrow aliasing); match '&...' or wildcard '", catSStr(ibRaw, "'"))
                         };
-                        return typeError(st, msg);
+                        dErr = typeErrorIn(&mut st, msg);
+                        return st;
                     };
                 };
             };
         } else if !isShared {
-            st = implementsMarker(st, String::fromStr("Copy"), resolvedTy);
+            st = implementsMarkerStr(st, "Copy", resolvedTy);
             if st.status != 0 { return st; };
             if !st.ok {
                 for ibi in 0..size(&innerIds) {
                     ib = patBinderInfo(pool, get(&innerIds, ibi));
                     if ib.ok {
                         ibTy = resolve(&st, ib.ty);
-                        st = implementsMarker(st, String::fromStr("Copy"), ibTy);
+                        st = implementsMarkerStr(st, "Copy", ibTy);
                         if st.status != 0 { return st; };
                         if !st.ok || kindOf(&st, ibTy) = TyKind::MutRef {
                             st.curLine = ib.line; st.curCol = ib.col;
                             ibRaw = stripLocalPrefix(&ib.name);
                             msg = cat3S(catStrings(catSStr(catStrS("cannot bind both '", rawName), "' and non-Copy inner binding '"), ibRaw), "' from an owned value; match '&...' for shared views or replace '", catSStr(ibRaw, "' with '_'"));
-                            return typeError(st, msg);
+                            dErr = typeErrorIn(&mut st, msg);
+                            return st;
                         };
                     };
                 };
@@ -934,7 +1453,7 @@ fn elaborateAtPat(
 fn elaborateStrPat(
     st: St, pool: &mut List<TPat>, nd: &AstNode, rawSlotTy: Int, slotGhost: Bool, inGhostFn: Bool
 ) -> St ~ {
-    if !((*nd) is AstNode::PatStr) { return fail(st, String::fromStr("malformed pattern")); };
+    if !((*nd) is AstNode::PatStr) { dErr = failInStr(&mut st, "malformed pattern"); return st; };
     ps = (*nd) as AstNode::PatStr;
     oldLine = st.curLine; oldCol = st.curCol;
     st.curLine = ps.line; st.curCol = ps.col;
@@ -945,15 +1464,18 @@ fn elaborateStrPat(
     if st.status != 0 { return st; };
     info = strSlotShape(&st, t);
     if info.kind = 0 {
-        return typeError(st, catStrS("cannot match string pattern against ", render(&st, t)));
+        em = catStrS("cannot match string pattern against ", render(&st, t)); dErr = typeErrorIn(&mut st, em);
+        return st;
     };
     bsOpt = extractStrLitBytes(&st.nodes, ps.v);
     if bsOpt is Option::None {
-        return fail(st, String::fromStr("malformed string literal pattern"));
+        dErr = failInStr(&mut st, "malformed string literal pattern");
+        return st;
     };
     hereGhost = slotGhost || isGhostTy(&st, t);
     if hereGhost && !inGhostFn {
-        return typeErrorStr(st, "a ghost value cannot control runtime branching");
+        dErr = patErrStrIn(&mut st, "a ghost value cannot control runtime branching");
+        return st;
     };
     st.curLine = oldLine; st.curCol = oldCol;
     idx = size(pool);
@@ -985,7 +1507,7 @@ fn elaborateSeqPatList(
 fn elaborateSeqPat(
     st: St, pool: &mut List<TPat>, nd: &AstNode, rawSlotTy: Int, slotGhost: Bool, slotMode: Int, inGhostFn: Bool, seenBinders: &mut HashSet<String>
 ) -> St ~ {
-    if !((*nd) is AstNode::PatSeq) { return fail(st, String::fromStr("malformed pattern")); };
+    if !((*nd) is AstNode::PatSeq) { dErr = failInStr(&mut st, "malformed pattern"); return st; };
     ps = (*nd) as AstNode::PatSeq;
     oldLine = st.curLine; oldCol = st.curCol;
     st.curLine = ps.line; st.curCol = ps.col;
@@ -1023,9 +1545,9 @@ fn elaborateSeqPat(
     } else if ss.seqKind != 1 && hereGhost && !inGhostFn && !(ps.hasRest && size(&preIds) = 0 && size(&sufIds) = 0) {
         err = String::fromStr("a ghost value cannot control runtime branching");
     };
-    if size(&err.bytes) > 0 { return typeError(st, err); };
+    if size(&err.bytes) > 0 { dErr = typeErrorIn(&mut st, err); return st; };
     elemTy = resolve(&st, ss.elemTy);
-    st = implementsMarker(st, String::fromStr("Copy"), elemTy);
+    st = implementsMarkerStr(st, "Copy", elemTy);
     if st.status != 0 { return st; };
     elemIsCopy = st.ok;
     elemSlotTy = if elemIsCopy { elemTy }
@@ -1056,7 +1578,8 @@ fn elaborateSeqPat(
     if hasRestBind {
         rawRest = stripLocalPrefix(&restName);
         if (*seenBinders).contains(&rawRest) {
-            return typeError(st, catStrS("a pattern repeats a field or binding: ", rawRest));
+            dErr = typeErrorIn(&mut st, catStrS("a pattern repeats a field or binding: ", rawRest));
+            return st;
         };
         dIns = (*seenBinders).insert(rawRest);
         restBindId = size(pool);
@@ -1084,7 +1607,7 @@ fn elaborateCtorPat(st: St, pool: &mut List<TPat>, patId: Int, nd: &AstNode, raw
     } else if *nd is AstNode::PatCtor {
         pc = (*nd) as AstNode::PatCtor;
         ctorNode = pc.ctor; fieldsNode = pc.fields; line = pc.line; col = pc.col;
-    } else { return fail(st, String::fromStr("malformed constructor pattern")); };
+    } else { dErr = failInStr(&mut st, "malformed constructor pattern"); return st; };
     oldLine = st.curLine; oldCol = st.curCol;
     st.curLine = line; st.curCol = col;
     spelling = nameText(&st.nodes, ctorNode);
@@ -1104,7 +1627,8 @@ fn elaborateCtorPat(st: St, pool: &mut List<TPat>, patId: Int, nd: &AstNode, raw
     };
     if st.status != 0 { return st; };
     if kindOf(&st, t) != TyKind::Named {
-        return typeError(st, catStrS("cannot match a pattern against ", render(&st, t)));
+        em = catStrS("cannot match a pattern against ", render(&st, t)); dErr = typeErrorIn(&mut st, em);
+        return st;
     };
     st = ensureInstance(st, t);
     if st.status != 0 { return st; };
@@ -1126,6 +1650,8 @@ fn elaborateCtorPat(st: St, pool: &mut List<TPat>, patId: Int, nd: &AstNode, raw
             bareCand = cat3S(family, "::", spelling);
             if indexIn(&declared, &bareCand) >= 0 { err = bareVariantError(&spelling, &base); }
             else if st.ctors.lookupIndex(&spelling) < 0 { err = catStrS("Unknown struct or variant ", spelling); };
+        } else if st.ctors.lookupIndex(&spelling) < 0 && st.ctors.lookupIndex(&can) < 0 {
+            err = catStrS("Unknown struct or variant ", spelling);
         };
         if size(&err.bytes) = 0 { err = cat3S(catStrS("Pattern ", spelling), " is not a constructor of ", family); };
     } else {
@@ -1133,7 +1659,7 @@ fn elaborateCtorPat(st: St, pool: &mut List<TPat>, patId: Int, nd: &AstNode, raw
         if size(&invPatErr.bytes) > 0 { err = invPatErr; }
         else if totalCtors > 1 && hereGhost && !inGhostFn { err = String::fromStr("a ghost value cannot control runtime branching"); };
     };
-    if size(&err.bytes) > 0 { return typeError(st, err); };
+    if size(&err.bytes) > 0 { dErr = typeErrorIn(&mut st, err); return st; };
     ciIdx = st.ctors.lookupIndex(&can);
     let cinfo: CtorInfo = if st.eqScopeId = 0 && ciIdx >= 0 {
         clone(*st.ctors.valueRefAt(ciIdx))
@@ -1150,7 +1676,7 @@ fn elaborateCtorPat(st: St, pool: &mut List<TPat>, patId: Int, nd: &AstNode, raw
         for bi in flatBindings(&st.nodes, patId) {
             if st.status = 0 {
                 bnd = nodeIn(&st.nodes, bi);
-                if !(bnd is AstNode::FlatBinding) { d = failIn(&mut st, String::fromStr("malformed flat binding")); }
+                if !(bnd is AstNode::FlatBinding) { d = failInStr(&mut st, "malformed flat binding"); }
                 else {
                     b = bnd as AstNode::FlatBinding;
                     fname = nameText(&st.nodes, b.field);
@@ -1177,7 +1703,7 @@ fn elaborateCtorPat(st: St, pool: &mut List<TPat>, patId: Int, nd: &AstNode, raw
         for fiId in patFields(&st.nodes, fieldsNode) {
             if st.status = 0 {
                 fnd = nodeIn(&st.nodes, fiId);
-                if !(fnd is AstNode::PatField) { d = failIn(&mut st, String::fromStr("malformed field pattern")); }
+                if !(fnd is AstNode::PatField) { d = failInStr(&mut st, "malformed field pattern"); }
                 else {
                     f = fnd as AstNode::PatField;
                     fname = nameText(&st.nodes, f.field);
@@ -1215,7 +1741,7 @@ fn elaborateOrPat(st: St, pool: &mut List<TPat>, poItems: Int, poLine: Int, poCo
     oldLine = st.curLine; oldCol = st.curCol;
     st.curLine = poLine; st.curCol = poCol;
     altNodes = patItems(&st.nodes, poItems);
-    if size(&altNodes) < 2 { return fail(st, String::fromStr("malformed or-pattern")); };
+    if size(&altNodes) < 2 { dErr = failInStr(&mut st, "malformed or-pattern"); return st; };
     outerSeen = clone(*seenBinders);
     let altIds: List<Int> = List::withCapacity(size(&altNodes));
     let altBinders: List<List<Int>> = List::withCapacity(size(&altNodes));

@@ -39,6 +39,7 @@ import data::codec::codec {
     Type,
     boxedClosureKeyOfType,
     catStrings,
+    primitiveFromName,
     renderInterfaceForName,
     renderRegionForName,
     renderSizeForName,
@@ -65,7 +66,7 @@ import elaborate::resolve {
     noMaps,
     startsWithByte
 };
-import elaborate::state { indexIn, joinWith, cat3S };
+import elaborate::state { indexIn, joinWith, cat3S, pushStrLit };
 import elaborate::traits { implFunctionName, implFunctionNameStr, implFunctionPart };
 
 // bound: the variables in scope; params: the type parameters in scope
@@ -74,6 +75,8 @@ struct Canon { pub on: Bool, pub locals: HashSet<String>, pub prefix: String };
 impl Clone for Canon { };
 
 struct Rw { pub headerReceivers: HashMap<Int, Int>, pub nodes: List<AstNode>, pub m: Maps, pub cn: Canon, pub bound: HashSet<String>, pub params: HashSet<String>, pub sawPredRef: Bool, pub ok: Bool, pub msg: String };
+@noinline
+fn rwFailS(rw: Rw, msg: Str<'static>) -> Rw ~ { return rwFail(rw, String::fromStr(msg)); };
 fn rwFail(rw: Rw, msg: String) -> Rw ~ {
     if !rw.ok { return rw; };
     rw.ok = false; rw.msg = msg;
@@ -1113,7 +1116,7 @@ fn whereParamNames(nodes: &List<AstNode>, s: Int) -> List<String> ~ {
     if stmt is AstStatement::WhereDef { return whereParamNames(nodes, (stmt as AstStatement::WhereDef).s); };
     if stmt is AstStatement::TraitDef {
         ps = namesAt(nodes, (stmt as AstStatement::TraitDef).ps);
-        ps.push(String::fromStr("Self"));
+        dPs = pushStrLit(&mut ps, "Self");
         return ps;
     };
     if stmt is AstStatement::StructDef { return namesAt(nodes, (stmt as AstStatement::StructDef).ps); };
@@ -1156,7 +1159,7 @@ fn whereParamNames(nodes: &List<AstNode>, s: Int) -> List<String> ~ {
                 };
             };
         };
-        ps.push(String::fromStr("Self"));
+        dPs = pushStrLit(&mut ps, "Self");
         return ps;
     };
     if stmt is AstStatement::BoundedDef { stmt = statementOf(nodes, (stmt as AstStatement::BoundedDef).s); };
@@ -1602,11 +1605,66 @@ fn rwDefinition(rw: Rw, stmt: &AstStatement) -> Rw ~ {
     rw.bound = bound;
     return rw;
 };
+fn rwConstPatPath(rw: Rw, n: Int, checkBarePotential: Bool) -> Rw ~ {
+    name = nameText(&rw.nodes, n);
+    cIdx = rw.m.consts.lookupIndex(&name);
+    if cIdx >= 0 {
+        return setNameAt(rw, n, clone(*rw.m.consts.valueRefAt(cIdx)));
+    };
+    at = lastColonsOutsideAngles(&name);
+    if at > 0 && at < size(&name.bytes) - 2 {
+        nv = name.asStr();
+        lhsV = nv.sub(0, at);
+        if lhsV.same("Self") || rw.params.contains(&lhsV) { return rw; };
+        lhsOwned = lhsV.toString();
+        if !(primitiveFromName(&lhsOwned) is Option::None) { return rw; };
+        tIdx = rw.m.types.lookupIndex(&lhsV);
+        if tIdx >= 0 {
+            tt = rw.m.types.valueRefAt(tIdx);
+            if !(*tt).variant && size(&(*tt).name.bytes) > 0 {
+                rhsV = nv.sub(at + 2, nv.bytes.len);
+                out = catSStr(&(*tt).name, "::");
+                d = out.pushStrView(rhsV);
+                return setNameAt(rw, n, out);
+            };
+        };
+        if HashMap::contains(&rw.m.potentialFns, &name) {
+            return rwFail(rw, uncovered("constant", &name, &rw.m.potentialFns));
+        };
+        return rw;
+    };
+    if checkBarePotential && HashMap::contains(&rw.m.potentialFns, &name) {
+        return rwFail(rw, uncovered("constant", &name, &rw.m.potentialFns));
+    };
+    return rw;
+};
 fn rwFlatPattern(rw: Rw, id: Int) -> Rw ~ {
     nd = nodeIn(&rw.nodes, id);
     if nd is AstNode::PatWild || nd is AstNode::PatBool || nd is AstNode::PatInt || nd is AstNode::PatIntRange || nd is AstNode::PatIntRangeIncl || nd is AstNode::PatTypedInt || nd is AstNode::PatTypedIntRange || nd is AstNode::PatStr { return rw; };
+    if nd is AstNode::PatConstRange {
+        pcr = nd as AstNode::PatConstRange;
+        if pcr.loMode = 1 || pcr.loMode = 2 {
+            lnd = nodeIn(&rw.nodes, pcr.lo);
+            if lnd is AstNode::OptName && (lnd as AstNode::OptName).value is AstOptName::SomeName {
+                rw = rwConstPatPath(rw, ((lnd as AstNode::OptName).value as AstOptName::SomeName).n, true);
+            };
+        };
+        if pcr.hiMode = 1 || pcr.hiMode = 2 {
+            hnd = nodeIn(&rw.nodes, pcr.hi);
+            if hnd is AstNode::OptName && (hnd as AstNode::OptName).value is AstOptName::SomeName {
+                rw = rwConstPatPath(rw, ((hnd as AstNode::OptName).value as AstOptName::SomeName).n, true);
+            };
+        };
+        return rw;
+    };
     if nd is AstNode::PatBind {
-        return bind(rw, nameText(&rw.nodes, (nd as AstNode::PatBind).name));
+        pb = nd as AstNode::PatBind;
+        nm = nameText(&rw.nodes, pb.name);
+        cIdx = rw.m.consts.lookupIndex(&nm);
+        if cIdx >= 0 {
+            return setNameAt(rw, pb.name, clone(*rw.m.consts.valueRefAt(cIdx)));
+        };
+        return bind(rw, nm);
     };
     if nd is AstNode::PatAt {
         pa = nd as AstNode::PatAt;
@@ -1618,7 +1676,7 @@ fn rwFlatPattern(rw: Rw, id: Int) -> Rw ~ {
         while at >= 0 ~ {
             n = nodeIn(&rw.nodes, at);
             if n is AstNode::PatItemEnd { return rw; };
-            if !(n is AstNode::PatItem) { return rwFail(rw, String::fromStr("malformed tuple pattern")); };
+            if !(n is AstNode::PatItem) { return rwFailS(rw, "malformed tuple pattern"); };
             it = n as AstNode::PatItem;
             rw = rwFlatPattern(rw, it.pattern);
             at = it.tail;
@@ -1630,7 +1688,7 @@ fn rwFlatPattern(rw: Rw, id: Int) -> Rw ~ {
         while at >= 0 ~ {
             n = nodeIn(&rw.nodes, at);
             if n is AstNode::PatItemEnd { return rw; };
-            if !(n is AstNode::PatItem) { return rwFail(rw, String::fromStr("malformed or-pattern")); };
+            if !(n is AstNode::PatItem) { return rwFailS(rw, "malformed or-pattern"); };
             it = n as AstNode::PatItem;
             rw = rwFlatPattern(rw, it.pattern);
             at = it.tail;
@@ -1639,12 +1697,43 @@ fn rwFlatPattern(rw: Rw, id: Int) -> Rw ~ {
     };
     if nd is AstNode::PatCtor {
         pc = nd as AstNode::PatCtor;
+        fEnd = nodeIn(&rw.nodes, pc.fields) is AstNode::PatFieldEnd;
+        if fEnd && !pc.hasRest {
+            nm = nameText(&rw.nodes, pc.ctor);
+            if rw.m.types.lookupIndex(&nm) < 0 && indexOfByte(&nm, 60) < 0 {
+                cIdx = rw.m.consts.lookupIndex(&nm);
+                if cIdx >= 0 {
+                    return setNameAt(rw, pc.ctor, clone(*rw.m.consts.valueRefAt(cIdx)));
+                };
+                at = lastColonsOutsideAngles(&nm);
+                if at > 0 && at < size(&nm.bytes) - 2 {
+                    nv = nm.asStr();
+                    lhsV = nv.sub(0, at);
+                    if lhsV.same("Self") || rw.params.contains(&lhsV) { return rw; };
+                    lhsOwned = lhsV.toString();
+                    if !(primitiveFromName(&lhsOwned) is Option::None) { return rw; };
+                    tIdx = rw.m.types.lookupIndex(&lhsV);
+                    if tIdx >= 0 {
+                        tt = rw.m.types.valueRefAt(tIdx);
+                        if !(*tt).variant && size(&(*tt).name.bytes) > 0 {
+                            rhsV = nv.sub(at + 2, nv.bytes.len);
+                            out = catSStr(&(*tt).name, "::");
+                            d = out.pushStrView(rhsV);
+                            return setNameAt(rw, pc.ctor, out);
+                        };
+                    };
+                };
+                if HashMap::contains(&rw.m.potentialFns, &nm) {
+                    return rwFail(rw, uncovered("constant", &nm, &rw.m.potentialFns));
+                };
+            };
+        };
         rw = rwCtorAt(rw, pc.ctor);
         at = pc.fields;
         while at >= 0 ~ {
             n = nodeIn(&rw.nodes, at);
             if n is AstNode::PatFieldEnd { return rw; };
-            if !(n is AstNode::PatField) { return rwFail(rw, String::fromStr("malformed field pattern")); };
+            if !(n is AstNode::PatField) { return rwFailS(rw, "malformed field pattern"); };
             f = n as AstNode::PatField;
             rw = rwFlatPattern(rw, f.pattern);
             at = f.tail;
@@ -1657,7 +1746,7 @@ fn rwFlatPattern(rw: Rw, id: Int) -> Rw ~ {
         while at >= 0 ~ {
             n = nodeIn(&rw.nodes, at);
             if n is AstNode::PatItemEnd { at = 0 - 1; }
-            else if !(n is AstNode::PatItem) { return rwFail(rw, String::fromStr("malformed sequence pattern")); }
+            else if !(n is AstNode::PatItem) { return rwFailS(rw, "malformed sequence pattern"); }
             else {
                 it = n as AstNode::PatItem;
                 rw = rwFlatPattern(rw, it.pattern);
@@ -1675,7 +1764,7 @@ fn rwFlatPattern(rw: Rw, id: Int) -> Rw ~ {
         while at2 >= 0 ~ {
             n = nodeIn(&rw.nodes, at2);
             if n is AstNode::PatItemEnd { return rw; };
-            if !(n is AstNode::PatItem) { return rwFail(rw, String::fromStr("malformed sequence pattern")); };
+            if !(n is AstNode::PatItem) { return rwFailS(rw, "malformed sequence pattern"); };
             it = n as AstNode::PatItem;
             rw = rwFlatPattern(rw, it.pattern);
             at2 = it.tail;
@@ -1686,7 +1775,7 @@ fn rwFlatPattern(rw: Rw, id: Int) -> Rw ~ {
     rw = rwCtorAt(rw, (nd as AstNode::FlatPattern).ctor);
     for bi in flatBindings(&rw.nodes, id) {
         n = nodeIn(&rw.nodes, bi);
-        if !(n is AstNode::FlatBinding) { return rwFail(rw, String::fromStr("malformed flat binding")); };
+        if !(n is AstNode::FlatBinding) { return rwFailS(rw, "malformed flat binding"); };
         b = n as AstNode::FlatBinding;
         rw = bind(rw, nameText(&rw.nodes, b.binder));
     };
