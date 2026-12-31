@@ -59,6 +59,7 @@ import data::meta::meta { LocalKind, MirAttr };
 
 import mir::abi::layout {
     arrayLayout,
+    declIsReprC,
     packEnumLayouts,
     packFieldLayouts,
     packStructLayouts
@@ -74,6 +75,7 @@ import mir::reader::reader {
     Statement,
     Terminator,
     MirBlock,
+    declStorageHeaderOrderError,
     LocalDecl,
     Function,
     Program,
@@ -2443,12 +2445,12 @@ fn declOnPath(path: &List<String>, name: &String) -> Bool ~ {
     for i in 0..size(path) { if (*(&get(*path, i))) = *name { return true; }; };
     return false;
 };
-fn collectCastFieldLayouts(types: &List<TypeDecl>, fields: &List<Field>, path: &List<String>, depth: Int) -> Option<List<Layout>> ~ {
+fn collectCastFieldLayouts(defs: &List<DefEntry>, types: &List<TypeDecl>, fields: &List<Field>, path: &List<String>, depth: Int) -> Option<List<Layout>> ~ {
     n = size(fields);
     let out: List<Layout> = List::withCapacity(n);
     for fi in 0..n {
         f = &get(*fields, fi);
-        l = castLayoutAt(types, &(*f).ty, path, depth +| 1);
+        l = castLayoutAt(defs, types, &(*f).ty, path, depth +| 1);
         if !l.ok { return Option::None; };
         out.push(l.layout);
     };
@@ -2460,10 +2462,10 @@ fn collectCastFieldLayouts(types: &List<TypeDecl>, fields: &List<Field>, path: &
 // its `Uninit` arguments (`W<Uninit<Int>>`); a parameter, a variant, an inference variable, a missing declaration,
 // an Int size overflow, a by-value cycle or nesting past the cap is not known, where a word would only be a guess.
 // Aggregate packing shares `mir::abi::layout::{arrayLayout, packFieldLayouts, packStructLayouts, packEnumLayouts}`.
-fn castLayoutAt(types: &List<TypeDecl>, t: &Type, path: &List<String>, depth: Int) -> CastLayout ~ {
+fn castLayoutAt(defs: &List<DefEntry>, types: &List<TypeDecl>, t: &Type, path: &List<String>, depth: Int) -> CastLayout ~ {
     if depth > 16 { return unknownLayout(); };
     if t is Type::TBlock { return CastLayout { ok: true, layout: Layout { size: 0, align: 1 } }; };
-    if t is Type::TUninit { return castLayoutAt(types, Box::unbox((t as Type::TUninit).inner), path, depth +| 1); };
+    if t is Type::TUninit { return castLayoutAt(defs, types, Box::unbox((t as Type::TUninit).inner), path, depth +| 1); };
     simple = simpleLayout(t);
     if simple.ok { return CastLayout { ok: true, layout: clone(simple.layout) }; };
     if t is Type::TInt || t is Type::TAddr || t is Type::TRef || t is Type::TMutRef || t is Type::TFn || t is Type::TFnContract || t is Type::TForall {
@@ -2472,7 +2474,7 @@ fn castLayoutAt(types: &List<TypeDecl>, t: &Type, path: &List<String>, depth: In
     if t is Type::TArray {
         arr = sizedArray(t);
         if !arr.ok { return unknownLayout(); };
-        e = castLayoutAt(types, &arr.elem, path, depth +| 1);
+        e = castLayoutAt(defs, types, &arr.elem, path, depth +| 1);
         if !e.ok { return unknownLayout(); };
         al = arrayLayout(&e.layout, arr.length);
         if al is Option::None { return unknownLayout(); };
@@ -2483,7 +2485,7 @@ fn castLayoutAt(types: &List<TypeDecl>, t: &Type, path: &List<String>, depth: In
         n = size(&es);
         let elemLayouts: List<Layout> = List::withCapacity(n);
         for ei in 0..n {
-            l = castLayoutAt(types, get(&es, ei), path, depth +| 1);
+            l = castLayoutAt(defs, types, get(&es, ei), path, depth +| 1);
             if !l.ok { return unknownLayout(); };
             elemLayouts.push(l.layout);
         };
@@ -2505,18 +2507,23 @@ fn castLayoutAt(types: &List<TypeDecl>, t: &Type, path: &List<String>, depth: In
     nextPath.push(clone(n.text));
     td = &get(*types, i);
     if (*td) is TypeDecl::DStruct {
-        fls = collectCastFieldLayouts(types, &((*td) as TypeDecl::DStruct).fields, &nextPath, depth);
+        fls = collectCastFieldLayouts(defs, types, &((*td) as TypeDecl::DStruct).fields, &nextPath, depth);
         if fls is Option::None { return unknownLayout(); };
-        packed = packStructLayouts(&(fls as Option::Some).value);
+        packed = packStructLayouts(&(fls as Option::Some).value, declIsReprC(defs, td));
         if packed is Option::None { return unknownLayout(); };
-        return CastLayout { ok: true, layout: (packed as Option::Some).value.layout };
+        p = (packed as Option::Some).value;
+        if size(&p.decl.variantOffsets) > 0 {
+            hdrErr = declStorageHeaderOrderError(defs, td, &get(p.decl.variantOffsets, 0));
+            if size(&hdrErr.bytes) > 0 { return unknownLayout(); };
+        };
+        return CastLayout { ok: true, layout: p.layout };
     };
     variants = &((*td) as TypeDecl::DEnum).variants;
     nv = size(variants);
     let vLayouts: List<List<Layout>> = List::withCapacity(nv);
     for vi in 0..nv {
         v = &get(*variants, vi);
-        fls = collectCastFieldLayouts(types, &(*v).fields, &nextPath, depth);
+        fls = collectCastFieldLayouts(defs, types, &(*v).fields, &nextPath, depth);
         if fls is Option::None { return unknownLayout(); };
         vLayouts.push((fls as Option::Some).value);
     };
@@ -2524,7 +2531,7 @@ fn castLayoutAt(types: &List<TypeDecl>, t: &Type, path: &List<String>, depth: In
     if packed is Option::None { return unknownLayout(); };
     return CastLayout { ok: true, layout: (packed as Option::Some).value.layout };
 };
-fn castProblemIn(types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, LocalInfo>) -> String ~ {
+fn castProblemIn(defs: &List<DefEntry>, types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, LocalInfo>) -> String ~ {
     for b in f.blocks {
         for st in b.stmts {
             if st is Statement::Assign {
@@ -2550,8 +2557,8 @@ fn castProblemIn(types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, Loc
                                 to = Box::unbox(((*dtDecl).ty as Type::TBlock).inner);
                                 from = Box::unbox(((*srcDecl).ty as Type::TBlock).inner);
                                 let noPath: List<String> = [];
-                                fromL = castLayoutAt(types, from, &noPath, 0);
-                                toL = castLayoutAt(types, to, &noPath, 0);
+                                fromL = castLayoutAt(defs, types, from, &noPath, 0);
+                                toL = castLayoutAt(defs, types, to, &noPath, 0);
                                 if !fromL.ok || !toL.ok {
                                     return "in ".concatString(clone(f.name)).concatStr(": Block::cast from ").concat(typeText(from)).concatStr(" to ").concat(typeText(to)).concatStr(", where the layout of a type parameter or a size parameter, or of a type the erasure cannot size from its declarations, is not known");
                                 };
@@ -2570,7 +2577,7 @@ fn castProblemIn(types: &List<TypeDecl>, f: &Function, locals: &HashMap<Int, Loc
     return String::new();
 };
 fn castProblem(p: &Program, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex: &HashMap<Int, LocalInfo>) -> String ~ {
-    r = castProblemIn(&p.types, &p.entry, entryIndex);
+    r = castProblemIn(&p.defs, &p.types, &p.entry, entryIndex);
     if !r.eqStr("") { return r; };
     nFns = size(&p.functions);
     nIdx = size(indexes);
@@ -2585,7 +2592,7 @@ fn castProblem(p: &Program, indexes: &List<HashMap<Int, LocalInfo>>, entryIndex:
         }]
         shrinks lim - i
     {
-        r = castProblemIn(&p.types, &get(p.functions, i), &get(*indexes, i));
+        r = castProblemIn(&p.defs, &p.types, &get(p.functions, i), &get(*indexes, i));
         if !r.eqStr("") { return r; };
         i = i + 1;
     };

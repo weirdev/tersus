@@ -108,7 +108,17 @@ import data::codec::codec {
     typeNamedKey,
     WordKind
 };
-import data::defs::defs { LangItem, defIsLocalCell, langItemTag, langTypeOf, modelTypeOf };
+import data::defs::defs {
+    DefEntry,
+    DefKind,
+    LangItem,
+    defIsLocalCell,
+    emptyDefEntry,
+    langItemTag,
+    langTypeOf,
+    modelTypeOf
+};
+import data::meta::meta { MirAttr };
 import data::reader::reader { parseAstLines, parseAstStr, tokenizeMir };
 import data::validator::decimal { viParseDecimalStr };
 import data::validator::validator {
@@ -183,7 +193,15 @@ import mir::full::full { FullBlock, FullRecord, fullAt };
 import mir::full::read { noFull, noFunction };
 import mir::full::write { outputFull, writeFull, writeProgram };
 import mir::moves::base { buildMoveProgram, lookupFieldInType, mayHoldReference, ownerOfStr };
-import mir::reader::reader { Field, TypeDecl, Variant, ghostProgramAt, programAt, typeDeclDefId };
+import mir::reader::reader {
+    Field,
+    TypeDecl,
+    Variant,
+    declStorageHeaderOrderError,
+    ghostProgramAt,
+    programAt,
+    typeDeclDefId
+};
 import mir::verify::verify { verifyProgram };
 import mir::writer::writer { writeProgramWithGhosts };
 
@@ -800,7 +818,8 @@ fn testNativeCallShape() -> String ~ {
         NativeParam { ty: clone(a), mode: NativeMode::Owned },
         NativeParam { ty: clone(b), mode: NativeMode::Owned }
     ];
-    classified = nativeCallShape(&types, &signature, Option::Some { value: borrow });
+    let noDefs: List<DefEntry> = [];
+    classified = nativeCallShape(&noDefs, &types, &signature, Option::Some { value: borrow });
     if classified is Result::Err { return (classified as Result::Err).error; };
     shape = (classified as Result::Ok).value;
     args = &shape.params;
@@ -830,14 +849,14 @@ fn testNativeCallShape() -> String ~ {
     let noParams: List<NativeParam> = [];
     indirectResults = [wide, zero];
     for ty in &indirectResults {
-        ret = nativeCallShape(&types, &noParams, Option::Some { value: clone(ty) });
+        ret = nativeCallShape(&noDefs, &types, &noParams, Option::Some { value: clone(ty) });
         if ret is Result::Err { return (ret as Result::Err).error; };
         retShape = (ret as Result::Ok).value;
         if !(retShape.result is Option::Some) || !((retShape.result as Option::Some).value.pass is NativePass::Indirect) {
             return String::fromStr("native aggregate result must have an explicit result slot");
         };
     };
-    empty = nativeCallShape(&types, &noParams, Option::None);
+    empty = nativeCallShape(&noDefs, &types, &noParams, Option::None);
     if empty is Result::Err || !((empty as Result::Ok).value.result is Option::None) {
         return String::fromStr("native void signature must not add a result slot");
     };
@@ -850,7 +869,7 @@ fn testNativeCallShape() -> String ~ {
     ];
     for ty in &unsupported {
         params = [NativeParam { ty: clone(ty), mode: NativeMode::Owned }];
-        rejected = nativeCallShape(&types, &params, Option::None);
+        rejected = nativeCallShape(&noDefs, &types, &params, Option::None);
         if rejected is Result::Ok { return String::fromStr("native ABI accepted a ghost, unresolved, or first-class callable type"); };
     };
     return String::new();
@@ -908,8 +927,32 @@ fn testFrameLayouts() -> String ~ {
         ] },
         TypeDecl::DEnum { defId: 10, name: String::fromStr("SingleEnum"), variants: [
             Variant { name: String::fromStr("Only"), fields: [frameField("b", Type::TByte), frameField("n", Type::TInt)] }
+        ] },
+        TypeDecl::DStruct { defId: 11, name: String::fromStr("Header"), fields: [
+            frameField("first", Type::TByte),
+            frameField("length", Type::TInt),
+            frameField("last", Type::TByte)
+        ] },
+        TypeDecl::DStruct { defId: 12, name: String::fromStr("CHeader"), fields: [
+            frameField("first", Type::TByte),
+            frameField("length", Type::TInt),
+            frameField("last", Type::TByte)
+        ] },
+        TypeDecl::DEnum { defId: 13, name: String::fromStr("ReordEnum"), variants: [
+            Variant { name: String::fromStr("RA"), fields: [frameField("a", Type::TByte), frameField("b", Type::TInt), frameField("c", Type::TByte)] },
+            Variant { name: String::fromStr("RB"), fields: [] }
         ] }
     ];
+    let defs: List<DefEntry> = [];
+    for di in 0..14 {
+        e = emptyDefEntry();
+        e.id = di;
+        e.kind = DefKind::Struct;
+        if di = 12 {
+            e.attrs = [MirAttr { name: String::fromStr("repr"), hasArg: true, arg: String::fromStr("C"), isStr: false }];
+        };
+        defs.push(e);
+    };
     let index: HashMap<String, Int> = HashMap::new();
     names = [
         String::fromStr("Pair"),
@@ -923,21 +966,28 @@ fn testFrameLayouts() -> String ~ {
         String::fromStr("SmallEnum"),
         String::fromStr("WideEnum"),
         String::fromStr("SingleEnum"),
+        String::fromStr("Header"),
+        String::fromStr("CHeader"),
+        String::fromStr("ReordEnum"),
     ];
     for i in 0..size(&names) { index.insertIfAbsent(clone(get(&names, i)), i); };
-    fl = frameLayouts(&types, &index);
+    fl = frameLayouts(&defs, &types, &index);
     cases = [
         frameOk(clone(pair), 16, 8),
         frameOk(frameNamed(1, "E"), 24, 8),
         frameOk(Type::TVariant { name: String::fromStr("EB") }, 24, 8),
         frameOk(frameNamed(3, "Node"), 16, 8),
         frameOk(frameNamed(6, "Empty"), 0, 1),
-        frameOk(frameNamed(7, "WideStruct"), 48, 16),
+        frameOk(frameNamed(7, "WideStruct"), 32, 16),
         frameOk(frameNamed(8, "SmallEnum"), 8, 4),
         frameOk(frameNamed(9, "WideEnum"), 48, 16),
         frameOk(frameNamed(10, "SingleEnum"), 24, 8),
+        frameOk(frameNamed(11, "Header"), 16, 8),
+        frameOk(frameNamed(12, "CHeader"), 24, 8),
+        frameOk(frameNamed(13, "ReordEnum"), 24, 8),
         frameOk(Type::TTuple { elems: [Type::TByte, clone(pair)] }, 24, 8),
-        frameOk(Type::TTuple { elems: [Type::TByte, clone(wideTy), Type::TBool] }, 48, 16),
+        frameOk(Type::TTuple { elems: [Type::TByte, clone(wideTy), Type::TBool] }, 32, 16),
+        frameOk(Type::TTuple { elems: [Type::TByte, Type::TInt, Type::TByte] }, 16, 8),
         frameOk(Type::TUninit { inner: Box::new(clone(pair)) }, 16, 8),
         frameOk(Type::TBlock { inner: Box::new(clone(pair)), region: Region::RSystem }, 0, 1),
         frameOk(Type::TArray { elem: Box::new(clone(pair)), size: Size::SConst { n: 3 } }, 48, 8),
@@ -973,8 +1023,20 @@ fn testFrameLayouts() -> String ~ {
         return String::fromStr("Empty struct field offsets must be []");
     };
     wideOffs = frameVariantFieldOffsetsByName(&index, &fl, String::fromStr("WideStruct"), 0);
-    if wideOffs is Result::Err || !sameIntList(&(wideOffs as Result::Ok).value, [0, 16, 32]) {
-        return String::fromStr("WideStruct field offsets must be [0, 16, 32]");
+    if wideOffs is Result::Err || !sameIntList(&(wideOffs as Result::Ok).value, [0, 16, 1]) {
+        return String::fromStr("WideStruct field offsets must be [0, 16, 1] under Rule 1");
+    };
+    hdrOffs = frameVariantFieldOffsetsByName(&index, &fl, String::fromStr("Header"), 0);
+    if hdrOffs is Result::Err || !sameIntList(&(hdrOffs as Result::Ok).value, [0, 8, 1]) {
+        return String::fromStr("Header field offsets must be [0, 8, 1] under Rule 1");
+    };
+    chdrOffs = frameVariantFieldOffsetsByName(&index, &fl, String::fromStr("CHeader"), 0);
+    if chdrOffs is Result::Err || !sameIntList(&(chdrOffs as Result::Ok).value, [0, 8, 16]) {
+        return String::fromStr("@repr(C) CHeader field offsets must stay [0, 8, 16]");
+    };
+    reOffs = frameVariantFieldOffsetsByName(&index, &fl, String::fromStr("ReordEnum"), 0);
+    if reOffs is Result::Err || !sameIntList(&(reOffs as Result::Ok).value, [8, 16, 9]) {
+        return String::fromStr("ReordEnum::RA offsets must be [8, 16, 9] under Rule 1");
     };
     eTag = frameDeclTagByName(&index, &fl, String::fromStr("E"));
     if eTag is Result::Err { return String::fromStr("E tag query failed"); };
@@ -1022,20 +1084,53 @@ fn testFrameLayouts() -> String ~ {
     if seOffs is Result::Err || !sameIntList(&(seOffs as Result::Ok).value, [8, 16]) {
         return String::fromStr("SingleEnum::Only offsets must be [8, 16]");
     };
-    // Tuple layouts & element offsets from the shared table.
+    // Tuple layouts & element offsets from the shared table (Rule 1 ascending alignment).
     tElems = [Type::TByte, clone(wideTy), Type::TBool];
     tl = frameTupleLayout(&index, &fl, &tElems);
     if tl is Result::Err { return String::fromStr("frameTupleLayout failed on valid tuple"); };
     tlv = (tl as Result::Ok).value;
-    if tlv.layout.size != 48 || tlv.layout.align != 16 || !sameIntList(&tlv.elemOffsets, [0, 16, 32]) {
-        return String::fromStr("tuple (Byte, I128, Bool) layout/offsets mismatch");
+    if tlv.layout.size != 32 || tlv.layout.align != 16 || !sameIntList(&tlv.elemOffsets, [0, 16, 1]) {
+        return String::fromStr("tuple (Byte, I128, Bool) layout/offsets mismatch under Rule 1");
     };
     te1 = frameTupleElemOffset(&index, &fl, &tElems, 1);
     if te1 is Result::Err || (te1 as Result::Ok).value != 16 {
         return String::fromStr("frameTupleElemOffset(1) must be 16");
     };
+    te2 = frameTupleElemOffset(&index, &fl, &tElems, 2);
+    if te2 is Result::Err || (te2 as Result::Ok).value != 1 {
+        return String::fromStr("frameTupleElemOffset(2) must be 1");
+    };
     if !(frameTupleElemOffset(&index, &fl, &tElems, 3) is Result::Err) {
         return String::fromStr("out-of-bounds tuple element offset must fail closed");
+    };
+    // Assert List (addr, len, cap) and Slice (addr, len) header order guard fails closed if violated.
+    seqDef = emptyDefEntry();
+    seqDef.id = 0;
+    seqDef.kind = DefKind::Struct;
+    seqDef.attrs = [MirAttr { name: String::fromStr("model"), hasArg: true, arg: String::fromStr("sequence"), isStr: false }];
+    sliceDef = emptyDefEntry();
+    sliceDef.id = 1;
+    sliceDef.kind = DefKind::Struct;
+    sliceDef.attrs = [MirAttr { name: String::fromStr("model"), hasArg: true, arg: String::fromStr("slice"), isStr: false }];
+    hdrDefs = [seqDef, sliceDef];
+    seqDecl = TypeDecl::DStruct { defId: 0, name: String::fromStr("Seq"), fields: [
+        frameField("addr", Type::TAddr { inner: Box::new(Type::TInt) }),
+        frameField("len", Type::TInt),
+        frameField("cap", Type::TInt)
+    ] };
+    sliceDecl = TypeDecl::DStruct { defId: 1, name: String::fromStr("Slc"), fields: [
+        frameField("addr", Type::TAddr { inner: Box::new(Type::TInt) }),
+        frameField("len", Type::TInt)
+    ] };
+    seqOk = declStorageHeaderOrderError(&hdrDefs, &seqDecl, [0, 8, 16]);
+    sliceOk = declStorageHeaderOrderError(&hdrDefs, &sliceDecl, [0, 8]);
+    if size(&seqOk.bytes) != 0 || size(&sliceOk.bytes) != 0 {
+        return String::fromStr("valid List/Slice header order was refused");
+    };
+    seqBad = declStorageHeaderOrderError(&hdrDefs, &seqDecl, [8, 0, 16]);
+    sliceBad = declStorageHeaderOrderError(&hdrDefs, &sliceDecl, [8, 0]);
+    if size(&seqBad.bytes) = 0 || size(&sliceBad.bytes) = 0 {
+        return String::fromStr("reordered List/Slice header order must fail closed");
     };
     // Fail closed on failed declarations and out-of-bounds indices.
     if !(frameDeclTag(&fl, 2) is Result::Err) || !(frameFieldOffsetAt(&fl, 2, 0, 0) is Result::Err) {
@@ -1096,7 +1191,8 @@ fn testPointerRegAggregateOffsetOrder() -> String ~ {
         String::fromStr("WithZst"),
     ];
     for i in 0..size(&names) { index.insertIfAbsent(clone(get(&names, i)), i); };
-    fl = frameLayouts(&types, &index);
+    let noDefs: List<DefEntry> = [];
+    fl = frameLayouts(&noDefs, &types, &index);
     if size(&fl.decls) < 5 { return String::fromStr("expected 5 settled declarations"); };
     untagged = TagLayout { tagged: false, offset: 0, bytes: 0 };
 
@@ -1161,16 +1257,17 @@ fn testNativeLayoutSafety() -> String ~ {
         Type::TTuple { elems: [Type::TArray { elem: Box::new(Type::TByte), size: Size::SConst { n: maxBytes } }, Type::TInt] },
         Type::TTuple { elems: [Type::TInt, Type::TArray { elem: Box::new(Type::TByte), size: Size::SConst { n: maxBytes - 8 } }] }
     ];
+    let noDefs: List<DefEntry> = [];
     let noTypes: List<TypeDecl> = [];
     let noParams: List<NativeParam> = [];
     for ty in &overflows {
-        s = nativeCallShape(&noTypes, &noParams, Option::Some { value: clone(ty) });
+        s = nativeCallShape(&noDefs, &noTypes, &noParams, Option::Some { value: clone(ty) });
         if !(s is Result::Err) || !(s as Result::Err).error.contains("layout") {
             return String::fromStr("native layout overflow must return an explicit layout error");
         };
     };
     maxArray = Type::TArray { elem: Box::new(Type::TByte), size: Size::SConst { n: maxBytes } };
-    maxShape = nativeCallShape(&noTypes, &noParams, Option::Some { value: maxArray });
+    maxShape = nativeCallShape(&noDefs, &noTypes, &noParams, Option::Some { value: maxArray });
     if maxShape is Result::Err { return String::fromStr("native layout refused a representable maximum-sized array"); };
     node = Type::TNamed { defId: 0, base: String::fromStr("Node"), args: [] };
     cycle = Type::TNamed { defId: 1, base: String::fromStr("InlineCycle"), args: [] };
@@ -1181,13 +1278,13 @@ fn testNativeLayoutSafety() -> String ~ {
         ] },
         TypeDecl::DStruct { defId: 1, name: String::fromStr("InlineCycle"), fields: [Field { name: String::fromStr("next"), ty: clone(cycle) }] }
     ];
-    s = nativeCallShape(&types, &noParams, Option::Some { value: node });
+    s = nativeCallShape(&noDefs, &types, &noParams, Option::Some { value: node });
     if s is Result::Err { return String::fromStr("native layout refused a valid pointer cycle"); };
     shape = (s as Result::Ok).value;
     if !(shape.result is Option::Some) { return String::fromStr("native layout lost the Node result"); };
     ret = (shape.result as Option::Some).value;
     if !nativeDirect(&ret, "{ i64, ptr }") { return String::fromStr("native layout must retain the recursive Node pointer"); };
-    bad = nativeCallShape(&types, &noParams, Option::Some { value: cycle });
+    bad = nativeCallShape(&noDefs, &types, &noParams, Option::Some { value: cycle });
     if !(bad is Result::Err) || !(bad as Result::Err).error.contains("layout") {
         return String::fromStr("native layout must reject a recursive inline value");
     };
@@ -1233,6 +1330,7 @@ fn testVerifyFrameLayout() -> String ~ {
 };
 
 fn testNativeGraphLayout() -> String ~ {
+    let noDefs: List<DefEntry> = [];
     let noParams: List<NativeParam> = [];
     a = Type::TNamed { defId: 0, base: String::fromStr("A"), args: [] };
     wrongA = Type::TNamed { defId: 9, base: String::fromStr("A"), args: [] };
@@ -1244,7 +1342,7 @@ fn testNativeGraphLayout() -> String ~ {
             Field { name: String::fromStr("back"), ty: Type::TAddr { inner: Box::new(backEdge) } }
         ] }
     ];
-    if nativeCallShape(&invalid, &noParams, Option::Some { value: wrap }) is Result::Ok {
+    if nativeCallShape(&noDefs, &invalid, &noParams, Option::Some { value: wrap }) is Result::Ok {
         return String::fromStr("native graph cache hid an invalid type argument on a pointer back-edge");
     };
     for withPointers in [false, true] {
@@ -1260,7 +1358,7 @@ fn testNativeGraphLayout() -> String ~ {
             ] });
             prev = Type::TNamed { defId: i, base: name, args: [] };
         };
-        s = nativeCallShape(&graph, &noParams, Option::Some { value: clone(prev) });
+        s = nativeCallShape(&noDefs, &graph, &noParams, Option::Some { value: clone(prev) });
         if s is Result::Err { return (s as Result::Err).error; };
         shape = (s as Result::Ok).value;
         if !(shape.result is Option::Some) { return String::fromStr("native shared DAG lost the result"); };
@@ -1270,7 +1368,7 @@ fn testNativeGraphLayout() -> String ~ {
         } else {
             if r.layout.size != 0 || !(r.pass is NativePass::Indirect) { return String::fromStr("native inline DAG lost its zero-size layout"); };
             mixed = Type::TTuple { elems: [prev, Type::TAddr { inner: Box::new(Type::TInt) }] };
-            ms = nativeCallShape(&graph, &noParams, Option::Some { value: mixed });
+            ms = nativeCallShape(&noDefs, &graph, &noParams, Option::Some { value: mixed });
             if ms is Result::Err { return (ms as Result::Err).error; };
             mr = (ms as Result::Ok).value.result;
             if !(mr is Option::Some) || !nativeDirect((mr as Option::Some).value, "{ ptr }") {
@@ -1292,15 +1390,16 @@ fn testNativeLifetimeArg() -> String ~ {
         TypeDecl::DStruct { defId: 1, name: String::fromStr("Outer<Wrap<Int>>"), fields: [] }
     ];
     if typeNamedKey(&valid) != typeNamedKey(&unerased) { return String::fromStr("lifetime argument fixture must share the type argument's key"); };
+    let noDefs: List<DefEntry> = [];
     validTypes = [valid, validNested];
     for ty in &validTypes {
-        if nativeCallShape(&types, &noParams, Option::Some { value: clone(ty) }) is Result::Err {
+        if nativeCallShape(&noDefs, &types, &noParams, Option::Some { value: clone(ty) }) is Result::Err {
             return String::fromStr("native ABI refused a valid erased type argument");
         };
     };
     unerasedTypes = [unerased, unerasedNested];
     for ty in &unerasedTypes {
-        r = nativeCallShape(&types, &noParams, Option::Some { value: clone(ty) });
+        r = nativeCallShape(&noDefs, &types, &noParams, Option::Some { value: clone(ty) });
         if !(r is Result::Err) || !(r as Result::Err).error.contains("Unsupported erased native boundary type") {
             return String::fromStr("native ABI accepted an unerased lifetime argument as a type argument");
         };
@@ -1366,16 +1465,17 @@ fn testNativeDeepKey() -> String ~ {
     right = Type::TNamed { defId: 0, base: String::fromStr("Wrap"), args: [GenericArg::TypeArg { ty: huge }] };
     key = typeNamedKey(&left);
     if key = typeNamedKey(&right) { return String::fromStr("deep type arguments that differ below depth 64 share a key"); };
+    let noDefs: List<DefEntry> = [];
     types = [TypeDecl::DStruct { defId: 0, name: key, fields: [] }];
     leftOnly = [NativeParam { ty: clone(left), mode: NativeMode::Owned }];
-    if nativeCallShape(&types, &leftOnly, Option::None) is Result::Err {
+    if nativeCallShape(&noDefs, &types, &leftOnly, Option::None) is Result::Err {
         return String::fromStr("native lookup refused a declared type nested 64 deep");
     };
     for reverse in [false, true] {
         a = if reverse { clone(right) } else { clone(left) };
         b = if reverse { clone(left) } else { clone(right) };
         params = [NativeParam { ty: a, mode: NativeMode::Owned }, NativeParam { ty: b, mode: NativeMode::Owned }];
-        r = nativeCallShape(&types, &params, Option::None);
+        r = nativeCallShape(&noDefs, &types, &params, Option::None);
         if !(r is Result::Err) || !(r as Result::Err).error.contains("Unsupported erased native boundary type") {
             return String::fromStr("native lookup must refuse an undeclared deep type regardless of argument order");
         };
