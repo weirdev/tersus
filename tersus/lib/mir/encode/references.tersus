@@ -8,6 +8,7 @@ import data::validator::validator {
     ExecutionStep,
     ValidatorBuiltin,
     ValidatorFn,
+    ValidatorRelation,
     ValueRef,
     fnBuiltin,
     fnSymbol
@@ -61,11 +62,10 @@ import mir::encode::analysis {
 };
 import mir::encode::checks { localTypeOf };
 import mir::encode::composites { TypedSteps, typeFacts, typeSteps, validOperand };
-import mir::encode::contracts { appendSteps, applyEntryContractDefs };
+import mir::encode::contracts { appendSteps, appendStepsPush, applyEntryContractDefs };
 import mir::encode::refstate {
     TypedPlaceResult,
     ViewBinding,
-    badTypedPlace,
     badTypedSteps,
     checkedWhenStale,
     completeTargets,
@@ -89,17 +89,29 @@ import mir::encode::types { ProgramEnv };
 import mir::encode::wire {
     BuildState,
     EncStep,
+    GhostInt,
     StepsResult,
     ValidatorSymbol,
     applySymStep,
     assignStep,
     assumeStep,
     copyProofValueMeta,
+    firstAssignInRange,
+    firstHavocInRange,
     freshLocal,
+    ghostSnapSteps,
     havocStep,
     internSymbol,
+    isAssignOfStep,
+    lemmaFirstAssignAt,
+    lemmaFirstAssignPrefix,
+    lemmaFirstHavocAppendRight,
+    lemmaFirstHavocAt,
+    lemmaFirstHavocPrefix,
+    lemmaFirstHavocWidenLo,
     localRef,
     operandAt,
+    operandAtIn,
     termRef
 };
 import mir::full::records { EnvEntry };
@@ -148,18 +160,41 @@ struct CallProofResult {
     pub args: List<List<Token>>
 };
 @noinline
-fn badCallProof(extra: List<AstNode>, state: BuildState) -> CallProofResult ~ {
+fn refBadTypedSteps(extra: List<AstNode>, state: BuildState) -> TypedStepsAcc
+    [{}]
+    [{ affirm return.ok === false; affirm size(return.steps) = 0; }]
+{
+    return TypedStepsAcc { ok: false, extra: extra, steps: [], state: state };
+};
+@noinline
+fn refBadTypedPlace(extra: List<AstNode>, state: BuildState) -> TypedPlaceResult
+    [{}]
+    [{ affirm return.ok === false; affirm size(return.steps) = 0; }]
+{
+    return TypedPlaceResult { ok: false, extra: extra, steps: [], value: termRef(0), state: state };
+};
+@noinline
+fn badCallProof(extra: List<AstNode>, state: BuildState) -> CallProofResult
+    [{}]
+    [{ affirm return.ok === false; affirm size(return.steps) = 0; }]
+{
     return CallProofResult {
         ok: false, extra: extra, steps: [], posts: [], heldPosts: [], state: state,
         dest: 0, target: 0, isDirect: false, calleeName: String::new(), args: []
     };
 };
 @noinline
-fn badAltWrites(extra: List<AstNode>, state: BuildState) -> AltWritesResult ~ {
+fn badAltWrites(extra: List<AstNode>, state: BuildState) -> AltWritesResult
+    [{}]
+    [{ affirm return.ok === false; affirm size(return.steps) = 0; }]
+{
     return AltWritesResult { ok: false, extra: extra, steps: [], checked: [], state: state };
 };
 @noinline
-fn badHeldArg(extra: List<AstNode>, state: BuildState) -> HeldArgAcc ~ {
+fn badHeldArg(extra: List<AstNode>, state: BuildState) -> HeldArgAcc
+    [{}]
+    [{ affirm return.ok === false; affirm size(return.steps) = 0; }]
+{
     return HeldArgAcc { ok: false, extra: extra, steps: [], checked: [], state: state };
 };
 fn sortedIntSet(set: &HashSet<Int>) -> List<Int> ~ {
@@ -171,28 +206,83 @@ fn sortedIntSet(set: &HashSet<Int>) -> List<Int> ~ {
     d = sortIntsInPlace(&mut out);
     return out;
 };
-fn isIndexStep(st: &RefStepVal) -> Bool ~ {
+fn isIndexStep(st: &RefStepVal) -> Bool
+    [{}]
+    [{
+        affirm return === true => (*st) is RefStepVal::RefIndex;
+        affirm (*st) is RefStepVal::RefIndex => return === true;
+    }]
+{
     match st {
         RefStepVal::RefIndex { op: u } => { return true; },
         RefStepVal::RefField { owner: uo, field: uf } => { return false; },
         RefStepVal::RefTupleIndex { index: ui } => { return false; },
     };
 };
-fn hasIndexStep(steps: &List<RefStepVal>) -> Bool ~ {
-    for st in steps { if isIndexStep(st) { return true; }; };
+fn hasIndexStep(steps: &List<RefStepVal>) -> Bool
+    [{}]
+    [{
+        affirm forall i in 0..size(steps): return === false => isIndexStep(get(steps, i)) === false;
+    }]
+{
+    n = size(steps);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(steps);
+            affirm forall k in 0..i: isIndexStep(get(steps, k)) === false;
+        }]
+        shrinks n - i
+    {
+        if isIndexStep(&get(*steps, i)) { return true; };
+        i = i + 1;
+    };
     return false;
 };
-fn hasNullPath(paths: &List<List<RefStepVal>>) -> Bool ~ {
-    for p in paths { if size(p) = 0 { return true; }; };
+fn hasNullPath(paths: &List<List<RefStepVal>>) -> Bool
+    [{}]
+    [{ affirm forall i in 0..size(paths): return === false => size(get(paths, i)) > 0; }]
+{
+    n = size(paths);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(paths);
+            affirm forall k in 0..i: size(get(paths, k)) > 0;
+        }]
+        shrinks n - i
+    {
+        if size(&get(*paths, i)) = 0 { return true; };
+        i = i + 1;
+    };
     return false;
 };
-fn keepsShape(alias: &AliasEffects, local: Int) -> Bool ~ {
+fn keepsShape(alias: &AliasEffects, local: Int) -> Bool
+    [{}]
+    [{
+        affirm HashSet::contains(alias.refRoots, local) === true => return === false;
+        affirm HashSet::contains(alias.refRoots, local) === false
+            => HashMap::lookupIndex(alias.escapedPaths, local) < 0
+            => return === true;
+    }]
+{
     if alias.refRoots.contains(&local) { return false; };
     epIdx = alias.escapedPaths.lookupIndex(&local);
     if epIdx < 0 { return true; };
     return !hasNullPath(alias.escapedPaths.valueRefAt(epIdx));
 };
-fn equalUnder(fnVal: ValidatorFn, oldVal: ValueRef, newVal: ValueRef, b0: BuildState) -> StepsResult ~ {
+fn equalUnder(fnVal: ValidatorFn, oldVal: ValueRef, newVal: ValueRef, b0: BuildState) -> StepsResult
+    [{}]
+    [{
+        affirm return.ok === true;
+        affirm size(return.steps) = 3;
+        affirm get(return.steps, 2).step is ExecutionStep::Assume;
+        affirm (get(return.steps, 2).step as ExecutionStep::Assume).relation === ValidatorRelation::Equal;
+    }] ~ {
     a1 = freshLocal(b0);
     a2 = freshLocal(a1.state);
     was = a1.id;
@@ -204,7 +294,12 @@ fn equalUnder(fnVal: ValidatorFn, oldVal: ValueRef, newVal: ValueRef, b0: BuildS
     ];
     return StepsResult { ok: true, steps: steps, state: a2.state };
 };
-fn keptAlong(penv: &ProgramEnv, ty: &List<Token>, paths: &List<List<RefStepVal>>, oldVal: ValueRef, newVal: ValueRef, b0: BuildState) -> StepsResult ~ {
+fn keptAlong(penv: &ProgramEnv, ty: &List<Token>, paths: &List<List<RefStepVal>>, oldVal: ValueRef, newVal: ValueRef, b0: BuildState) -> StepsResult
+    [{}]
+    [{
+        affirm hasNullPath(paths) === true => return.ok === true;
+        affirm hasNullPath(paths) === true => size(return.steps) = 0;
+    }] ~ {
     if hasNullPath(paths) { return StepsResult { ok: true, steps: [], state: b0 }; };
     if wordIs(ty, 0, "array") || listElement(&penv.storage, ty) is Option::Some {
         return equalUnder(fnBuiltin(ValidatorBuiltin::Size), oldVal, newVal, b0);
@@ -317,7 +412,12 @@ fn shapeKept(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, local: Int, o
     return keptAlong(penv, &ty, &emptyPaths, oldVal, localRef(local), b0);
 };
 // Matches SelfHostedMir.havocOne.
-fn maybeShapeKept(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, local: Int, oldRef: ValueRef, state: BuildState) -> StepsResult ~ {
+fn maybeShapeKept(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, local: Int, oldRef: ValueRef, state: BuildState) -> StepsResult
+    [{}]
+    [{
+        affirm keepsShape(ctx.alias, local) === false => return.ok === true;
+        affirm keepsShape(ctx.alias, local) === false => size(return.steps) = 0;
+    }] ~ {
     if !keepsShape(&ctx.alias, local) { return StepsResult { ok: true, steps: [], state: state }; };
     return shapeKept(penv, ctx, fnInfo, local, oldRef, state);
 };
@@ -401,6 +501,224 @@ fn observedIgnoringExtractedMutLeaf(
     };
     return cur.contains(&local);
 };
+ghost fn ghostLenSteps(xs: &List<EncStep>) -> Int [{}] [{ affirm return = size(xs); }] {
+    return size(xs);
+};
+
+ghost fn lemmaPrefixTrans(
+    orig: &List<EncStep>,
+    mid: &List<EncStep>,
+    out: &List<EncStep>,
+    n0: Int
+) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm n0 <= size(orig);
+        affirm n0 <= size(mid);
+        affirm size(mid) <= size(out);
+        affirm forall i in 0..n0: get(mid, i) === get(orig, i);
+        affirm forall i in 0..size(mid): get(out, i) === get(mid, i);
+    }]
+    [{ affirm forall i in 0..n0: get(out, i) === get(orig, i); }]
+{
+    j = 0;
+    while j < n0
+        [{
+            affirm j >= 0;
+            affirm j <= n0;
+            affirm n0 <= size(orig);
+            affirm n0 <= size(mid);
+            affirm size(mid) <= size(out);
+            affirm forall i in 0..j: get(out, i) === get(orig, i);
+        }]
+        shrinks n0 - j
+    {
+        affirm get(out, j) === get(mid, j);
+        affirm get(mid, j) === get(orig, j);
+        j = j + 1;
+    };
+    return 0;
+};
+
+ghost fn lemmaStepHavocAt(
+    locals: &List<Int>,
+    idx: Int,
+    defined: &HashSet<Int>,
+    prevLen: Int,
+    nextSteps: &List<EncStep>
+) -> Int
+    [{
+        affirm idx >= 0;
+        affirm idx < size(locals);
+        affirm prevLen >= 0;
+        affirm prevLen <= size(nextSteps);
+        affirm HashSet::contains(defined, get(locals, idx)) === true
+            => firstHavocInRange(nextSteps, prevLen, size(nextSteps), get(locals, idx))
+                < size(nextSteps);
+    }]
+    [{
+        affirm HashSet::contains(defined, get(locals, idx)) === true
+            => firstHavocInRange(nextSteps, 0, size(nextSteps), get(locals, idx)) < size(nextSteps);
+    }]
+{
+    loc = get(*locals, idx);
+    if defined.contains(&loc) {
+        d = lemmaFirstHavocWidenLo(nextSteps, 0, prevLen, size(nextSteps), loc);
+    };
+    return 0;
+};
+
+ghost fn lemmaPreserveHavocsPrefix(
+    locals: &List<Int>,
+    limit: Int,
+    defined: &HashSet<Int>,
+    a: &List<EncStep>,
+    b: &List<EncStep>
+) -> Int
+    [{
+        affirm limit >= 0;
+        affirm limit <= size(locals);
+        affirm size(b) >= size(a);
+        affirm forall i in 0..size(a): get(b, i) === get(a, i);
+        affirm forall k in 0..limit: HashSet::contains(defined, get(locals, k)) === true
+            => firstHavocInRange(a, 0, size(a), get(locals, k)) < size(a);
+    }]
+    [{
+        affirm forall k in 0..limit: HashSet::contains(defined, get(locals, k)) === true
+            => firstHavocInRange(b, 0, size(b), get(locals, k)) < size(b);
+    }]
+{
+    j = 0;
+    while j < limit
+        [{
+            affirm j >= 0;
+            affirm j <= limit;
+            affirm limit <= size(locals);
+            affirm forall k in 0..j: HashSet::contains(defined, get(locals, k)) === true
+                => firstHavocInRange(b, 0, size(b), get(locals, k)) < size(b);
+        }]
+        shrinks limit - j
+    {
+        loc = get(*locals, j);
+        if defined.contains(&loc) {
+            d0 = lemmaFirstHavocPrefix(a, b, 0, size(a), size(b), loc);
+        };
+        j = j + 1;
+    };
+    return 0;
+};
+
+ghost fn lemmaHavocAllAppended(
+    pref: &List<EncStep>,
+    hav: &List<EncStep>,
+    mid: &List<EncStep>,
+    out: &List<EncStep>,
+    locals: &List<Int>,
+    defined: &HashSet<Int>
+) -> Int
+    [{
+        affirm size(mid) = size(pref) + size(hav);
+        affirm forall j in 0..size(hav): get(mid, size(pref) + j) === get(hav, j);
+        affirm size(out) >= size(mid);
+        affirm forall i in 0..size(mid): get(out, i) === get(mid, i);
+        affirm forall k in 0..size(locals): HashSet::contains(defined, get(locals, k)) === true
+            => firstHavocInRange(hav, 0, size(hav), get(locals, k)) < size(hav);
+    }]
+    [{
+        affirm forall k in 0..size(locals): HashSet::contains(defined, get(locals, k)) === true
+            => firstHavocInRange(out, 0, size(out), get(locals, k)) < size(out);
+    }]
+{
+    n = size(locals);
+    j = 0;
+    while j < n
+        [{
+            affirm j >= 0;
+            affirm j <= n;
+            affirm n = size(locals);
+            affirm forall k in 0..j: HashSet::contains(defined, get(locals, k)) === true
+                => firstHavocInRange(out, 0, size(out), get(locals, k)) < size(out);
+        }]
+        shrinks n - j
+    {
+        loc = get(*locals, j);
+        if defined.contains(&loc) {
+            d1 = lemmaFirstHavocAppendRight(pref, hav, mid, loc);
+            d2 = lemmaFirstHavocPrefix(mid, out, 0, size(mid), size(out), loc);
+        };
+        j = j + 1;
+    };
+    return 0;
+};
+
+fn pushTwoSteps(out: List<EncStep>, a: EncStep, b: EncStep) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) = size(out) + 2;
+        affirm forall i in 0..size(out): get(return, i) === get(out, i);
+        affirm get(return, size(out)) === a;
+        affirm get(return, size(out) + 1) === b;
+    }]
+{
+    n0 = size(&out);
+    ghost g0 = ghostSnapSteps(&out);
+    res = out;
+    res.push(a);
+    ghost g1 = ghostSnapSteps(&res);
+    res.push(b);
+    ghost d = lemmaPrefixTrans(&g0, &g1, &res, n0);
+    return res;
+};
+
+fn appendSteps2(a: List<EncStep>, b: &List<EncStep>, c: &List<EncStep>) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) = size(a) + size(b) + size(c);
+        affirm forall i in 0..size(a): get(return, i) === get(a, i);
+    }]
+{
+    n0 = size(&a);
+    ghost g0 = ghostSnapSteps(&a);
+    s1 = appendSteps(a, b);
+    ghost g1 = ghostSnapSteps(&s1);
+    s2 = appendSteps(s1, c);
+    ghost d = lemmaPrefixTrans(&g0, &g1, &s2, n0);
+    return s2;
+};
+
+fn appendSteps3(a: List<EncStep>, b: &List<EncStep>, c: &List<EncStep>, d: &List<EncStep>) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) = size(a) + size(b) + size(c) + size(d);
+        affirm forall i in 0..size(a): get(return, i) === get(a, i);
+    }]
+{
+    n0 = size(&a);
+    ghost g0 = ghostSnapSteps(&a);
+    s1 = appendSteps2(a, b, c);
+    ghost g1 = ghostSnapSteps(&s1);
+    s2 = appendSteps(s1, d);
+    ghost dt = lemmaPrefixTrans(&g0, &g1, &s2, n0);
+    return s2;
+};
+
+fn appendSteps4Push(a: List<EncStep>, b: &List<EncStep>, c: &List<EncStep>, d: &List<EncStep>, e: &List<EncStep>, last: EncStep) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) = size(a) + size(b) + size(c) + size(d) + size(e) + 1;
+        affirm forall i in 0..size(a): get(return, i) === get(a, i);
+        affirm get(return, size(return) - 1) === last;
+    }]
+{
+    n0 = size(&a);
+    ghost g0 = ghostSnapSteps(&a);
+    s1 = appendSteps3(a, b, c, d);
+    ghost g1 = ghostSnapSteps(&s1);
+    s2 = appendStepsPush(s1, e, last);
+    ghost dt = lemmaPrefixTrans(&g0, &g1, &s2, n0);
+    return s2;
+};
+
 fn havocOneWithSkip(
     penv: &ProgramEnv,
     ctx: &RefContext,
@@ -410,31 +728,42 @@ fn havocOneWithSkip(
     local: Int,
     skipObs: Bool,
     acc: TypedStepsAcc
-) -> TypedStepsAcc ~ {
+) -> TypedStepsAcc [{}] [{
+    affirm acc.ok === false => return.ok === false;
+    affirm return.ok === true => size(return.steps) >= size(acc.steps) + 2;
+    affirm forall i in 0..size(acc.steps): return.ok === true => get(return.steps, i) === get(acc.steps, i);
+    affirm return.ok === true => get(return.steps, size(acc.steps) + 1).step === ExecutionStep::Havoc { local: local };
+    affirm return.ok === true => firstHavocInRange(return.steps, size(acc.steps), size(return.steps), local) < size(return.steps);
+}] ~ {
     if !acc.ok { return acc; };
     accExtra = acc.extra;
     accSteps = acc.steps;
     accState = acc.state;
+    n0 = size(&accSteps);
     obs = if skipObs { false } else { observed(ctx, &accState, local) };
     alloc = freshLocal(accState);
     oldLocal = alloc.id;
     save = assignStep(oldLocal, localRef(local));
     sk = maybeShapeKept(penv, ctx, fnInfo, local, localRef(oldLocal), alloc.state);
-    if !sk.ok { return badTypedSteps(accExtra, sk.state); };
+    if !sk.ok { return refBadTypedSteps(accExtra, sk.state); };
     skSteps = sk.steps;
     skState = sk.state;
     tf = maybeObsTypeSteps(obs, penv, fnInfo, local, accExtra, skState);
-    if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
+    if !tf.ok { return refBadTypedSteps(tf.extra, tf.state); };
     tfExtra = tf.extra;
     tfSteps = tf.steps;
     tfState = tf.state;
     reb = rebindThrough(&ctx.alias, hasDefined, defined, local, tfState);
-    if !reb.ok { return badTypedSteps(tfExtra, reb.state); };
-    steps = accSteps; steps.push(save); steps.push(havocStep(local));
-    steps = appendSteps(steps, &skSteps);
-    steps = appendSteps(steps, &tfSteps);
-    steps = appendSteps(steps, &reb.steps);
-    return TypedStepsAcc { ok: true, extra: tfExtra, steps: steps, state: reb.state };
+    if !reb.ok { return refBadTypedSteps(tfExtra, reb.state); };
+    ghost origSteps = ghostSnapSteps(&accSteps);
+    steps0 = pushTwoSteps(accSteps, save, havocStep(local));
+    ghost dAt = lemmaFirstHavocAt(&steps0, n0, size(&steps0), n0 + 1, local);
+    ghost s0 = ghostSnapSteps(&steps0);
+    steps3 = appendSteps3(steps0, &skSteps, &tfSteps, &reb.steps);
+    ghost dP = lemmaFirstHavocPrefix(&s0, &steps3, n0, ghostLenSteps(&s0), ghostLenSteps(&steps3), local);
+    ghost dTOrig = lemmaPrefixTrans(&origSteps, &s0, &steps3, n0);
+    affirm get(steps3, n0 + 1) === get(s0, n0 + 1);
+    return TypedStepsAcc { ok: true, extra: tfExtra, steps: steps3, state: reb.state };
 };
 fn havocOne(
     penv: &ProgramEnv,
@@ -444,7 +773,13 @@ fn havocOne(
     defined: &HashSet<Int>,
     local: Int,
     acc: TypedStepsAcc
-) -> TypedStepsAcc ~ {
+) -> TypedStepsAcc [{}] [{
+    affirm acc.ok === false => return.ok === false;
+    affirm return.ok === true => size(return.steps) >= size(acc.steps) + 2;
+    affirm forall i in 0..size(acc.steps): return.ok === true => get(return.steps, i) === get(acc.steps, i);
+    affirm return.ok === true => get(return.steps, size(acc.steps) + 1).step === ExecutionStep::Havoc { local: local };
+    affirm return.ok === true => firstHavocInRange(return.steps, size(acc.steps), size(return.steps), local) < size(return.steps);
+}] ~ {
     return havocOneWithSkip(penv, ctx, fnInfo, hasDefined, defined, local, false, acc);
 };
 fn havocIfDefinedWithSkip(
@@ -456,7 +791,18 @@ fn havocIfDefinedWithSkip(
     local: Int,
     skipObs: Bool,
     acc: TypedStepsAcc
-) -> TypedStepsAcc ~ {
+) -> TypedStepsAcc
+    [{}]
+    [{
+        affirm acc.ok === false => return.ok === false;
+        affirm return.ok === true => size(return.steps) >= size(acc.steps);
+        affirm forall i in 0..size(acc.steps): return.ok === true
+            => get(return.steps, i) === get(acc.steps, i);
+        affirm return.ok === true
+            => HashSet::contains(defined, local) === true
+            => firstHavocInRange(return.steps, size(acc.steps), size(return.steps), local)
+                < size(return.steps);
+    }] ~ {
     if !acc.ok || !defined.contains(&local) { return acc; };
     return havocOneWithSkip(penv, ctx, fnInfo, hasDefined, defined, local, skipObs, acc);
 };
@@ -470,11 +816,40 @@ fn havocAllWithSkip(
     skipObsLocals: &List<Int>,
     extra: List<AstNode>,
     b0: BuildState
-) -> TypedStepsAcc ~ {
+) -> TypedStepsAcc
+    [{}]
+    [{
+        affirm forall idx in 0..size(locals): return.ok === true
+            => hasDefined === true
+            => HashSet::contains(defined, get(locals, idx)) === true
+            => firstHavocInRange(return.steps, 0, size(return.steps), get(locals, idx))
+                < size(return.steps);
+    }] ~ {
     acc = TypedStepsAcc { ok: true, extra: extra, steps: [], state: b0 };
     if !hasDefined { return acc; };
-    for l in locals {
-        acc = havocIfDefinedWithSkip(penv, ctx, fnInfo, hasDefined, defined, l, intListHas(skipObsLocals, l), acc);
+    n = size(locals);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(locals);
+            affirm acc.ok === true;
+            affirm forall k in 0..i: HashSet::contains(defined, get(locals, k)) === true
+                => firstHavocInRange(acc.steps, 0, size(acc.steps), get(locals, k))
+                    < size(acc.steps);
+        }]
+        shrinks n - i
+    {
+        loc = get(*locals, i);
+        prevLen = size(&acc.steps);
+        ghost prevSteps = ghostSnapSteps(&acc.steps);
+        next = havocIfDefinedWithSkip(penv, ctx, fnInfo, hasDefined, defined, loc, intListHas(skipObsLocals, loc), acc);
+        if !next.ok { return next; };
+        ghost dPres = lemmaPreserveHavocsPrefix(locals, i, defined, &prevSteps, &next.steps);
+        ghost dCur = lemmaStepHavocAt(locals, i, defined, prevLen, &next.steps);
+        acc = next;
+        i = i + 1;
     };
     return acc;
 };
@@ -487,7 +862,15 @@ fn havocAll(
     locals: &List<Int>,
     extra: List<AstNode>,
     b0: BuildState
-) -> TypedStepsAcc ~ {
+) -> TypedStepsAcc
+    [{}]
+    [{
+        affirm forall idx in 0..size(locals): return.ok === true
+            => hasDefined === true
+            => HashSet::contains(defined, get(locals, idx)) === true
+            => firstHavocInRange(return.steps, 0, size(return.steps), get(locals, idx))
+                < size(return.steps);
+    }] ~ {
     let emptySkip: List<Int> = [];
     return havocAllWithSkip(penv, ctx, fnInfo, hasDefined, defined, locals, &emptySkip, extra, b0);
 };
@@ -497,15 +880,23 @@ fn freshOf(
     refTy: &List<Token>,
     extra: List<AstNode>,
     b0: BuildState
-) -> TypedPlaceResult ~ {
+) -> TypedPlaceResult
+    [{}]
+    [{
+        affirm return.ok === true => size(return.steps) >= 1;
+        affirm return.ok === true => get(return.steps, 0).step is ExecutionStep::Havoc;
+    }] ~ {
     innerTy = unref(refTy);
-    if !invariantFree(penv, &innerTy) { return badTypedPlace(extra, b0); };
+    if !invariantFree(penv, &innerTy) { return refBadTypedPlace(extra, b0); };
     alloc = freshLocal(b0);
     local = alloc.id;
     val = localRef(local);
     tf = typeFacts(penv, fnInfo, local, &innerTy, TypedSteps { ok: true, extra: extra, steps: [], state: alloc.state });
-    if !tf.ok { return badTypedPlace(tf.extra, tf.state); };
-    steps = appendSteps([havocStep(local)], &tf.steps);
+    if !tf.ok { return refBadTypedPlace(tf.extra, tf.state); };
+    let hSteps: List<EncStep> = [havocStep(local)];
+    ghost hSnap = ghostSnapSteps(&hSteps);
+    steps = appendSteps(hSteps, &tf.steps);
+    affirm get(steps, 0) === get(hSnap, 0);
     return TypedPlaceResult { ok: true, extra: tf.extra, steps: steps, value: val, state: tf.state };
 };
 fn readHolderPointee(
@@ -656,12 +1047,108 @@ fn holderUpdates(
     };
     return TypedStepsAcc { ok: true, extra: curExtra, steps: steps, state: curState };
 };
-fn assignsLocalStep(s: &EncStep, programLocalLimit: Int) -> Bool ~ {
+fn assignsLocalStep(s: &EncStep, programLocalLimit: Int) -> Bool
+    [{}]
+    [{
+        affirm return === true => s.step is ExecutionStep::Assign;
+        affirm return === true => (s.step as ExecutionStep::Assign).local >= 0;
+        affirm return === true => (s.step as ExecutionStep::Assign).local < programLocalLimit;
+        affirm s.step is ExecutionStep::Assign
+            => (s.step as ExecutionStep::Assign).local >= 0
+            => (s.step as ExecutionStep::Assign).local < programLocalLimit
+            => return === true;
+    }]
+{
     if s.step is ExecutionStep::Assign {
         loc = (s.step as ExecutionStep::Assign).local;
-        return loc >= 0 && loc < programLocalLimit;
+        if loc >= 0 { if loc < programLocalLimit { return true; }; };
     };
     return false;
+};
+ghost fn lemmaPushPreservesNoProgAssign(prev: &List<EncStep>, next: &List<EncStep>, n0: Int, limit: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm n0 <= size(prev);
+        affirm size(next) = size(prev) + 1;
+        affirm forall i in 0..size(prev): get(next, i) === get(prev, i);
+        affirm forall k in n0..size(prev): assignsLocalStep(get(prev, k), limit) === false;
+        affirm assignsLocalStep(get(next, size(prev)), limit) === false;
+    }]
+    [{ affirm forall k in n0..size(next): assignsLocalStep(get(next, k), limit) === false; }]
+{
+    j = n0;
+    m = size(prev);
+    while j < m
+        [{
+            affirm j >= n0;
+            affirm j <= m;
+            affirm m = size(prev);
+            affirm n0 <= m;
+            affirm size(next) = m + 1;
+            affirm forall k in n0..j: assignsLocalStep(get(next, k), limit) === false;
+        }]
+        shrinks m - j
+    {
+        affirm get(next, j) === get(prev, j);
+        affirm assignsLocalStep(get(prev, j), limit) === false;
+        j = j + 1;
+    };
+    affirm assignsLocalStep(get(next, m), limit) === false;
+    return 0;
+};
+fn pushStepIfNotProgramAssign(out: List<EncStep>, s: &EncStep, limit: Int, ghost n0: GhostInt) -> List<EncStep>
+    [{
+        affirm n0.v >= 0;
+        affirm n0.v <= size(out);
+        affirm forall k in n0.v..size(out): assignsLocalStep(get(out, k), limit) === false;
+    }]
+    [{
+        affirm size(return) >= size(out);
+        affirm forall i in 0..size(out): get(return, i) === get(out, i);
+        affirm forall k in n0.v..size(return): assignsLocalStep(get(return, k), limit) === false;
+    }]
+{
+    if assignsLocalStep(s, limit) { return out; };
+    ghost prev = ghostSnapSteps(&out);
+    res = out;
+    res.push(clone(*s));
+    ghost dP = lemmaPushPreservesNoProgAssign(&prev, &res, n0.v, limit);
+    return res;
+};
+fn appendFilteredHolderSteps(checks: List<EncStep>, hcSteps: &List<EncStep>, limit: Int) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(checks);
+        affirm forall i in 0..size(checks): get(return, i) === get(checks, i);
+        affirm forall k in size(checks)..size(return): assignsLocalStep(get(return, k), limit) === false;
+    }]
+{
+    n0 = size(&checks);
+    ghost g0 = GhostInt { v: n0 };
+    ghost orig = ghostSnapSteps(&checks);
+    out = checks;
+    m = size(hcSteps);
+    j = 0;
+    while j < m
+        [{
+            affirm j >= 0;
+            affirm j <= m;
+            affirm m = size(hcSteps);
+            affirm n0 = size(checks);
+            affirm g0.v = n0;
+            affirm orig === checks;
+            affirm size(out) >= n0;
+            affirm forall i in 0..n0: get(out, i) === get(checks, i);
+            affirm forall k in n0..size(out): assignsLocalStep(get(out, k), limit) === false;
+        }]
+        shrinks m - j
+    {
+        ghost sPrev = ghostSnapSteps(&out);
+        out = pushStepIfNotProgramAssign(out, &get(*hcSteps, j), limit, g0);
+        ghost tF = lemmaPrefixTrans(&orig, &sPrev, &out, n0);
+        j = j + 1;
+    };
+    return out;
 };
 fn transitiveHolders(ctx: &RefContext, hasDefined: Bool, defined: &HashSet<Int>, roots: &List<Int>) -> List<Int> ~ {
     seen = [];
@@ -717,9 +1204,7 @@ fn alternativeWrites(
         hc = holderUpdates(penv, ctx, fnInfo, &emptyChecked, curHasDef, &curDef, &seenOwner, p.root, upd.value, upd.extra, upd.state);
         if !hc.ok { return badAltWrites(hc.extra, hc.state); };
         checks = appendSteps(checks, &upd.steps);
-        for s in &hc.steps {
-            if !assignsLocalStep(s, hc.state.programLocalLimit) { checks.push(clone(s)); };
-        };
+        checks = appendFilteredHolderSteps(checks, &hc.steps, hc.state.programLocalLimit);
         curExtra = hc.extra;
         curState = hc.state;
     };
@@ -806,7 +1291,9 @@ fn isCellOrPermLocal(penv: &ProgramEnv, fnInfo: &FnInfo, l: Int) -> Bool ~ {
     if lt is Option::None { return false; };
     return isCellOrPermStorageTy(penv, &(lt as Option::Some).value);
 };
-fn paramMayPointToLocal(ctx: &RefContext, local: Int, target: Int) -> Bool ~ {
+fn paramMayPointToLocal(ctx: &RefContext, local: Int, target: Int) -> Bool
+    [{}]
+    [{ affirm ctx.candidates.ok === false => return === true; }] ~ {
     if !ctx.candidates.ok { return true; };
     tIdx = ctx.candidates.places.targets.lookupIndex(&local);
     if tIdx >= 0 {
@@ -827,6 +1314,17 @@ fn paramMayPointToLocal(ctx: &RefContext, local: Int, target: Int) -> Bool ~ {
     };
     return false;
 };
+fn areMutParamsDisjoint(ctx: &RefContext, fnInfo: &FnInfo, topRoot: Int, other: Int) -> Bool
+    [{}]
+    [{
+        affirm return === true => ctx.candidates.ok === true;
+        affirm return === true => topRoot != other;
+    }] ~ {
+    if !ctx.candidates.ok || topRoot = other { return false; };
+    if !intListHas(&fnInfo.mutBorrowed, topRoot) || !intListHas(&fnInfo.params, other) { return false; };
+    if paramMayPointToLocal(ctx, other, topRoot) || paramMayPointToLocal(ctx, topRoot, other) { return false; };
+    return true;
+};
 fn afterChangeChecked(
     penv: &ProgramEnv,
     ctx: &RefContext,
@@ -842,10 +1340,9 @@ fn afterChangeChecked(
     rawStale = staleAfter(&ctx.alias, placed, root);
     cellInnerWrite = isCellInnerMutRef(penv, fnInfo, root);
     topRoot = writeTarget(&ctx.alias, root).place.root;
-    topIsMutParam = intListHas(&fnInfo.mutBorrowed, topRoot);
     stale = [];
     for sl in &rawStale {
-        skipMutDisjoint = topIsMutParam && intListHas(&fnInfo.params, sl) && sl != topRoot && !paramMayPointToLocal(ctx, sl, topRoot);
+        skipMutDisjoint = areMutParamsDisjoint(ctx, fnInfo, topRoot, sl);
         if !(cellInnerWrite && isCellOrPermLocal(penv, fnInfo, sl)) && !skipMutDisjoint { stale.push(sl); };
     };
     reach = [root];
@@ -895,7 +1392,7 @@ fn afterChangeChecked(
             };
             if !usedTargets {
                 for e in sortedIntSet(&ctx.alias.mutEscaped) {
-                    skipReachDisj = topIsMutParam && intListHas(&fnInfo.params, e) && e != topRoot && !paramMayPointToLocal(ctx, e, topRoot);
+                    skipReachDisj = areMutParamsDisjoint(ctx, fnInfo, topRoot, e);
                     if !(cellInnerWrite && isCellOrPermLocal(penv, fnInfo, e)) && !skipReachDisj {
                         reach = pushUniqueInt(reach, e);
                     };
@@ -977,8 +1474,14 @@ fn afterChangeChecked(
         heldAcc = stepOwnerHolderUpdate(penv, ctx, fnInfo, &holderChecked, hasDefined, defined, owner, heldAcc);
     };
     if !heldAcc.ok { return heldAcc; };
-    steps = appendSteps(reb.steps, &hav.steps);
-    steps = appendSteps(steps, &heldAcc.steps);
+    ghost rebSnap = ghostSnapSteps(&reb.steps);
+    midSteps = appendSteps(reb.steps, &hav.steps);
+    ghost midSnap = ghostSnapSteps(&midSteps);
+    steps = appendSteps(midSteps, &heldAcc.steps);
+    if hasDefined {
+        ghost dHavAll = lemmaHavocAllAppended(&rebSnap, &hav.steps, &midSnap, &steps, &stale, defined);
+        affirm forall k in 0..size(stale): HashSet::contains(defined, get(stale, k)) === true => firstHavocInRange(steps, 0, size(steps), get(stale, k)) < size(steps);
+    };
     return TypedStepsAcc { ok: true, extra: heldAcc.extra, steps: steps, state: heldAcc.state };
 };
 fn afterChange(
@@ -1044,11 +1547,46 @@ fn forgetElements(
     owner: Int,
     extra: List<AstNode>,
     b0: BuildState
-) -> TypedStepsAcc ~ {
-    if hasIndexStep(path) && !ctx.alias.borrows.places.contains(&root) {
-        return havocOne(penv, ctx, fnInfo, hasDefined, defined, owner, TypedStepsAcc { ok: true, extra: extra, steps: [], state: b0 });
+) -> TypedStepsAcc
+    [{}]
+    [{
+        affirm return.ok === true
+            => hasIndexStep(path) === true
+            => HashMap::lookupIndex(ctx.alias.borrows.places, root) < 0
+            => firstHavocInRange(return.steps, 0, size(return.steps), owner) < size(return.steps);
+    }] ~ {
+    if !hasIndexStep(path) {
+        return TypedStepsAcc { ok: true, extra: extra, steps: [], state: b0 };
     };
-    return TypedStepsAcc { ok: true, extra: extra, steps: [], state: b0 };
+    if ctx.alias.borrows.places.lookupIndex(&root) >= 0 {
+        return TypedStepsAcc { ok: true, extra: extra, steps: [], state: b0 };
+    };
+    let emptySteps: List<EncStep> = [];
+    acc0 = TypedStepsAcc { ok: true, extra: extra, steps: emptySteps, state: b0 };
+    affirm size(acc0.steps) = 0;
+    return havocOne(penv, ctx, fnInfo, hasDefined, defined, owner, acc0);
+};
+fn finishWriteSteps(
+    baseSteps: List<EncStep>,
+    target: Int,
+    val: ValueRef,
+    s1: &List<EncStep>,
+    s2: &List<EncStep>,
+    s3: &List<EncStep>
+) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= 1;
+        affirm firstAssignInRange(return, 0, size(return), target) < size(return);
+    }]
+{
+    steps0 = baseSteps;
+    steps0.push(assignStep(target, val));
+    ghost d0 = lemmaFirstAssignAt(&steps0, 0, size(&steps0), size(&steps0) - 1, target);
+    ghost sw0 = ghostSnapSteps(&steps0);
+    steps3 = appendSteps3(steps0, s1, s2, s3);
+    ghost d3 = lemmaFirstAssignPrefix(&sw0, &steps3, 0, ghostLenSteps(&sw0), ghostLenSteps(&steps3), target);
+    return steps3;
 };
 // Matches SelfHostedMir.writeVia.
 fn writeVia(
@@ -1062,7 +1600,7 @@ fn writeVia(
     valueRef: ValueRef,
     extra: List<AstNode>,
     b0: BuildState
-) -> TypedStepsAcc ~ {
+) -> TypedStepsAcc [{}] [{ affirm return.ok === true => size(return.steps) >= 1; }] ~ {
     cellInnerRoot = isCellInnerMutRef(penv, fnInfo, root);
     ct = completeTargets(ctx, root);
     ctSkipCell = false;
@@ -1079,19 +1617,17 @@ fn writeVia(
             owner = p0.root;
             ownerTy = localTypeOf(fnInfo, owner).unwrapOr(emptyTokens());
             upd = updateRefOf(penv, &ownerTy, localRef(owner), &fullPath, valueRef, extra, b0);
-            if !upd.ok { return badTypedSteps(upd.extra, upd.state); };
+            if !upd.ok { return refBadTypedSteps(upd.extra, upd.state); };
             tf = typeSteps(penv, fnInfo, owner, TypedSteps { ok: true, extra: upd.extra, steps: [], state: upd.state });
-            if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
+            if !tf.ok { return refBadTypedSteps(tf.extra, tf.state); };
             checkedOwner = [owner];
             after = afterChangeChecked(penv, ctx, fnInfo, &checkedOwner, hasDefined, defined, true, owner, tf.extra, tf.state);
             if !after.ok { return after; };
             refreshed = refreshViews(ctx, hasDefined, defined, owner, after.state);
-            if !refreshed.ok { return badTypedSteps(after.extra, refreshed.state); };
-            upd.steps.push(assignStep(owner, upd.value)); p4t7 = mem::replace(&mut upd.steps, []); steps = p4t7;
-            steps = appendSteps(steps, &tf.steps);
-            steps = appendSteps(steps, &after.steps);
-            steps = appendSteps(steps, &refreshed.steps);
-            return TypedStepsAcc { ok: true, extra: after.extra, steps: steps, state: refreshed.state };
+            if !refreshed.ok { return refBadTypedSteps(after.extra, refreshed.state); };
+            baseUpd = mem::replace(&mut upd.steps, []);
+            steps3 = finishWriteSteps(baseUpd, owner, upd.value, &tf.steps, &after.steps, &refreshed.steps);
+            return TypedStepsAcc { ok: true, extra: after.extra, steps: steps3, state: refreshed.state };
         };
     };
     wt = writeTarget(&ctx.alias, root);
@@ -1116,14 +1652,14 @@ fn writeVia(
         };
         if size(&pts) >= 2 {
             alt = alternativeWrites(penv, ctx, fnInfo, false, &pts, place, valueRef, ex3, b3);
-            if !alt.ok { return badTypedSteps(alt.extra, alt.state); };
+            if !alt.ok { return refBadTypedSteps(alt.extra, alt.state); };
             altSteps = alt.steps;
             checkedLocals = alt.checked;
             ex3 = alt.extra;
             b3 = alt.state;
         } else if size(&pts) = 1 {
             alt = alternativeWrites(penv, ctx, fnInfo, true, &pts, place, valueRef, ex3, b3);
-            if !alt.ok { return badTypedSteps(alt.extra, alt.state); };
+            if !alt.ok { return refBadTypedSteps(alt.extra, alt.state); };
             altSteps = alt.steps;
             checkedLocals = alt.checked;
             ex3 = alt.extra;
@@ -1133,20 +1669,17 @@ fn writeVia(
     fullPath = concatRefPaths(&above, place);
     topTy = localTypeOf(fnInfo, top).unwrapOr(emptyTokens());
     upd = updateRefOf(penv, &topTy, localRef(top), &fullPath, valueRef, ex3, b3);
-    if !upd.ok { return badTypedSteps(upd.extra, upd.state); };
+    if !upd.ok { return refBadTypedSteps(upd.extra, upd.state); };
     tf = typeSteps(penv, fnInfo, top, TypedSteps { ok: true, extra: upd.extra, steps: [], state: upd.state });
-    if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
+    if !tf.ok { return refBadTypedSteps(tf.extra, tf.state); };
     if size(&fullPath) = 0 { checkedLocals = pushUniqueInt(checkedLocals, top); };
     after = afterChangeChecked(penv, ctx, fnInfo, &checkedLocals, hasDefined, defined, placed, top, tf.extra, tf.state);
     if !after.ok { return after; };
     rf = maybeObsTypeSteps(root != top, penv, fnInfo, root, after.extra, after.state);
-    if !rf.ok { return badTypedSteps(rf.extra, rf.state); };
-    steps = appendSteps(altSteps, &upd.steps);
-    steps.push(assignStep(top, upd.value));
-    steps = appendSteps(steps, &tf.steps);
-    steps = appendSteps(steps, &after.steps);
-    steps = appendSteps(steps, &rf.steps);
-    return TypedStepsAcc { ok: true, extra: rf.extra, steps: steps, state: rf.state };
+    if !rf.ok { return refBadTypedSteps(rf.extra, rf.state); };
+    baseAlt = appendSteps(altSteps, &upd.steps);
+    steps3 = finishWriteSteps(baseAlt, top, upd.value, &tf.steps, &after.steps, &rf.steps);
+    return TypedStepsAcc { ok: true, extra: rf.extra, steps: steps3, state: rf.state };
 };
 // Matches SelfHostedMir.resultPlace.
 fn resultPlace(ctx: &RefContext, hasDefined: Bool, defined: &HashSet<Int>, dest: Int, b0: BuildState) -> StepsResult ~ {
@@ -1304,20 +1837,32 @@ fn encodeBorrowStatement(
     row: &List<Token>,
     extra: List<AstNode>,
     b0: BuildState
-) -> TypedStepsAcc ~ {
+) -> TypedStepsAcc
+    [{}]
+    [{
+        affirm return.ok === true => size(return.steps) >= 1;
+        affirm return.ok === true
+            => firstAssignInRange(return.steps, 0, size(return.steps), dest) < size(return.steps);
+    }] ~ {
     root = integerAt(row, 3);
-    if root is Option::None { return badTypedSteps(extra, b0); };
+    if root is Option::None { return refBadTypedSteps(extra, b0); };
     parsed = parseRefSteps(row, 4);
-    if !parsed.ok || parsed.next != size(row) { return badTypedSteps(extra, b0); };
+    if !parsed.ok || parsed.next != size(row) { return refBadTypedSteps(extra, b0); };
     pr = placeRefOf(true, localRef((root as Option::Some).value), &parsed.steps, b0);
-    if !pr.ok { return badTypedSteps(extra, pr.state); };
+    if !pr.ok { return refBadTypedSteps(extra, pr.state); };
     tf = typeSteps(penv, fnInfo, dest, TypedSteps { ok: true, extra: extra, steps: [], state: pr.state });
-    if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
-    pr.steps.push(assignStep(dest, pr.value)); p4t9 = mem::replace(&mut pr.steps, []); steps = p4t9;
-    steps = appendSteps(steps, &tf.steps);
+    if !tf.ok { return refBadTypedSteps(tf.extra, tf.state); };
+    pr.steps.push(assignStep(dest, pr.value)); p4t9 = mem::replace(&mut pr.steps, []); steps0 = p4t9;
+    ghost dB0 = lemmaFirstAssignAt(&steps0, 0, size(&steps0), size(&steps0) - 1, dest);
+    ghost sb0 = ghostSnapSteps(&steps0);
+    steps = appendSteps(steps0, &tf.steps);
+    ghost dB1 = lemmaFirstAssignPrefix(&sb0, &steps, 0, ghostLenSteps(&sb0), ghostLenSteps(&steps), dest);
     return TypedStepsAcc { ok: true, extra: tf.extra, steps: steps, state: tf.state };
 };
-fn failedListWrite(state: BuildState) -> StepsResult ~ {
+fn failedListWrite(state: BuildState) -> StepsResult
+    [{}]
+    [{ affirm return.ok === false; affirm size(return.steps) = 0; }]
+{
     return StepsResult { ok: false, steps: [], state: state };
 };
 fn listWriteValue(penv: &ProgramEnv, fnInfo: &FnInfo, root: Int, row: &List<Token>, at: Int, temp: Int, old: ValueRef, state: BuildState) -> StepsResult ~ {
@@ -1347,11 +1892,11 @@ fn encodeListWrite(
     at: Int,
     extra: List<AstNode>,
     b0: BuildState
-) -> TypedStepsAcc ~ {
+) -> TypedStepsAcc [{}] [{ affirm return.ok === true => size(return.steps) >= 1; }] ~ {
     temp = freshLocal(b0);
     local = temp.id;
     value = listWriteValue(penv, fnInfo, root, row, at, local, localRef(root), temp.state);
-    if !value.ok { return badTypedSteps(extra, value.state); };
+    if !value.ok { return refBadTypedSteps(extra, value.state); };
     hasDef = value.state.hasDefined;
     defSet = clone(value.state.defined);
     reqState = requiring(penv, ctx, fnInfo, root, value.state);
@@ -1369,29 +1914,34 @@ fn encodeAssignRefStatement(
     row: &List<Token>,
     extra: List<AstNode>,
     b0: BuildState
-) -> TypedStepsAcc ~ {
-    if !ctx.modelled { return badTypedSteps(extra, b0); };
+) -> TypedStepsAcc
+    [{}]
+    [{
+        affirm ctx.modelled === false => return.ok === false;
+        affirm return.ok === true => size(return.steps) >= 1;
+    }] ~ {
+    if !ctx.modelled { return refBadTypedSteps(extra, b0); };
     root = integerAt(row, 1);
-    if root is Option::None { return badTypedSteps(extra, b0); };
+    if root is Option::None { return refBadTypedSteps(extra, b0); };
     rootId = (root as Option::Some).value;
     parsed = parseRefSteps(row, 2);
-    if !parsed.ok { return badTypedSteps(extra, b0); };
+    if !parsed.ok { return refBadTypedSteps(extra, b0); };
     rvPos = parsed.next;
     if wordIs(row, rvPos, "listop") && size(parsed.steps) = 0 {
         return encodeListWrite(penv, ctx, fnInfo, row, rootId, rvPos, extra, b0);
     };
-    if !wordIs(row, rvPos, "use") { return badTypedSteps(extra, b0); };
+    if !wordIs(row, rvPos, "use") { return refBadTypedSteps(extra, b0); };
     valEnd = operandEnd(row, rvPos +| 1);
-    if valEnd != size(row) || !validOperand(row, rvPos +| 1, valEnd) { return badTypedSteps(extra, b0); };
-    valRes = operandAt(row, rvPos +| 1, valEnd, b0);
-    if !valRes.ok { return badTypedSteps(extra, valRes.state); };
+    if valEnd != size(row) || !validOperand(row, rvPos +| 1, valEnd) { return refBadTypedSteps(extra, b0); };
+    valRes = operandAtIn(&penv.storage, &penv.table, row, rvPos +| 1, valEnd, b0);
+    if !valRes.ok { return refBadTypedSteps(extra, valRes.state); };
     alloc = freshLocal(valRes.state);
     tempLocal = alloc.id;
     tempRef = localRef(tempLocal);
     stSaved = copyProofValueMeta(alloc.state, &valRes.refVal, tempLocal);
     save = assignStep(tempLocal, valRes.refVal);
     chk = placeRefOf(true, localRef(rootId), &parsed.steps, stSaved);
-    if !chk.ok { return badTypedSteps(extra, chk.state); };
+    if !chk.ok { return refBadTypedSteps(extra, chk.state); };
     hasDef = chk.state.hasDefined;
     defSet = clone(chk.state.defined);
     reqState = requiring(penv, ctx, fnInfo, rootId, chk.state);
@@ -1409,18 +1959,25 @@ fn encodeSwapRefStatement(
     row: &List<Token>,
     extra: List<AstNode>,
     b0: BuildState
-) -> TypedStepsAcc ~ {
-    if !ctx.modelled { return badTypedSteps(extra, b0); };
+) -> TypedStepsAcc
+    [{}]
+    [{
+        affirm ctx.modelled === false => return.ok === false;
+        affirm return.ok === true => size(return.steps) >= 1;
+        affirm return.ok === true
+            => isAssignOfStep(get(return.steps, size(return.steps) - 1), dest) === true;
+    }] ~ {
+    if !ctx.modelled { return refBadTypedSteps(extra, b0); };
     argc = integerAt(row, 4);
-    if argc is Option::None || (argc as Option::Some).value != 2 { return badTypedSteps(extra, b0); };
+    if argc is Option::None || (argc as Option::Some).value != 2 { return refBadTypedSteps(extra, b0); };
     p1 = operandEnd(row, 5);
     p2 = operandEnd(row, p1);
-    if p2 != size(row) || !validOperand(row, 5, p1) || !validOperand(row, p1, p2) { return badTypedSteps(extra, b0); };
+    if p2 != size(row) || !validOperand(row, 5, p1) || !validOperand(row, p1, p2) { return refBadTypedSteps(extra, b0); };
     root = operandLocalAt(row, 5);
-    if root is Option::None { return badTypedSteps(extra, b0); };
+    if root is Option::None { return refBadTypedSteps(extra, b0); };
     rootId = (root as Option::Some).value;
-    valRes = operandAt(row, p1, p2, b0);
-    if !valRes.ok { return badTypedSteps(extra, valRes.state); };
+    valRes = operandAtIn(&penv.storage, &penv.table, row, p1, p2, b0);
+    if !valRes.ok { return refBadTypedSteps(extra, valRes.state); };
     aVal = freshLocal(valRes.state);
     tempVal = aVal.id;
     saveVal = assignStep(tempVal, valRes.refVal);
@@ -1428,7 +1985,7 @@ fn encodeSwapRefStatement(
     tempOld = aOld.id;
     saveOld = assignStep(tempOld, localRef(rootId));
     chk = placeRefOf(true, localRef(rootId), [], aOld.state);
-    if !chk.ok { return badTypedSteps(extra, chk.state); };
+    if !chk.ok { return refBadTypedSteps(extra, chk.state); };
     hasDef = chk.state.hasDefined;
     defSet = clone(chk.state.defined);
     reqState = requiring(penv, ctx, fnInfo, rootId, chk.state);
@@ -1458,7 +2015,7 @@ fn lookupNamedParamLocal(pairs: &List<ReassignedParam>, target: &String) -> Opti
     for p in pairs { if p.name = target { return Option::Some { value: p.local }; }; };
     return Option::None;
 };
-// Matches SelfHostedMir.versionArg.
+// Matches SelfHostedMir.versionArg, failing closed if any PostOutput cannot be written back.
 fn applyVersionArgs(
     penv: &ProgramEnv,
     ctx: &RefContext,
@@ -1470,56 +2027,52 @@ fn applyVersionArgs(
     posts: &List<PostOutput>,
     extra: List<AstNode>,
     b0: BuildState
-) -> HeldArgAcc ~ {
+) -> HeldArgAcc [{}] [{ affirm return.ok === true => size(posts) > 0 => size(return.steps) > 0; }] ~ {
     steps = [];
     checked = [];
     curExtra = extra;
     curState = b0;
-    n = size(&callee.params);
-    if size(args) < n { n = size(args); };
-    if n > 0 {
-        for i in 0..n {
-            param = get(&callee.params, i);
-            p5i74 = callee.locals.lookupIndex(&param);
-            if p5i74 >= 0 {
-                d = clone(*callee.locals.valueRefAt(p5i74));
-                if d.hasName {
-                    foundPost = false;
-                    postRef = termRef(0);
-                    for po in posts {
-                        if !foundPost && po.name = d.name {
-                            foundPost = true;
-                            postRef = po.refVal;
-                        };
-                    };
-                    if foundPost {
-                        loc = operandLocalTok(get(args, i));
-                        if (loc is Option::None) { return badHeldArg(curExtra, curState); };
-                        locId = (loc as Option::Some).value;
-                        reqState = requiring(penv, ctx, fnInfo, locId, curState);
-                        let emptyPath: List<RefStepVal> = [];
-                        wr = writeVia(penv, ctx, fnInfo, hasDefined, defined, locId, &emptyPath, postRef, curExtra, reqState);
-                        if !wr.ok { return badHeldArg(wr.extra, wr.state); };
-                        ctV = completeTargets(ctx, locId);
-                        if ctV.ok && size(&ctV.points) = 1 {
-                            ptV = get(&ctV.points, 0);
-                            skipCellV = isCellInnerMutRef(penv, fnInfo, locId) && (isRawCellOrPermLocal(penv, fnInfo, ptV.root) || (size(&ptV.steps) = 0 && isCellOrPermLocal(penv, fnInfo, ptV.root)));
-                            if !skipCellV && size(&ptV.steps) = 0 {
-                                checked = pushUniqueInt(checked, ptV.root);
-                            };
-                        } else if !ctV.ok {
-                            wtV = writeTarget(&ctx.alias, locId);
-                            if size(&wtV.place.steps) = 0 {
-                                checked = pushUniqueInt(checked, wtV.place.root);
-                            };
-                        };
-                        steps = appendSteps(steps, &wr.steps);
-                        curExtra = wr.extra;
-                        curState = wr.state;
-                    };
-                };
+    pNameLocals = paramNameLocalsOf(callee);
+    nPosts = size(posts);
+    pi = 0;
+    while pi < nPosts
+        [{
+            affirm pi >= 0;
+            affirm pi <= nPosts;
+            affirm nPosts = size(posts);
+            affirm size(steps) >= pi;
+        }]
+        shrinks nPosts - pi
+    {
+        po = &get(*posts, pi);
+        pLoc = lookupNamedParamLocal(&pNameLocals, &(*po).name);
+        if pLoc is Option::None { return badHeldArg(curExtra, curState); };
+        pIdx = lookupParamIndex(&callee.params, (pLoc as Option::Some).value);
+        if pIdx < 0 || pIdx >= size(args) { return badHeldArg(curExtra, curState); };
+        loc = operandLocalTok(get(args, pIdx));
+        if loc is Option::None { return badHeldArg(curExtra, curState); };
+        locId = (loc as Option::Some).value;
+        reqState = requiring(penv, ctx, fnInfo, locId, curState);
+        let emptyPath: List<RefStepVal> = [];
+        wr = writeVia(penv, ctx, fnInfo, hasDefined, defined, locId, &emptyPath, (*po).refVal, curExtra, reqState);
+        if !wr.ok { return badHeldArg(wr.extra, wr.state); };
+        ctV = completeTargets(ctx, locId);
+        if ctV.ok && size(&ctV.points) = 1 {
+            ptV = get(&ctV.points, 0);
+            skipCellV = isCellInnerMutRef(penv, fnInfo, locId) && (isRawCellOrPermLocal(penv, fnInfo, ptV.root) || (size(&ptV.steps) = 0 && isCellOrPermLocal(penv, fnInfo, ptV.root)));
+            if !skipCellV && size(&ptV.steps) = 0 {
+                checked = pushUniqueInt(checked, ptV.root);
+            };
+        } else if !ctV.ok {
+            wtV = writeTarget(&ctx.alias, locId);
+            if size(&wtV.place.steps) = 0 {
+                checked = pushUniqueInt(checked, wtV.place.root);
             };
         };
+        steps = appendSteps(steps, &wr.steps);
+        curExtra = wr.extra;
+        curState = wr.state;
+        pi = pi + 1;
     };
     return HeldArgAcc { ok: true, extra: curExtra, steps: steps, checked: checked, state: curState };
 };
@@ -1538,7 +2091,72 @@ fn stepOwnerAfterChange(
     if !af.ok { return af; };
     return TypedStepsAcc { ok: true, extra: af.extra, steps: appendSteps(acc.steps, &af.steps), state: af.state };
 };
-fn applyOneHeldArg(
+fn finishHeldSingleSteps(
+    accSteps: List<EncStep>,
+    updSteps: &List<EncStep>,
+    owner: Int,
+    updVal: ValueRef,
+    tfSteps: &List<EncStep>,
+    fgSteps: &List<EncStep>,
+    afterSteps: &List<EncStep>,
+    refSteps: &List<EncStep>,
+    holder: Int,
+    holderPost: ValueRef
+) -> List<EncStep> [{}] [{
+    affirm size(return) >= size(accSteps) + 1;
+    affirm forall i in 0..size(accSteps): get(return, i) === get(accSteps, i);
+    affirm get(return, size(return) - 1).step === ExecutionStep::Assign { local: holder, value: holderPost };
+    affirm firstAssignInRange(return, size(accSteps), size(return), owner) < size(return);
+}] {
+    n0 = size(&accSteps);
+    ghost accOrig = ghostSnapSteps(&accSteps);
+    steps0 = appendStepsPush(accSteps, updSteps, assignStep(owner, updVal));
+    ghost dH0 = lemmaFirstAssignAt(&steps0, n0, size(&steps0), size(&steps0) - 1, owner);
+    ghost sh0 = ghostSnapSteps(&steps0);
+    steps5 = appendSteps4Push(steps0, tfSteps, fgSteps, afterSteps, refSteps, assignStep(holder, holderPost));
+    ghost dH5 = lemmaFirstAssignPrefix(&sh0, &steps5, n0, ghostLenSteps(&sh0), ghostLenSteps(&steps5), owner);
+    ghost dT5 = lemmaPrefixTrans(&accOrig, &sh0, &steps5, n0);
+    return steps5;
+};
+fn applyOneHeldArgSingle(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    holder: Int,
+    p0: &PlaceVal,
+    hp: &HeldOutput,
+    acc: HeldArgAcc
+) -> HeldArgAcc [{}] [{
+    affirm return.ok === true => size(return.steps) >= size(acc.steps) + 1;
+    affirm forall i in 0..size(acc.steps): return.ok === true => get(return.steps, i) === get(acc.steps, i);
+    affirm return.ok === true => get(return.steps, size(return.steps) - 1).step === ExecutionStep::Assign { local: holder, value: hp.holderPost };
+    affirm return.ok === true => firstAssignInRange(return.steps, size(acc.steps), size(return.steps), p0.root) < size(return.steps);
+}] ~ {
+    accSteps = acc.steps;
+    accChecked = acc.checked;
+    accExtra = acc.extra;
+    bIn = requiring(penv, ctx, fnInfo, holder, acc.state);
+    owner = (*p0).root;
+    ownerTy = localTypeOf(fnInfo, owner).unwrapOr(emptyTokens());
+    upd = updateRefOf(penv, &ownerTy, localRef(owner), &(*p0).steps, clone(hp.value), accExtra, bIn);
+    if !upd.ok { return badHeldArg(upd.extra, upd.state); };
+    tf = typeSteps(penv, fnInfo, owner, TypedSteps { ok: true, extra: upd.extra, steps: [], state: upd.state });
+    if !tf.ok { return badHeldArg(tf.extra, tf.state); };
+    fg = forgetElements(penv, ctx, fnInfo, hasDefined, defined, holder, &(*p0).steps, owner, tf.extra, tf.state);
+    if !fg.ok { return badHeldArg(fg.extra, fg.state); };
+    after = afterChange(penv, ctx, fnInfo, hasDefined, defined, true, owner, fg.extra, fg.state);
+    if !after.ok { return badHeldArg(after.extra, after.state); };
+    refreshed = refreshViews(ctx, hasDefined, defined, owner, after.state);
+    if !refreshed.ok { return badHeldArg(after.extra, refreshed.state); };
+    steps5 = finishHeldSingleSteps(accSteps, &upd.steps, owner, upd.value, &tf.steps, &fg.steps, &after.steps, &refreshed.steps, holder, hp.holderPost);
+    checked = accChecked;
+    checked.push(owner);
+    checked.push(holder);
+    return HeldArgAcc { ok: true, extra: after.extra, steps: steps5, checked: checked, state: refreshed.state };
+};
+fn buildMultiHeldSuffix(
     penv: &ProgramEnv,
     ctx: &RefContext,
     fnInfo: &FnInfo,
@@ -1547,35 +2165,13 @@ fn applyOneHeldArg(
     holder: Int,
     points: &List<PlaceVal>,
     hp: &HeldOutput,
-    acc: HeldArgAcc
+    accChecked: List<Int>,
+    accExtra: List<AstNode>,
+    accState: BuildState
 ) -> HeldArgAcc ~ {
-    bIn = requiring(penv, ctx, fnInfo, holder, acc.state);
-    if size(points) = 1 {
-        p0 = get(points, 0);
-        owner = p0.root;
-        ownerTy = localTypeOf(fnInfo, owner).unwrapOr(emptyTokens());
-        upd = updateRefOf(penv, &ownerTy, localRef(owner), &p0.steps, clone(hp.value), acc.extra, bIn);
-        if !upd.ok { return badHeldArg(upd.extra, upd.state); };
-        tf = typeSteps(penv, fnInfo, owner, TypedSteps { ok: true, extra: upd.extra, steps: [], state: upd.state });
-        if !tf.ok { return badHeldArg(tf.extra, tf.state); };
-        fg = forgetElements(penv, ctx, fnInfo, hasDefined, defined, holder, &p0.steps, owner, tf.extra, tf.state);
-        if !fg.ok { return badHeldArg(fg.extra, fg.state); };
-        after = afterChange(penv, ctx, fnInfo, hasDefined, defined, true, owner, fg.extra, fg.state);
-        if !after.ok { return badHeldArg(after.extra, after.state); };
-        refreshed = refreshViews(ctx, hasDefined, defined, owner, after.state);
-        if !refreshed.ok { return badHeldArg(after.extra, refreshed.state); };
-        steps = appendSteps(acc.steps, &upd.steps);
-        steps.push(assignStep(owner, upd.value));
-        steps = appendSteps(steps, &tf.steps);
-        steps = appendSteps(steps, &fg.steps);
-        steps = appendSteps(steps, &after.steps);
-        steps = appendSteps(steps, &refreshed.steps);
-        steps.push(assignStep(holder, hp.holderPost));
-        acc.checked.push(owner); acc.checked.push(holder); p4t11 = mem::replace(&mut acc.checked, []); checked = p4t11;
-        return HeldArgAcc { ok: true, extra: after.extra, steps: steps, checked: checked, state: refreshed.state };
-    };
+    bIn = requiring(penv, ctx, fnInfo, holder, accState);
     let emptyPlace: List<RefStepVal> = [];
-    alt = alternativeWrites(penv, ctx, fnInfo, false, points, &emptyPlace, hp.value, acc.extra, bIn);
+    alt = alternativeWrites(penv, ctx, fnInfo, false, points, &emptyPlace, hp.value, accExtra, bIn);
     if !alt.ok { return badHeldArg(alt.extra, alt.state); };
     uniqOwners = [];
     for p in points { uniqOwners = pushUniqueInt(uniqOwners, p.root); };
@@ -1586,14 +2182,64 @@ fn applyOneHeldArg(
         afterAcc = stepOwnerAfterChange(penv, ctx, fnInfo, &alt.checked, hasDefined, defined, owner, afterAcc);
     };
     if !afterAcc.ok { return badHeldArg(afterAcc.extra, afterAcc.state); };
-    steps = appendSteps(acc.steps, &alt.steps);
-    steps = appendSteps(steps, &hav.steps);
-    steps = appendSteps(steps, &afterAcc.steps);
-    steps.push(assignStep(holder, hp.holderPost));
-    checked = acc.checked;
+    sufSteps = appendSteps2(alt.steps, &hav.steps, &afterAcc.steps);
+    checked = accChecked;
     for o in &alt.checked { checked.push(o); };
     checked.push(holder);
-    return HeldArgAcc { ok: true, extra: afterAcc.extra, steps: steps, checked: checked, state: afterAcc.state };
+    return HeldArgAcc { ok: true, extra: afterAcc.extra, steps: sufSteps, checked: checked, state: afterAcc.state };
+};
+fn appendStepsPushAssign(out: List<EncStep>, more: &List<EncStep>, local: Int, val: ValueRef) -> List<EncStep>
+    [{}] [{
+    affirm size(return) = size(out) + size(more) + 1;
+    affirm forall i in 0..size(out): get(return, i) === get(out, i);
+    affirm get(return, size(return) - 1).step === ExecutionStep::Assign { local: local, value: val };
+}] {
+    st = assignStep(local, val);
+    res = appendStepsPush(out, more, st);
+    affirm get(res, size(res) - 1) === st;
+    return res;
+};
+fn applyOneHeldArgMulti(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    holder: Int,
+    points: &List<PlaceVal>,
+    hp: &HeldOutput,
+    acc: HeldArgAcc
+) -> HeldArgAcc [{}] [{
+    affirm return.ok === true => size(return.steps) >= size(acc.steps) + 1;
+    affirm forall i in 0..size(acc.steps): return.ok === true => get(return.steps, i) === get(acc.steps, i);
+    affirm return.ok === true => get(return.steps, size(return.steps) - 1).step === ExecutionStep::Assign { local: holder, value: hp.holderPost };
+}] ~ {
+    accSteps = acc.steps;
+    suf = buildMultiHeldSuffix(penv, ctx, fnInfo, hasDefined, defined, holder, points, hp, acc.checked, acc.extra, acc.state);
+    if !suf.ok { return suf; };
+    steps2 = appendStepsPushAssign(accSteps, &suf.steps, holder, hp.holderPost);
+    return HeldArgAcc { ok: true, extra: suf.extra, steps: steps2, checked: suf.checked, state: suf.state };
+};
+fn applyOneHeldArg(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    fnInfo: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    holder: Int,
+    points: &List<PlaceVal>,
+    hp: &HeldOutput,
+    acc: HeldArgAcc
+) -> HeldArgAcc [{}] [{
+    affirm return.ok === true => size(return.steps) >= size(acc.steps) + 1;
+    affirm forall i in 0..size(acc.steps): return.ok === true => get(return.steps, i) === get(acc.steps, i);
+    affirm return.ok === true => get(return.steps, size(return.steps) - 1).step === ExecutionStep::Assign { local: holder, value: hp.holderPost };
+    affirm return.ok === true => size(points) = 1 => firstAssignInRange(return.steps, size(acc.steps), size(return.steps), get(points, 0).root) < size(return.steps);
+}] ~ {
+    if size(points) = 1 {
+        return applyOneHeldArgSingle(penv, ctx, fnInfo, hasDefined, defined, holder, &get(*points, 0), hp, acc);
+    };
+    return applyOneHeldArgMulti(penv, ctx, fnInfo, hasDefined, defined, holder, points, hp, acc);
 };
 // Matches SelfHostedMir.heldArg.
 fn applyHeldArgs(
@@ -1607,18 +2253,32 @@ fn applyHeldArgs(
     heldPosts: &List<HeldOutput>,
     extra: List<AstNode>,
     b0: BuildState
-) -> HeldArgAcc ~ {
+) -> HeldArgAcc
+    [{}]
+    [{ affirm return.ok === true => size(heldPosts) > 0 => size(return.steps) > 0; }] ~ {
     acc = HeldArgAcc { ok: true, extra: extra, steps: [], checked: [], state: b0 };
     pNameLocals = paramNameLocalsOf(callee);
-    for hp in heldPosts {
-        pLoc = lookupNamedParamLocal(&pNameLocals, &hp.name);
+    nHeld = size(heldPosts);
+    hi = 0;
+    while hi < nHeld
+        [{
+            affirm hi >= 0;
+            affirm hi <= nHeld;
+            affirm nHeld = size(heldPosts);
+            affirm acc.ok === true;
+            affirm size(acc.steps) >= hi;
+        }]
+        shrinks nHeld - hi
+    {
+        hp = &get(*heldPosts, hi);
+        pLoc = lookupNamedParamLocal(&pNameLocals, &(*hp).name);
         if (pLoc is Option::None) { return badHeldArg(acc.extra, acc.state); };
         pIdx = lookupParamIndex(&callee.params, (pLoc as Option::Some).value);
         if pIdx < 0 || pIdx >= size(args) { return badHeldArg(acc.extra, acc.state); };
         hLoc = operandLocalTok(get(args, pIdx));
         if (hLoc is Option::None) || !ctx.candidates.ok { return badHeldArg(acc.extra, acc.state); };
         holder = (hLoc as Option::Some).value;
-        rawPts = candidateMemberLookup(&ctx.candidates.places.members, holder, &hp.path);
+        rawPts = candidateMemberLookup(&ctx.candidates.places.members, holder, &(*hp).path);
         points = [];
         for rp in &rawPts {
             if !rp.known { return badHeldArg(acc.extra, acc.state); };
@@ -1627,83 +2287,106 @@ fn applyHeldArgs(
         if size(&points) = 0 { return badHeldArg(acc.extra, acc.state); };
         acc = applyOneHeldArg(penv, ctx, fnInfo, hasDefined, defined, holder, &points, hp, acc);
         if !acc.ok { return acc; };
+        hi = hi + 1;
     };
     return acc;
 };
-// Complete non-loop Call terminator effects after callProof (mutParams, heldParams, callStale, typeSteps, afterChange, resultPlace).
-fn finishCallEffects(
+struct CallWriteBacksResult {
+    pub ok: Bool,
+    pub extra: List<AstNode>,
+    pub steps: List<EncStep>,
+    pub checked: List<Int>,
+    pub dynMutVersioned: List<Int>,
+    pub state: BuildState
+};
+@noinline
+fn badCallWriteBacks(extra: List<AstNode>, state: BuildState) -> CallWriteBacksResult
+    [{}]
+    [{ affirm return.ok === false; affirm size(return.steps) = 0; }]
+{
+    return CallWriteBacksResult { ok: false, extra: extra, steps: [], checked: [], dynMutVersioned: [], state: state };
+};
+fn applyCallWriteBacks(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    caller: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    callIsDirect: Bool,
+    callCallee: &String,
+    callArgs: &List<List<Token>>,
+    callPosts: &List<PostOutput>,
+    callHeld: &List<HeldOutput>,
+    extra: List<AstNode>,
+    state: BuildState
+) -> CallWriteBacksResult
+    [{}]
+    [{
+        affirm return.ok === true => size(callPosts) > 0 => size(return.steps) > 0;
+        affirm return.ok === true => size(callHeld) > 0 => size(return.steps) > 0;
+    }] ~ {
+    if size(callPosts) = 0 && size(callHeld) = 0 {
+        return CallWriteBacksResult { ok: true, extra: extra, steps: [], checked: [], dynMutVersioned: [], state: state };
+    };
+    if callIsDirect {
+        fi = fnTableIndex(&penv.functions, callCallee);
+        if fi < 0 || fi >= size(&penv.functions.items) { return badCallWriteBacks(extra, state); };
+        mutRes = applyVersionArgs(penv, ctx, caller, hasDefined, defined, &get(penv.functions.items, fi), callArgs, callPosts, extra, state);
+        if !mutRes.ok { return badCallWriteBacks(mutRes.extra, mutRes.state); };
+        heldRes = applyHeldArgs(penv, ctx, caller, hasDefined, defined, &get(penv.functions.items, fi), callArgs, callHeld, mutRes.extra, mutRes.state);
+        if !heldRes.ok { return badCallWriteBacks(heldRes.extra, heldRes.state); };
+        checked = heldRes.checked;
+        for mc in &mutRes.checked { checked = pushUniqueInt(checked, mc); };
+        wbSteps = appendSteps(mutRes.steps, &heldRes.steps);
+        return CallWriteBacksResult { ok: true, extra: heldRes.extra, steps: wbSteps, checked: checked, dynMutVersioned: [], state: heldRes.state };
+    };
+    if size(callPosts) != 1 || size(callHeld) != 0 || size(callArgs) != 1 {
+        return badCallWriteBacks(extra, state);
+    };
+    locO = operandLocalTok(get(callArgs, 0));
+    if locO is Option::None { return badCallWriteBacks(extra, state); };
+    locId = (locO as Option::Some).value;
+    postRef = get(callPosts, 0).refVal;
+    reqState = requiring(penv, ctx, caller, locId, state);
+    let emptyPathD: List<RefStepVal> = [];
+    wrD = writeVia(penv, ctx, caller, hasDefined, defined, locId, &emptyPathD, postRef, extra, reqState);
+    if !wrD.ok { return badCallWriteBacks(wrD.extra, wrD.state); };
+    let dynMutVersioned: List<Int> = [];
+    ctD = completeTargets(ctx, locId);
+    if ctD.ok && size(&ctD.points) = 1 {
+        ptD0 = get(&ctD.points, 0);
+        if size(&ptD0.steps) = 0 {
+            dynMutVersioned = pushUniqueInt(dynMutVersioned, ptD0.root);
+        };
+    };
+    return CallWriteBacksResult { ok: true, extra: wrD.extra, steps: wrD.steps, checked: [], dynMutVersioned: dynMutVersioned, state: wrD.state };
+};
+fn finishCallStaleAndDest(
     penv: &ProgramEnv,
     ctx: &RefContext,
     caller: &FnInfo,
     hasDefined: Bool,
     defined: &HashSet<Int>,
     row: &List<Token>,
-    called: CallProofResult
+    callDest: Int,
+    callIsDirect: Bool,
+    callCallee: &String,
+    callArgs: &List<List<Token>>,
+    callPosts: &List<PostOutput>,
+    checked: &List<Int>,
+    dynMutVersioned: List<Int>,
+    curExtra: List<AstNode>,
+    curState: BuildState
 ) -> TypedStepsAcc ~ {
-    callOk = called.ok;
-    callExtra = called.extra;
-    callState = called.state;
-    callSteps = called.steps;
-    callPosts = called.posts;
-    callHeld = called.heldPosts;
-    callDest = called.dest;
-    callIsDirect = called.isDirect;
-    callCallee = called.calleeName;
-    callArgs = called.args;
-    if !callOk || !ctx.modelled { return badTypedSteps(callExtra, callState); };
-    curExtra = callExtra;
-    curState = callState;
-    postSteps = [];
-    heldSteps = [];
-    checked = [];
-    let dynMutVersioned: List<Int> = [];
-    if callIsDirect && (size(&callPosts) > 0 || size(&callHeld) > 0) {
-        fi = fnTableIndex(&penv.functions, &callCallee);
-        if fi >= 0 && fi < size(&penv.functions.items) {
-            mutRes = applyVersionArgs(penv, ctx, caller, hasDefined, defined, &get(penv.functions.items, fi), &callArgs, &callPosts, curExtra, curState);
-            if !mutRes.ok { return badTypedSteps(mutRes.extra, mutRes.state); };
-            postSteps = mutRes.steps;
-            heldRes = applyHeldArgs(penv, ctx, caller, hasDefined, defined, &get(penv.functions.items, fi), &callArgs, &callHeld, mutRes.extra, mutRes.state);
-            if !heldRes.ok { return badTypedSteps(heldRes.extra, heldRes.state); };
-            heldSteps = heldRes.steps;
-            checked = heldRes.checked;
-            for mc in &mutRes.checked { checked = pushUniqueInt(checked, mc); };
-            curExtra = heldRes.extra;
-            curState = heldRes.state;
-        };
-    } else if !callIsDirect && size(&callPosts) = 1 && size(&callArgs) = 1 {
-        locO = operandLocalTok(get(&callArgs, 0));
-        if locO is Option::Some {
-            locId = (locO as Option::Some).value;
-            postRef = get(&callPosts, 0).refVal;
-            reqState = requiring(penv, ctx, caller, locId, curState);
-            let emptyPathD: List<RefStepVal> = [];
-            wrD = writeVia(penv, ctx, caller, hasDefined, defined, locId, &emptyPathD, postRef, curExtra, reqState);
-            if !wrD.ok { return badTypedSteps(wrD.extra, wrD.state); };
-            ctD = completeTargets(ctx, locId);
-            if ctD.ok && size(&ctD.points) = 1 {
-                dynMutVersioned = pushUniqueInt(dynMutVersioned, get(&ctD.points, 0).root);
-            };
-            postSteps = wrD.steps;
-            curExtra = wrD.extra;
-            curState = wrD.state;
-        };
-    };
     if ctx.alias.holders.size() = 0 && ctx.alias.escaped.size() = 0 && ctx.alias.mutEscaped.size() = 0 && ctx.alias.unplaced.size() = 0
         && size(&ctx.alias.borrows.keys) = 0 && size(&ctx.candidates.places.members) = 0 && ctx.candidates.places.targets.size() = 0 {
         tf = typeSteps(penv, caller, callDest, TypedSteps { ok: true, extra: curExtra, steps: [], state: curState });
-        if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
-        tfExtra = tf.extra;
-        tfSteps = tf.steps;
-        tfState = tf.state;
-        steps = appendSteps(callSteps, &postSteps);
-        steps = appendSteps(steps, &heldSteps);
-        steps = appendSteps(steps, &tfSteps);
-        return TypedStepsAcc { ok: true, extra: tfExtra, steps: steps, state: tfState };
+        if !tf.ok { return refBadTypedSteps(tf.extra, tf.state); };
+        return TypedStepsAcc { ok: true, extra: tf.extra, steps: tf.steps, state: tf.state };
     };
     parsedCall = parseCallTerm(row);
     rawStale = heldStale(&penv.storage, &penv.table, &penv.functions, caller, &ctx.alias, &parsedCall);
-    if !callIsDirect && size(&callPosts) > 0 && ctx.alias.mutEscaped.size() > 0 {
+    if !callIsDirect && size(callPosts) > 0 && ctx.alias.mutEscaped.size() > 0 {
         for sl in sortedIntSet(&ctx.alias.mutEscaped) {
             rawStale = pushUniqueInt(rawStale, sl);
         };
@@ -1720,15 +2403,15 @@ fn finishCallEffects(
     callMutAllKnown = false;
     callHasInteriorMutArg = false;
     if callIsDirect {
-        fiM = fnTableIndex(&penv.functions, &callCallee);
+        fiM = fnTableIndex(&penv.functions, callCallee);
         if fiM >= 0 && fiM < size(&penv.functions.items) {
             calleeM = &get(penv.functions.items, fiM);
-            callMutAllKnown = size(&callArgs) = size(&(*calleeM).params);
+            callMutAllKnown = size(callArgs) = size(&(*calleeM).params);
             nM = size(&(*calleeM).params);
-            if size(&callArgs) < nM { nM = size(&callArgs); };
+            if size(callArgs) < nM { nM = size(callArgs); };
             for iM in 0..nM {
                 pM = get(&(*calleeM).params, iM);
-                argTokM = get(&callArgs, iM);
+                argTokM = get(callArgs, iM);
                 locM = operandLocalTok(argTokM);
                 argIsMutM = false;
                 if locM is Option::Some {
@@ -1750,7 +2433,7 @@ fn finishCallEffects(
                     if (*calleeM).locals.contains(&pM) {
                         dM = (*calleeM).locals.lookupRef(&pM);
                         if (*dM).hasName {
-                            for poM in &callPosts {
+                            for poM in callPosts {
                                 if poM.name = (*dM).name { inPostsM = true; };
                             };
                         };
@@ -1792,10 +2475,10 @@ fn finishCallEffects(
     for l in &rawStale {
         skipVer = intListHas(&versionedOwners, l);
         skipDisjParam = false;
-        if !skipVer && callMutAllKnown && intListHas(&caller.params, l) {
+        if !skipVer && callMutAllKnown && size(&callMutOwners) > 0 && intListHas(&caller.params, l) {
             allDisj = true;
             for owM in &callMutOwners {
-                if owM = l || paramMayPointToLocal(ctx, l, owM) { allDisj = false; };
+                if owM = l || paramMayPointToLocal(ctx, l, owM) || paramMayPointToLocal(ctx, owM, l) { allDisj = false; };
             };
             skipDisjParam = allDisj;
         };
@@ -1813,9 +2496,9 @@ fn finishCallEffects(
         };
     };
     if callMutAllKnown && size(&stale) > 0 {
-        for iIm in 0..size(&callArgs) {
+        for iIm in 0..size(callArgs) {
             if !callHasInteriorMutArg {
-                argTokIm = get(&callArgs, iIm);
+                argTokIm = get(callArgs, iIm);
                 locIm = operandLocalTok(argTokIm);
                 if locIm is Option::Some {
                     lvIm = (locIm as Option::Some).value;
@@ -1840,9 +2523,9 @@ fn finishCallEffects(
         };
     };
     staleRoots = if callMutAllKnown && !callHasInteriorMutArg { callMutOwners } else { sortedIntSet(&ctx.alias.mutEscaped) };
-    for w in &checked { staleRoots.push(w); };
+    for w in checked { staleRoots.push(w); };
     for l in &stale {
-        if !intListHas(&checked, l) && observed(ctx, &curState, l) && !checkedWhenStale(penv, ctx, caller, hasDefined, defined, &staleRoots, l) {
+        if !intListHas(checked, l) && observed(ctx, &curState, l) && !checkedWhenStale(penv, ctx, caller, hasDefined, defined, &staleRoots, l) {
             ownerMutArgs = [];
             for ma in &mutCallArgs {
                 if !ctx.alias.borrows.places.contains(&ma) {
@@ -1853,20 +2536,20 @@ fn finishCallEffects(
                 };
             };
             if !isSafeInvMutWriteTo(penv, ctx, caller, &ownerMutArgs, l)
-                && !isWholeObjectMutEscapeCall(penv, ctx, caller, &curState, callIsDirect, &callCallee, &parsedCall.args, &mutCallArgs, l) {
-                return badTypedSteps(curExtra, curState);
+                && !isWholeObjectMutEscapeCall(penv, ctx, caller, &curState, callIsDirect, callCallee, &parsedCall.args, &mutCallArgs, l) {
+                return refBadTypedSteps(curExtra, curState);
             };
         };
     };
     unwrittenStale = [];
     for l in &stale {
-        if !intListHas(&checked, l) { unwrittenStale.push(l); };
+        if !intListHas(checked, l) { unwrittenStale.push(l); };
     };
     havRes = havocAll(penv, ctx, caller, hasDefined, defined, &unwrittenStale, curExtra, curState);
     if !havRes.ok { return havRes; };
     havSteps = havRes.steps;
     tf = typeSteps(penv, caller, callDest, TypedSteps { ok: true, extra: havRes.extra, steps: [], state: havRes.state });
-    if !tf.ok { return badTypedSteps(tf.extra, tf.state); };
+    if !tf.ok { return refBadTypedSteps(tf.extra, tf.state); };
     tfSteps = tf.steps;
     callDestTy = localTypeOf(caller, callDest);
     callDestIsRef = (callDestTy is Option::Some) && isRefAt(&(callDestTy as Option::Some).value, 0);
@@ -1879,16 +2562,71 @@ fn finishCallEffects(
     destExtra = destRes.extra;
     destSteps = destRes.steps;
     fromRes = resultPlace(ctx, hasDefined, defined, callDest, destRes.state);
-    if !fromRes.ok { return badTypedSteps(destExtra, fromRes.state); };
+    if !fromRes.ok { return refBadTypedSteps(destExtra, fromRes.state); };
     fromSteps = fromRes.steps;
     fromState = fromRes.state;
-    steps = appendSteps(callSteps, &postSteps);
-    steps = appendSteps(steps, &heldSteps);
-    steps = appendSteps(steps, &havSteps);
-    steps = appendSteps(steps, &tfSteps);
-    steps = appendSteps(steps, &destSteps);
-    steps = appendSteps(steps, &fromSteps);
-    return TypedStepsAcc { ok: true, extra: destExtra, steps: steps, state: fromState };
+    restSteps = appendSteps3(havSteps, &tfSteps, &destSteps, &fromSteps);
+    return TypedStepsAcc { ok: true, extra: destExtra, steps: restSteps, state: fromState };
+};
+fn buildCallSuffix(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    caller: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    row: &List<Token>,
+    callDest: Int,
+    callIsDirect: Bool,
+    callCallee: &String,
+    callArgs: &List<List<Token>>,
+    callPosts: &List<PostOutput>,
+    callHeld: &List<HeldOutput>,
+    callExtra: List<AstNode>,
+    callState: BuildState
+) -> TypedStepsAcc
+    [{}]
+    [{
+        affirm return.ok === true => size(callPosts) > 0 => size(return.steps) > 0;
+        affirm return.ok === true => size(callHeld) > 0 => size(return.steps) > 0;
+    }] ~ {
+    wb = applyCallWriteBacks(penv, ctx, caller, hasDefined, defined, callIsDirect, callCallee, callArgs, callPosts, callHeld, callExtra, callState);
+    if !wb.ok { return refBadTypedSteps(wb.extra, wb.state); };
+    wbSteps = wb.steps;
+    rest = finishCallStaleAndDest(penv, ctx, caller, hasDefined, defined, row, callDest, callIsDirect, callCallee, callArgs, callPosts, &wb.checked, wb.dynMutVersioned, wb.extra, wb.state);
+    if !rest.ok { return rest; };
+    steps = appendSteps(wbSteps, &rest.steps);
+    return TypedStepsAcc { ok: true, extra: rest.extra, steps: steps, state: rest.state };
+};
+// Complete non-loop Call terminator effects after callProof (mutParams, heldParams, callStale, typeSteps, afterChange, resultPlace).
+fn finishCallEffects(
+    penv: &ProgramEnv,
+    ctx: &RefContext,
+    caller: &FnInfo,
+    hasDefined: Bool,
+    defined: &HashSet<Int>,
+    row: &List<Token>,
+    called: CallProofResult
+) -> TypedStepsAcc
+    [{}]
+    [{
+        affirm called.ok === false => return.ok === false;
+        affirm ctx.modelled === false => return.ok === false;
+        affirm return.ok === true => size(return.steps) >= size(called.steps);
+        affirm forall i in 0..size(called.steps): return.ok === true
+            => get(return.steps, i) === get(called.steps, i);
+        affirm return.ok === true
+            => size(called.posts) > 0
+            => size(return.steps) > size(called.steps);
+        affirm return.ok === true
+            => size(called.heldPosts) > 0
+            => size(return.steps) > size(called.steps);
+    }] ~ {
+    if !called.ok || !ctx.modelled { return refBadTypedSteps(called.extra, called.state); };
+    callSteps = called.steps;
+    suf = buildCallSuffix(penv, ctx, caller, hasDefined, defined, row, called.dest, called.isDirect, &called.calleeName, &called.args, &called.posts, &called.heldPosts, called.extra, called.state);
+    if !suf.ok { return suf; };
+    steps = appendSteps(callSteps, &suf.steps);
+    return TypedStepsAcc { ok: true, extra: suf.extra, steps: steps, state: suf.state };
 };
 // Loop rebound views: deduplicated by refLocal and ordered by ascending refLocal (matches Map.elems (Map.fromList ...)).
 fn loopReboundViews(alias: &AliasEffects, loopDefined: &HashSet<Int>, assigned: &List<Int>) -> List<ViewBinding> ~ {

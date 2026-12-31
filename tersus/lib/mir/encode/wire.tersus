@@ -54,6 +54,7 @@ import data::validator::validator {
 };
 
 import mir::analysis::fninfo { FnInfo, StorageInfo, isModelBoxName, typeOwnerBaseName };
+import mir::analysis::types { TypeTable, baseNameOf };
 import mir::full::records { splitNodeRef };
 import mir::full::tokens {
     appendTokens,
@@ -124,18 +125,25 @@ fn relOfInt(r: Int) -> ValidatorRelation
 fn checkStepRel(rel: ValidatorRelation, left: ValueRef, right: ValueRef) -> EncStep [{}] [{
     affirm return.step === ExecutionStep::Check { relation: rel, left: left, right: right, quiet: false };
     affirm return.step is ExecutionStep::Check;
+    affirm isCheckEncStep(return) === true;
 }] {
-    return encStep(ExecutionStep::Check { relation: rel, left: left, right: right, quiet: false });
+    res = encStep(ExecutionStep::Check { relation: rel, left: left, right: right, quiet: false });
+    ghost t = encStepTag(&res);
+    return res;
 };
 fn assumeStepRel(rel: ValidatorRelation, left: ValueRef, right: ValueRef) -> EncStep [{}] [{
     affirm return.step === ExecutionStep::Assume { relation: rel, left: left, right: right };
     affirm return.step is ExecutionStep::Assume;
+    affirm (return.step as ExecutionStep::Assume).relation === rel;
+    affirm (return.step as ExecutionStep::Assume).left === left;
+    affirm (return.step as ExecutionStep::Assume).right === right;
 }] {
     return encStep(ExecutionStep::Assume { relation: rel, left: left, right: right });
 };
 fn checkStep(relation: Int, left: ValueRef, right: ValueRef) -> EncStep [{}] [{
     affirm return.step === ExecutionStep::Check { relation: relOfInt(relation), left: left, right: right, quiet: false };
     affirm return.step is ExecutionStep::Check;
+    affirm isCheckEncStep(return) === true;
 }] {
     return checkStepRel(relOfInt(relation), left, right);
 };
@@ -147,6 +155,9 @@ fn assumeStep(relation: Int, left: ValueRef, right: ValueRef) -> EncStep [{}] [{
 };
 fn assignStep(local: Int, value: ValueRef) -> EncStep [{}] [{
     affirm return.step === ExecutionStep::Assign { local: local, value: value };
+    affirm return.step is ExecutionStep::Assign;
+    affirm (return.step as ExecutionStep::Assign).local = local;
+    affirm isAssignOfStep(return, local) === true;
 }] {
     return encStep(ExecutionStep::Assign { local: local, value: value });
 };
@@ -238,6 +249,130 @@ ghost fn encStepRight(s: &EncStep) -> ValueRef
     if s.step is ExecutionStep::Check { return (s.step as ExecutionStep::Check).right; };
     if s.step is ExecutionStep::Assume { return (s.step as ExecutionStep::Assume).right; };
     return termRef(0);
+};
+
+ghost fn isZeroArgCtorApply(s: &EncStep) -> Bool
+    [{}]
+    [{
+        affirm return === true => s.step is ExecutionStep::ApplyFresh;
+        affirm return === true => size((s.step as ExecutionStep::ApplyFresh).arguments) = 0;
+        affirm s.step is ExecutionStep::ApplyFresh
+            => size((s.step as ExecutionStep::ApplyFresh).arguments) = 0
+            => return === true;
+        affirm s.step is ExecutionStep::ApplyFresh
+            => size((s.step as ExecutionStep::ApplyFresh).arguments) > 0
+            => return === false;
+        affirm s.step is ExecutionStep::Assume => return === false;
+        affirm s.step is ExecutionStep::Havoc => return === false;
+        affirm !(s.step is ExecutionStep::ApplyFresh) => return === false;
+    }]
+{
+    if s.step is ExecutionStep::ApplyFresh {
+        af = s.step as ExecutionStep::ApplyFresh;
+        return size(&af.arguments) = 0;
+    };
+    return false;
+};
+
+ghost fn firstZeroArgCtorInRange(xs: &List<EncStep>, lo: Int, hi: Int) -> Int
+    [{ affirm lo >= 0; affirm lo <= hi; affirm hi <= size(xs); }]
+    [{
+        affirm return >= lo;
+        affirm return <= hi;
+        affirm return < hi => isZeroArgCtorApply(get(xs, return)) === true;
+        affirm forall j in lo..return: isZeroArgCtorApply(get(xs, j)) === false;
+    }]
+{
+    i = lo;
+    while i < hi
+        [{
+            affirm i >= lo;
+            affirm i <= hi;
+            affirm hi <= size(xs);
+            affirm forall j in lo..i: isZeroArgCtorApply(get(xs, j)) === false;
+        }]
+        shrinks hi - i
+    {
+        if isZeroArgCtorApply(&get(*xs, i)) { return i; };
+        i = i + 1;
+    };
+    return hi;
+};
+
+ghost fn hasNoZeroArgCtorInRange(xs: &List<EncStep>, lo: Int, hi: Int) -> Bool
+    [{ affirm lo >= 0; affirm lo <= hi; affirm hi <= size(xs); }]
+    [{
+        affirm forall j in lo..hi: return === true => isZeroArgCtorApply(get(xs, j)) === false;
+        affirm firstZeroArgCtorInRange(xs, lo, hi) = hi => return === true;
+        affirm return === true => firstZeroArgCtorInRange(xs, lo, hi) = hi;
+    }]
+{
+    return firstZeroArgCtorInRange(xs, lo, hi) = hi;
+};
+
+ghost fn lemmaExtendNoZeroArgCtor2(prev: &List<EncStep>, next: &List<EncStep>, lo: Int, mid: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= mid;
+        affirm mid = size(prev);
+        affirm size(next) = mid + 2;
+        affirm forall i in 0..mid: get(next, i) === get(prev, i);
+        affirm forall j in lo..mid: isZeroArgCtorApply(get(prev, j)) === false;
+        affirm isZeroArgCtorApply(get(next, mid)) === false;
+        affirm isZeroArgCtorApply(get(next, mid + 1)) === false;
+    }]
+    [{ affirm hasNoZeroArgCtorInRange(next, lo, mid + 2) === true; }]
+{
+    p = firstZeroArgCtorInRange(next, lo, mid + 2);
+    if p < mid {
+        affirm p >= lo;
+        affirm get(next, p) === get(prev, p);
+        affirm isZeroArgCtorApply(get(prev, p)) === false;
+    };
+    if p = mid {
+        affirm isZeroArgCtorApply(get(next, mid)) === false;
+    };
+    if p = mid + 1 {
+        affirm isZeroArgCtorApply(get(next, mid + 1)) === false;
+    };
+    affirm p = mid + 2;
+    ok = hasNoZeroArgCtorInRange(next, lo, mid + 2);
+    return 0;
+};
+
+ghost fn isAssumeEqLocalStep(s: &EncStep, targetLocal: Int) -> Bool
+    [{}]
+    [{
+        affirm return === true => s.step is ExecutionStep::Assume;
+        affirm return === true
+            => (s.step as ExecutionStep::Assume).relation === ValidatorRelation::Equal;
+        affirm return === true => (s.step as ExecutionStep::Assume).left === localRef(targetLocal);
+        affirm s.step is ExecutionStep::Assume
+            => (s.step as ExecutionStep::Assume).relation === ValidatorRelation::Equal
+            => (s.step as ExecutionStep::Assume).left === localRef(targetLocal)
+            => return === true;
+    }]
+{
+    if s.step is ExecutionStep::Assume {
+        a = s.step as ExecutionStep::Assume;
+        if a.relation === ValidatorRelation::Equal {
+            if a.left === localRef(targetLocal) {
+                return true;
+            };
+        };
+    };
+    return false;
+};
+
+ghost fn isAssumeVariantEncStep(s: &EncStep) -> Bool
+    [{}]
+    [{
+        affirm return === true => s.step is ExecutionStep::AssumeVariant;
+        affirm s.step is ExecutionStep::AssumeVariant => return === true;
+    }]
+{
+    if s.step is ExecutionStep::AssumeVariant { return true; };
+    return false;
 };
 
 ghost struct GhostInt { pub v: Int };
@@ -426,6 +561,237 @@ ghost fn lemmaFirstCheckPrefix3(assumeMode: Bool, ok: Bool, isSr: Bool, a: &List
             };
         };
     };
+    return 0;
+};
+
+ghost fn isHavocOfStep(s: &EncStep, local: Int) -> Bool
+    [{}]
+    [{
+        affirm return === true => s.step is ExecutionStep::Havoc;
+        affirm return === true => (s.step as ExecutionStep::Havoc).local = local;
+        affirm s.step is ExecutionStep::Havoc
+            => (s.step as ExecutionStep::Havoc).local = local
+            => return === true;
+    }]
+{
+    if s.step is ExecutionStep::Havoc {
+        if (s.step as ExecutionStep::Havoc).local = local { return true; };
+    };
+    return false;
+};
+
+ghost fn isAssignOfStep(s: &EncStep, local: Int) -> Bool
+    [{}]
+    [{
+        affirm return === true => s.step is ExecutionStep::Assign;
+        affirm return === true => (s.step as ExecutionStep::Assign).local = local;
+        affirm s.step is ExecutionStep::Assign
+            => (s.step as ExecutionStep::Assign).local = local
+            => return === true;
+    }]
+{
+    if s.step is ExecutionStep::Assign {
+        if (s.step as ExecutionStep::Assign).local = local { return true; };
+    };
+    return false;
+};
+
+ghost fn firstHavocInRange(xs: &List<EncStep>, lo: Int, hi: Int, local: Int) -> Int
+    [{ affirm lo >= 0; affirm lo <= hi; affirm hi <= size(xs); }]
+    [{
+        affirm return >= lo;
+        affirm return <= hi;
+        affirm return < hi => isHavocOfStep(get(xs, return), local) === true;
+        affirm forall j in lo..return: isHavocOfStep(get(xs, j), local) === false;
+    }]
+{
+    i = lo;
+    while i < hi
+        [{
+            affirm i >= lo;
+            affirm i <= hi;
+            affirm hi <= size(xs);
+            affirm forall j in lo..i: isHavocOfStep(get(xs, j), local) === false;
+        }]
+        shrinks hi - i
+    {
+        if isHavocOfStep(&get(xs, i), local) { return i; };
+        i = i + 1;
+    };
+    return hi;
+};
+
+ghost fn lemmaFirstHavocAt(xs: &List<EncStep>, lo: Int, hi: Int, idx: Int, local: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= idx;
+        affirm idx < hi;
+        affirm hi <= size(xs);
+        affirm isHavocOfStep(get(xs, idx), local) === true;
+    }]
+    [{
+        affirm firstHavocInRange(xs, lo, hi, local) <= idx;
+        affirm firstHavocInRange(xs, lo, hi, local) < hi;
+    }]
+{
+    q = firstHavocInRange(xs, lo, hi, local);
+    if q > idx {
+        affirm idx >= lo;
+        affirm idx < q;
+        affirm isHavocOfStep(get(xs, idx), local) === false;
+    };
+    return 0;
+};
+
+ghost fn lemmaFirstHavocPrefix(a: &List<EncStep>, b: &List<EncStep>, lo: Int, mid: Int, hi: Int, local: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= mid;
+        affirm mid <= size(a);
+        affirm mid <= hi;
+        affirm hi <= size(b);
+        affirm forall i in 0..mid: get(b, i) === get(a, i);
+        affirm firstHavocInRange(a, lo, mid, local) < mid;
+    }]
+    [{
+        affirm firstHavocInRange(b, lo, hi, local) = firstHavocInRange(a, lo, mid, local);
+        affirm firstHavocInRange(b, lo, hi, local) < mid;
+        affirm firstHavocInRange(b, lo, hi, local) < hi;
+    }]
+{
+    p = firstHavocInRange(a, lo, mid, local);
+    q = firstHavocInRange(b, lo, hi, local);
+    if q < p {
+        affirm q >= lo;
+        affirm q < p;
+        affirm get(b, q) === get(a, q);
+        affirm isHavocOfStep(get(a, q), local) === false;
+    };
+    if q > p {
+        affirm p >= lo;
+        affirm p < q;
+        affirm get(b, p) === get(a, p);
+        affirm isHavocOfStep(get(b, p), local) === false;
+    };
+    affirm q = p;
+    return 0;
+};
+
+ghost fn lemmaFirstHavocWidenLo(xs: &List<EncStep>, lo0: Int, lo1: Int, hi: Int, local: Int) -> Int
+    [{
+        affirm lo0 >= 0;
+        affirm lo0 <= lo1;
+        affirm lo1 <= hi;
+        affirm hi <= size(xs);
+        affirm firstHavocInRange(xs, lo1, hi, local) < hi;
+    }]
+    [{
+        affirm firstHavocInRange(xs, lo0, hi, local) <= firstHavocInRange(xs, lo1, hi, local);
+        affirm firstHavocInRange(xs, lo0, hi, local) < hi;
+    }]
+{
+    p = firstHavocInRange(xs, lo1, hi, local);
+    d = lemmaFirstHavocAt(xs, lo0, hi, p, local);
+    return 0;
+};
+
+ghost fn lemmaFirstHavocAppendRight(pref: &List<EncStep>, more: &List<EncStep>, out: &List<EncStep>, local: Int) -> Int
+    [{
+        affirm size(out) = size(pref) + size(more);
+        affirm forall j in 0..size(more): get(out, size(pref) + j) === get(more, j);
+        affirm firstHavocInRange(more, 0, size(more), local) < size(more);
+    }]
+    [{
+        affirm firstHavocInRange(out, 0, size(out), local) < size(out);
+        affirm firstHavocInRange(out, size(pref), size(out), local) < size(out);
+    }]
+{
+    p = firstHavocInRange(more, 0, size(more), local);
+    idx = size(pref) + p;
+    affirm get(out, idx) === get(more, p);
+    d1 = lemmaFirstHavocAt(out, size(pref), size(out), idx, local);
+    d2 = lemmaFirstHavocAt(out, 0, size(out), idx, local);
+    return 0;
+};
+
+ghost fn firstAssignInRange(xs: &List<EncStep>, lo: Int, hi: Int, local: Int) -> Int
+    [{ affirm lo >= 0; affirm lo <= hi; affirm hi <= size(xs); }]
+    [{
+        affirm return >= lo;
+        affirm return <= hi;
+        affirm return < hi => isAssignOfStep(get(xs, return), local) === true;
+        affirm forall j in lo..return: isAssignOfStep(get(xs, j), local) === false;
+    }]
+{
+    i = lo;
+    while i < hi
+        [{
+            affirm i >= lo;
+            affirm i <= hi;
+            affirm hi <= size(xs);
+            affirm forall j in lo..i: isAssignOfStep(get(xs, j), local) === false;
+        }]
+        shrinks hi - i
+    {
+        if isAssignOfStep(&get(xs, i), local) { return i; };
+        i = i + 1;
+    };
+    return hi;
+};
+
+ghost fn lemmaFirstAssignAt(xs: &List<EncStep>, lo: Int, hi: Int, idx: Int, local: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= idx;
+        affirm idx < hi;
+        affirm hi <= size(xs);
+        affirm isAssignOfStep(get(xs, idx), local) === true;
+    }]
+    [{
+        affirm firstAssignInRange(xs, lo, hi, local) <= idx;
+        affirm firstAssignInRange(xs, lo, hi, local) < hi;
+    }]
+{
+    q = firstAssignInRange(xs, lo, hi, local);
+    if q > idx {
+        affirm idx >= lo;
+        affirm idx < q;
+        affirm isAssignOfStep(get(xs, idx), local) === false;
+    };
+    return 0;
+};
+
+ghost fn lemmaFirstAssignPrefix(a: &List<EncStep>, b: &List<EncStep>, lo: Int, mid: Int, hi: Int, local: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= mid;
+        affirm mid <= size(a);
+        affirm mid <= hi;
+        affirm hi <= size(b);
+        affirm forall i in 0..mid: get(b, i) === get(a, i);
+        affirm firstAssignInRange(a, lo, mid, local) < mid;
+    }]
+    [{
+        affirm firstAssignInRange(b, lo, hi, local) = firstAssignInRange(a, lo, mid, local);
+        affirm firstAssignInRange(b, lo, hi, local) < mid;
+        affirm firstAssignInRange(b, lo, hi, local) < hi;
+    }]
+{
+    p = firstAssignInRange(a, lo, mid, local);
+    q = firstAssignInRange(b, lo, hi, local);
+    if q < p {
+        affirm q >= lo;
+        affirm q < p;
+        affirm get(b, q) === get(a, q);
+        affirm isAssignOfStep(get(a, q), local) === false;
+    };
+    if q > p {
+        affirm p >= lo;
+        affirm p < q;
+        affirm get(b, p) === get(a, p);
+        affirm isAssignOfStep(get(b, p), local) === false;
+    };
+    affirm q = p;
     return 0;
 };
 
@@ -1202,16 +1568,202 @@ ghost fn lemmaScalarRelPrefix(base: &List<AstNode>, extra0: &List<AstNode>, extr
     d0 = lemmaScalarRelPrefixRaw(base, extra0, extra1, id);
     return 0;
 };
-fn applyFreshStep(local: Int, f: ValidatorFn, args: List<ValueRef>) -> EncStep ~ {
+ghost fn encStepKind(s: &EncStep) -> Int
+    [{}]
+    [{
+        affirm s.step is ExecutionStep::Check => return = 1;
+        affirm s.step is ExecutionStep::RequireVariant => return = 2;
+        affirm s.step is ExecutionStep::Scoped => return = 3;
+        affirm s.step is ExecutionStep::Assume => return = 4;
+        affirm s.step is ExecutionStep::AssumeForall => return = 5;
+        affirm s.step is ExecutionStep::AssumeVariant => return = 6;
+        affirm s.step is ExecutionStep::Assign => return = 7;
+        affirm s.step is ExecutionStep::ApplyFresh => return = 8;
+        affirm s.step is ExecutionStep::Havoc => return = 9;
+        affirm s.step is ExecutionStep::RequireDefined => return = 10;
+        affirm return >= 0;
+        affirm return <= 10;
+    }]
+{
+    if s.step is ExecutionStep::Check { return 1; };
+    if s.step is ExecutionStep::RequireVariant { return 2; };
+    if s.step is ExecutionStep::Scoped { return 3; };
+    if s.step is ExecutionStep::Assume { return 4; };
+    if s.step is ExecutionStep::AssumeForall { return 5; };
+    if s.step is ExecutionStep::AssumeVariant { return 6; };
+    if s.step is ExecutionStep::Assign { return 7; };
+    if s.step is ExecutionStep::ApplyFresh { return 8; };
+    if s.step is ExecutionStep::Havoc { return 9; };
+    if s.step is ExecutionStep::RequireDefined { return 10; };
+    return 0;
+};
+
+ghost fn firstStepCheckInRange(xs: &List<EncStep>, lo: Int, hi: Int) -> Int
+    [{ affirm lo >= 0; affirm lo <= hi; affirm hi <= size(xs); }]
+    [{
+        affirm return >= lo;
+        affirm return <= hi;
+        affirm return < hi => encStepKind(get(xs, return)) >= 1;
+        affirm return < hi => encStepKind(get(xs, return)) <= 3;
+        affirm forall j in lo..return: encStepKind(get(xs, j)) != 1;
+    }]
+{
+    i = lo;
+    while i < hi
+        [{
+            affirm i >= lo;
+            affirm i <= hi;
+            affirm hi <= size(xs);
+            affirm forall j in lo..i: encStepKind(get(xs, j)) != 1;
+        }]
+        shrinks hi - i
+    {
+        k = encStepKind(&get(xs, i));
+        if k >= 1 && k <= 3 { return i; };
+        i = i + 1;
+    };
+    return hi;
+};
+
+ghost fn firstAssumeInRange(xs: &List<EncStep>, lo: Int, hi: Int) -> Int
+    [{ affirm lo >= 0; affirm lo <= hi; affirm hi <= size(xs); }]
+    [{
+        affirm return >= lo;
+        affirm return <= hi;
+        affirm return < hi => encStepKind(get(xs, return)) >= 4;
+        affirm return < hi => encStepKind(get(xs, return)) <= 6;
+        affirm forall j in lo..return: encStepKind(get(xs, j)) != 4;
+    }]
+{
+    i = lo;
+    while i < hi
+        [{
+            affirm i >= lo;
+            affirm i <= hi;
+            affirm hi <= size(xs);
+            affirm forall j in lo..i: encStepKind(get(xs, j)) != 4;
+        }]
+        shrinks hi - i
+    {
+        k = encStepKind(&get(xs, i));
+        if k >= 4 && k <= 6 { return i; };
+        i = i + 1;
+    };
+    return hi;
+};
+
+ghost fn lemmaCheckBeforeAssumeAt0(xs: &List<EncStep>, lo: Int, hi: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo < hi;
+        affirm hi <= size(xs);
+        affirm encStepKind(get(xs, lo)) = 1;
+    }]
+    [{
+        affirm firstStepCheckInRange(xs, lo, hi) = lo;
+        affirm firstStepCheckInRange(xs, lo, hi) < firstAssumeInRange(xs, lo, hi);
+    }]
+{
+    fc = firstStepCheckInRange(xs, lo, hi);
+    if fc > lo {
+        affirm lo >= lo;
+        affirm lo < fc;
+        affirm encStepKind(get(xs, lo)) != 1;
+    };
+    affirm fc = lo;
+    fa = firstAssumeInRange(xs, lo, hi);
+    if fa = lo { affirm fa < hi; affirm encStepKind(get(xs, lo)) >= 4; };
+    affirm fa > lo;
+    return 0;
+};
+
+ghost fn lemmaCheckBeforeAssumeAt1(xs: &List<EncStep>, lo: Int, hi: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo + 1 < hi;
+        affirm hi <= size(xs);
+        affirm encStepKind(get(xs, lo)) = 8;
+        affirm encStepKind(get(xs, lo + 1)) = 1;
+    }]
+    [{
+        affirm firstStepCheckInRange(xs, lo, hi) = lo + 1;
+        affirm firstStepCheckInRange(xs, lo, hi) < firstAssumeInRange(xs, lo, hi);
+    }]
+{
+    fc = firstStepCheckInRange(xs, lo, hi);
+    if fc = lo { affirm fc < hi; affirm encStepKind(get(xs, lo)) <= 3; };
+    if fc > lo + 1 {
+        affirm lo + 1 >= lo;
+        affirm lo + 1 < fc;
+        affirm encStepKind(get(xs, lo + 1)) != 1;
+    };
+    affirm fc = lo + 1;
+    fa = firstAssumeInRange(xs, lo, hi);
+    if fa = lo { affirm fa < hi; affirm encStepKind(get(xs, lo)) <= 6; };
+    if fa = lo + 1 { affirm fa < hi; affirm encStepKind(get(xs, lo + 1)) >= 4; };
+    affirm fa > lo + 1;
+    return 0;
+};
+
+ghost fn lemmaPrefixTrans(a: &List<EncStep>, b: &List<EncStep>, c: &List<EncStep>) -> Int
+    [{
+        affirm size(b) >= size(a);
+        affirm size(c) >= size(b);
+        affirm forall k in 0..size(a): get(b, k) === get(a, k);
+        affirm forall k in 0..size(b): get(c, k) === get(b, k);
+    }]
+    [{ affirm size(c) >= size(a); affirm forall k in 0..size(a): get(c, k) === get(a, k); }]
+{
+    n = size(a);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(a);
+            affirm forall k in 0..i: get(c, k) === get(a, k);
+        }]
+        shrinks n - i
+    {
+        affirm i < size(a);
+        affirm i < size(b);
+        affirm get(b, i) === get(a, i);
+        affirm get(c, i) === get(b, i);
+        i = i + 1;
+    };
+    return 0;
+};
+
+fn applyFreshStep(local: Int, f: ValidatorFn, args: List<ValueRef>) -> EncStep [{}] [{
+    affirm return.step === ExecutionStep::ApplyFresh { local: local, function: f, arguments: args };
+    affirm return.step is ExecutionStep::ApplyFresh;
+    affirm (return.step as ExecutionStep::ApplyFresh).local = local;
+    affirm (return.step as ExecutionStep::ApplyFresh).arguments === args;
+}] {
     return encStep(ExecutionStep::ApplyFresh { local: local, function: f, arguments: args });
 };
-fn applyBuiltinStep(local: Int, b: ValidatorBuiltin, args: List<ValueRef>) -> EncStep ~ {
+fn applyBuiltinStep(local: Int, b: ValidatorBuiltin, args: List<ValueRef>) -> EncStep [{}] [{
+    affirm return.step === ExecutionStep::ApplyFresh { local: local, function: fnBuiltin(b), arguments: args };
+    affirm return.step is ExecutionStep::ApplyFresh;
+    affirm (return.step as ExecutionStep::ApplyFresh).local = local;
+    affirm (return.step as ExecutionStep::ApplyFresh).arguments === args;
+}] {
     return applyFreshStep(local, fnBuiltin(b), args);
 };
-fn applySymStep(local: Int, symId: Int, args: List<ValueRef>) -> EncStep ~ {
+fn applySymStep(local: Int, symId: Int, args: List<ValueRef>) -> EncStep [{}] [{
+    affirm return.step === ExecutionStep::ApplyFresh { local: local, function: fnSymbol(symId), arguments: args };
+    affirm return.step is ExecutionStep::ApplyFresh;
+    affirm (return.step as ExecutionStep::ApplyFresh).local = local;
+    affirm (return.step as ExecutionStep::ApplyFresh).arguments === args;
+}] {
     return applyFreshStep(local, fnSymbol(symId), args);
 };
-fn havocStep(local: Int) -> EncStep ~ {
+fn havocStep(local: Int) -> EncStep [{}] [{
+    affirm return.step === ExecutionStep::Havoc { local: local };
+    affirm return.step is ExecutionStep::Havoc;
+    affirm (return.step as ExecutionStep::Havoc).local = local;
+    affirm isHavocOfStep(return, local) === true;
+}] {
     return encStep(ExecutionStep::Havoc { local: local });
 };
 fn pushStr(out: List<Byte>, s: &String) -> List<Byte> ~ {
@@ -2396,6 +2948,153 @@ fn constItemEnd(ts: &List<Token>, at: Int) -> Int ~ {
     };
     return 0 - 1;
 };
+fn nonEmptyStrEq(a: &String, b: &String) -> Bool
+    [{}]
+    [{ affirm size(b.bytes) > 0 => *a === *b => return === true; }]
+{
+    if size(&b.bytes) = 0 { return false; };
+    return *a = *b;
+};
+
+fn isOpaqueZeroFieldBase(storage: &StorageInfo, table: &TypeTable, inst: &String, bn: &String) -> Bool
+    [{}]
+    [{
+        affirm size(storage.dynNames.sharedWitness.bytes) > 0
+            => *bn === storage.dynNames.sharedWitness
+            => return === true;
+        affirm size(storage.dynNames.exclusiveWitness.bytes) > 0
+            => *bn === storage.dynNames.exclusiveWitness
+            => return === true;
+        affirm size(storage.dynNames.ownedWitness.bytes) > 0
+            => *bn === storage.dynNames.ownedWitness
+            => return === true;
+        affirm size(storage.dynNames.vtable.bytes) > 0
+            => *bn === storage.dynNames.vtable
+            => return === true;
+        affirm size(storage.cellPermName.bytes) > 0
+            => *bn === storage.cellPermName
+            => return === true;
+        affirm size(storage.rawCellName.bytes) > 0
+            => *bn === storage.rawCellName
+            => return === true;
+        affirm HashSet::contains(table.nonSingletonZeroFieldTypes, inst) === true
+            => return === true;
+        affirm HashSet::contains(table.nonSingletonZeroFieldTypes, bn) === true => return === true;
+        affirm HashSet::contains(table.interiorMutTypes, inst) === true => return === true;
+        affirm HashSet::contains(table.interiorMutTypes, bn) === true => return === true;
+    }]
+{
+    if nonEmptyStrEq(bn, &storage.dynNames.sharedWitness) { return true; };
+    if nonEmptyStrEq(bn, &storage.dynNames.exclusiveWitness) { return true; };
+    if nonEmptyStrEq(bn, &storage.dynNames.ownedWitness) { return true; };
+    if nonEmptyStrEq(bn, &storage.dynNames.vtable) { return true; };
+    if nonEmptyStrEq(bn, &storage.cellPermName) { return true; };
+    if nonEmptyStrEq(bn, &storage.rawCellName) { return true; };
+    if HashSet::contains(&table.nonSingletonZeroFieldTypes, inst) { return true; };
+    if HashSet::contains(&table.nonSingletonZeroFieldTypes, bn) { return true; };
+    if HashSet::contains(&table.interiorMutTypes, inst) { return true; };
+    if HashSet::contains(&table.interiorMutTypes, bn) { return true; };
+    return false;
+};
+
+fn topLevelCtorOwner(name: &String) -> String ~ {
+    n = size(&name.bytes);
+    depth = 0;
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(name.bytes);
+            affirm depth >= 0;
+            affirm depth <= i;
+        }] ~ {
+        c = get(&name.bytes, i);
+        if c = toByte(60) { depth = depth + 1; }
+        else if c = toByte(62) { if depth > 0 { depth = depth - 1; }; }
+        else if depth = 0 && c = toByte(58) && i + 1 < n && get(&name.bytes, i + 1) = toByte(58) {
+            return name.asStr().sub(0, i).toString();
+        };
+        i = i + 1;
+    };
+    return clone(*name);
+};
+
+fn isOpaqueZeroFieldCtorName(storage: &StorageInfo, table: &TypeTable, ctorName: &String) -> Bool ~ {
+    owner = topLevelCtorOwner(ctorName);
+    bn = baseNameOf(&owner);
+    return isOpaqueZeroFieldBase(storage, table, &owner, &bn);
+};
+
+fn literalAtIn(storage: &StorageInfo, table: &TypeTable, ts: &List<Token>, at: Int, end: Int, b: BuildState) -> IdResult ~ {
+    if at < 0 || end <= at || end > size(ts) { return IdResult { id: 0, state: b, ok: false }; };
+    tag = textStrAt(ts, at);
+    if tag.same("data") && numberAt(ts, at +| 2) = 0 {
+        cname = textStrAt(ts, at +| 1).toString();
+        if isOpaqueZeroFieldCtorName(storage, table, &cname) {
+            fRes = fresh(b);
+            st = fRes.state;
+            span = sliceTokens(ts, at, end);
+            toks = appendTokens([word(String::fromStr("const"))], &span);
+            st.literalTokens.insert(fRes.id, toks);
+            return IdResult { id: fRes.id, state: st, ok: true };
+        };
+    };
+    if tag.same("list") || tag.same("array") {
+        n = numberAt(ts, at +| 1);
+        if n < 0 { return IdResult { id: 0, state: b, ok: false }; };
+        hasOpaque = false;
+        pChk = at +| 2;
+        for idx in 0..n {
+            nextP = constItemEnd(ts, pChk);
+            if nextP <= pChk || nextP > end { return IdResult { id: 0, state: b, ok: false }; };
+            if textStrAt(ts, pChk).same("data") && numberAt(ts, pChk +| 2) = 0 {
+                ec = textStrAt(ts, pChk +| 1).toString();
+                if isOpaqueZeroFieldCtorName(storage, table, &ec) { hasOpaque = true; };
+            };
+            pChk = nextP;
+        };
+        if hasOpaque {
+            ctor = if tag.same("array") { ValidatorBuiltin::ArrayLit } else { ValidatorBuiltin::ListLit };
+            cur = b;
+            ids = [];
+            p = at +| 2;
+            for idx in 0..n {
+                nextP = constItemEnd(ts, p);
+                if nextP <= p || nextP > end { return IdResult { id: 0, state: cur, ok: false }; };
+                elem = literalAtIn(storage, table, ts, p, nextP, cur);
+                if !elem.ok { return elem; };
+                ids.push(elem.id);
+                cur = elem.state;
+                p = nextP;
+            };
+            lenRes = literalInt(n, cur);
+            if !lenRes.ok { return lenRes; };
+            fRes = fresh(lenRes.state);
+            i = fRes.id;
+            cur = fRes.state;
+            listApp = ApplicationTerm { id: i, function: fnBuiltin(ctor), arguments: clone(ids) };
+            sizeApp = ApplicationTerm { id: lenRes.id, function: fnBuiltin(ValidatorBuiltin::Size), arguments: [i] };
+            cur.literalApps.push(sizeApp);
+            cur.literalApps.push(listApp);
+            span = sliceTokens(ts, at, end);
+            toks = appendTokens([word(String::fromStr("const"))], &span);
+            cur.literalTokens.insert(i, toks);
+            return appendListElemApps(i, &ids, cur);
+        };
+    };
+    return literalAt(ts, at, end, b);
+};
+
+fn operandAtIn(storage: &StorageInfo, table: &TypeTable, ts: &List<Token>, at: Int, end: Int, b: BuildState) -> RefResult ~ {
+    if wordIs(ts, at, "const") {
+        lit = literalAtIn(storage, table, ts, at +| 1, end, b);
+        if !lit.ok { return RefResult { refVal: termRef(0), state: lit.state, ok: false }; };
+        return RefResult { refVal: termRef(lit.id), state: lit.state, ok: true };
+    };
+    return operandAt(ts, at, end, b);
+};
+
 fn operandAt(ts: &List<Token>, at: Int, end: Int, b: BuildState) -> RefResult ~ {
     if wordIs(ts, at, "copy") {
         loc = integerAt(ts, at +| 1);

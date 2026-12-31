@@ -6,7 +6,7 @@ import data::ast::ast { AstName, AstNode, AstProof, AstProofs, AstValidation };
 import data::codec::codec { Token, parseInt };
 import data::defs::defs { physicalRefSlotDepthLimit, physicalRefSlotLimit };
 import data::meta::meta { LocalKind };
-import data::validator::validator { ExecutionStep, ValueRef };
+import data::validator::validator { ExecutionStep, ValidatorRelation, ValueRef };
 
 import mir::analysis::fninfo { FnInfo, fnTableIndex, fnTableIndexStr, isModelSliceNameStr };
 import mir::analysis::rows { parseCallTerm };
@@ -24,14 +24,22 @@ import mir::encode::types { ProgramEnv };
 import mir::encode::wire {
     BuildState,
     EncStep,
+    GhostInt,
     StepsResult,
     ValidatorSymbol,
     applySymStep,
     assignStep,
     assumeStep,
     checkStep,
+    firstAssignInRange,
+    firstCheckInRange,
     freshLocal,
+    ghostSnapSteps,
     internSymbol,
+    isAssignOfStep,
+    isCheckEncStep,
+    lemmaFirstAssignAt,
+    lemmaFirstCheckAt,
     localRef,
     operandAt,
     splitNameValue,
@@ -155,11 +163,54 @@ fn emptyLifetimeModel() -> LifetimeModel ~ {
     };
 };
 
-fn slotKey(localId: Int, slotIdx: Int) -> Int ~ {
+fn slotKey(localId: Int, slotIdx: Int) -> Int
+    [{}]
+    [{
+        affirm localId >= 0
+            => localId < 1000000000000
+            => slotIdx >= 0
+            => slotIdx < 4
+            => return = localId * 4 + slotIdx;
+    }]
+{
+    if localId >= 0 && localId < 1000000000000 && slotIdx >= 0 && slotIdx < 4 {
+        return localId * 4 + slotIdx;
+    };
     return localId *| 4 +| slotIdx;
 };
 
-fn lookupSlot(model: &LifetimeModel, localId: Int, slotIdx: Int) -> Int ~ {
+ghost fn lemmaSlotKeyInjective(l1: Int, s1: Int, l2: Int, s2: Int) -> Int
+    [{
+        affirm l1 >= 0;
+        affirm l1 < 1000000000000;
+        affirm l2 >= 0;
+        affirm l2 < 1000000000000;
+        affirm s1 >= 0;
+        affirm s1 < 4;
+        affirm s2 >= 0;
+        affirm s2 < 4;
+        affirm slotKey(l1, s1) = slotKey(l2, s2);
+    }]
+    [{ affirm l1 = l2; affirm s1 = s2; }]
+{
+    if l1 < l2 {
+        affirm l1 + 1 <= l2;
+        affirm l1 * 4 + 4 <= l2 * 4;
+        affirm l1 * 4 + s1 < l2 * 4 + s2;
+    };
+    if l2 < l1 {
+        affirm l2 + 1 <= l1;
+        affirm l2 * 4 + 4 <= l1 * 4;
+        affirm l2 * 4 + s2 < l1 * 4 + s1;
+    };
+    affirm l1 = l2;
+    affirm s1 = s2;
+    return 0;
+};
+
+fn lookupSlot(model: &LifetimeModel, localId: Int, slotIdx: Int) -> Int
+    [{}]
+    [{ affirm slotIdx < 0 => return = 0 - 1; affirm slotIdx >= 4 => return = 0 - 1; }] ~ {
     if slotIdx < 0 || slotIdx >= 4 { return 0 - 1; };
     k = slotKey(localId, slotIdx);
     idx = model.slotLocals.lookupIndex(&k);
@@ -335,6 +386,10 @@ fn collectDepMaps(penv: &ProgramEnv, fnInfo: &FnInfo) -> DepMaps ~ {
                             sOpt = integerAt(row, 4);
                             if sOpt is Option::Some {
                                 s = (sOpt as Option::Some).value;
+                                if intListHas(&fnInfo.borrowed, s) || intListHas(&fnInfo.mutBorrowed, s) {
+                                    if addMapEdge(&mut deps, s, d) { changed = true; };
+                                    if addMapEdge(&mut roots, d, s) { changed = true; };
+                                };
                                 rIdx = roots.lookupIndex(&s);
                                 if rIdx >= 0 {
                                     rList = clone(*roots.valueRefAt(rIdx));
@@ -351,6 +406,10 @@ fn collectDepMaps(penv: &ProgramEnv, fnInfo: &FnInfo) -> DepMaps ~ {
                                     aOpt = integerAt(row, k + 1);
                                     if aOpt is Option::Some {
                                         al = (aOpt as Option::Some).value;
+                                        if intListHas(&fnInfo.borrowed, al) || intListHas(&fnInfo.mutBorrowed, al) {
+                                            if addMapEdge(&mut deps, al, d) { changed = true; };
+                                            if addMapEdge(&mut roots, d, al) { changed = true; };
+                                        };
                                         rIdx = roots.lookupIndex(&al);
                                         if rIdx >= 0 {
                                             rList = clone(*roots.valueRefAt(rIdx));
@@ -427,7 +486,7 @@ fn allocGhostEpoch<'a>(name: Str<'a>, state: &mut BuildState, steps: &mut List<E
     return id;
 };
 
-// staticTps: type parameters with a `$ty_outlives T 'static` fact (a `T: NoRef` or `T: 'static` bound or affirm).
+// staticTps: type parameters with an entry-block assumed `$ty_outlives T 'static` bound (`T: NoRef` or `T: 'static`).
 struct CollectedNames { pub lts: List<String>, pub tps: List<String>, pub staticTps: HashSet<String>, pub rebindSrcs: HashSet<Int>, pub blockLiveSites: HashMap<Int, List<LiveRefSite>> };
 impl Clone for CollectedNames { };
 
@@ -502,6 +561,7 @@ fn collectLifetimeNamesFromBlocks(penv: &ProgramEnv, fnInfo: &FnInfo) -> Collect
     let staticTps: HashSet<String> = HashSet::new();
     let blockLiveSites: HashMap<Int, List<LiveRefSite>> = HashMap::new();
     let noExtraInit: List<AstNode> = [];
+    entryBlockId = if size(&fnInfo.blocks) > 0 { get(&fnInfo.blocks, 0).id } else { 0 };
     for blkI in &fnInfo.blocks {
         for liI in 0..size(&blkI.lines) {
             rowI = get(&blkI.lines, liI);
@@ -524,7 +584,10 @@ fn collectLifetimeNamesFromBlocks(penv: &ProgramEnv, fnInfo: &FnInfo) -> Collect
                             } else if opI.op.eqStr("$ty_outlives") && size(&opI.args) = 2 {
                                 tArgI = clone(get(&opI.args, 0));
                                 lArgI = clone(get(&opI.args, 1));
-                                if lArgI.eqStr("'static") { staticTps.insert(clone(tArgI)); };
+                                // Only trust function-entry assumed `T: 'static` / `T: NoRef` bounds, never `ProofAssert` or dead-branch facts.
+                                if blkI.id = entryBlockId && ((*vvI) is AstValidation::Assume) && lArgI.eqStr("'static") {
+                                    staticTps.insert(clone(tArgI));
+                                };
                                 if !tArgI.eqStr("$static_concrete") && !tArgI.eqStr("Int") && !tArgI.eqStr("Bool") && !tArgI.eqStr("Byte") { allTps.push(tArgI); };
                                 if isLifetimeParamName(&lArgI) && !lArgI.eqStr("'static") && !lArgI.eqStr("'_") { allLts.push(lArgI); };
                             } else if opI.op.eqStr("$lt_param_idx") && size(&opI.args) >= 2 {
@@ -891,47 +954,166 @@ fn detectDiamonds(
     return DiamondsResult { diamonds: out, state: st };
 };
 
+ghost fn lemmaLtPrefixTrans(
+    orig: &List<EncStep>,
+    mid: &List<EncStep>,
+    out: &List<EncStep>,
+    n0: Int
+) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm n0 <= size(orig);
+        affirm n0 <= size(mid);
+        affirm size(mid) <= size(out);
+        affirm forall i in 0..n0: get(mid, i) === get(orig, i);
+        affirm forall i in 0..size(mid): get(out, i) === get(mid, i);
+    }]
+    [{ affirm forall i in 0..n0: get(out, i) === get(orig, i); }]
+{
+    j = 0;
+    while j < n0
+        [{
+            affirm j >= 0;
+            affirm j <= n0;
+            affirm n0 <= size(orig);
+            affirm n0 <= size(mid);
+            affirm size(mid) <= size(out);
+            affirm forall i in 0..j: get(out, i) === get(orig, i);
+        }]
+        shrinks n0 - j
+    {
+        affirm get(out, j) === get(mid, j);
+        affirm get(mid, j) === get(orig, j);
+        j = j + 1;
+    };
+    return 0;
+};
+
+fn freshLocalMut(st: &mut BuildState) -> Int ~ {
+    i = (*st).nextTempLocal;
+    dNt = mem::replace(&mut (*st).nextTempLocal, i +| 1);
+    return i;
+};
+
+fn stepSwitchDiamond(model: &LifetimeModel, blockId: Int, d: &DiamondIte, stepsIn: List<EncStep>, st: &mut BuildState) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+    }] ~ {
+    if (*d).condBlock != blockId { return stepsIn; };
+    n0 = size(&stepsIn);
+    ghost orig = ghostSnapSteps(&stepsIn);
+    steps = stepsIn;
+    symId = internSymbol(ValidatorSymbol::GhostOp { name: "$lt_ite" }, st);
+    steps.push(applySymStep((*d).iteLocal, symId, [localRef((*d).condLocal), localRef((*d).yesValLocal), localRef((*d).noValLocal)]));
+    ghost p1 = ghostSnapSteps(&steps);
+    ftId = freshLocalMut(st);
+    steps.push(applySymStep(ftId, symId, [model.trueRef, localRef((*d).yesValLocal), localRef((*d).noValLocal)]));
+    ghost t1 = lemmaLtPrefixTrans(&orig, &p1, &steps, n0);
+    ghost p2 = ghostSnapSteps(&steps);
+    steps.push(assumeStep(0, localRef(ftId), localRef((*d).yesValLocal)));
+    ghost t2 = lemmaLtPrefixTrans(&orig, &p2, &steps, n0);
+    ghost p3 = ghostSnapSteps(&steps);
+    ffId = freshLocalMut(st);
+    steps.push(applySymStep(ffId, symId, [model.falseRef, localRef((*d).yesValLocal), localRef((*d).noValLocal)]));
+    ghost t3 = lemmaLtPrefixTrans(&orig, &p3, &steps, n0);
+    ghost p4 = ghostSnapSteps(&steps);
+    steps.push(assumeStep(0, localRef(ffId), localRef((*d).noValLocal)));
+    ghost t4 = lemmaLtPrefixTrans(&orig, &p4, &steps, n0);
+    return steps;
+};
+
+fn stepGotoDiamond(model: &LifetimeModel, blockId: Int, d: &DiamondIte, stepsIn: List<EncStep>) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+    }] ~ {
+    if (*d).yesEndBlock != blockId && (*d).noEndBlock != blockId { return stepsIn; };
+    tSlot = if (*d).slotIdx >= 0 { lookupSlot(model, (*d).targetLocal, (*d).slotIdx) }
+        else if (*d).slotIdx = 0 - 1 { model.inFromLocals.lookup(&(*d).targetLocal, 0 - 1) }
+        else if (*d).slotIdx = 0 - 2 { model.rootLocals.lookup(&(*d).targetLocal, 0 - 1) }
+        else { 0 - 1 };
+    if tSlot < 0 { return stepsIn; };
+    n0 = size(&stepsIn);
+    ghost orig = ghostSnapSteps(&stepsIn);
+    steps = stepsIn;
+    // Self-certifying check: branch's actual slot/inFrom value must equal ite(cond, yesVal, noVal)
+    chk = checkStep(0, localRef(tSlot), localRef((*d).iteLocal));
+    steps.push(chk);
+    affirm isCheckEncStep(get(steps, size(steps) - 1)) === true;
+    ghost p1 = ghostSnapSteps(&steps);
+    steps.push(assignStep(tSlot, localRef((*d).iteLocal)));
+    ghost t1 = lemmaLtPrefixTrans(&orig, &p1, &steps, n0);
+    return steps;
+};
+
 fn lifetimeStepsBeforeTerminator(
     model: &LifetimeModel,
     blockId: Int,
     termRow: &List<Token>,
     stepsIn: List<EncStep>,
     state0: BuildState
-) -> StepsResult ~ {
+) -> StepsResult
+    [{}]
+    [{
+        affirm return.ok === true;
+        affirm size(return.steps) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return.steps, i) === get(stepsIn, i);
+    }] ~ {
     if !model.enabled || size(&model.diamonds) = 0 {
         return StepsResult { ok: true, steps: stepsIn, state: state0 };
     };
+    n0 = size(&stepsIn);
+    ghost orig = ghostSnapSteps(&stepsIn);
     steps = stepsIn;
     st = state0;
     if wordIs(termRow, 0, "switch") {
-        for d in &model.diamonds {
-            if d.condBlock = blockId {
-                symId = internSymbol(ValidatorSymbol::GhostOp { name: "$lt_ite" }, &mut st);
-                steps.push(applySymStep(d.iteLocal, symId, [localRef(d.condLocal), localRef(d.yesValLocal), localRef(d.noValLocal)]));
-                ft = freshLocal(st);
-                st = ft.state;
-                steps.push(applySymStep(ft.id, symId, [model.trueRef, localRef(d.yesValLocal), localRef(d.noValLocal)]));
-                steps.push(assumeStep(0, localRef(ft.id), localRef(d.yesValLocal)));
-                ff = freshLocal(st);
-                st = ff.state;
-                steps.push(applySymStep(ff.id, symId, [model.falseRef, localRef(d.yesValLocal), localRef(d.noValLocal)]));
-                steps.push(assumeStep(0, localRef(ff.id), localRef(d.noValLocal)));
-            };
+        di = 0;
+        dn = size(&model.diamonds);
+        while di < dn
+            [{
+                affirm di >= 0;
+                affirm di <= dn;
+                affirm dn = size(model.diamonds);
+                affirm n0 = size(stepsIn);
+                affirm orig === stepsIn;
+                affirm size(steps) >= n0;
+                affirm forall i in 0..n0: get(steps, i) === get(stepsIn, i);
+            }]
+            shrinks dn - di
+        {
+            d = &get(model.diamonds, di);
+            ghost sPrev = ghostSnapSteps(&steps);
+            steps = stepSwitchDiamond(model, blockId, d, steps, &mut st);
+            ghost tS = lemmaLtPrefixTrans(&orig, &sPrev, &steps, n0);
+            di = di + 1;
         };
-    } else if wordIs(termRow, 0, "goto") {
-        for d in &model.diamonds {
-            if d.yesEndBlock = blockId || d.noEndBlock = blockId {
-                tSlot = if d.slotIdx >= 0 { lookupSlot(model, d.targetLocal, d.slotIdx) }
-                    else if d.slotIdx = 0 - 1 { model.inFromLocals.lookup(&d.targetLocal, 0 - 1) }
-                    else if d.slotIdx = 0 - 2 { model.rootLocals.lookup(&d.targetLocal, 0 - 1) }
-                    else { 0 - 1 };
-                if tSlot >= 0 {
-                    // Self-certifying check: branch's actual slot/inFrom value must equal ite(cond, yesVal, noVal)
-                    steps.push(checkStep(0, localRef(tSlot), localRef(d.iteLocal)));
-                    steps.push(assignStep(tSlot, localRef(d.iteLocal)));
-                };
-            };
+        return StepsResult { ok: true, steps: steps, state: st };
+    };
+    if wordIs(termRow, 0, "goto") {
+        di = 0;
+        dn = size(&model.diamonds);
+        while di < dn
+            [{
+                affirm di >= 0;
+                affirm di <= dn;
+                affirm dn = size(model.diamonds);
+                affirm n0 = size(stepsIn);
+                affirm orig === stepsIn;
+                affirm size(steps) >= n0;
+                affirm forall i in 0..n0: get(steps, i) === get(stepsIn, i);
+            }]
+            shrinks dn - di
+        {
+            d = &get(model.diamonds, di);
+            ghost sPrev = ghostSnapSteps(&steps);
+            steps = stepGotoDiamond(model, blockId, d, steps);
+            ghost tG = lemmaLtPrefixTrans(&orig, &sPrev, &steps, n0);
+            di = di + 1;
         };
+        return StepsResult { ok: true, steps: steps, state: st };
     };
     return StepsResult { ok: true, steps: steps, state: st };
 };
@@ -1009,41 +1191,224 @@ fn allLocalsDead(locals: &List<Int>, live: &HashSet<Int>) -> Bool ~ {
 // When a single-def reborrow `d = &mut parent` or `d = &parent` (of a `&mut` parent) reaches its last use
 // and neither `d`, nor any dependent of `d`, nor any dependent of `parent` remains live, return `d`'s exact
 // saved token back to `parent` (consuming `d`'s token; never forging `true`).
-fn restoreReborrowIfDead(model: &LifetimeModel, startLocal: Int, hasLive: Bool, liveAfter: &HashSet<Int>, stepsIn: List<EncStep>) -> List<EncStep> ~ {
+ghost fn isAssignEncStep(s: &EncStep) -> Bool
+    [{}]
+    [{
+        affirm return === true => s.step is ExecutionStep::Assign;
+        affirm s.step is ExecutionStep::Assign => return === true;
+    }]
+{
+    if s.step is ExecutionStep::Assign { return true; };
+    return false;
+};
+
+ghost fn lemmaPushPreservesAssign(prev: &List<EncStep>, next: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm n0 <= size(prev);
+        affirm size(next) = size(prev) + 1;
+        affirm forall i in 0..size(prev): get(next, i) === get(prev, i);
+        affirm forall k in n0..size(prev): isAssignEncStep(get(prev, k)) === true;
+        affirm isAssignEncStep(get(next, size(prev))) === true;
+    }]
+    [{ affirm forall k in n0..size(next): isAssignEncStep(get(next, k)) === true; }]
+{
+    j = n0;
+    m = size(prev);
+    while j < m
+        [{
+            affirm j >= n0;
+            affirm j <= m;
+            affirm m = size(prev);
+            affirm n0 <= m;
+            affirm size(next) = m + 1;
+            affirm forall k in n0..j: isAssignEncStep(get(next, k)) === true;
+        }]
+        shrinks m - j
+    {
+        affirm get(next, j) === get(prev, j);
+        affirm isAssignEncStep(get(prev, j)) === true;
+        j = j + 1;
+    };
+    affirm isAssignEncStep(get(next, m)) === true;
+    return 0;
+};
+
+ghost fn lemmaPushPreservesCheck(prev: &List<EncStep>, next: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm n0 <= size(prev);
+        affirm size(next) = size(prev) + 1;
+        affirm forall i in 0..size(prev): get(next, i) === get(prev, i);
+        affirm forall k in n0..size(prev): isCheckEncStep(get(prev, k)) === true;
+        affirm isCheckEncStep(get(next, size(prev))) === true;
+    }]
+    [{ affirm forall k in n0..size(next): isCheckEncStep(get(next, k)) === true; }]
+{
+    j = n0;
+    m = size(prev);
+    while j < m
+        [{
+            affirm j >= n0;
+            affirm j <= m;
+            affirm m = size(prev);
+            affirm n0 <= m;
+            affirm size(next) = m + 1;
+            affirm forall k in n0..j: isCheckEncStep(get(next, k)) === true;
+        }]
+        shrinks m - j
+    {
+        affirm get(next, j) === get(prev, j);
+        affirm isCheckEncStep(get(prev, j)) === true;
+        j = j + 1;
+    };
+    affirm isCheckEncStep(get(next, m)) === true;
+    return 0;
+};
+
+ghost fn lemmaFirstCheckEqLo(xs: &List<EncStep>, lo: Int, hi: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo < hi;
+        affirm hi <= size(xs);
+        affirm isCheckEncStep(get(xs, lo)) === true;
+    }]
+    [{ affirm firstCheckInRange(xs, lo, hi) = lo; affirm firstCheckInRange(xs, lo, hi) < hi; }]
+{
+    q = firstCheckInRange(xs, lo, hi);
+    d = lemmaFirstCheckAt(xs, lo, hi, lo);
+    affirm q >= lo;
+    affirm q <= lo;
+    affirm q = lo;
+    return 0;
+};
+
+fn pushAssignIfValid(loc: Int, val: ValueRef, ghost n0: GhostInt, stepsIn: List<EncStep>) -> List<EncStep>
+    [{
+        affirm n0.v >= 0;
+        affirm n0.v <= size(stepsIn);
+        affirm forall k in n0.v..size(stepsIn): isAssignEncStep(get(stepsIn, k)) === true;
+    }]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+        affirm forall k in n0.v..size(return): isAssignEncStep(get(return, k)) === true;
+    }]
+{
+    if loc < 0 { return stepsIn; };
+    ghost prev = ghostSnapSteps(&stepsIn);
+    steps = stepsIn;
+    st = assignStep(loc, val);
+    ghost dA = isAssignEncStep(&st);
+    steps.push(st);
+    ghost dP = lemmaPushPreservesAssign(&prev, &steps, n0.v);
+    return steps;
+};
+
+fn pushAssignPairIfValid(dst: Int, src: Int, clearVal: ValueRef, ghost n0: GhostInt, stepsIn: List<EncStep>) -> List<EncStep>
+    [{
+        affirm n0.v >= 0;
+        affirm n0.v <= size(stepsIn);
+        affirm forall k in n0.v..size(stepsIn): isAssignEncStep(get(stepsIn, k)) === true;
+    }]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+        affirm forall k in n0.v..size(return): isAssignEncStep(get(return, k)) === true;
+    }]
+{
+    if dst < 0 || src < 0 { return stepsIn; };
+    len0 = size(&stepsIn);
+    ghost orig = ghostSnapSteps(&stepsIn);
+    steps = stepsIn;
+    st1 = assignStep(dst, localRef(src));
+    ghost dA1 = isAssignEncStep(&st1);
+    steps.push(st1);
+    ghost dP1 = lemmaPushPreservesAssign(&orig, &steps, n0.v);
+    ghost p1 = ghostSnapSteps(&steps);
+    st2 = assignStep(src, clearVal);
+    ghost dA2 = isAssignEncStep(&st2);
+    steps.push(st2);
+    ghost dP2 = lemmaPushPreservesAssign(&p1, &steps, n0.v);
+    ghost t1 = lemmaLtPrefixTrans(&orig, &p1, &steps, len0);
+    return steps;
+};
+
+fn restoreOneReborrowHop(model: &LifetimeModel, cur: Int, parent: Int, ghost g0: GhostInt, stepsIn: List<EncStep>) -> List<EncStep>
+    [{
+        affirm g0.v >= 0;
+        affirm g0.v <= size(stepsIn);
+        affirm forall k in g0.v..size(stepsIn): isAssignEncStep(get(stepsIn, k)) === true;
+    }]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+        affirm forall k in g0.v..size(return): isAssignEncStep(get(return, k)) === true;
+    }] ~ {
+    if model.reborrows.shared.contains(&cur) {
+        se = model.reborrows.savedExcl.lookup(&cur, 0 - 1);
+        pe = model.exclValidLocals.lookup(&parent, 0 - 1);
+        return pushAssignPairIfValid(pe, se, model.falseRef, g0, stepsIn);
+    };
+    len0 = size(&stepsIn);
+    ghost orig = ghostSnapSteps(&stepsIn);
+    dv = model.validLocals.lookup(&cur, 0 - 1);
+    pv = model.validLocals.lookup(&parent, 0 - 1);
+    s1 = pushAssignPairIfValid(pv, dv, model.falseRef, g0, stepsIn);
+    ghost p1 = ghostSnapSteps(&s1);
+    de = model.exclValidLocals.lookup(&cur, 0 - 1);
+    pe = model.exclValidLocals.lookup(&parent, 0 - 1);
+    s2 = pushAssignPairIfValid(pe, de, model.falseRef, g0, s1);
+    ghost t1 = lemmaLtPrefixTrans(&orig, &p1, &s2, len0);
+    return s2;
+};
+
+fn canRestoreReborrowParent(model: &LifetimeModel, cur: Int, liveAfter: &HashSet<Int>) -> Int ~ {
+    pIdx = model.reborrows.parents.lookupIndex(&cur);
+    if pIdx < 0 { return 0 - 1; };
+    parent = *model.reborrows.parents.valueRefAt(pIdx);
+    if HashSet::contains(liveAfter, &cur) { return 0 - 1; };
+    dDepsIdx = model.borrowDeps.lookupIndex(&cur);
+    if dDepsIdx >= 0 && !allLocalsDead(model.borrowDeps.valueRefAt(dDepsIdx), liveAfter) { return 0 - 1; };
+    pDepsIdx = model.borrowDeps.lookupIndex(&parent);
+    if pDepsIdx >= 0 && !allLocalsDead(model.borrowDeps.valueRefAt(pDepsIdx), liveAfter) { return 0 - 1; };
+    return parent;
+};
+
+fn restoreReborrowIfDead(model: &LifetimeModel, startLocal: Int, hasLive: Bool, liveAfter: &HashSet<Int>, stepsIn: List<EncStep>) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+        affirm forall k in size(stepsIn)..size(return): isAssignEncStep(get(return, k)) === true;
+    }] ~ {
+    n0 = size(&stepsIn);
+    ghost g0 = GhostInt { v: n0 };
+    ghost orig = ghostSnapSteps(&stepsIn);
     steps = stepsIn;
     if !hasLive || model.reborrows.parents.size() = 0 { return steps; };
     cur = startLocal;
-    for hop in 0..4 {
-        pIdx = model.reborrows.parents.lookupIndex(&cur);
-        if pIdx < 0 { return steps; };
-        parent = *model.reborrows.parents.valueRefAt(pIdx);
-        if HashSet::contains(liveAfter, &cur) { return steps; };
-        dDepsIdx = model.borrowDeps.lookupIndex(&cur);
-        if dDepsIdx >= 0 && !allLocalsDead(model.borrowDeps.valueRefAt(dDepsIdx), liveAfter) { return steps; };
-        pDepsIdx = model.borrowDeps.lookupIndex(&parent);
-        if pDepsIdx >= 0 && !allLocalsDead(model.borrowDeps.valueRefAt(pDepsIdx), liveAfter) { return steps; };
-        if model.reborrows.shared.contains(&cur) {
-            se = model.reborrows.savedExcl.lookup(&cur, 0 - 1);
-            pe = model.exclValidLocals.lookup(&parent, 0 - 1);
-            if se >= 0 && pe >= 0 {
-                steps.push(assignStep(pe, localRef(se)));
-                steps.push(assignStep(se, model.falseRef));
-            };
-        } else {
-            dv = model.validLocals.lookup(&cur, 0 - 1);
-            pv = model.validLocals.lookup(&parent, 0 - 1);
-            if dv >= 0 && pv >= 0 {
-                steps.push(assignStep(pv, localRef(dv)));
-                steps.push(assignStep(dv, model.falseRef));
-            };
-            de = model.exclValidLocals.lookup(&cur, 0 - 1);
-            pe = model.exclValidLocals.lookup(&parent, 0 - 1);
-            if de >= 0 && pe >= 0 {
-                steps.push(assignStep(pe, localRef(de)));
-                steps.push(assignStep(de, model.falseRef));
-            };
-        };
+    hop = 0;
+    while hop < 4
+        [{
+            affirm hop >= 0;
+            affirm hop <= 4;
+            affirm n0 = size(stepsIn);
+            affirm g0.v = n0;
+            affirm orig === stepsIn;
+            affirm size(steps) >= n0;
+            affirm forall i in 0..n0: get(steps, i) === get(stepsIn, i);
+            affirm forall k in n0..size(steps): isAssignEncStep(get(steps, k)) === true;
+        }]
+        shrinks 4 - hop
+    {
+        parent = canRestoreReborrowParent(model, cur, liveAfter);
+        if parent < 0 { return steps; };
+        ghost sPrev = ghostSnapSteps(&steps);
+        steps = restoreOneReborrowHop(model, cur, parent, g0, steps);
+        ghost tR = lemmaLtPrefixTrans(&orig, &sPrev, &steps, n0);
         cur = parent;
+        hop = hop + 1;
     };
     return steps;
 };
@@ -1200,7 +1565,9 @@ fn initLifetimeModel(penv: &ProgramEnv, fnInfo: &FnInfo, state0: BuildState) -> 
     return LifetimeInitResult { ok: true, model: model, steps: steps, state: st };
 };
 
-fn lifetimeLoopHavocs(model: &LifetimeModel, assigned: &List<Int>) -> List<Int> ~ {
+fn lifetimeLoopHavocs(model: &LifetimeModel, assigned: &List<Int>) -> List<Int>
+    [{}]
+    [{ affirm model.enabled === false => size(return) = 0; }] ~ {
     let out: List<Int> = [];
     if !model.enabled { return out; };
     for l in assigned {
@@ -1268,6 +1635,350 @@ fn lifetimeLoopHavocs(model: &LifetimeModel, assigned: &List<Int>) -> List<Int> 
     return out;
 };
 
+struct LiveSitesResult {
+    pub ok: Bool,
+    pub steps: List<EncStep>
+};
+
+@noinline
+fn badLiveSites() -> LiveSitesResult
+    [{}]
+    [{ affirm return.ok === false; affirm size(return.steps) = 0; }]
+{
+    return LiveSitesResult { ok: false, steps: [] };
+};
+
+fn finishFromCheck(fnInfo: &FnInfo, model: &LifetimeModel, srcId: Int, allStatic: Bool, ghost n0: GhostInt, stepsIn: List<EncStep>) -> LiveSitesResult
+    [{
+        affirm n0.v >= 0;
+        affirm n0.v <= size(stepsIn);
+        affirm forall k in n0.v..size(stepsIn): isCheckEncStep(get(stepsIn, k)) === true;
+    }]
+    [{
+        affirm return.ok === true => size(return.steps) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): return.ok === true
+            => get(return.steps, i) === get(stepsIn, i);
+        affirm forall k in n0.v..size(return.steps): return.ok === true
+            => isCheckEncStep(get(return.steps, k)) === true;
+    }] ~ {
+    if size(&fnInfo.fromLocals) = 0 || allStatic { return LiveSitesResult { ok: true, steps: stepsIn }; };
+    fLoc = model.inFromLocals.lookup(&srcId, 0 - 1);
+    if fLoc < 0 { return badLiveSites(); };
+    ghost prev = ghostSnapSteps(&stepsIn);
+    steps = stepsIn;
+    steps.push(checkStep(0, localRef(fLoc), model.fromYesRef));
+    ghost dP = lemmaPushPreservesCheck(&prev, &steps, n0.v);
+    return LiveSitesResult { ok: true, steps: steps };
+};
+
+fn finishMutExclCheck(fnInfo: &FnInfo, model: &LifetimeModel, lid: Int, ghost n0: GhostInt, stepsIn: List<EncStep>) -> LiveSitesResult
+    [{
+        affirm n0.v >= 0;
+        affirm n0.v <= size(stepsIn);
+        affirm forall k in n0.v..size(stepsIn): isCheckEncStep(get(stepsIn, k)) === true;
+    }]
+    [{
+        affirm return.ok === true => size(return.steps) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): return.ok === true
+            => get(return.steps, i) === get(stepsIn, i);
+        affirm forall k in n0.v..size(return.steps): return.ok === true
+            => isCheckEncStep(get(return.steps, k)) === true;
+    }] ~ {
+    tyOpt = localTypeOf(fnInfo, lid);
+    if tyOpt is Option::None { return badLiveSites(); };
+    tyVal = (tyOpt as Option::Some).value;
+    if !isMutRef(&tyVal) && !intListHas(&fnInfo.mutBorrowed, lid) { return LiveSitesResult { ok: true, steps: stepsIn }; };
+    eLoc = model.exclValidLocals.lookup(&lid, 0 - 1);
+    if eLoc < 0 { return badLiveSites(); };
+    ghost prev = ghostSnapSteps(&stepsIn);
+    steps = stepsIn;
+    steps.push(checkStep(0, localRef(eLoc), model.trueRef));
+    ghost dP = lemmaPushPreservesCheck(&prev, &steps, n0.v);
+    return LiveSitesResult { ok: true, steps: steps };
+};
+
+fn pushOutlivesStep(isAssume: Bool, rhsId: Int, lhsId: Int, stepsIn: List<EncStep>) -> List<EncStep>
+    [{}] [{
+    affirm size(return) = size(stepsIn) + 1;
+    affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+    affirm isAssume === false => get(return, size(stepsIn)).step === ExecutionStep::Check { relation: ValidatorRelation::AtMost, left: localRef(rhsId), right: localRef(lhsId), quiet: false };
+    affirm isAssume === false => isCheckEncStep(get(return, size(stepsIn))) === true;
+    affirm forall k in size(stepsIn)..size(return): isAssume === false => isCheckEncStep(get(return, k)) === true;
+    affirm isAssume === true => get(return, size(stepsIn)).step === ExecutionStep::Assume { relation: ValidatorRelation::AtMost, left: localRef(rhsId), right: localRef(lhsId) };
+}] {
+    n0 = size(&stepsIn);
+    ghost prev = ghostSnapSteps(&stepsIn);
+    steps = stepsIn;
+    if isAssume {
+        steps.push(assumeStep(3, localRef(rhsId), localRef(lhsId)));
+        return steps;
+    };
+    steps.push(checkStep(3, localRef(rhsId), localRef(lhsId)));
+    ghost dP = lemmaPushPreservesCheck(&prev, &steps, n0);
+    return steps;
+};
+
+fn encodeRebindLtClause(
+    fnInfo: &FnInfo,
+    model: &LifetimeModel,
+    op: &LifetimeOp,
+    stepsIn: List<EncStep>
+) -> LiveSitesResult
+    [{}]
+    [{
+        affirm return.ok === true => size(return.steps) > size(stepsIn);
+        affirm forall i in 0..size(stepsIn): return.ok === true
+            => get(return.steps, i) === get(stepsIn, i);
+        affirm return.ok === true => isCheckEncStep(get(return.steps, size(stepsIn))) === true;
+        affirm return.ok === true
+            => firstCheckInRange(return.steps, size(stepsIn), size(return.steps)) = size(stepsIn);
+        affirm forall k in size(stepsIn)..size(return.steps): return.ok === true
+            => isCheckEncStep(get(return.steps, k)) === true;
+    }] ~ {
+    if size(&op.args) < 3 { return badLiveSites(); };
+    srcArg0 = get(&op.args, 0);
+    srcOpt = parseInt(&srcArg0).out;
+    if srcOpt is Option::None { return badLiveSites(); };
+    srcId = (srcOpt as Option::Some).value;
+    slotCount = size(&op.args) - 2;
+    if slotCount <= 0 || slotCount > 4 { return badLiveSites(); };
+    vLoc = model.validLocals.lookup(&srcId, 0 - 1);
+    if vLoc < 0 { return badLiveSites(); };
+    n0 = size(&stepsIn);
+    ghost g0 = GhostInt { v: n0 };
+    ghost orig = ghostSnapSteps(&stepsIn);
+    steps = stepsIn;
+    steps.push(checkStep(0, localRef(vLoc), model.trueRef));
+    ghost dP0 = lemmaPushPreservesCheck(&orig, &steps, n0);
+    allStatic = true;
+    i = 2;
+    argN = size(&op.args);
+    while i < argN
+        [{
+            affirm i >= 2;
+            affirm i <= argN;
+            affirm argN = size(op.args);
+            affirm slotCount = argN - 2;
+            affirm slotCount > 0;
+            affirm n0 = size(stepsIn);
+            affirm g0.v = n0;
+            affirm orig === stepsIn;
+            affirm size(steps) = n0 + 1 + (i - 2);
+            affirm forall p in 0..n0: get(steps, p) === get(stepsIn, p);
+            affirm forall k in n0..size(steps): isCheckEncStep(get(steps, k)) === true;
+        }]
+        shrinks argN - i
+    {
+        slotIdx = i - 2;
+        dstLt = get(&op.args, i);
+        if dstLt.eqStr("'_") { return badLiveSites(); };
+        if !dstLt.eqStr("'static") { allStatic = false; };
+        dstEnd = lookupLtEnd(model, dstLt.asStr());
+        sLoc = lookupSlot(model, srcId, slotIdx);
+        if dstEnd < 0 || sLoc < 0 { return badLiveSites(); };
+        ghost sPrevR = ghostSnapSteps(&steps);
+        steps.push(checkStep(3, localRef(dstEnd), localRef(sLoc)));
+        ghost dPR = lemmaPushPreservesCheck(&sPrevR, &steps, n0);
+        ghost tR = lemmaLtPrefixTrans(&orig, &sPrevR, &steps, n0);
+        i = i + 1;
+    };
+    affirm size(steps) = n0 + 1 + slotCount;
+    ghost sBeforeFrom = ghostSnapSteps(&steps);
+    fromRes = finishFromCheck(fnInfo, model, srcId, allStatic, g0, steps);
+    if !fromRes.ok { return fromRes; };
+    ghost tFrom = lemmaLtPrefixTrans(&orig, &sBeforeFrom, &fromRes.steps, n0);
+    ghost sBeforeExcl = ghostSnapSteps(&fromRes.steps);
+    exclRes = finishMutExclCheck(fnInfo, model, srcId, g0, fromRes.steps);
+    if !exclRes.ok { return exclRes; };
+    steps = exclRes.steps;
+    ghost tExcl = lemmaLtPrefixTrans(&orig, &sBeforeExcl, &steps, n0);
+    affirm isCheckEncStep(get(steps, n0)) === true;
+    ghost d2 = lemmaFirstCheckEqLo(&steps, n0, size(&steps));
+    return LiveSitesResult { ok: true, steps: steps };
+};
+
+fn encodeLiveRefClause(
+    fnInfo: &FnInfo,
+    model: &LifetimeModel,
+    op: &LifetimeOp,
+    stepsIn: List<EncStep>
+) -> LiveSitesResult
+    [{}]
+    [{
+        affirm return.ok === true => size(return.steps) > size(stepsIn);
+        affirm forall i in 0..size(stepsIn): return.ok === true
+            => get(return.steps, i) === get(stepsIn, i);
+        affirm return.ok === true => isCheckEncStep(get(return.steps, size(stepsIn))) === true;
+        affirm return.ok === true
+            => firstCheckInRange(return.steps, size(stepsIn), size(return.steps)) = size(stepsIn);
+        affirm forall k in size(stepsIn)..size(return.steps): return.ok === true
+            => isCheckEncStep(get(return.steps, k)) === true;
+    }] ~ {
+    if size(&op.args) != 1 { return badLiveSites(); };
+    tgtArg0 = get(&op.args, 0);
+    tgtOpt = parseInt(&tgtArg0).out;
+    if tgtOpt is Option::None { return badLiveSites(); };
+    tgtId = (tgtOpt as Option::Some).value;
+    vLocL = model.validLocals.lookup(&tgtId, 0 - 1);
+    if vLocL < 0 { return badLiveSites(); };
+    n0 = size(&stepsIn);
+    ghost g0 = GhostInt { v: n0 };
+    ghost orig = ghostSnapSteps(&stepsIn);
+    steps = stepsIn;
+    steps.push(checkStep(0, localRef(vLocL), model.trueRef));
+    ghost dPL0 = lemmaPushPreservesCheck(&orig, &steps, n0);
+    ghost sBeforeLiveExcl = ghostSnapSteps(&steps);
+    exclResL = finishMutExclCheck(fnInfo, model, tgtId, g0, steps);
+    if !exclResL.ok { return exclResL; };
+    steps = exclResL.steps;
+    ghost tLiveExcl = lemmaLtPrefixTrans(&orig, &sBeforeLiveExcl, &steps, n0);
+    affirm isCheckEncStep(get(steps, n0)) === true;
+    ghost d3 = lemmaFirstCheckEqLo(&steps, n0, size(&steps));
+    return LiveSitesResult { ok: true, steps: steps };
+};
+
+fn encodeLifetimeValidationClauseCore(
+    penv: &ProgramEnv,
+    fnInfo: &FnInfo,
+    model: &LifetimeModel,
+    extra: &List<AstNode>,
+    clause: &AstValidation,
+    stepsIn: List<EncStep>
+) -> LiveSitesResult
+    [{}]
+    [{
+        affirm model.enabled === false => return.ok === false;
+        affirm !((*clause) is AstValidation::ProofAssert)
+            => !((*clause) is AstValidation::Assume)
+            => return.ok === false;
+        affirm return.ok === true => size(return.steps) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): return.ok === true
+            => get(return.steps, i) === get(stepsIn, i);
+        affirm return.ok === true
+            => (*clause) is AstValidation::ProofAssert
+            => size(return.steps) > size(stepsIn);
+        affirm return.ok === true
+            => (*clause) is AstValidation::ProofAssert
+            => isCheckEncStep(get(return.steps, size(stepsIn))) === true;
+        affirm return.ok === true
+            => (*clause) is AstValidation::ProofAssert
+            => firstCheckInRange(return.steps, size(stepsIn), size(return.steps)) = size(stepsIn);
+        affirm forall k in size(stepsIn)..size(return.steps): return.ok === true
+            => (*clause) is AstValidation::ProofAssert
+            => isCheckEncStep(get(return.steps, k)) === true;
+    }] ~ {
+    if !model.enabled { return badLiveSites(); };
+    pId = if (*clause) is AstValidation::ProofAssert { ((*clause) as AstValidation::ProofAssert).p }
+        else if (*clause) is AstValidation::Assume { ((*clause) as AstValidation::Assume).p }
+        else { 0 - 1 };
+    if pId < 0 { return badLiveSites(); };
+    op = parseLifetimeProofOp(&penv.baseArena, extra, pId);
+    if !op.ok { return badLiveSites(); };
+    n0 = size(&stepsIn);
+    ghost g0 = GhostInt { v: n0 };
+    ghost orig = ghostSnapSteps(&stepsIn);
+    steps = stepsIn;
+
+    if op.op.eqStr("$outlives") && size(&op.args) = 2 {
+        lhsNm = get(&op.args, 0);
+        rhsNm = get(&op.args, 1);
+        lId = lookupLtEnd(model, lhsNm.asStr());
+        rId = lookupLtEnd(model, rhsNm.asStr());
+        if lId < 0 || rId < 0 { return badLiveSites(); };
+        if (*clause) is AstValidation::Assume {
+            steps = pushOutlivesStep(true, rId, lId, steps);
+            return LiveSitesResult { ok: true, steps: steps };
+        };
+        if !((*clause) is AstValidation::ProofAssert) { return badLiveSites(); };
+        steps = pushOutlivesStep(false, rId, lId, steps);
+        ghost d0 = lemmaFirstCheckEqLo(&steps, n0, size(&steps));
+        return LiveSitesResult { ok: true, steps: steps };
+    };
+
+    if op.op.eqStr("$ty_outlives") && size(&op.args) = 2 {
+        tyNm = get(&op.args, 0);
+        rhsNm = get(&op.args, 1);
+        tId = lookupTyEnd(model, tyNm.asStr());
+        rId = lookupLtEnd(model, rhsNm.asStr());
+        if tId < 0 || rId < 0 { return badLiveSites(); };
+        if (*clause) is AstValidation::Assume {
+            steps = pushOutlivesStep(true, rId, tId, steps);
+            return LiveSitesResult { ok: true, steps: steps };
+        };
+        if !((*clause) is AstValidation::ProofAssert) { return badLiveSites(); };
+        steps = pushOutlivesStep(false, rId, tId, steps);
+        ghost d1 = lemmaFirstCheckEqLo(&steps, n0, size(&steps));
+        return LiveSitesResult { ok: true, steps: steps };
+    };
+
+    if op.op.eqStr("$lt_param_idx") && size(&op.args) >= 2 {
+        if !((*clause) is AstValidation::Assume) { return badLiveSites(); };
+        piArg0 = get(&op.args, 0);
+        piOpt = parseInt(&piArg0).out;
+        if piOpt is Option::None { return badLiveSites(); };
+        pi = (piOpt as Option::Some).value;
+        if pi < 0 || pi >= size(&fnInfo.params) { return badLiveSites(); };
+        lid = get(&fnInfo.params, pi);
+        if size(&op.args) - 1 > 4 { return badLiveSites(); };
+        i = 1;
+        argN = size(&op.args);
+        while i < argN
+            [{
+                affirm i >= 1;
+                affirm i <= argN;
+                affirm argN = size(op.args);
+                affirm n0 = size(stepsIn);
+                affirm g0.v = n0;
+                affirm orig === stepsIn;
+                affirm size(steps) >= n0;
+                affirm forall p in 0..n0: get(steps, p) === get(stepsIn, p);
+                affirm forall k in n0..size(steps): isAssignEncStep(get(steps, k)) === true;
+            }]
+            shrinks argN - i
+        {
+            slotIdx = i - 1;
+            ltNm = get(&op.args, i);
+            sLoc = lookupSlot(model, lid, slotIdx);
+            if sLoc < 0 { return badLiveSites(); };
+            // An elided `'_` slot keeps its conservative initial epoch; every named lifetime must resolve.
+            if !ltNm.eqStr("'_") {
+                eLoc = lookupLtEnd(model, ltNm.asStr());
+                if eLoc < 0 { return badLiveSites(); };
+                ghost sPrev = ghostSnapSteps(&steps);
+                steps = pushAssignIfValid(sLoc, localRef(eLoc), g0, steps);
+                ghost tP = lemmaLtPrefixTrans(&orig, &sPrev, &steps, n0);
+            };
+            i = i + 1;
+        };
+        vLoc = model.validLocals.lookup(&lid, 0 - 1);
+        if vLoc < 0 { return badLiveSites(); };
+        ghost sPrevV = ghostSnapSteps(&steps);
+        steps = pushAssignIfValid(vLoc, model.trueRef, g0, steps);
+        ghost tV = lemmaLtPrefixTrans(&orig, &sPrevV, &steps, n0);
+        return LiveSitesResult { ok: true, steps: steps };
+    };
+
+    if op.op.eqStr("$rebind_lt") && size(&op.args) >= 3 {
+        if !((*clause) is AstValidation::ProofAssert) { return badLiveSites(); };
+        return encodeRebindLtClause(fnInfo, model, &op, steps);
+    };
+
+    if op.op.eqStr("$live_ref") && size(&op.args) = 1 {
+        if !((*clause) is AstValidation::ProofAssert) { return badLiveSites(); };
+        return encodeLiveRefClause(fnInfo, model, &op, steps);
+    };
+
+    return badLiveSites();
+};
+
+@noinline
+fn badLtSteps(state: BuildState) -> StepsResult
+    [{}]
+    [{ affirm return.ok === false; affirm size(return.steps) = 0; }]
+{
+    return StepsResult { ok: false, steps: [], state: state };
+};
+
 fn encodeLifetimeValidationClause(
     penv: &ProgramEnv,
     fnInfo: &FnInfo,
@@ -1276,138 +1987,61 @@ fn encodeLifetimeValidationClause(
     clause: &AstValidation,
     stepsIn: List<EncStep>,
     state0: BuildState
-) -> StepsResult ~ {
-    isAssume = clause is AstValidation::Assume;
-    pId = if clause is AstValidation::ProofAssert { (clause as AstValidation::ProofAssert).p }
-        else if clause is AstValidation::Assume { (clause as AstValidation::Assume).p }
-        else { 0 - 1 };
-    if pId < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
-    op = parseLifetimeProofOp(&penv.baseArena, extra, pId);
-    if !op.ok { return StepsResult { ok: false, steps: [], state: state0 }; };
-    if !model.enabled { return StepsResult { ok: true, steps: stepsIn, state: state0 }; };
+) -> StepsResult
+    [{}]
+    [{
+        affirm model.enabled === false => return.ok === false;
+        affirm !((*clause) is AstValidation::ProofAssert)
+            => !((*clause) is AstValidation::Assume)
+            => return.ok === false;
+        affirm return.ok === true => size(return.steps) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): return.ok === true
+            => get(return.steps, i) === get(stepsIn, i);
+        affirm return.ok === true
+            => (*clause) is AstValidation::ProofAssert
+            => size(return.steps) > size(stepsIn);
+        affirm return.ok === true
+            => (*clause) is AstValidation::ProofAssert
+            => isCheckEncStep(get(return.steps, size(stepsIn))) === true;
+        affirm return.ok === true
+            => (*clause) is AstValidation::ProofAssert
+            => firstCheckInRange(return.steps, size(stepsIn), size(return.steps)) = size(stepsIn);
+        affirm forall k in size(stepsIn)..size(return.steps): return.ok === true
+            => (*clause) is AstValidation::ProofAssert
+            => isCheckEncStep(get(return.steps, k)) === true;
+    }] ~ {
+    res = encodeLifetimeValidationClauseCore(penv, fnInfo, model, extra, clause, stepsIn);
+    if !res.ok { return badLtSteps(state0); };
+    return StepsResult { ok: true, steps: res.steps, state: state0 };
+};
+
+fn keepIfNeqOneOther(
+    model: &LifetimeModel,
+    symId: Int,
+    mutRootLocal: Int,
+    mutRootConst: Int,
+    flagLocal: Int,
+    otherR: Int,
+    stepsIn: List<EncStep>,
+    st: &mut BuildState
+) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+    }] ~ {
+    if otherR = mutRootLocal { return stepsIn; };
+    otherConst = model.rootConstLocals.lookup(&otherR, 0 - 1);
+    if otherConst < 0 { return stepsIn; };
+    n0 = size(&stepsIn);
+    ghost orig = ghostSnapSteps(&stepsIn);
     steps = stepsIn;
-
-    if op.op.eqStr("$outlives") && size(&op.args) = 2 {
-        lhsNm = get(&op.args, 0);
-        rhsNm = get(&op.args, 1);
-        lId = lookupLtEnd(model, lhsNm.asStr());
-        rId = lookupLtEnd(model, rhsNm.asStr());
-        if lId < 0 || rId < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
-        // lhs : rhs  <=>  rhs <= lhs  (relation 3 is <=)
-        if isAssume {
-            steps.push(assumeStep(3, localRef(rId), localRef(lId)));
-        } else {
-            steps.push(checkStep(3, localRef(rId), localRef(lId)));
-        };
-        return StepsResult { ok: true, steps: steps, state: state0 };
-    };
-
-    if op.op.eqStr("$ty_outlives") && size(&op.args) = 2 {
-        tyNm = get(&op.args, 0);
-        rhsNm = get(&op.args, 1);
-        tId = lookupTyEnd(model, tyNm.asStr());
-        rId = lookupLtEnd(model, rhsNm.asStr());
-        if tId < 0 || rId < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
-        if isAssume {
-            steps.push(assumeStep(3, localRef(rId), localRef(tId)));
-        } else {
-            steps.push(checkStep(3, localRef(rId), localRef(tId)));
-        };
-        return StepsResult { ok: true, steps: steps, state: state0 };
-    };
-
-    if op.op.eqStr("$lt_param_idx") && size(&op.args) >= 2 {
-        piArg0 = get(&op.args, 0);
-        piOpt = parseInt(&piArg0).out;
-        if piOpt is Option::None { return StepsResult { ok: false, steps: [], state: state0 }; };
-        pi = (piOpt as Option::Some).value;
-        if pi < 0 || pi >= size(&fnInfo.params) { return StepsResult { ok: false, steps: [], state: state0 }; };
-        lid = get(&fnInfo.params, pi);
-        if size(&op.args) - 1 > 4 { return StepsResult { ok: false, steps: [], state: state0 }; };
-        for i in 1..size(&op.args) {
-            slotIdx = i - 1;
-            ltNm = get(&op.args, i);
-            sLoc = lookupSlot(model, lid, slotIdx);
-            if sLoc < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
-            // An elided `'_` slot keeps its conservative initial epoch; every named lifetime must resolve.
-            if !ltNm.eqStr("'_") {
-                eLoc = lookupLtEnd(model, ltNm.asStr());
-                if eLoc < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
-                steps.push(assignStep(sLoc, localRef(eLoc)));
-            };
-        };
-        vLoc = model.validLocals.lookup(&lid, 0 - 1);
-        if vLoc < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
-        steps.push(assignStep(vLoc, model.trueRef));
-        return StepsResult { ok: true, steps: steps, state: state0 };
-    };
-
-    if op.op.eqStr("$rebind_lt") && size(&op.args) >= 3 {
-        // $rebind_lt(srcLocal, dstLocal, dstSlot0, dstSlot1, ...)
-        srcArg0 = get(&op.args, 0);
-        srcOpt = parseInt(&srcArg0).out;
-        if srcOpt is Option::None { return StepsResult { ok: false, steps: [], state: state0 }; };
-        srcId = (srcOpt as Option::Some).value;
-        slotCount = size(&op.args) - 2;
-        if slotCount <= 0 || slotCount > 4 { return StepsResult { ok: false, steps: [], state: state0 }; };
-        // 1. Source must be valid (not invalidated by mutation or drop of a borrowed root)
-        vLoc = model.validLocals.lookup(&srcId, 0 - 1);
-        if vLoc < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
-        steps.push(checkStep(0, localRef(vLoc), model.trueRef));
-        // 2. For every target physical lifetime slot i, prove dstLt <= slot_i(src) (fail closed on '_)
-        allStatic = true;
-        for i in 2..size(&op.args) {
-            slotIdx = i - 2;
-            dstLt = get(&op.args, i);
-            if dstLt.eqStr("'_") { return StepsResult { ok: false, steps: [], state: state0 }; };
-            if !dstLt.eqStr("'static") { allStatic = false; };
-            dstEnd = lookupLtEnd(model, dstLt.asStr());
-            sLoc = lookupSlot(model, srcId, slotIdx);
-            if dstEnd < 0 || sLoc < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
-            steps.push(checkStep(3, localRef(dstEnd), localRef(sLoc)));
-        };
-        // 3. When the function declares `from` parameters and the target is not `'static`,
-        //    prove that the rebound value actually originates from `fnInfo.fromLocals`
-        //    (prevents laundering a same-lifetime non-`from` param into `from`).
-        if size(&fnInfo.fromLocals) > 0 && !allStatic {
-            fLoc = model.inFromLocals.lookup(&srcId, 0 - 1);
-            if fLoc < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
-            steps.push(checkStep(0, localRef(fLoc), model.fromYesRef));
-        };
-        // 4. For mutable reference rebinding (`&'a mut T -> &'b mut T`), prove exclusivity token is still held!
-        srcTyOptR = localTypeOf(fnInfo, srcId);
-        if srcTyOptR is Option::Some {
-            srcTyR = (srcTyOptR as Option::Some).value;
-            if isMutRef(&srcTyR) {
-                eLoc = model.exclValidLocals.lookup(&srcId, 0 - 1);
-                if eLoc < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
-                steps.push(checkStep(0, localRef(eLoc), model.trueRef));
-            };
-        };
-        return StepsResult { ok: true, steps: steps, state: state0 };
-    };
-
-    if op.op.eqStr("$live_ref") && size(&op.args) = 1 {
-        tgtArg0 = get(&op.args, 0);
-        tgtOpt = parseInt(&tgtArg0).out;
-        if tgtOpt is Option::None { return StepsResult { ok: false, steps: [], state: state0 }; };
-        tgtId = (tgtOpt as Option::Some).value;
-        vLocL = model.validLocals.lookup(&tgtId, 0 - 1);
-        if vLocL < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
-        steps.push(checkStep(0, localRef(vLocL), model.trueRef));
-        tTyOptL = localTypeOf(fnInfo, tgtId);
-        if tTyOptL is Option::Some {
-            tTyL = (tTyOptL as Option::Some).value;
-            if isMutRef(&tTyL) {
-                eLocL = model.exclValidLocals.lookup(&tgtId, 0 - 1);
-                if eLocL < 0 { return StepsResult { ok: false, steps: [], state: state0 }; };
-                steps.push(checkStep(0, localRef(eLocL), model.trueRef));
-            };
-        };
-        return StepsResult { ok: true, steps: steps, state: state0 };
-    };
-
-    return StepsResult { ok: false, steps: [], state: state0 };
+    fKeepId = freshLocalMut(st);
+    steps.push(applySymStep(fKeepId, symId, [localRef(otherConst), localRef(mutRootConst), localRef(flagLocal)]));
+    ghost p1 = ghostSnapSteps(&steps);
+    steps.push(assumeStep(0, localRef(fKeepId), localRef(flagLocal)));
+    ghost t1 = lemmaLtPrefixTrans(&orig, &p1, &steps, n0);
+    return steps;
 };
 
 fn keepIfNeqStep(
@@ -1416,244 +2050,438 @@ fn keepIfNeqStep(
     mutRootLocal: Int,
     flagLocal: Int,
     stepsIn: List<EncStep>,
-    state0: BuildState
-) -> StepsResult ~ {
+    st: &mut BuildState
+) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn) + 1;
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+        affirm isAssignOfStep(get(return, size(return) - 1), flagLocal) === true;
+        affirm firstAssignInRange(return, size(stepsIn), size(return), flagLocal) < size(return);
+    }] ~ {
+    n0 = size(&stepsIn);
+    ghost orig = ghostSnapSteps(&stepsIn);
     steps = stepsIn;
-    st = state0;
     rIdx = model.refRoots.lookupIndex(&depLocal);
     depRootLoc = model.rootLocals.lookup(&depLocal, 0 - 1);
     mutRootConst = model.rootConstLocals.lookup(&mutRootLocal, 0 - 1);
     if rIdx < 0 || depRootLoc < 0 || mutRootConst < 0 {
         steps.push(assignStep(flagLocal, model.falseRef));
-        return StepsResult { ok: true, steps: steps, state: st };
+        ghost d0 = lemmaFirstAssignAt(&steps, n0, size(&steps), size(&steps) - 1, flagLocal);
+        return steps;
     };
     rList = model.refRoots.valueRefAt(rIdx);
     if size(rList) < 2 {
         steps.push(assignStep(flagLocal, model.falseRef));
-        return StepsResult { ok: true, steps: steps, state: st };
+        ghost d1 = lemmaFirstAssignAt(&steps, n0, size(&steps), size(&steps) - 1, flagLocal);
+        return steps;
     };
-    symId = internSymbol(ValidatorSymbol::GhostOp { name: "$lt_keep_if_neq" }, &mut st);
-    vNew = freshLocal(st);
-    st = vNew.state;
-    steps.push(applySymStep(vNew.id, symId, [localRef(depRootLoc), localRef(mutRootConst), localRef(flagLocal)]));
+    symId = internSymbol(ValidatorSymbol::GhostOp { name: "$lt_keep_if_neq" }, st);
+    vNewId = freshLocalMut(st);
+    steps.push(applySymStep(vNewId, symId, [localRef(depRootLoc), localRef(mutRootConst), localRef(flagLocal)]));
+    ghost p1 = ghostSnapSteps(&steps);
     // Axiom 1: when depRoot == mutRoot, result is false
-    fHit = freshLocal(st);
-    st = fHit.state;
-    steps.push(applySymStep(fHit.id, symId, [localRef(mutRootConst), localRef(mutRootConst), localRef(flagLocal)]));
-    steps.push(assumeStep(0, localRef(fHit.id), model.falseRef));
+    fHitId = freshLocalMut(st);
+    steps.push(applySymStep(fHitId, symId, [localRef(mutRootConst), localRef(mutRootConst), localRef(flagLocal)]));
+    ghost t1 = lemmaLtPrefixTrans(&orig, &p1, &steps, n0);
+    ghost p2 = ghostSnapSteps(&steps);
+    steps.push(assumeStep(0, localRef(fHitId), model.falseRef));
+    ghost t2 = lemmaLtPrefixTrans(&orig, &p2, &steps, n0);
     // Axiom 2: for every OTHER known candidate root r != mutRoot in refRoots[dep], result preserves flagLocal
-    for ri in 0..size(rList) {
-        if ri < size(rList) {
-            otherR = get(*rList, ri);
-            if otherR != mutRootLocal {
-                otherConst = model.rootConstLocals.lookup(&otherR, 0 - 1);
-                if otherConst >= 0 {
-                    fKeep = freshLocal(st);
-                    st = fKeep.state;
-                    steps.push(applySymStep(fKeep.id, symId, [localRef(otherConst), localRef(mutRootConst), localRef(flagLocal)]));
-                    steps.push(assumeStep(0, localRef(fKeep.id), localRef(flagLocal)));
-                };
-            };
-        };
+    ri = 0;
+    rn = size(rList);
+    while ri < rn
+        [{
+            affirm ri >= 0;
+            affirm ri <= rn;
+            affirm rn = size(*rList);
+            affirm n0 = size(stepsIn);
+            affirm orig === stepsIn;
+            affirm size(steps) >= n0;
+            affirm forall i in 0..n0: get(steps, i) === get(stepsIn, i);
+        }]
+        shrinks rn - ri
+    {
+        ghost sPrev = ghostSnapSteps(&steps);
+        steps = keepIfNeqOneOther(model, symId, mutRootLocal, mutRootConst, flagLocal, get(*rList, ri), steps, st);
+        ghost tO = lemmaLtPrefixTrans(&orig, &sPrev, &steps, n0);
+        ri = ri + 1;
     };
-    steps.push(assignStep(flagLocal, localRef(vNew.id)));
-    return StepsResult { ok: true, steps: steps, state: st };
+    ghost pEnd = ghostSnapSteps(&steps);
+    steps.push(assignStep(flagLocal, localRef(vNewId)));
+    ghost tEnd = lemmaLtPrefixTrans(&orig, &pEnd, &steps, n0);
+    ghost d2 = lemmaFirstAssignAt(&steps, n0, size(&steps), size(&steps) - 1, flagLocal);
+    return steps;
 };
 
-fn invalidateRootDeps(model: &LifetimeModel, fnInfo: &FnInfo, rootLocal: Int, skipLocal: Int, stepsIn: List<EncStep>, state0: BuildState) -> StepsResult ~ {
-    steps = stepsIn;
-    st = state0;
-    // Also invalidate `rootLocal` itself when it is a reference local/parameter (e.g. `&mut` param `s` passed to `f(&mut s, s)`)
-    if rootLocal != skipLocal && isLocalRef(fnInfo, rootLocal) {
-        rv0 = model.validLocals.lookup(&rootLocal, 0 - 1);
-        if rv0 >= 0 {
-            kr0 = keepIfNeqStep(model, rootLocal, rootLocal, rv0, steps, st);
-            steps = kr0.steps; st = kr0.state;
-        };
-        re0 = model.exclValidLocals.lookup(&rootLocal, 0 - 1);
-        if re0 >= 0 {
-            krE0 = keepIfNeqStep(model, rootLocal, rootLocal, re0, steps, st);
-            steps = krE0.steps; st = krE0.state;
-        };
-        rse0 = model.reborrows.savedExcl.lookup(&rootLocal, 0 - 1);
-        if rse0 >= 0 {
-            krSe0 = keepIfNeqStep(model, rootLocal, rootLocal, rse0, steps, st);
-            steps = krSe0.steps; st = krSe0.state;
-        };
-    };
+fn keepIfNeqIfValid(
+    model: &LifetimeModel,
+    depLocal: Int,
+    mutRootLocal: Int,
+    flagLocal: Int,
+    stepsIn: List<EncStep>,
+    st: &mut BuildState
+) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+    }] ~ {
+    if flagLocal < 0 { return stepsIn; };
+    return keepIfNeqStep(model, depLocal, mutRootLocal, flagLocal, stepsIn, st);
+};
+
+fn invalidateOneLocal(
+    model: &LifetimeModel,
+    dep: Int,
+    mutRoot: Int,
+    skipLocal: Int,
+    stepsIn: List<EncStep>,
+    st: &mut BuildState
+) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+    }] ~ {
+    if dep = skipLocal { return stepsIn; };
+    n0 = size(&stepsIn);
+    ghost orig = ghostSnapSteps(&stepsIn);
+    s1 = keepIfNeqIfValid(model, dep, mutRoot, model.validLocals.lookup(&dep, 0 - 1), stepsIn, st);
+    ghost p1 = ghostSnapSteps(&s1);
+    s2 = keepIfNeqIfValid(model, dep, mutRoot, model.exclValidLocals.lookup(&dep, 0 - 1), s1, st);
+    ghost t1 = lemmaLtPrefixTrans(&orig, &p1, &s2, n0);
+    ghost p2 = ghostSnapSteps(&s2);
+    s3 = keepIfNeqIfValid(model, dep, mutRoot, model.reborrows.savedExcl.lookup(&dep, 0 - 1), s2, st);
+    ghost t2 = lemmaLtPrefixTrans(&orig, &p2, &s3, n0);
+    return s3;
+};
+
+fn revokeExclOneLocal(
+    model: &LifetimeModel,
+    dep: Int,
+    mutRoot: Int,
+    skipLocal: Int,
+    stepsIn: List<EncStep>,
+    st: &mut BuildState
+) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+    }] ~ {
+    if dep = skipLocal { return stepsIn; };
+    n0 = size(&stepsIn);
+    ghost orig = ghostSnapSteps(&stepsIn);
+    s1 = keepIfNeqIfValid(model, dep, mutRoot, model.exclValidLocals.lookup(&dep, 0 - 1), stepsIn, st);
+    ghost p1 = ghostSnapSteps(&s1);
+    s2 = keepIfNeqIfValid(model, dep, mutRoot, model.reborrows.savedExcl.lookup(&dep, 0 - 1), s1, st);
+    ghost t1 = lemmaLtPrefixTrans(&orig, &p1, &s2, n0);
+    return s2;
+};
+
+fn invalidateRootSelf(model: &LifetimeModel, fnInfo: &FnInfo, rootLocal: Int, skipLocal: Int, stepsIn: List<EncStep>, st: &mut BuildState) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+    }] ~ {
+    if !isLocalRef(fnInfo, rootLocal) { return stepsIn; };
+    return invalidateOneLocal(model, rootLocal, rootLocal, skipLocal, stepsIn, st);
+};
+
+fn invalidateRootDeps(model: &LifetimeModel, fnInfo: &FnInfo, rootLocal: Int, skipLocal: Int, stepsIn: List<EncStep>, st: &mut BuildState) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+    }] ~ {
+    n0 = size(&stepsIn);
+    ghost orig = ghostSnapSteps(&stepsIn);
+    steps = invalidateRootSelf(model, fnInfo, rootLocal, skipLocal, stepsIn, st);
     dIdx = model.borrowDeps.lookupIndex(&rootLocal);
-    if dIdx >= 0 {
-        dList = model.borrowDeps.valueRefAt(dIdx);
-        for di in 0..size(dList) {
-            if di < size(dList) {
-                dep = get(*dList, di);
-                if dep != skipLocal {
-                    vLoc = model.validLocals.lookup(&dep, 0 - 1);
-                    if vLoc >= 0 {
-                        kr = keepIfNeqStep(model, dep, rootLocal, vLoc, steps, st);
-                        steps = kr.steps; st = kr.state;
-                    };
-                    eLoc = model.exclValidLocals.lookup(&dep, 0 - 1);
-                    if eLoc >= 0 {
-                        krE = keepIfNeqStep(model, dep, rootLocal, eLoc, steps, st);
-                        steps = krE.steps; st = krE.state;
-                    };
-                    seLoc = model.reborrows.savedExcl.lookup(&dep, 0 - 1);
-                    if seLoc >= 0 {
-                        krSe = keepIfNeqStep(model, dep, rootLocal, seLoc, steps, st);
-                        steps = krSe.steps; st = krSe.state;
-                    };
-                };
-            };
-        };
-    };
-    return StepsResult { ok: true, steps: steps, state: st };
-};
-
-fn revokeExclOnRoot(model: &LifetimeModel, fnInfo: &FnInfo, rootLocal: Int, skipLocal: Int, stepsIn: List<EncStep>, state0: BuildState) -> StepsResult ~ {
-    steps = stepsIn;
-    st = state0;
-    if rootLocal != skipLocal && isLocalRef(fnInfo, rootLocal) {
-        re0 = model.exclValidLocals.lookup(&rootLocal, 0 - 1);
-        if re0 >= 0 {
-            krE0 = keepIfNeqStep(model, rootLocal, rootLocal, re0, steps, st);
-            steps = krE0.steps; st = krE0.state;
-        };
-        rse0 = model.reborrows.savedExcl.lookup(&rootLocal, 0 - 1);
-        if rse0 >= 0 {
-            krSe0 = keepIfNeqStep(model, rootLocal, rootLocal, rse0, steps, st);
-            steps = krSe0.steps; st = krSe0.state;
-        };
-    };
-    dIdx = model.borrowDeps.lookupIndex(&rootLocal);
-    if dIdx >= 0 {
-        dList = model.borrowDeps.valueRefAt(dIdx);
-        for di in 0..size(dList) {
-            if di < size(dList) {
-                dep = get(*dList, di);
-                if dep != skipLocal {
-                    eLoc = model.exclValidLocals.lookup(&dep, 0 - 1);
-                    if eLoc >= 0 {
-                        krE = keepIfNeqStep(model, dep, rootLocal, eLoc, steps, st);
-                        steps = krE.steps; st = krE.state;
-                    };
-                    seLoc = model.reborrows.savedExcl.lookup(&dep, 0 - 1);
-                    if seLoc >= 0 {
-                        krSe = keepIfNeqStep(model, dep, rootLocal, seLoc, steps, st);
-                        steps = krSe.steps; st = krSe.state;
-                    };
-                };
-            };
-        };
-    };
-    rIdx = model.refRoots.lookupIndex(&rootLocal);
-    if rIdx >= 0 {
-        rList = model.refRoots.valueRefAt(rIdx);
-        for ri in 0..size(rList) {
-            if ri < size(rList) {
-                rr = get(*rList, ri);
-                if rr != skipLocal && isLocalRef(fnInfo, rr) {
-                    reRr = model.exclValidLocals.lookup(&rr, 0 - 1);
-                    if reRr >= 0 {
-                        krEr = keepIfNeqStep(model, rr, rr, reRr, steps, st);
-                        steps = krEr.steps; st = krEr.state;
-                    };
-                    rseRr = model.reborrows.savedExcl.lookup(&rr, 0 - 1);
-                    if rseRr >= 0 {
-                        krSer = keepIfNeqStep(model, rr, rr, rseRr, steps, st);
-                        steps = krSer.steps; st = krSer.state;
-                    };
-                };
-                rdIdx = model.borrowDeps.lookupIndex(&rr);
-                if rdIdx >= 0 {
-                    rdList = model.borrowDeps.valueRefAt(rdIdx);
-                    for rdi in 0..size(rdList) {
-                        if rdi < size(rdList) {
-                            dep2 = get(*rdList, rdi);
-                            if dep2 != skipLocal {
-                                eLoc2 = model.exclValidLocals.lookup(&dep2, 0 - 1);
-                                if eLoc2 >= 0 {
-                                    krE2 = keepIfNeqStep(model, dep2, rr, eLoc2, steps, st);
-                                    steps = krE2.steps; st = krE2.state;
-                                };
-                                seLoc2 = model.reborrows.savedExcl.lookup(&dep2, 0 - 1);
-                                if seLoc2 >= 0 {
-                                    krSe2 = keepIfNeqStep(model, dep2, rr, seLoc2, steps, st);
-                                    steps = krSe2.steps; st = krSe2.state;
-                                };
-                            };
-                        };
-                    };
-                };
-            };
-        };
-    };
-    return StepsResult { ok: true, steps: steps, state: st };
-};
-
-fn invalidateMutPlaceAndRoots(model: &LifetimeModel, fnInfo: &FnInfo, mutLocal: Int, skipLocal: Int, stepsIn: List<EncStep>, state0: BuildState) -> StepsResult ~ {
-    r0 = invalidateRootDeps(model, fnInfo, mutLocal, skipLocal, stepsIn, state0);
-    steps = r0.steps; st = r0.state;
-    rIdx = model.refRoots.lookupIndex(&mutLocal);
-    if rIdx >= 0 {
-        rList = model.refRoots.valueRefAt(rIdx);
-        for ri in 0..size(rList) {
-            if ri < size(rList) {
-                rr = get(*rList, ri);
-                r1 = invalidateRootDeps(model, fnInfo, rr, skipLocal, steps, st);
-                steps = r1.steps; st = r1.state;
-            };
-        };
-    };
-    return StepsResult { ok: true, steps: steps, state: st };
-};
-
-fn checkActiveLiveSites(model: &LifetimeModel, fnInfo: &FnInfo, blockId: Int, lineIdx: Int, stepsIn: List<EncStep>) -> List<EncStep> ~ {
-    steps = stepsIn;
-    if blockId < 0 { return steps; };
-    sIdx = model.blockLiveSites.lookupIndex(&blockId);
-    if sIdx < 0 { return steps; };
-    sites = model.blockLiveSites.valueRefAt(sIdx);
-    for si in 0..size(sites) {
-        if si < size(sites) {
-            s = &get(*sites, si);
-            // Re-check only `affirm live(r)` sites whose single-statement deferral window covers this line/call terminator
-            active = if lineIdx < 0 { (*s).endLineIdx < 0 } else { (*s).lineIdx < lineIdx && ((*s).endLineIdx < 0 || lineIdx <= (*s).endLineIdx) };
-            if active {
-                vLoc = model.validLocals.lookup(&(*s).targetLocal, 0 - 1);
-                if vLoc >= 0 { steps.push(checkStep(0, localRef(vLoc), model.trueRef)); };
-                tTyOpt = localTypeOf(fnInfo, (*s).targetLocal);
-                if tTyOpt is Option::Some {
-                    tTy = (tTyOpt as Option::Some).value;
-                    if isMutRef(&tTy) {
-                        eLoc = model.exclValidLocals.lookup(&(*s).targetLocal, 0 - 1);
-                        if eLoc >= 0 { steps.push(checkStep(0, localRef(eLoc), model.trueRef)); };
-                    };
-                };
-            };
-        };
+    if dIdx < 0 { return steps; };
+    dList = model.borrowDeps.valueRefAt(dIdx);
+    di = 0;
+    dn = size(dList);
+    while di < dn
+        [{
+            affirm di >= 0;
+            affirm di <= dn;
+            affirm dn = size(*dList);
+            affirm n0 = size(stepsIn);
+            affirm orig === stepsIn;
+            affirm size(steps) >= n0;
+            affirm forall i in 0..n0: get(steps, i) === get(stepsIn, i);
+        }]
+        shrinks dn - di
+    {
+        ghost sPrev = ghostSnapSteps(&steps);
+        steps = invalidateOneLocal(model, get(*dList, di), rootLocal, skipLocal, steps, st);
+        ghost tD = lemmaLtPrefixTrans(&orig, &sPrev, &steps, n0);
+        di = di + 1;
     };
     return steps;
 };
 
-fn resetLocalSlotsClosed(model: &LifetimeModel, d: Int, stepsIn: List<EncStep>) -> List<EncStep> ~ {
+fn revokeExclRootSelf(model: &LifetimeModel, fnInfo: &FnInfo, rootLocal: Int, skipLocal: Int, stepsIn: List<EncStep>, st: &mut BuildState) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+    }] ~ {
+    if !isLocalRef(fnInfo, rootLocal) { return stepsIn; };
+    return revokeExclOneLocal(model, rootLocal, rootLocal, skipLocal, stepsIn, st);
+};
+
+fn revokeExclDirectDeps(model: &LifetimeModel, fnInfo: &FnInfo, rootLocal: Int, skipLocal: Int, stepsIn: List<EncStep>, st: &mut BuildState) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+    }] ~ {
+    n0 = size(&stepsIn);
+    ghost orig = ghostSnapSteps(&stepsIn);
+    steps = revokeExclRootSelf(model, fnInfo, rootLocal, skipLocal, stepsIn, st);
+    dIdx = model.borrowDeps.lookupIndex(&rootLocal);
+    if dIdx < 0 { return steps; };
+    dList = model.borrowDeps.valueRefAt(dIdx);
+    di = 0;
+    dn = size(dList);
+    while di < dn
+        [{
+            affirm di >= 0;
+            affirm di <= dn;
+            affirm dn = size(*dList);
+            affirm n0 = size(stepsIn);
+            affirm orig === stepsIn;
+            affirm size(steps) >= n0;
+            affirm forall i in 0..n0: get(steps, i) === get(stepsIn, i);
+        }]
+        shrinks dn - di
+    {
+        ghost sPrev = ghostSnapSteps(&steps);
+        steps = revokeExclOneLocal(model, get(*dList, di), rootLocal, skipLocal, steps, st);
+        ghost tD = lemmaLtPrefixTrans(&orig, &sPrev, &steps, n0);
+        di = di + 1;
+    };
+    return steps;
+};
+
+fn revokeExclOnRoot(model: &LifetimeModel, fnInfo: &FnInfo, rootLocal: Int, skipLocal: Int, stepsIn: List<EncStep>, st: &mut BuildState) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+    }] ~ {
+    n0 = size(&stepsIn);
+    ghost orig = ghostSnapSteps(&stepsIn);
+    steps = revokeExclDirectDeps(model, fnInfo, rootLocal, skipLocal, stepsIn, st);
+    rIdx = model.refRoots.lookupIndex(&rootLocal);
+    if rIdx < 0 { return steps; };
+    rList = model.refRoots.valueRefAt(rIdx);
+    ri = 0;
+    rn = size(rList);
+    while ri < rn
+        [{
+            affirm ri >= 0;
+            affirm ri <= rn;
+            affirm rn = size(*rList);
+            affirm n0 = size(stepsIn);
+            affirm orig === stepsIn;
+            affirm size(steps) >= n0;
+            affirm forall i in 0..n0: get(steps, i) === get(stepsIn, i);
+        }]
+        shrinks rn - ri
+    {
+        ghost sPrev = ghostSnapSteps(&steps);
+        rr = get(*rList, ri);
+        steps = revokeExclDirectDeps(model, fnInfo, rr, skipLocal, steps, st);
+        ghost tR = lemmaLtPrefixTrans(&orig, &sPrev, &steps, n0);
+        ri = ri + 1;
+    };
+    return steps;
+};
+
+fn invalidateMutPlaceAndRoots(model: &LifetimeModel, fnInfo: &FnInfo, mutLocal: Int, skipLocal: Int, stepsIn: List<EncStep>, st: &mut BuildState) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+    }] ~ {
+    n0 = size(&stepsIn);
+    ghost orig = ghostSnapSteps(&stepsIn);
+    steps = invalidateRootDeps(model, fnInfo, mutLocal, skipLocal, stepsIn, st);
+    rIdx = model.refRoots.lookupIndex(&mutLocal);
+    if rIdx < 0 { return steps; };
+    rList = model.refRoots.valueRefAt(rIdx);
+    ri = 0;
+    rn = size(rList);
+    while ri < rn
+        [{
+            affirm ri >= 0;
+            affirm ri <= rn;
+            affirm rn = size(*rList);
+            affirm n0 = size(stepsIn);
+            affirm orig === stepsIn;
+            affirm size(steps) >= n0;
+            affirm forall i in 0..n0: get(steps, i) === get(stepsIn, i);
+        }]
+        shrinks rn - ri
+    {
+        ghost sPrev = ghostSnapSteps(&steps);
+        rr = get(*rList, ri);
+        steps = invalidateRootDeps(model, fnInfo, rr, skipLocal, steps, st);
+        ghost tR = lemmaLtPrefixTrans(&orig, &sPrev, &steps, n0);
+        ri = ri + 1;
+    };
+    return steps;
+};
+
+fn checkOneLiveSite(model: &LifetimeModel, fnInfo: &FnInfo, s: &LiveRefSite, lineIdx: Int, ghost n0: GhostInt, stepsIn: List<EncStep>) -> LiveSitesResult
+    [{
+        affirm n0.v >= 0;
+        affirm n0.v <= size(stepsIn);
+        affirm forall k in n0.v..size(stepsIn): isCheckEncStep(get(stepsIn, k)) === true;
+    }]
+    [{
+        affirm return.ok === true => size(return.steps) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): return.ok === true
+            => get(return.steps, i) === get(stepsIn, i);
+        affirm forall k in n0.v..size(return.steps): return.ok === true
+            => isCheckEncStep(get(return.steps, k)) === true;
+    }] ~ {
+    active = if lineIdx < 0 { (*s).endLineIdx < 0 } else { (*s).lineIdx < lineIdx && ((*s).endLineIdx < 0 || lineIdx <= (*s).endLineIdx) };
+    if !active { return LiveSitesResult { ok: true, steps: stepsIn }; };
+    vLoc = model.validLocals.lookup(&(*s).targetLocal, 0 - 1);
+    if vLoc < 0 { return badLiveSites(); };
+    len0 = size(&stepsIn);
+    ghost orig = ghostSnapSteps(&stepsIn);
+    steps = stepsIn;
+    steps.push(checkStep(0, localRef(vLoc), model.trueRef));
+    ghost dP1 = lemmaPushPreservesCheck(&orig, &steps, n0.v);
+    ghost p1 = ghostSnapSteps(&steps);
+    res = finishMutExclCheck(fnInfo, model, (*s).targetLocal, n0, steps);
+    if !res.ok { return res; };
+    ghost t1 = lemmaLtPrefixTrans(&orig, &p1, &res.steps, len0);
+    return res;
+};
+
+fn checkActiveLiveSites(model: &LifetimeModel, fnInfo: &FnInfo, blockId: Int, lineIdx: Int, stepsIn: List<EncStep>) -> LiveSitesResult
+    [{}]
+    [{
+        affirm return.ok === true => size(return.steps) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): return.ok === true
+            => get(return.steps, i) === get(stepsIn, i);
+        affirm forall k in size(stepsIn)..size(return.steps): return.ok === true
+            => isCheckEncStep(get(return.steps, k)) === true;
+    }] ~ {
+    n0 = size(&stepsIn);
+    ghost g0 = GhostInt { v: n0 };
+    ghost orig = ghostSnapSteps(&stepsIn);
+    steps = stepsIn;
+    if blockId < 0 { return LiveSitesResult { ok: true, steps: steps }; };
+    sIdx = model.blockLiveSites.lookupIndex(&blockId);
+    if sIdx < 0 { return LiveSitesResult { ok: true, steps: steps }; };
+    sites = model.blockLiveSites.valueRefAt(sIdx);
+    si = 0;
+    sn = size(sites);
+    while si < sn
+        [{
+            affirm si >= 0;
+            affirm si <= sn;
+            affirm sn = size(*sites);
+            affirm n0 = size(stepsIn);
+            affirm g0.v = n0;
+            affirm orig === stepsIn;
+            affirm size(steps) >= n0;
+            affirm forall i in 0..n0: get(steps, i) === get(stepsIn, i);
+            affirm forall k in n0..size(steps): isCheckEncStep(get(steps, k)) === true;
+        }]
+        shrinks sn - si
+    {
+        s = &get(*sites, si);
+        ghost sPrev = ghostSnapSteps(&steps);
+        one = checkOneLiveSite(model, fnInfo, s, lineIdx, g0, steps);
+        if !one.ok { return badLiveSites(); };
+        steps = one.steps;
+        ghost tS = lemmaLtPrefixTrans(&orig, &sPrev, &steps, n0);
+        si = si + 1;
+    };
+    return LiveSitesResult { ok: true, steps: steps };
+};
+
+fn resetLocalFlagsClosed(model: &LifetimeModel, d: Int, ghost g0: GhostInt, stepsIn: List<EncStep>) -> List<EncStep>
+    [{
+        affirm g0.v >= 0;
+        affirm g0.v <= size(stepsIn);
+        affirm forall k in g0.v..size(stepsIn): isAssignEncStep(get(stepsIn, k)) === true;
+    }]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+        affirm forall k in g0.v..size(return): isAssignEncStep(get(return, k)) === true;
+    }] ~ {
+    len0 = size(&stepsIn);
+    ghost orig = ghostSnapSteps(&stepsIn);
+    steps = stepsIn;
+    dv = model.validLocals.lookup(&d, 0 - 1);
+    steps = pushAssignIfValid(dv, model.falseRef, g0, steps);
+    df = model.inFromLocals.lookup(&d, 0 - 1);
+    ghost pF = ghostSnapSteps(&steps);
+    steps = pushAssignIfValid(df, model.fromNoRef, g0, steps);
+    ghost tF = lemmaLtPrefixTrans(&orig, &pF, &steps, len0);
+    dr = model.rootLocals.lookup(&d, 0 - 1);
+    ghost pR = ghostSnapSteps(&steps);
+    steps = pushAssignIfValid(if model.unknownRootLocal >= 0 { dr } else { 0 - 1 }, localRef(model.unknownRootLocal), g0, steps);
+    ghost tR = lemmaLtPrefixTrans(&orig, &pR, &steps, len0);
+    de = model.exclValidLocals.lookup(&d, 0 - 1);
+    ghost pE = ghostSnapSteps(&steps);
+    steps = pushAssignIfValid(de, model.falseRef, g0, steps);
+    ghost tE = lemmaLtPrefixTrans(&orig, &pE, &steps, len0);
+    dse = model.reborrows.savedExcl.lookup(&d, 0 - 1);
+    ghost pSe = ghostSnapSteps(&steps);
+    steps = pushAssignIfValid(dse, model.falseRef, g0, steps);
+    ghost tSe = lemmaLtPrefixTrans(&orig, &pSe, &steps, len0);
+    return steps;
+};
+
+fn resetLocalSlotsClosed(model: &LifetimeModel, d: Int, stepsIn: List<EncStep>) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall i in 0..size(stepsIn): get(return, i) === get(stepsIn, i);
+        affirm forall k in size(stepsIn)..size(return): isAssignEncStep(get(return, k)) === true;
+    }] ~ {
+    n0 = size(&stepsIn);
+    ghost g0 = GhostInt { v: n0 };
+    ghost orig = ghostSnapSteps(&stepsIn);
     steps = stepsIn;
     exitEnd = lookupLtEnd(model, "$fn_exit");
     locEnd = model.localEnds.lookup(&d, exitEnd);
-    for si in 0..4 {
+    si = 0;
+    while si < 4
+        [{
+            affirm si >= 0;
+            affirm si <= 4;
+            affirm n0 = size(stepsIn);
+            affirm g0.v = n0;
+            affirm orig === stepsIn;
+            affirm size(steps) >= n0;
+            affirm forall i in 0..n0: get(steps, i) === get(stepsIn, i);
+            affirm forall k in n0..size(steps): isAssignEncStep(get(steps, k)) === true;
+        }]
+        shrinks 4 - si
+    {
         ds = lookupSlot(model, d, si);
-        if ds >= 0 && locEnd >= 0 { steps.push(assignStep(ds, localRef(locEnd))); };
+        ghost sPrev = ghostSnapSteps(&steps);
+        steps = pushAssignIfValid(if locEnd >= 0 { ds } else { 0 - 1 }, localRef(locEnd), g0, steps);
+        ghost tSi = lemmaLtPrefixTrans(&orig, &sPrev, &steps, n0);
+        si = si + 1;
     };
-    dv = model.validLocals.lookup(&d, 0 - 1);
-    if dv >= 0 { steps.push(assignStep(dv, model.falseRef)); };
-    df = model.inFromLocals.lookup(&d, 0 - 1);
-    if df >= 0 { steps.push(assignStep(df, model.fromNoRef)); };
-    dr = model.rootLocals.lookup(&d, 0 - 1);
-    if dr >= 0 && model.unknownRootLocal >= 0 { steps.push(assignStep(dr, localRef(model.unknownRootLocal))); };
-    de = model.exclValidLocals.lookup(&d, 0 - 1);
-    if de >= 0 { steps.push(assignStep(de, model.falseRef)); };
-    dse = model.reborrows.savedExcl.lookup(&d, 0 - 1);
-    if dse >= 0 { steps.push(assignStep(dse, model.falseRef)); };
+    ghost pFlags = ghostSnapSteps(&steps);
+    steps = resetLocalFlagsClosed(model, d, g0, steps);
+    ghost tFlags = lemmaLtPrefixTrans(&orig, &pFlags, &steps, n0);
     return steps;
 };
 
@@ -1890,8 +2718,7 @@ fn updateLifetimeAfterRowCore(
         if tOpt is Option::Some {
             tLoc = (tOpt as Option::Some).value;
             skipLoc = if isLocalRef(fnInfo, tLoc) { tLoc } else { 0 - 1 };
-            ir = invalidateMutPlaceAndRoots(model, fnInfo, tLoc, skipLoc, steps, st);
-            steps = ir.steps; st = ir.state;
+            steps = invalidateMutPlaceAndRoots(model, fnInfo, tLoc, skipLoc, steps, &mut st);
         };
         return StepsResult { ok: true, steps: steps, state: st };
     };
@@ -1900,8 +2727,7 @@ fn updateLifetimeAfterRowCore(
     if wordIs(row, 0, "drop") {
         tOpt = integerAt(row, 1);
         if tOpt is Option::Some {
-            irD = invalidateMutPlaceAndRoots(model, fnInfo, (tOpt as Option::Some).value, 0 - 1, steps, st);
-            steps = irD.steps; st = irD.state;
+            steps = invalidateMutPlaceAndRoots(model, fnInfo, (tOpt as Option::Some).value, 0 - 1, steps, &mut st);
         };
         return StepsResult { ok: true, steps: steps, state: st };
     };
@@ -1911,8 +2737,7 @@ fn updateLifetimeAfterRowCore(
     if dOpt is Option::None { return StepsResult { ok: true, steps: steps, state: st }; };
     d = (dOpt as Option::Some).value;
     // Assigning `d` invalidates any prior live borrows of `d`
-    irA = invalidateRootDeps(model, fnInfo, d, d, steps, st);
-    steps = irA.steps; st = irA.state;
+    steps = invalidateRootDeps(model, fnInfo, d, d, steps, &mut st);
 
     exitEnd = lookupLtEnd(model, "$fn_exit");
     dFallbackEnd = model.localEnds.lookup(&d, exitEnd);
@@ -1932,25 +2757,24 @@ fn updateLifetimeAfterRowCore(
             // Snapshot root's pre-reborrow validity/exclusivity before revoking conflicting borrows on root
             preRvM = model.validLocals.lookup(&root, 0 - 1);
             preReM = model.exclValidLocals.lookup(&root, 0 - 1);
-            preVCopy = freshLocal(st); st = preVCopy.state;
-            if preRvM >= 0 { steps.push(assignStep(preVCopy.id, localRef(preRvM))); } else { steps.push(assignStep(preVCopy.id, model.trueRef)); };
-            preECopy = freshLocal(st); st = preECopy.state;
-            if preReM >= 0 { steps.push(assignStep(preECopy.id, localRef(preReM))); } else { steps.push(assignStep(preECopy.id, model.trueRef)); };
-            irM = invalidateMutPlaceAndRoots(model, fnInfo, root, d, steps, st);
-            steps = irM.steps; st = irM.state;
+            preVCopyId = freshLocalMut(&mut st);
+            if preRvM >= 0 { steps.push(assignStep(preVCopyId, localRef(preRvM))); } else { steps.push(assignStep(preVCopyId, model.falseRef)); };
+            preECopyId = freshLocalMut(&mut st);
+            if preReM >= 0 { steps.push(assignStep(preECopyId, localRef(preReM))); } else { steps.push(assignStep(preECopyId, model.falseRef)); };
+            steps = invalidateMutPlaceAndRoots(model, fnInfo, root, d, steps, &mut st);
             dr = model.rootLocals.lookup(&d, 0 - 1);
             de = model.exclValidLocals.lookup(&d, 0 - 1);
             if isRefRoot {
                 rSlot0 = lookupSlot(model, root, 0);
                 if dSlot0 >= 0 && rSlot0 >= 0 { steps.push(assignStep(dSlot0, localRef(rSlot0))); };
                 dv = model.validLocals.lookup(&d, 0 - 1);
-                if dv >= 0 { steps.push(assignStep(dv, localRef(preVCopy.id))); };
+                if dv >= 0 { steps.push(assignStep(dv, localRef(preVCopyId))); };
                 rf = model.inFromLocals.lookup(&root, 0 - 1);
                 df = model.inFromLocals.lookup(&d, 0 - 1);
                 if rf >= 0 && df >= 0 { steps.push(assignStep(df, localRef(rf))); };
                 rrLoc = model.rootLocals.lookup(&root, 0 - 1);
                 if dr >= 0 && rrLoc >= 0 { steps.push(assignStep(dr, localRef(rrLoc))); };
-                if de >= 0 { steps.push(assignStep(de, localRef(preECopy.id))); };
+                if de >= 0 { steps.push(assignStep(de, localRef(preECopyId))); };
             } else {
                 locEnd = model.localEnds.lookup(&root, 0 - 1);
                 if dSlot0 >= 0 && locEnd >= 0 { steps.push(assignStep(dSlot0, localRef(locEnd))); };
@@ -1968,13 +2792,11 @@ fn updateLifetimeAfterRowCore(
             preESCopyId = 0 - 1;
             if dSeS >= 0 {
                 preReS = model.exclValidLocals.lookup(&root, 0 - 1);
-                preESCopy = freshLocal(st); st = preESCopy.state;
-                preESCopyId = preESCopy.id;
+                preESCopyId = freshLocalMut(&mut st);
                 if preReS >= 0 { steps.push(assignStep(preESCopyId, localRef(preReS))); } else { steps.push(assignStep(preESCopyId, model.falseRef)); };
             };
             // Shared borrow revokes exclusivity of any prior `&mut` on `root`
-            irS = revokeExclOnRoot(model, fnInfo, root, d, steps, st);
-            steps = irS.steps; st = irS.state;
+            steps = revokeExclOnRoot(model, fnInfo, root, d, steps, &mut st);
             if dSeS >= 0 && preESCopyId >= 0 { steps.push(assignStep(dSeS, localRef(preESCopyId))); };
             dr = model.rootLocals.lookup(&d, 0 - 1);
             de = model.exclValidLocals.lookup(&d, 0 - 1);
@@ -2019,12 +2841,9 @@ fn updateLifetimeAfterRowCore(
             steps = copyAllSlots(model, d, srcM, steps);
             if d != srcM {
                 sTyOptM = localTypeOf(fnInfo, srcM);
-                if sTyOptM is Option::Some {
-                    sTyM = (sTyOptM as Option::Some).value;
-                    if isMutRef(&sTyM) {
-                        seM = model.exclValidLocals.lookup(&srcM, 0 - 1);
-                        if seM >= 0 { steps.push(assignStep(seM, model.falseRef)); };
-                    };
+                if intListHas(&fnInfo.mutBorrowed, srcM) || (sTyOptM is Option::Some && isMutRef(&(sTyOptM as Option::Some).value)) {
+                    seM = model.exclValidLocals.lookup(&srcM, 0 - 1);
+                    if seM >= 0 { steps.push(assignStep(seM, model.falseRef)); };
                 };
             };
             return StepsResult { ok: true, steps: steps, state: st };
@@ -2165,10 +2984,14 @@ fn updateLifetimeAfterRowCore(
                             av = model.validLocals.lookup(&al, 0 - 1);
                             if av >= 0 {
                                 validAcc = localRef(combineBoolAnd(validAcc, localRef(av), model.trueRef, &mut st, &mut steps));
+                            } else {
+                                validAcc = model.falseRef;
                             };
                             af = model.inFromLocals.lookup(&al, 0 - 1);
                             if af >= 0 {
                                 inFromAcc = localRef(combineBoolAnd(inFromAcc, localRef(af), model.fromYesRef, &mut st, &mut steps));
+                            } else {
+                                inFromAcc = model.fromNoRef;
                             };
                             nextSlot = nextSlot +| fSlots;
                         } else {
@@ -2217,12 +3040,8 @@ fn updateLifetimeAfterRowCore(
                 if aOpt is Option::Some {
                     al = (aOpt as Option::Some).value;
                     alTyOpt = localTypeOf(fnInfo, al);
-                    if alTyOpt is Option::Some {
-                        alTy = (alTyOpt as Option::Some).value;
-                        if isMutRef(&alTy) {
-                            irL = invalidateMutPlaceAndRoots(model, fnInfo, al, 0 - 1, steps, st);
-                            steps = irL.steps; st = irL.state;
-                        };
+                    if intListHas(&fnInfo.mutBorrowed, al) || (alTyOpt is Option::Some && isMutRef(&(alTyOpt as Option::Some).value)) {
+                        steps = invalidateMutPlaceAndRoots(model, fnInfo, al, 0 - 1, steps, &mut st);
                     };
                 };
                 k = k + 2;
@@ -2253,7 +3072,9 @@ fn updateLifetimeAfterRow(
     r = updateLifetimeAfterRowCore(penv, model, fnInfo, row, stepsIn, state0);
     if !r.ok { return r; };
     // Unconditionally re-check active `affirm live(r);` sites BEFORE any dead-reborrow token return!
-    outSteps = checkActiveLiveSites(model, fnInfo, blockId, lineIdx, r.steps);
+    lsRes = checkActiveLiveSites(model, fnInfo, blockId, lineIdx, r.steps);
+    if !lsRes.ok { return badLtSteps(r.state); };
+    outSteps = lsRes.steps;
     // Restore parent reference's token if a single-def `&mut` reborrow touched by this row just ended.
     if hasLive && model.reborrows.parents.size() > 0 {
         if wordIs(row, 0, "assignref") || wordIs(row, 0, "drop") {
@@ -2369,24 +3190,21 @@ fn updateLifetimeAfterCall(
             if alOpt is Option::Some {
                 al = (alOpt as Option::Some).value;
                 alTyOpt2 = localTypeOf(fnInfo, al);
-                if alTyOpt2 is Option::Some {
-                    alTy2 = (alTyOpt2 as Option::Some).value;
-                    if isMutRef(&alTy2) {
-                        skipAl = if argCounts.lookup(&al, 0) = 1 { al } else { 0 - 1 };
-                        irC = invalidateMutPlaceAndRoots(model, fnInfo, al, skipAl, steps, st);
-                        steps = irC.steps; st = irC.state;
-                    };
+                if intListHas(&fnInfo.mutBorrowed, al) || (alTyOpt2 is Option::Some && isMutRef(&(alTyOpt2 as Option::Some).value)) {
+                    skipAl = if argCounts.lookup(&al, 0) = 1 { al } else { 0 - 1 };
+                    steps = invalidateMutPlaceAndRoots(model, fnInfo, al, skipAl, steps, &mut st);
                 };
             };
         };
     };
 
     if call.dest >= 0 {
-        irDest = invalidateRootDeps(model, fnInfo, call.dest, call.dest, steps, st);
-        steps = irDest.steps; st = irDest.state;
+        steps = invalidateRootDeps(model, fnInfo, call.dest, call.dest, steps, &mut st);
     };
     // Re-check all active `affirm live(r);` sites AFTER both `&mut` arg invalidation and `call.dest` overwrite!
-    steps = checkActiveLiveSites(model, fnInfo, blockId, 0 - 1, steps);
+    lsCall = checkActiveLiveSites(model, fnInfo, blockId, 0 - 1, steps);
+    if !lsCall.ok { return badLtSteps(st); };
+    steps = lsCall.steps;
     isDirect = wordIs(&call.calleeOp, 0, "const") && wordIs(&call.calleeOp, 1, "fn") && size(&call.calleeOp) >= 3;
     if call.dest < 0 {
         if isDirect && size(&call.calleeOp) >= 3 {
@@ -2580,10 +3398,14 @@ fn updateLifetimeAfterCall(
         av = model.validLocals.lookup(&fa, 0 - 1);
         if av >= 0 {
             validAcc = localRef(combineBoolAnd(validAcc, localRef(av), model.trueRef, &mut st, &mut steps));
+        } else {
+            validAcc = model.falseRef;
         };
         af = model.inFromLocals.lookup(&fa, 0 - 1);
         if af >= 0 {
             inFromAcc = localRef(combineBoolAnd(inFromAcc, localRef(af), model.fromYesRef, &mut st, &mut steps));
+        } else {
+            inFromAcc = model.fromNoRef;
         };
     };
     dv = model.validLocals.lookup(&call.dest, 0 - 1);

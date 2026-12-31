@@ -25,7 +25,7 @@ import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { FnKind, LocalKind, Span };
 import data::reader::reader { nodeRefs };
 import data::validator::validator {
-    ExecutionEnd, ExecutionStep, LocalBindingPair, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValueRef,
+    ExecutionEnd, ExecutionStep, LocalBindingPair, ValidatorBuiltin, ValidatorContext, ValidatorFn, ValidatorRelation, ValueRef,
     emptyValidatorContext, fnBuiltin, fnSymbol, isBuiltinFn, isComparisonBuiltin, wireMaxScopeDepth
 };
 
@@ -121,16 +121,27 @@ import mir::encode::wire {
     contextWithApps,
     emptyBuildWithLocals,
     encStep,
+    encStepKind,
+    encStepLeft,
+    encStepRel,
+    encStepRight,
+    firstAssumeInRange,
+    firstStepCheckInRange,
     fresh,
     freshLocal,
+    ghostSnapSteps,
     havocStep,
     internSymbol,
+    lemmaCheckBeforeAssumeAt0,
+    lemmaCheckBeforeAssumeAt1,
+    lemmaPrefixTrans,
     literalBigInt,
     literalBool,
     literalFloat,
     literalInt,
     localRef,
     operandAt,
+    operandAtIn,
     serializeFunction,
     splitNameValue,
     splitTermView,
@@ -156,16 +167,688 @@ import mir::full::tokens {
 };
 import mir::instances::names { instanceNameAt, renderCopyType };
 import mir::pack::proofs { PackTerm, ghostValidationAt };
-fn blockWire(id: Int, steps: List<EncStep>, ending: ExecutionEnd) -> EncBlock ~ {
+fn isNonI64IntKind(kOpt: Option<IntKind>) -> Bool
+    [{}]
+    [{
+        affirm kOpt is Option::Some
+            => !(((kOpt as Option::Some).value) is IntKind::I64)
+            => return === true;
+        affirm kOpt is Option::None => return === false;
+        affirm return === true => kOpt is Option::Some;
+        affirm return === true => !(((kOpt as Option::Some).value) is IntKind::I64);
+    }]
+{
+    if kOpt is Option::Some {
+        if !(((kOpt as Option::Some).value) is IntKind::I64) { return true; };
+    };
+    return false;
+};
+fn isNonRawFloatKind(kOpt: Option<FloatKind>) -> Bool
+    [{}]
+    [{
+        affirm kOpt is Option::Some
+            => floatKindIsRaw((kOpt as Option::Some).value) === false
+            => return === true;
+        affirm kOpt is Option::Some
+            => floatKindIsRaw((kOpt as Option::Some).value) === true
+            => return === false;
+        affirm kOpt is Option::None => return === false;
+        affirm return === true => kOpt is Option::Some;
+        affirm return === true => floatKindIsRaw((kOpt as Option::Some).value) === false;
+    }]
+{
+    if kOpt is Option::Some {
+        if !floatKindIsRaw((kOpt as Option::Some).value) { return true; };
+    };
+    return false;
+};
+ghost fn isCheckedArithBuiltin(b: ValidatorBuiltin) -> Bool
+    [{}]
+    [{
+        affirm b is ValidatorBuiltin::Add => return === true;
+        affirm b is ValidatorBuiltin::Sub => return === true;
+        affirm b is ValidatorBuiltin::Mul => return === true;
+        affirm b is ValidatorBuiltin::Div => return === true;
+        affirm b is ValidatorBuiltin::Mod => return === true;
+        affirm !(b is ValidatorBuiltin::Add)
+            => !(b is ValidatorBuiltin::Sub)
+            => !(b is ValidatorBuiltin::Mul)
+            => !(b is ValidatorBuiltin::Div)
+            => !(b is ValidatorBuiltin::Mod)
+            => return === false;
+        affirm isCompareBuiltin(b) === true => return === false;
+        affirm return === true => isCompareBuiltin(b) === false;
+    }]
+{
+    if b is ValidatorBuiltin::Add { return true; };
+    if b is ValidatorBuiltin::Sub { return true; };
+    if b is ValidatorBuiltin::Mul { return true; };
+    if b is ValidatorBuiltin::Div { return true; };
+    if b is ValidatorBuiltin::Mod { return true; };
+    return false;
+};
+ghost fn lemmaCompareNotDivOrMod(b: ValidatorBuiltin) -> Int
+    [{ affirm isCompareBuiltin(b) === true; }]
+    [{ affirm isDivOrModBuiltin(b) === false; }]
+{
+    d = isDivOrModBuiltin(b);
+    affirm d === false;
+    return 0;
+};
+ghost fn lemmaRawFloatNotNonRaw(kOpt: Option<FloatKind>) -> Int
+    [{ affirm kOpt is Option::Some => floatKindIsRaw((kOpt as Option::Some).value) === true; }]
+    [{ affirm isNonRawFloatKind(kOpt) === false; }]
+{
+    d = isNonRawFloatKind(kOpt);
+    if kOpt is Option::Some {
+        affirm floatKindIsRaw((kOpt as Option::Some).value) === true;
+        affirm d === false;
+    } else {
+        affirm kOpt is Option::None;
+        affirm d === false;
+    };
+    return 0;
+};
+fn scalarSafetyNonWordTag(op: &String) -> Int
+    [{}]
+    [{
+        affirm return >= 0;
+        affirm return <= 7;
+        affirm return != 2;
+    }]
+{
+    if op.eqStr("shl") || op.eqStr("lshr") || op.eqStr("shr") { return 1; };
+    if op.eqStr("intCast") { return 3; };
+    if op.eqStr("floatFromRaw") { return 4; };
+    if op.eqStr("floatSqrt") { return 5; };
+    if op.eqStr("floatFromBits") { return 6; };
+    if op.eqStr("floatCast") { return 7; };
+    return 0;
+};
+fn scalarSafetyOpTag(op: &String) -> Int
+    [{}]
+    [{
+        affirm return >= 0;
+        affirm return <= 7;
+        affirm return = 2 => narrowOpRange(op).isWord === true;
+        affirm narrowOpRange(op).isWord === true => return = 2;
+    }]
+{
+    if narrowOpRange(op).isWord { return 2; };
+    return scalarSafetyNonWordTag(op);
+};
+ghost fn floatCastNeedsCheck(fnInfo: &FnInfo, dest: Int, row: &List<Token>) -> Bool
+    [{}]
+    [{
+        affirm operandFloatKind(fnInfo, row, 5) is Option::None => return === false;
+        affirm operandFloatKind(fnInfo, row, 5) is Option::Some
+            => destIntKind(fnInfo, dest) is Option::Some
+            => return === true;
+        affirm operandFloatKind(fnInfo, row, 5) is Option::Some
+            => floatKindIsRaw((operandFloatKind(fnInfo, row, 5) as Option::Some).value) === true
+            => isNonRawFloatKind(destFloatKind(fnInfo, dest)) === true
+            => return === true;
+        affirm destIntKind(fnInfo, dest) is Option::None
+            => isNonRawFloatKind(destFloatKind(fnInfo, dest)) === false
+            => return === false;
+        affirm operandFloatKind(fnInfo, row, 5) is Option::Some
+            => destIntKind(fnInfo, dest) is Option::None
+            => floatKindIsRaw((operandFloatKind(fnInfo, row, 5) as Option::Some).value) === false
+            => return === false;
+        affirm return === true => operandFloatKind(fnInfo, row, 5) is Option::Some;
+        affirm return === true
+            => destIntKind(fnInfo, dest) is Option::None
+            => floatKindIsRaw((operandFloatKind(fnInfo, row, 5) as Option::Some).value) === true;
+        affirm return === true
+            => destIntKind(fnInfo, dest) is Option::None
+            => isNonRawFloatKind(destFloatKind(fnInfo, dest)) === true;
+    }]
+{
+    srcFk = operandFloatKind(fnInfo, row, 5);
+    if !(srcFk is Option::Some) { return false; };
+    if destIntKind(fnInfo, dest) is Option::Some { return true; };
+    if floatKindIsRaw((srcFk as Option::Some).value) {
+        if isNonRawFloatKind(destFloatKind(fnInfo, dest)) { return true; };
+    };
+    return false;
+};
+fn isUnreachableRow(row: &List<Token>) -> Bool [{}] [{}] {
+    return size(row) = 1 && wordIs(row, 0, "unreachable");
+};
+fn isTrapAssignRow(row: &List<Token>) -> Bool [{}] [{}] {
+    return size(row) >= 5 && wordIs(row, 0, "assign") && wordIs(row, 2, "listop")
+        && wordIs(row, 3, "trap") && wordIs(row, 4, "1");
+};
+ghost fn lemmaPreservePrefix2(a: &List<EncStep>, b: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm n0 + 2 <= size(a);
+        affirm size(b) >= size(a);
+        affirm forall k in 0..size(a): get(b, k) === get(a, k);
+    }]
+    [{ affirm get(b, n0) === get(a, n0); affirm get(b, n0 + 1) === get(a, n0 + 1); }]
+{
+    affirm n0 < size(a);
+    affirm n0 + 1 < size(a);
+    return 0;
+};
+ghost fn lemmaPreservePrefix3(a: &List<EncStep>, b: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm n0 + 3 <= size(a);
+        affirm size(b) >= size(a);
+        affirm forall k in 0..size(a): get(b, k) === get(a, k);
+    }]
+    [{
+        affirm get(b, n0) === get(a, n0);
+        affirm get(b, n0 + 1) === get(a, n0 + 1);
+        affirm get(b, n0 + 2) === get(a, n0 + 2);
+    }]
+{
+    affirm n0 < size(a);
+    affirm n0 + 1 < size(a);
+    affirm n0 + 2 < size(a);
+    return 0;
+};
+ghost fn binaryIntDivPost(steps: &List<EncStep>, n0: Int) -> Bool
+    [{ affirm n0 >= 0; }]
+    [{
+        affirm return === true => size(steps) >= n0 + 2;
+        affirm return === true => encStepKind(get(steps, n0)) = 1;
+        affirm return === true => encStepRel(get(steps, n0)) === ValidatorRelation::Different;
+        affirm return === true => encStepKind(get(steps, n0 + 1)) = 8;
+        affirm size(steps) >= n0 + 2
+            => encStepKind(get(steps, n0)) = 1
+            => encStepRel(get(steps, n0)) === ValidatorRelation::Different
+            => encStepKind(get(steps, n0 + 1)) = 8
+            => return === true;
+    }]
+{
+    if size(steps) < n0 + 2 { return false; };
+    if encStepKind(&get(*steps, n0)) != 1 { return false; };
+    if !(encStepRel(&get(*steps, n0)) === ValidatorRelation::Different) { return false; };
+    return encStepKind(&get(*steps, n0 + 1)) = 8;
+};
+ghost fn proveBinaryIntDivPost(steps: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm size(steps) >= n0 + 2;
+        affirm encStepKind(get(steps, n0)) = 1;
+        affirm encStepRel(get(steps, n0)) === ValidatorRelation::Different;
+        affirm encStepKind(get(steps, n0 + 1)) = 8;
+    }]
+    [{ affirm binaryIntDivPost(steps, n0) === true; }]
+{
+    b = binaryIntDivPost(steps, n0);
+    affirm b === true;
+    return 0;
+};
+ghost fn lemmaBinaryIntDivCheckBeforeAssume(steps: &List<EncStep>, n0: Int) -> Int
+    [{ affirm n0 >= 0; affirm binaryIntDivPost(steps, n0) === true; }]
+    [{
+        affirm firstStepCheckInRange(steps, n0, size(steps)) = n0;
+        affirm firstStepCheckInRange(steps, n0, size(steps))
+            < firstAssumeInRange(steps, n0, size(steps));
+    }]
+{
+    b = binaryIntDivPost(steps, n0);
+    d = lemmaCheckBeforeAssumeAt0(steps, n0, size(steps));
+    return 0;
+};
+ghost fn binaryNonI64RangePost(steps: &List<EncStep>, n0: Int) -> Bool
+    [{ affirm n0 >= 0; }]
+    [{
+        affirm return === true => size(steps) >= n0 + 3;
+        affirm return === true => encStepKind(get(steps, size(steps) - 2)) = 1;
+        affirm return === true
+            => encStepRel(get(steps, size(steps) - 2)) === ValidatorRelation::AtMost;
+        affirm return === true => encStepKind(get(steps, size(steps) - 1)) = 1;
+        affirm return === true
+            => encStepRel(get(steps, size(steps) - 1)) === ValidatorRelation::AtMost;
+        affirm size(steps) >= n0 + 3
+            => encStepKind(get(steps, size(steps) - 2)) = 1
+            => encStepRel(get(steps, size(steps) - 2)) === ValidatorRelation::AtMost
+            => encStepKind(get(steps, size(steps) - 1)) = 1
+            => encStepRel(get(steps, size(steps) - 1)) === ValidatorRelation::AtMost
+            => return === true;
+    }]
+{
+    n = size(steps);
+    if n < n0 + 3 { return false; };
+    if encStepKind(&get(*steps, n - 2)) != 1 { return false; };
+    if !(encStepRel(&get(*steps, n - 2)) === ValidatorRelation::AtMost) { return false; };
+    if encStepKind(&get(*steps, n - 1)) != 1 { return false; };
+    return encStepRel(&get(*steps, n - 1)) === ValidatorRelation::AtMost;
+};
+ghost fn proveBinaryNonI64RangePost(steps: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm size(steps) >= n0 + 3;
+        affirm encStepKind(get(steps, size(steps) - 2)) = 1;
+        affirm encStepRel(get(steps, size(steps) - 2)) === ValidatorRelation::AtMost;
+        affirm encStepKind(get(steps, size(steps) - 1)) = 1;
+        affirm encStepRel(get(steps, size(steps) - 1)) === ValidatorRelation::AtMost;
+    }]
+    [{ affirm binaryNonI64RangePost(steps, n0) === true; }]
+{
+    b = binaryNonI64RangePost(steps, n0);
+    affirm b === true;
+    return 0;
+};
+ghost fn binaryNonRawFloatPost(steps: &List<EncStep>, n0: Int) -> Bool
+    [{ affirm n0 >= 0; }]
+    [{
+        affirm return === true => size(steps) = n0 + 5;
+        affirm return === true => encStepKind(get(steps, n0)) = 8;
+        affirm return === true => encStepKind(get(steps, n0 + 1)) = 1;
+        affirm return === true => encStepKind(get(steps, n0 + 2)) = 8;
+        affirm size(steps) = n0 + 5
+            => encStepKind(get(steps, n0)) = 8
+            => encStepKind(get(steps, n0 + 1)) = 1
+            => encStepKind(get(steps, n0 + 2)) = 8
+            => return === true;
+    }]
+{
+    if size(steps) != n0 + 5 { return false; };
+    if encStepKind(&get(*steps, n0)) != 8 { return false; };
+    if encStepKind(&get(*steps, n0 + 1)) != 1 { return false; };
+    return encStepKind(&get(*steps, n0 + 2)) = 8;
+};
+ghost fn proveBinaryNonRawFloatPost(steps: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm size(steps) = n0 + 5;
+        affirm encStepKind(get(steps, n0)) = 8;
+        affirm encStepKind(get(steps, n0 + 1)) = 1;
+        affirm encStepKind(get(steps, n0 + 2)) = 8;
+    }]
+    [{ affirm binaryNonRawFloatPost(steps, n0) === true; }]
+{
+    b = binaryNonRawFloatPost(steps, n0);
+    affirm b === true;
+    return 0;
+};
+ghost fn lemmaBinaryNonRawFloatCheckBeforeAssume(steps: &List<EncStep>, n0: Int) -> Int
+    [{ affirm n0 >= 0; affirm binaryNonRawFloatPost(steps, n0) === true; }]
+    [{
+        affirm firstStepCheckInRange(steps, n0, size(steps)) = n0 + 1;
+        affirm firstStepCheckInRange(steps, n0, size(steps))
+            < firstAssumeInRange(steps, n0, size(steps));
+    }]
+{
+    b = binaryNonRawFloatPost(steps, n0);
+    d = lemmaCheckBeforeAssumeAt1(steps, n0, size(steps));
+    return 0;
+};
+ghost fn shiftCheckPost(steps: &List<EncStep>, n0: Int) -> Bool
+    [{ affirm n0 >= 0; }]
+    [{
+        affirm return === true => size(steps) >= n0 + 3;
+        affirm return === true => encStepKind(get(steps, n0)) = 1;
+        affirm return === true => encStepRel(get(steps, n0)) === ValidatorRelation::AtMost;
+        affirm return === true => encStepKind(get(steps, n0 + 1)) = 1;
+        affirm return === true => encStepRel(get(steps, n0 + 1)) === ValidatorRelation::Less;
+        affirm return === true => encStepKind(get(steps, n0 + 2)) = 8;
+        affirm size(steps) >= n0 + 3
+            => encStepKind(get(steps, n0)) = 1
+            => encStepRel(get(steps, n0)) === ValidatorRelation::AtMost
+            => encStepKind(get(steps, n0 + 1)) = 1
+            => encStepRel(get(steps, n0 + 1)) === ValidatorRelation::Less
+            => encStepKind(get(steps, n0 + 2)) = 8
+            => return === true;
+    }]
+{
+    if size(steps) < n0 + 3 { return false; };
+    if encStepKind(&get(*steps, n0)) != 1 { return false; };
+    if !(encStepRel(&get(*steps, n0)) === ValidatorRelation::AtMost) { return false; };
+    if encStepKind(&get(*steps, n0 + 1)) != 1 { return false; };
+    if !(encStepRel(&get(*steps, n0 + 1)) === ValidatorRelation::Less) { return false; };
+    return encStepKind(&get(*steps, n0 + 2)) = 8;
+};
+ghost fn proveShiftCheckPost(steps: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm size(steps) >= n0 + 3;
+        affirm encStepKind(get(steps, n0)) = 1;
+        affirm encStepRel(get(steps, n0)) === ValidatorRelation::AtMost;
+        affirm encStepKind(get(steps, n0 + 1)) = 1;
+        affirm encStepRel(get(steps, n0 + 1)) === ValidatorRelation::Less;
+        affirm encStepKind(get(steps, n0 + 2)) = 8;
+    }]
+    [{ affirm shiftCheckPost(steps, n0) === true; }]
+{
+    b = shiftCheckPost(steps, n0);
+    affirm b === true;
+    return 0;
+};
+ghost fn lemmaPreserveShiftCheckPost(a: &List<EncStep>, b: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm shiftCheckPost(a, n0) === true;
+        affirm size(b) >= size(a);
+        affirm forall k in 0..size(a): get(b, k) === get(a, k);
+    }]
+    [{ affirm shiftCheckPost(b, n0) === true; }]
+{
+    ba = shiftCheckPost(a, n0);
+    affirm n0 < size(a); affirm n0 + 1 < size(a); affirm n0 + 2 < size(a);
+    affirm get(b, n0) === get(a, n0);
+    affirm get(b, n0 + 1) === get(a, n0 + 1);
+    affirm get(b, n0 + 2) === get(a, n0 + 2);
+    bb = proveShiftCheckPost(b, n0);
+    return 0;
+};
+ghost fn lemmaShiftCheckBeforeAssume(steps: &List<EncStep>, n0: Int) -> Int
+    [{ affirm n0 >= 0; affirm shiftCheckPost(steps, n0) === true; }]
+    [{
+        affirm firstStepCheckInRange(steps, n0, size(steps)) = n0;
+        affirm firstStepCheckInRange(steps, n0, size(steps))
+            < firstAssumeInRange(steps, n0, size(steps));
+    }]
+{
+    b = shiftCheckPost(steps, n0);
+    d = lemmaCheckBeforeAssumeAt0(steps, n0, size(steps));
+    return 0;
+};
+ghost fn narrowCheckPost(steps: &List<EncStep>, n0: Int) -> Bool
+    [{ affirm n0 >= 0; }]
+    [{
+        affirm return === true => size(steps) = n0 + 3;
+        affirm return === true => encStepKind(get(steps, n0)) = 1;
+        affirm return === true => encStepRel(get(steps, n0)) === ValidatorRelation::AtMost;
+        affirm return === true => encStepKind(get(steps, n0 + 1)) = 1;
+        affirm return === true => encStepRel(get(steps, n0 + 1)) === ValidatorRelation::Less;
+        affirm return === true => encStepKind(get(steps, n0 + 2)) = 7;
+        affirm size(steps) = n0 + 3
+            => encStepKind(get(steps, n0)) = 1
+            => encStepRel(get(steps, n0)) === ValidatorRelation::AtMost
+            => encStepKind(get(steps, n0 + 1)) = 1
+            => encStepRel(get(steps, n0 + 1)) === ValidatorRelation::Less
+            => encStepKind(get(steps, n0 + 2)) = 7
+            => return === true;
+    }]
+{
+    if size(steps) != n0 + 3 { return false; };
+    if encStepKind(&get(*steps, n0)) != 1 { return false; };
+    if !(encStepRel(&get(*steps, n0)) === ValidatorRelation::AtMost) { return false; };
+    if encStepKind(&get(*steps, n0 + 1)) != 1 { return false; };
+    if !(encStepRel(&get(*steps, n0 + 1)) === ValidatorRelation::Less) { return false; };
+    return encStepKind(&get(*steps, n0 + 2)) = 7;
+};
+ghost fn proveNarrowCheckPost(steps: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm size(steps) = n0 + 3;
+        affirm encStepKind(get(steps, n0)) = 1;
+        affirm encStepRel(get(steps, n0)) === ValidatorRelation::AtMost;
+        affirm encStepKind(get(steps, n0 + 1)) = 1;
+        affirm encStepRel(get(steps, n0 + 1)) === ValidatorRelation::Less;
+        affirm encStepKind(get(steps, n0 + 2)) = 7;
+    }]
+    [{ affirm narrowCheckPost(steps, n0) === true; }]
+{
+    b = narrowCheckPost(steps, n0);
+    affirm b === true;
+    return 0;
+};
+ghost fn lemmaNarrowCheckBeforeAssume(steps: &List<EncStep>, n0: Int) -> Int
+    [{ affirm n0 >= 0; affirm narrowCheckPost(steps, n0) === true; }]
+    [{
+        affirm firstStepCheckInRange(steps, n0, size(steps)) = n0;
+        affirm firstStepCheckInRange(steps, n0, size(steps))
+            < firstAssumeInRange(steps, n0, size(steps));
+    }]
+{
+    b = narrowCheckPost(steps, n0);
+    d = lemmaCheckBeforeAssumeAt0(steps, n0, size(steps));
+    return 0;
+};
+ghost fn intCastPost(steps: &List<EncStep>, n0: Int) -> Bool
+    [{ affirm n0 >= 0; }]
+    [{
+        affirm return === true => size(steps) >= n0 + 1;
+        affirm return === true => encStepKind(get(steps, size(steps) - 1)) = 7;
+        affirm forall k in n0..size(steps) - 1: return === true => encStepKind(get(steps, k)) = 1;
+        affirm size(steps) = n0 + 1 => encStepKind(get(steps, n0)) = 7 => return === true;
+        affirm size(steps) = n0 + 2
+            => encStepKind(get(steps, n0)) = 1
+            => encStepKind(get(steps, n0 + 1)) = 7
+            => return === true;
+        affirm size(steps) = n0 + 3
+            => encStepKind(get(steps, n0)) = 1
+            => encStepKind(get(steps, n0 + 1)) = 1
+            => encStepKind(get(steps, n0 + 2)) = 7
+            => return === true;
+    }]
+{
+    n = size(steps);
+    if n = n0 + 1 {
+        if encStepKind(&get(*steps, n0)) != 7 { return false; };
+        return true;
+    };
+    if n = n0 + 2 {
+        if encStepKind(&get(*steps, n0)) != 1 { return false; };
+        if encStepKind(&get(*steps, n0 + 1)) != 7 { return false; };
+        i = n0;
+        while i < n - 1
+            [{
+                affirm i >= n0;
+                affirm i <= n - 1;
+                affirm forall k in n0..i: encStepKind(get(steps, k)) = 1;
+            }]
+            shrinks n - 1 - i
+        {
+            affirm i = n0; i = i + 1;
+        };
+        return true;
+    };
+    if n = n0 + 3 {
+        if encStepKind(&get(*steps, n0)) != 1 { return false; };
+        if encStepKind(&get(*steps, n0 + 1)) != 1 { return false; };
+        if encStepKind(&get(*steps, n0 + 2)) != 7 { return false; };
+        i = n0;
+        while i < n - 1
+            [{
+                affirm i >= n0;
+                affirm i <= n - 1;
+                affirm forall k in n0..i: encStepKind(get(steps, k)) = 1;
+            }]
+            shrinks n - 1 - i
+        {
+            if i = n0 { affirm encStepKind(get(steps, i)) = 1; } else { affirm i = n0 + 1; affirm encStepKind(get(steps, i)) = 1; };
+            i = i + 1;
+        };
+        return true;
+    };
+    return false;
+};
+ghost fn proveIntCastPost1(steps: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm size(steps) = n0 + 1;
+        affirm encStepKind(get(steps, n0)) = 7;
+    }]
+    [{ affirm intCastPost(steps, n0) === true; }]
+{
+    b = intCastPost(steps, n0);
+    affirm b === true;
+    return 0;
+};
+ghost fn proveIntCastPost2(steps: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm size(steps) = n0 + 2;
+        affirm encStepKind(get(steps, n0)) = 1;
+        affirm encStepKind(get(steps, n0 + 1)) = 7;
+    }]
+    [{ affirm intCastPost(steps, n0) === true; }]
+{
+    b = intCastPost(steps, n0);
+    affirm b === true;
+    return 0;
+};
+ghost fn proveIntCastPost3(steps: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm size(steps) = n0 + 3;
+        affirm encStepKind(get(steps, n0)) = 1;
+        affirm encStepKind(get(steps, n0 + 1)) = 1;
+        affirm encStepKind(get(steps, n0 + 2)) = 7;
+    }]
+    [{ affirm intCastPost(steps, n0) === true; }]
+{
+    b = intCastPost(steps, n0);
+    affirm b === true;
+    return 0;
+};
+ghost fn lemmaIntCastNoAssumeCore(steps: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm size(steps) >= n0 + 1;
+        affirm encStepKind(get(steps, size(steps) - 1)) = 7;
+        affirm forall k in n0..size(steps) - 1: encStepKind(get(steps, k)) = 1;
+    }]
+    [{ affirm firstAssumeInRange(steps, n0, size(steps)) = size(steps); }]
+{
+    n = size(steps);
+    fa = firstAssumeInRange(steps, n0, n);
+    if fa < n {
+        affirm encStepKind(get(steps, fa)) >= 4;
+        affirm encStepKind(get(steps, fa)) <= 6;
+        if fa < n - 1 {
+            affirm fa >= n0;
+            affirm encStepKind(get(steps, fa)) = 1;
+        } else {
+            affirm fa = n - 1;
+            affirm encStepKind(get(steps, n - 1)) = 7;
+        };
+    };
+    affirm fa = n;
+    return 0;
+};
+ghost fn lemmaIntCastNoAssume(steps: &List<EncStep>, n0: Int) -> Int
+    [{ affirm n0 >= 0; affirm intCastPost(steps, n0) === true; }]
+    [{ affirm firstAssumeInRange(steps, n0, size(steps)) = size(steps); }]
+{
+    b = intCastPost(steps, n0);
+    d = lemmaIntCastNoAssumeCore(steps, n0);
+    return 0;
+};
+ghost fn floatFromRawPost(steps: &List<EncStep>, n0: Int) -> Bool
+    [{ affirm n0 >= 0; }]
+    [{
+        affirm return === true => size(steps) = n0 + 3;
+        affirm return === true => encStepKind(get(steps, n0)) = 8;
+        affirm return === true => encStepKind(get(steps, n0 + 1)) = 1;
+        affirm return === true => encStepKind(get(steps, n0 + 2)) = 7;
+        affirm size(steps) = n0 + 3
+            => encStepKind(get(steps, n0)) = 8
+            => encStepKind(get(steps, n0 + 1)) = 1
+            => encStepKind(get(steps, n0 + 2)) = 7
+            => return === true;
+    }]
+{
+    if size(steps) != n0 + 3 { return false; };
+    if encStepKind(&get(*steps, n0)) != 8 { return false; };
+    if encStepKind(&get(*steps, n0 + 1)) != 1 { return false; };
+    return encStepKind(&get(*steps, n0 + 2)) = 7;
+};
+ghost fn proveFloatFromRawPost(steps: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm size(steps) = n0 + 3;
+        affirm encStepKind(get(steps, n0)) = 8;
+        affirm encStepKind(get(steps, n0 + 1)) = 1;
+        affirm encStepKind(get(steps, n0 + 2)) = 7;
+    }]
+    [{ affirm floatFromRawPost(steps, n0) === true; }]
+{
+    b = floatFromRawPost(steps, n0);
+    affirm b === true;
+    return 0;
+};
+ghost fn lemmaFloatFromRawCheckBeforeAssume(steps: &List<EncStep>, n0: Int) -> Int
+    [{ affirm n0 >= 0; affirm floatFromRawPost(steps, n0) === true; }]
+    [{
+        affirm firstStepCheckInRange(steps, n0, size(steps)) = n0 + 1;
+        affirm firstStepCheckInRange(steps, n0, size(steps))
+            < firstAssumeInRange(steps, n0, size(steps));
+    }]
+{
+    b = floatFromRawPost(steps, n0);
+    d = lemmaCheckBeforeAssumeAt1(steps, n0, size(steps));
+    return 0;
+};
+ghost fn floatCastCheckPost(steps: &List<EncStep>, n0: Int) -> Bool
+    [{ affirm n0 >= 0; }]
+    [{
+        affirm return === true => size(steps) >= n0 + 3;
+        affirm return === true => encStepKind(get(steps, n0)) = 8;
+        affirm return === true => encStepKind(get(steps, n0 + 1)) = 1;
+        affirm size(steps) >= n0 + 3
+            => encStepKind(get(steps, n0)) = 8
+            => encStepKind(get(steps, n0 + 1)) = 1
+            => return === true;
+    }]
+{
+    if size(steps) < n0 + 3 { return false; };
+    if encStepKind(&get(*steps, n0)) != 8 { return false; };
+    return encStepKind(&get(*steps, n0 + 1)) = 1;
+};
+ghost fn proveFloatCastCheckPost(steps: &List<EncStep>, n0: Int) -> Int
+    [{
+        affirm n0 >= 0;
+        affirm size(steps) >= n0 + 3;
+        affirm encStepKind(get(steps, n0)) = 8;
+        affirm encStepKind(get(steps, n0 + 1)) = 1;
+    }]
+    [{ affirm floatCastCheckPost(steps, n0) === true; }]
+{
+    b = floatCastCheckPost(steps, n0);
+    affirm b === true;
+    return 0;
+};
+ghost fn lemmaFloatCastCheckBeforeAssume(steps: &List<EncStep>, n0: Int) -> Int
+    [{ affirm n0 >= 0; affirm floatCastCheckPost(steps, n0) === true; }]
+    [{
+        affirm firstStepCheckInRange(steps, n0, size(steps)) = n0 + 1;
+        affirm firstStepCheckInRange(steps, n0, size(steps))
+            < firstAssumeInRange(steps, n0, size(steps));
+    }]
+{
+    b = floatCastCheckPost(steps, n0);
+    d = lemmaCheckBeforeAssumeAt1(steps, n0, size(steps));
+    return 0;
+};
+fn blockWire(id: Int, steps: List<EncStep>, ending: ExecutionEnd) -> EncBlock
+    [{}]
+    [{
+        affirm return.id = id;
+        affirm return.steps === steps;
+        affirm return.end === ending;
+    }]
+{
     return EncBlock { id: id, steps: steps, loopCheckNotes: [], sourceMarks: [], sourceStepLimit: 0, end: ending };
 };
-fn blockWireLoop(id: Int, steps: List<EncStep>, checkNotes: List<String>, ending: ExecutionEnd) -> EncBlock ~ {
+fn blockWireLoop(id: Int, steps: List<EncStep>, checkNotes: List<String>, ending: ExecutionEnd) -> EncBlock
+    [{}]
+    [{
+        affirm return.id = id;
+        affirm return.steps === steps;
+        affirm return.end === ending;
+    }]
+{
     return EncBlock { id: id, steps: steps, loopCheckNotes: checkNotes, sourceMarks: [], sourceStepLimit: 0, end: ending };
 };
-fn blockJump(target: Int) -> ExecutionEnd ~ {
+fn blockJump(target: Int) -> ExecutionEnd [{}] [{
+    affirm return === ExecutionEnd::Jump { target: target };
+}] {
     return ExecutionEnd::Jump { target: target };
 };
-fn narrowOpRange(op: &String) -> WordRange ~ {
+fn narrowOpRange(op: &String) -> WordRange
+    [{}]
+    [{ affirm return.isWord === true => return.low < return.high; }]
+{
     match op {
         "toByte" => { return WordRange { isWord: true, low: 0, high: 256 }; },
         "narrowI8" => { return WordRange { isWord: true, low: 0 - 128, high: 128 }; },
@@ -176,7 +859,44 @@ fn narrowOpRange(op: &String) -> WordRange ~ {
         _ => { return WordRange { isWord: false, low: 0, high: 0 }; },
     };
 };
-fn binarySymbol<'a>(op: Str<'a>) -> Option<ValidatorBuiltin> ~ {
+fn isCompareBuiltin(op: ValidatorBuiltin) -> Bool
+    [{}]
+    [{
+        affirm op is ValidatorBuiltin::Add => return === false;
+        affirm op is ValidatorBuiltin::Sub => return === false;
+        affirm op is ValidatorBuiltin::Mul => return === false;
+        affirm op is ValidatorBuiltin::Div => return === false;
+        affirm op is ValidatorBuiltin::Mod => return === false;
+        affirm op is ValidatorBuiltin::Eq => return === true;
+        affirm op is ValidatorBuiltin::Neq => return === true;
+        affirm op is ValidatorBuiltin::Lt => return === true;
+        affirm op is ValidatorBuiltin::Le => return === true;
+        affirm op is ValidatorBuiltin::Gt => return === true;
+        affirm op is ValidatorBuiltin::Ge => return === true;
+    }]
+{
+    if op is ValidatorBuiltin::Eq { return true; };
+    if op is ValidatorBuiltin::Neq { return true; };
+    if op is ValidatorBuiltin::Lt { return true; };
+    if op is ValidatorBuiltin::Le { return true; };
+    if op is ValidatorBuiltin::Gt { return true; };
+    if op is ValidatorBuiltin::Ge { return true; };
+    return false;
+};
+fn isDivOrModBuiltin(b: ValidatorBuiltin) -> Bool
+    [{}]
+    [{
+        affirm b is ValidatorBuiltin::Div => return === true;
+        affirm b is ValidatorBuiltin::Mod => return === true;
+        affirm isCompareBuiltin(b) === true => return === false;
+        affirm return === true => isCompareBuiltin(b) === false;
+    }]
+{
+    if b is ValidatorBuiltin::Div { return true; };
+    if b is ValidatorBuiltin::Mod { return true; };
+    return false;
+};
+fn binarySymbol<'a>(op: Str<'a>) -> Option<ValidatorBuiltin> [{}] [{}] {
     if op.same("add") { return Option::Some { value: ValidatorBuiltin::Add }; };
     if op.same("sub") { return Option::Some { value: ValidatorBuiltin::Sub }; };
     if op.same("mul") { return Option::Some { value: ValidatorBuiltin::Mul }; };
@@ -190,56 +910,126 @@ fn binarySymbol<'a>(op: Str<'a>) -> Option<ValidatorBuiltin> ~ {
     if op.same("gteq") { return Option::Some { value: ValidatorBuiltin::Ge }; };
     return Option::None;
 };
-fn isCompareBuiltin(op: ValidatorBuiltin) -> Bool ~ {
-    return isComparisonBuiltin(op);
-};
 
 struct BinaryResult { pub ok: Bool, pub steps: List<EncStep>, pub state: BuildState, pub isCompare: Bool, pub rel: Int, pub leftLocal: Int, pub rightLocal: Int };
-fn badBinary(steps: List<EncStep>, state: BuildState) -> BinaryResult ~ {
+fn badBinary(steps: List<EncStep>, state: BuildState) -> BinaryResult
+    [{}]
+    [{ affirm return.ok === false; affirm return.steps === steps; }]
+{
     return BinaryResult { ok: false, steps: steps, state: state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
 };
-fn checkDestIntRange(fnInfo: &FnInfo, dest: Int, steps: List<EncStep>, state: BuildState) -> BinaryResult ~ {
+fn pushDestIntRangeChecks(dest: Int, loId: Int, hiId: Int, stepsIn: List<EncStep>) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) = size(stepsIn) + 2;
+        affirm forall k in 0..size(stepsIn): get(return, k) === get(stepsIn, k);
+        affirm encStepKind(get(return, size(return) - 2)) = 1;
+        affirm encStepRel(get(return, size(return) - 2)) === ValidatorRelation::AtMost;
+        affirm encStepRight(get(return, size(return) - 2)) === localRef(dest);
+        affirm encStepKind(get(return, size(return) - 1)) = 1;
+        affirm encStepRel(get(return, size(return) - 1)) === ValidatorRelation::AtMost;
+        affirm encStepLeft(get(return, size(return) - 1)) === localRef(dest);
+    }]
+{
+    s2 = stepsIn;
+    s2.push(checkStep(3, termRef(loId), localRef(dest)));
+    s2.push(checkStep(3, localRef(dest), termRef(hiId)));
+    return s2;
+};
+struct IntBoundTermsRes { pub ok: Bool, pub loId: Int, pub hiId: Int, pub state: BuildState };
+fn intKindBoundTerms(dk: IntKind, state: BuildState) -> IntBoundTermsRes ~ {
+    loDec = intKindMinDecimal(dk);
+    hiDec = intKindMaxDecimal(dk);
+    low = literalBigInt(loDec.toString(), state);
+    if !low.ok { return IntBoundTermsRes { ok: false, loId: 0, hiId: 0, state: low.state }; };
+    high = literalBigInt(hiDec.toString(), low.state);
+    if !high.ok { return IntBoundTermsRes { ok: false, loId: 0, hiId: 0, state: high.state }; };
+    return IntBoundTermsRes { ok: true, loId: low.id, hiId: high.id, state: high.state };
+};
+fn checkDestIntRange(fnInfo: &FnInfo, dest: Int, steps: List<EncStep>, state: BuildState) -> BinaryResult
+    [{}]
+    [{
+        affirm size(return.steps) >= size(steps);
+        affirm forall k in 0..size(steps): get(return.steps, k) === get(steps, k);
+        affirm return.ok === true
+            => destIntKind(fnInfo, dest) is Option::None
+            => size(return.steps) = size(steps);
+        affirm return.ok === true
+            => destIntKind(fnInfo, dest) is Option::Some
+            => size(return.steps) = size(steps) + 2;
+        affirm return.ok === true
+            => destIntKind(fnInfo, dest) is Option::Some
+            => encStepKind(get(return.steps, size(return.steps) - 2)) = 1;
+        affirm return.ok === true
+            => destIntKind(fnInfo, dest) is Option::Some
+            => encStepRel(get(return.steps, size(return.steps) - 2)) === ValidatorRelation::AtMost;
+        affirm return.ok === true
+            => destIntKind(fnInfo, dest) is Option::Some
+            => encStepRight(get(return.steps, size(return.steps) - 2)) === localRef(dest);
+        affirm return.ok === true
+            => destIntKind(fnInfo, dest) is Option::Some
+            => encStepKind(get(return.steps, size(return.steps) - 1)) = 1;
+        affirm return.ok === true
+            => destIntKind(fnInfo, dest) is Option::Some
+            => encStepRel(get(return.steps, size(return.steps) - 1)) === ValidatorRelation::AtMost;
+        affirm return.ok === true
+            => destIntKind(fnInfo, dest) is Option::Some
+            => encStepLeft(get(return.steps, size(return.steps) - 1)) === localRef(dest);
+    }] ~ {
     dkOpt = destIntKind(fnInfo, dest);
     if dkOpt is Option::Some {
         dk = (dkOpt as Option::Some).value;
-        loDec = intKindMinDecimal(dk);
-        hiDec = intKindMaxDecimal(dk);
-        low = literalBigInt(loDec.toString(), state);
-        if !low.ok { return badBinary(steps, low.state); };
-        high = literalBigInt(hiDec.toString(), low.state);
-        if !high.ok { return badBinary(steps, high.state); };
-        s2 = steps;
-        s2.push(checkStep(3, termRef(low.id), localRef(dest)));
-        s2.push(checkStep(3, localRef(dest), termRef(high.id)));
-        return BinaryResult { ok: true, steps: s2, state: high.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
+        bnds = intKindBoundTerms(dk, state);
+        if !bnds.ok { return badBinary(steps, bnds.state); };
+        s2 = pushDestIntRangeChecks(dest, bnds.loId, bnds.hiId, steps);
+        return BinaryResult { ok: true, steps: s2, state: bnds.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
     };
     return BinaryResult { ok: true, steps: steps, state: state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
 };
-fn destFloatKind(fnInfo: &FnInfo, dest: Int) -> Option<FloatKind> ~ {
-    dlt = localTypeOf(fnInfo, dest);
-    if dlt is Option::None { return Option::None; };
-    dty = (dlt as Option::Some).value;
-    if size(&dty) != 1 || get(&dty, 0).quoted { return Option::None; };
-    t0 = get(&dty, 0).text;
-    return floatKindFromWire(&t0);
+fn destFloatKind(fnInfo: &FnInfo, dest: Int) -> Option<FloatKind> [{}] [{}] {
+    p = fnInfo.locals.lookupIndex(&dest);
+    if p < 0 { return Option::None; };
+    dty = &(*fnInfo.locals.valueRefAt(p)).ty;
+    if size(dty) != 1 || get(dty, 0).quoted { return Option::None; };
+    return floatKindFromWire(&get(dty, 0).text);
 };
-fn floatBinaryBuiltin<'a>(op: Str<'a>) -> Option<ValidatorBuiltin> ~ {
-    if op.same("add") { return Option::Some { value: ValidatorBuiltin::FloatAdd }; };
-    if op.same("sub") { return Option::Some { value: ValidatorBuiltin::FloatSub }; };
-    if op.same("mul") { return Option::Some { value: ValidatorBuiltin::FloatMul }; };
-    if op.same("div") { return Option::Some { value: ValidatorBuiltin::FloatDiv }; };
-    if op.same("mod") { return Option::Some { value: ValidatorBuiltin::FloatRem }; };
+fn floatBinaryBuiltin(sym: ValidatorBuiltin) -> Option<ValidatorBuiltin>
+    [{}]
+    [{
+        affirm isCheckedArithBuiltin(sym) === true => return is Option::Some;
+        affirm isCheckedArithBuiltin(sym) === false => return is Option::None;
+    }]
+{
+    if sym is ValidatorBuiltin::Add { return Option::Some { value: ValidatorBuiltin::FloatAdd }; };
+    if sym is ValidatorBuiltin::Sub { return Option::Some { value: ValidatorBuiltin::FloatSub }; };
+    if sym is ValidatorBuiltin::Mul { return Option::Some { value: ValidatorBuiltin::FloatMul }; };
+    if sym is ValidatorBuiltin::Div { return Option::Some { value: ValidatorBuiltin::FloatDiv }; };
+    if sym is ValidatorBuiltin::Mod { return Option::Some { value: ValidatorBuiltin::FloatRem }; };
     return Option::None;
 };
-fn floatOkBuiltin<'a>(op: Str<'a>) -> Option<ValidatorBuiltin> ~ {
-    if op.same("add") { return Option::Some { value: ValidatorBuiltin::FloatAddOk }; };
-    if op.same("sub") { return Option::Some { value: ValidatorBuiltin::FloatSubOk }; };
-    if op.same("mul") { return Option::Some { value: ValidatorBuiltin::FloatMulOk }; };
-    if op.same("div") { return Option::Some { value: ValidatorBuiltin::FloatDivOk }; };
-    if op.same("mod") { return Option::Some { value: ValidatorBuiltin::FloatRemOk }; };
+fn floatOkBuiltin(sym: ValidatorBuiltin) -> Option<ValidatorBuiltin>
+    [{}]
+    [{
+        affirm isCheckedArithBuiltin(sym) === true => return is Option::Some;
+        affirm isCheckedArithBuiltin(sym) === false => return is Option::None;
+    }]
+{
+    if sym is ValidatorBuiltin::Add { return Option::Some { value: ValidatorBuiltin::FloatAddOk }; };
+    if sym is ValidatorBuiltin::Sub { return Option::Some { value: ValidatorBuiltin::FloatSubOk }; };
+    if sym is ValidatorBuiltin::Mul { return Option::Some { value: ValidatorBuiltin::FloatMulOk }; };
+    if sym is ValidatorBuiltin::Div { return Option::Some { value: ValidatorBuiltin::FloatDivOk }; };
+    if sym is ValidatorBuiltin::Mod { return Option::Some { value: ValidatorBuiltin::FloatRemOk }; };
     return Option::None;
 };
-fn floatAssumeNotNan(dest: Int, steps: List<EncStep>, st: BuildState) -> StepsResult ~ {
+fn floatAssumeNotNan(dest: Int, steps: List<EncStep>, st: BuildState) -> StepsResult
+    [{}]
+    [{
+        affirm size(return.steps) >= size(steps);
+        affirm forall k in 0..size(steps): get(return.steps, k) === get(steps, k);
+        affirm return.ok === true => size(return.steps) = size(steps) + 2;
+        affirm return.ok === true => encStepKind(get(return.steps, size(steps))) = 8;
+        affirm return.ok === true => encStepKind(get(return.steps, size(steps) + 1)) = 4;
+    }] ~ {
     fls = literalBool(false, st);
     if !fls.ok { return StepsResult { ok: false, steps: steps, state: fls.state }; };
     nanTmp = freshLocal(fls.state);
@@ -249,7 +1039,17 @@ fn floatAssumeNotNan(dest: Int, steps: List<EncStep>, st: BuildState) -> StepsRe
     s2.push(assumeStep(0, localRef(nanLocal), termRef(fls.id)));
     return StepsResult { ok: true, steps: s2, state: nanTmp.state };
 };
-fn floatCheckPredTrue(sym: ValidatorBuiltin, args: List<ValueRef>, steps: List<EncStep>, st: BuildState) -> StepsResult ~ {
+fn floatCheckPredTrue(sym: ValidatorBuiltin, args: List<ValueRef>, steps: List<EncStep>, st: BuildState) -> StepsResult
+    [{}]
+    [{
+        affirm size(return.steps) >= size(steps);
+        affirm forall k in 0..size(steps): get(return.steps, k) === get(steps, k);
+        affirm return.ok === true => size(return.steps) = size(steps) + 2;
+        affirm return.ok === true => encStepKind(get(return.steps, size(steps))) = 8;
+        affirm return.ok === true => encStepKind(get(return.steps, size(steps) + 1)) = 1;
+        affirm return.ok === true
+            => encStepRel(get(return.steps, size(steps) + 1)) === ValidatorRelation::Equal;
+    }] ~ {
     tru = literalBool(true, st);
     if !tru.ok { return StepsResult { ok: false, steps: steps, state: tru.state }; };
     chkTmp = freshLocal(tru.state);
@@ -259,7 +1059,17 @@ fn floatCheckPredTrue(sym: ValidatorBuiltin, args: List<ValueRef>, steps: List<E
     s2.push(checkStep(0, localRef(chkLocal), termRef(tru.id)));
     return StepsResult { ok: true, steps: s2, state: chkTmp.state };
 };
-fn floatCheckNotNan(valRef: ValueRef, steps: List<EncStep>, st: BuildState) -> StepsResult ~ {
+fn floatCheckNotNan(valRef: ValueRef, steps: List<EncStep>, st: BuildState) -> StepsResult
+    [{}]
+    [{
+        affirm size(return.steps) >= size(steps);
+        affirm forall k in 0..size(steps): get(return.steps, k) === get(steps, k);
+        affirm return.ok === true => size(return.steps) = size(steps) + 2;
+        affirm return.ok === true => encStepKind(get(return.steps, size(steps))) = 8;
+        affirm return.ok === true => encStepKind(get(return.steps, size(steps) + 1)) = 1;
+        affirm return.ok === true
+            => encStepRel(get(return.steps, size(steps) + 1)) === ValidatorRelation::Equal;
+    }] ~ {
     fls = literalBool(false, st);
     if !fls.ok { return StepsResult { ok: false, steps: steps, state: fls.state }; };
     nanTmp = freshLocal(fls.state);
@@ -269,7 +1079,12 @@ fn floatCheckNotNan(valRef: ValueRef, steps: List<EncStep>, st: BuildState) -> S
     s2.push(checkStep(0, localRef(nanLocal), termRef(fls.id)));
     return StepsResult { ok: true, steps: s2, state: nanTmp.state };
 };
-fn floatAssumeFinite(dest: Int, steps: List<EncStep>, st: BuildState) -> StepsResult ~ {
+fn floatAssumeFinite(dest: Int, steps: List<EncStep>, st: BuildState) -> StepsResult
+    [{}]
+    [{
+        affirm size(return.steps) >= size(steps);
+        affirm forall k in 0..size(steps): get(return.steps, k) === get(steps, k);
+    }] ~ {
     tru = literalBool(true, st);
     if !tru.ok { return StepsResult { ok: false, steps: steps, state: tru.state }; };
     finTmp = freshLocal(tru.state);
@@ -279,7 +1094,7 @@ fn floatAssumeFinite(dest: Int, steps: List<EncStep>, st: BuildState) -> StepsRe
     s2.push(assumeStep(0, localRef(finLocal), termRef(tru.id)));
     return StepsResult { ok: true, steps: s2, state: finTmp.state };
 };
-fn operandFloatKind(fnInfo: &FnInfo, row: &List<Token>, start: Int) -> Option<FloatKind> ~ {
+fn operandFloatKind(fnInfo: &FnInfo, row: &List<Token>, start: Int) -> Option<FloatKind> [{}] [{}] {
     if wordIs(row, start, "copy") || wordIs(row, start, "move") {
         loc = integerAt(row, start +| 1);
         if loc is Option::Some { return destFloatKind(fnInfo, (loc as Option::Some).value); };
@@ -290,7 +1105,7 @@ fn operandFloatKind(fnInfo: &FnInfo, row: &List<Token>, start: Int) -> Option<Fl
     };
     return Option::None;
 };
-fn operandIsU128(fnInfo: &FnInfo, row: &List<Token>, start: Int) -> Bool ~ {
+fn operandIsU128(fnInfo: &FnInfo, row: &List<Token>, start: Int) -> Bool [{}] [{}] {
     if wordIs(row, start, "copy") || wordIs(row, start, "move") {
         loc = integerAt(row, start +| 1);
         if loc is Option::Some {
@@ -308,7 +1123,7 @@ fn floatIntBoundLoBits(is64: Bool, signed: Bool, bits: Int) -> Int ~ {
     if is64 { return intrinsic::bitOr(-9223372036854775808, intrinsic::shl(exp, 52)); };
     return intrinsic::bitOr(2147483648, intrinsic::shl(exp, 23));
 };
-fn floatIntBoundHasHi(is64: Bool, signed: Bool, bits: Int) -> Bool ~ {
+fn floatIntBoundHasHi(is64: Bool, signed: Bool, bits: Int) -> Bool [{}] [{}] {
     return is64 || signed || bits < 128;
 };
 fn floatIntBoundHiBits(is64: Bool, signed: Bool, bits: Int) -> Int ~ {
@@ -472,7 +1287,33 @@ fn computeExactGhostTemps(penv: &ProgramEnv, info: &FnInfo) -> HashSet<Int> ~ {
     };
     return out;
 };
-fn binaryAssignment(penv: &ProgramEnv, fnInfo: &FnInfo, dest: Int, row: &List<Token>, acc: StepsResult) -> BinaryResult ~ {
+fn binaryAssignment(penv: &ProgramEnv, fnInfo: &FnInfo, dest: Int, row: &List<Token>, acc: StepsResult) -> BinaryResult
+    [{}]
+    [{
+        affirm size(return.steps) >= size(acc.steps);
+        affirm forall k in 0..size(acc.steps): get(return.steps, k) === get(acc.steps, k);
+        affirm return.ok === true => binarySymbol(textStrAt(row, 3)) is Option::Some;
+        affirm return.ok === true
+            => destFloatKind(fnInfo, dest) is Option::None
+            => binarySymbol(textStrAt(row, 3)) is Option::Some
+            => isDivOrModBuiltin((binarySymbol(textStrAt(row, 3)) as Option::Some).value) === true
+            => binaryIntDivPost(return.steps, size(acc.steps)) === true;
+        affirm return.ok === true
+            => destFloatKind(fnInfo, dest) is Option::None
+            => binarySymbol(textStrAt(row, 3)) is Option::Some
+            => isCheckedArithBuiltin((binarySymbol(textStrAt(row, 3)) as Option::Some).value) === true
+            => !((binarySymbol(textStrAt(row, 3)) as Option::Some).value is ValidatorBuiltin::Mod)
+            => HashSet::contains(return.state.symbols.exactGhostTemps, dest) === false
+            => destIntKind(fnInfo, dest) is Option::Some
+            => binaryNonI64RangePost(return.steps, size(acc.steps)) === true;
+        affirm return.ok === true
+            => isNonRawFloatKind(destFloatKind(fnInfo, dest)) === true
+            => binarySymbol(textStrAt(row, 3)) is Option::Some
+            => isCheckedArithBuiltin((binarySymbol(textStrAt(row, 3)) as Option::Some).value) === true
+            => binaryNonRawFloatPost(return.steps, size(acc.steps)) === true;
+    }] ~ {
+    n0 = size(&acc.steps);
+    ghost origSteps = ghostSnapSteps(&acc.steps);
     op = textStrAt(row, 3);
     symOpt = binarySymbol(op);
     middle = operandEnd(row, 4);
@@ -486,6 +1327,9 @@ fn binaryAssignment(penv: &ProgramEnv, fnInfo: &FnInfo, dest: Int, row: &List<To
     rhs = operandAt(row, middle, end, lhs.state);
     if !rhs.ok { return badBinary(acc.steps, rhs.state); };
     if isCompareBuiltin(symbol) {
+        ghost dNotAr = isCheckedArithBuiltin(symbol);
+        ghost dNotDm = lemmaCompareNotDivOrMod(symbol);
+        affirm dNotAr === false;
         cmpFk = operandFloatKind(fnInfo, row, 4);
         if cmpFk is Option::None { cmpFk = operandFloatKind(fnInfo, row, middle); };
         if cmpFk is Option::Some {
@@ -529,39 +1373,70 @@ fn binaryAssignment(penv: &ProgramEnv, fnInfo: &FnInfo, dest: Int, row: &List<To
     dfkOpt = destFloatKind(fnInfo, dest);
     if dfkOpt is Option::Some {
         dfk = (dfkOpt as Option::Some).value;
-        fsymOpt = floatBinaryBuiltin(op);
+        fsymOpt = floatBinaryBuiltin(symbol);
         if fsymOpt is Option::None { return badBinary(acc.steps, rhs.state); };
         p4tFl = mem::replace(&mut acc.steps, []);
-        cur = StepsResult { ok: true, steps: p4tFl, state: rhs.state };
-        if !floatKindIsRaw(dfk) {
-            okSymOpt = floatOkBuiltin(op);
-            if okSymOpt is Option::Some {
-                cur = floatCheckPredTrue((okSymOpt as Option::Some).value, [clone(lhs.refVal), clone(rhs.refVal)], cur.steps, cur.state);
-                if !cur.ok { return badBinary(cur.steps, cur.state); };
-            };
+        if floatKindIsRaw(dfk) {
+            ghost dNrf = lemmaRawFloatNotNonRaw(dfkOpt);
+            p4tFl.push(applyBuiltinStep(dest, (fsymOpt as Option::Some).value, [lhs.refVal, rhs.refVal]));
+            return BinaryResult { ok: true, steps: p4tFl, state: rhs.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
         };
+        okSymOpt = floatOkBuiltin(symbol);
+        if okSymOpt is Option::None { return badBinary(p4tFl, rhs.state); };
+        cur = floatCheckPredTrue((okSymOpt as Option::Some).value, [clone(lhs.refVal), clone(rhs.refVal)], p4tFl, rhs.state);
+        if !cur.ok { return badBinary(cur.steps, cur.state); };
         cur.steps.push(applyBuiltinStep(dest, (fsymOpt as Option::Some).value, [lhs.refVal, rhs.refVal]));
-        if !floatKindIsRaw(dfk) {
-            cur = floatAssumeNotNan(dest, cur.steps, cur.state);
-            if !cur.ok { return badBinary(cur.steps, cur.state); };
-        };
+        ghost flPre = ghostSnapSteps(&cur.steps);
+        affirm encStepKind(get(flPre, n0)) = 8;
+        affirm encStepKind(get(flPre, n0 + 1)) = 1;
+        affirm encStepKind(get(flPre, n0 + 2)) = 8;
+        cur = floatAssumeNotNan(dest, cur.steps, cur.state);
+        ghost dFlT = lemmaPrefixTrans(&origSteps, &flPre, &cur.steps);
+        if !cur.ok { return badBinary(cur.steps, cur.state); };
+        ghost dFlP = lemmaPreservePrefix3(&flPre, &cur.steps, n0);
+        ghost dFl = proveBinaryNonRawFloatPost(&cur.steps, n0);
         return BinaryResult { ok: true, steps: cur.steps, state: cur.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
     };
-    if symbol is ValidatorBuiltin::Div || symbol is ValidatorBuiltin::Mod {
+    ghost dNrfNone = lemmaRawFloatNotNonRaw(dfkOpt);
+    if isDivOrModBuiltin(symbol) {
         zero = literalInt(0, rhs.state);
         if !zero.ok { return badBinary(acc.steps, zero.state); };
         acc.steps.push(checkStep(1, clone(rhs.refVal), termRef(zero.id))); p4t1 = mem::replace(&mut acc.steps, []); steps = p4t1;
         steps.push(applyBuiltinStep(dest, symbol, [lhs.refVal, rhs.refVal]));
+        ghost divPre = ghostSnapSteps(&steps);
+        affirm encStepKind(get(divPre, n0)) = 1;
+        affirm encStepRel(get(divPre, n0)) === ValidatorRelation::Different;
+        affirm encStepKind(get(divPre, n0 + 1)) = 8;
         if symbol is ValidatorBuiltin::Mod {
+            ghost dMod = proveBinaryIntDivPost(&steps, n0);
             return BinaryResult { ok: true, steps: steps, state: zero.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
         };
-        return checkDestIntRange(fnInfo, dest, steps, zero.state);
+        resDiv = checkDestIntRange(fnInfo, dest, steps, zero.state);
+        ghost dDivT = lemmaPrefixTrans(&origSteps, &divPre, &resDiv.steps);
+        if resDiv.ok {
+            ghost dDivP = lemmaPreservePrefix2(&divPre, &resDiv.steps, n0);
+            ghost dDiv = proveBinaryIntDivPost(&resDiv.steps, n0);
+            if destIntKind(fnInfo, dest) is Option::Some {
+                ghost dDivR = proveBinaryNonI64RangePost(&resDiv.steps, n0);
+            };
+            return resDiv;
+        };
+        return resDiv;
     };
     acc.steps.push(applyBuiltinStep(dest, symbol, [lhs.refVal, rhs.refVal])); p4t2 = mem::replace(&mut acc.steps, []); steps = p4t2;
-    if rhs.state.symbols.exactGhostTemps.contains(&dest) {
+    if HashSet::contains(&rhs.state.symbols.exactGhostTemps, &dest) {
         return BinaryResult { ok: true, steps: steps, state: rhs.state, isCompare: false, rel: 0 - 1, leftLocal: 0, rightLocal: 0 };
     };
-    return checkDestIntRange(fnInfo, dest, steps, rhs.state);
+    ghost arPre = ghostSnapSteps(&steps);
+    resAr = checkDestIntRange(fnInfo, dest, steps, rhs.state);
+    ghost dArT = lemmaPrefixTrans(&origSteps, &arPre, &resAr.steps);
+    if resAr.ok {
+        if destIntKind(fnInfo, dest) is Option::Some {
+            ghost dArR = proveBinaryNonI64RangePost(&resAr.steps, n0);
+        };
+        return resAr;
+    };
+    return resAr;
 };
 
 struct ConstInt { pub ok: Bool, pub value: Int };
@@ -595,15 +1470,19 @@ fn evalListOpArgs(row: &List<Token>, start: Int, argc: Int, state: BuildState) -
 fn isHavocSystemOp(op: &String) -> Bool ~ {
     return op.eqStr("syscall0") || op.eqStr("syscall1") || op.eqStr("syscall2") || op.eqStr("syscall3") || op.eqStr("syscall4") || op.eqStr("syscall5") || op.eqStr("syscall6") || op.eqStr("trap") || op.eqStr("runtimeState") || op.eqStr("rawLoadInt") || op.eqStr("rawStoreInt") || op.eqStr("rawStoreByte") || op.eqStr("writeBytes") || op.eqStr("writeErrorBytes") || op.eqStr("atomicLoad32") || op.eqStr("atomicStore32") || op.eqStr("atomicRmw32") || op.eqStr("atomicCmpXchg32") || op.eqStr("atomicLoad64") || op.eqStr("atomicStore64") || op.eqStr("atomicRmw64") || op.eqStr("atomicCmpXchg64") || op.eqStr("atomicFence") || op.eqStr("spinHint") || op.eqStr("refAddr") || op.eqStr("threadSpawn") || op.eqStr("threadJoin") || op.eqStr("joinTask");
 };
-fn destIntKind(fnInfo: &FnInfo, dest: Int) -> Option<IntKind> ~ {
-    dlt = localTypeOf(fnInfo, dest);
-    if dlt is Option::None { return Option::None; };
-    dty = (dlt as Option::Some).value;
-    if size(&dty) != 1 || get(&dty, 0).quoted { return Option::None; };
-    t0 = get(&dty, 0).text;
-    return intKindFromWire(&t0);
+fn destIntKind(fnInfo: &FnInfo, dest: Int) -> Option<IntKind> [{}] [{}] {
+    p = fnInfo.locals.lookupIndex(&dest);
+    if p < 0 { return Option::None; };
+    dty = &(*fnInfo.locals.valueRefAt(p)).ty;
+    if size(dty) != 1 || get(dty, 0).quoted { return Option::None; };
+    return intKindFromWire(&get(dty, 0).text);
 };
-fn assumeDestIntRange(fnInfo: &FnInfo, dest: Int, steps: List<EncStep>, state: BuildState) -> StepsResult ~ {
+fn assumeDestIntRange(fnInfo: &FnInfo, dest: Int, steps: List<EncStep>, state: BuildState) -> StepsResult
+    [{}]
+    [{
+        affirm size(return.steps) >= size(steps);
+        affirm forall k in 0..size(steps): get(return.steps, k) === get(steps, k);
+    }] ~ {
     dkOpt = destIntKind(fnInfo, dest);
     if dkOpt is Option::Some {
         dk = (dkOpt as Option::Some).value;
@@ -629,7 +1508,13 @@ fn typedIntOpKey(op: &String, kOpt: Option<IntKind>, alwaysTag: Bool) -> String 
     };
     return clone(op);
 };
-fn scalarBitwiseOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
+fn scalarBitwiseOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult
+    [{}]
+    [{
+        affirm size(return.steps) >= size(acc.steps);
+        affirm forall k in 0..size(acc.steps): get(return.steps, k) === get(acc.steps, k);
+    }] ~ {
+    ghost origSteps = ghostSnapSteps(&acc.steps);
     if argc != 2 { return StepsResult { ok: false, ..acc }; };
     middle = operandEnd(row, 5);
     end = operandEnd(row, middle);
@@ -642,6 +1527,7 @@ fn scalarBitwiseOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, a
         rhs = operandAt(row, middle, end, lhs.state);
         if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
         acc.steps.push(applyBuiltinStep(dest, ValidatorBuiltin::BitAnd, [lhs.refVal, rhs.refVal])); p4t3 = mem::replace(&mut acc.steps, []); steps = p4t3;
+        ghost bwPre0 = ghostSnapSteps(&steps);
         rk = constIntOperand(row, middle, end);
         lk = constIntOperand(row, 5, middle);
         hasMask = false;
@@ -660,11 +1546,17 @@ fn scalarBitwiseOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, a
             if !maskRef.ok { return StepsResult { ok: false, steps: steps, state: maskRef.state }; };
             steps.push(assumeStep(3, termRef(zero.id), localRef(dest)));
             steps.push(assumeStep(3, localRef(dest), termRef(maskRef.id)));
-            return assumeDestIntRange(fnInfo, dest, steps, maskRef.state);
+            ghost bwPre1 = ghostSnapSteps(&steps);
+            ghost dBw01 = lemmaPrefixTrans(&origSteps, &bwPre0, &bwPre1);
+            resBw1 = assumeDestIntRange(fnInfo, dest, steps, maskRef.state);
+            ghost dBw1 = lemmaPrefixTrans(&origSteps, &bwPre1, &resBw1.steps);
+            return resBw1;
         };
         zero = literalInt(0, rhs.state);
         if !zero.ok { return StepsResult { ok: false, steps: steps, state: zero.state }; };
-        return assumeDestIntRange(fnInfo, dest, steps, zero.state);
+        resBw2 = assumeDestIntRange(fnInfo, dest, steps, zero.state);
+        ghost dBw2 = lemmaPrefixTrans(&origSteps, &bwPre0, &resBw2.steps);
+        return resBw2;
     };
     opKey = typedIntOpKey(op, destIntKind(fnInfo, dest), false);
     stOp = acc.state;
@@ -674,9 +1566,18 @@ fn scalarBitwiseOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, a
     rhs = operandAt(row, middle, end, lhs.state);
     if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
     acc.steps.push(applySymStep(dest, calledId, [lhs.refVal, rhs.refVal])); p4t3b = mem::replace(&mut acc.steps, []); steps = p4t3b;
-    return assumeDestIntRange(fnInfo, dest, steps, rhs.state);
+    ghost bwPre3 = ghostSnapSteps(&steps);
+    resBw3 = assumeDestIntRange(fnInfo, dest, steps, rhs.state);
+    ghost dBw3 = lemmaPrefixTrans(&origSteps, &bwPre3, &resBw3.steps);
+    return resBw3;
 };
-fn scalarShiftOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
+fn scalarShiftOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult
+    [{}]
+    [{
+        affirm size(return.steps) >= size(acc.steps);
+        affirm forall k in 0..size(acc.steps): get(return.steps, k) === get(acc.steps, k);
+        affirm return.ok === true => shiftCheckPost(return.steps, size(acc.steps)) === true;
+    }] ~ {
     if argc != 2 { return StepsResult { ok: false, ..acc }; };
     middle = operandEnd(row, 5);
     end = operandEnd(row, middle);
@@ -697,18 +1598,40 @@ fn scalarShiftOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, arg
     if !zero.ok { return StepsResult { ok: false, state: zero.state, ..acc }; };
     limit = literalInt(width, zero.state);
     if !limit.ok { return StepsResult { ok: false, state: limit.state, ..acc }; };
+    needLshrZero = false;
+    if op.eqStr("lshr") {
+        rk = constIntOperand(row, middle, end);
+        if rk.ok && rk.value >= 1 && rk.value < width { needLshrZero = true; };
+    };
+    n0 = size(&acc.steps);
+    ghost origSteps = ghostSnapSteps(&acc.steps);
     acc.steps.push(checkStep(3, termRef(zero.id), clone(rhs.refVal))); p4t4 = mem::replace(&mut acc.steps, []); steps = p4t4;
     steps.push(checkStep(2, clone(rhs.refVal), termRef(limit.id)));
     steps.push(applySymStep(dest, calledId, [lhs.refVal, rhs.refVal]));
-    if op.eqStr("lshr") {
-        rk = constIntOperand(row, middle, end);
-        if rk.ok && rk.value >= 1 && rk.value < width {
-            steps.push(assumeStep(3, termRef(zero.id), localRef(dest)));
-        };
+    ghost shPre = ghostSnapSteps(&steps);
+    ghost dSh0 = proveShiftCheckPost(&shPre, n0);
+    if needLshrZero {
+        steps.push(assumeStep(3, termRef(zero.id), localRef(dest)));
+        ghost shPreL = ghostSnapSteps(&steps);
+        ghost dShL0 = lemmaPrefixTrans(&origSteps, &shPre, &shPreL);
+        ghost dShPL0 = lemmaPreserveShiftCheckPost(&shPre, &shPreL, n0);
+        resShL = assumeDestIntRange(fnInfo, dest, steps, limit.state);
+        ghost dShTL = lemmaPrefixTrans(&origSteps, &shPreL, &resShL.steps);
+        ghost dShL = lemmaPreserveShiftCheckPost(&shPreL, &resShL.steps, n0);
+        return resShL;
     };
-    return assumeDestIntRange(fnInfo, dest, steps, limit.state);
+    resSh = assumeDestIntRange(fnInfo, dest, steps, limit.state);
+    ghost dShT = lemmaPrefixTrans(&origSteps, &shPre, &resSh.steps);
+    ghost dSh = lemmaPreserveShiftCheckPost(&shPre, &resSh.steps, n0);
+    return resSh;
 };
-fn scalarIntBinNoCheckOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
+fn scalarIntBinNoCheckOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult
+    [{}]
+    [{
+        affirm size(return.steps) >= size(acc.steps);
+        affirm forall k in 0..size(acc.steps): get(return.steps, k) === get(acc.steps, k);
+    }] ~ {
+    ghost origSteps = ghostSnapSteps(&acc.steps);
     if argc != 2 { return StepsResult { ok: false, ..acc }; };
     middle = operandEnd(row, 5);
     end = operandEnd(row, middle);
@@ -723,9 +1646,18 @@ fn scalarIntBinNoCheckOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Tok
     rhs = operandAt(row, middle, end, lhs.state);
     if !rhs.ok { return StepsResult { ok: false, state: rhs.state, ..acc }; };
     acc.steps.push(applySymStep(dest, calledId, [lhs.refVal, rhs.refVal])); p4tWs = mem::replace(&mut acc.steps, []); steps = p4tWs;
-    return assumeDestIntRange(fnInfo, dest, steps, rhs.state);
+    ghost ibPre = ghostSnapSteps(&steps);
+    resIb = assumeDestIntRange(fnInfo, dest, steps, rhs.state);
+    ghost dIb = lemmaPrefixTrans(&origSteps, &ibPre, &resIb.steps);
+    return resIb;
 };
-fn scalarIntUnaryOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult ~ {
+fn scalarIntUnaryOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, acc: StepsResult) -> StepsResult
+    [{}]
+    [{
+        affirm size(return.steps) >= size(acc.steps);
+        affirm forall k in 0..size(acc.steps): get(return.steps, k) === get(acc.steps, k);
+    }] ~ {
+    ghost origSteps = ghostSnapSteps(&acc.steps);
     if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) {
         return StepsResult { ok: false, ..acc };
     };
@@ -742,6 +1674,7 @@ fn scalarIntUnaryOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, 
     val = operandAt(row, 5, size(row), stOp);
     if !val.ok { return StepsResult { ok: false, state: val.state, ..acc }; };
     acc.steps.push(applySymStep(dest, calledId, [val.refVal])); p4tUn = mem::replace(&mut acc.steps, []); steps = p4tUn;
+    ghost unPre0 = ghostSnapSteps(&steps);
     if isBitCount {
         srcBits = 128;
         if srcKind is Option::Some { srcBits = intKindBits((srcKind as Option::Some).value); };
@@ -751,25 +1684,56 @@ fn scalarIntUnaryOp(fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, 
         if !hi.ok { return StepsResult { ok: false, steps: steps, state: hi.state }; };
         steps.push(assumeStep(3, termRef(zero.id), localRef(dest)));
         steps.push(assumeStep(3, localRef(dest), termRef(hi.id)));
+        ghost unPre1 = ghostSnapSteps(&steps);
+        ghost dBc = lemmaPrefixTrans(&origSteps, &unPre0, &unPre1);
         return StepsResult { ok: true, steps: steps, state: hi.state };
     };
-    return assumeDestIntRange(fnInfo, dest, steps, val.state);
+    resIu = assumeDestIntRange(fnInfo, dest, steps, val.state);
+    ghost dIu = lemmaPrefixTrans(&origSteps, &unPre0, &resIu.steps);
+    return resIu;
 };
-fn withArenaSteps(extra: List<AstNode>, res: StepsResult) -> ArenaStepsResult ~ {
-    return ArenaStepsResult { ok: res.ok, extra: extra, steps: res.steps, state: res.state };
+fn pushAtomicGhostCtxFieldSteps(dest: Int, srcRef: ValueRef, dLoc: Int, sLoc: Int, fiFnId: Int, stepsIn: List<EncStep>) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(stepsIn);
+        affirm forall k in 0..size(stepsIn): get(return, k) === get(stepsIn, k);
+    }]
+{
+    steps = stepsIn;
+    steps.push(applySymStep(dLoc, fiFnId, [localRef(dest)]));
+    steps.push(applySymStep(sLoc, fiFnId, [srcRef]));
+    steps.push(assumeStep(0, localRef(dLoc), localRef(sLoc)));
+    return steps;
 };
-fn atomicGhostCtxField(dest: Int, srcRef: ValueRef, fiName: &String, acc: StepsResult) -> StepsResult ~ {
+fn atomicGhostCtxField(dest: Int, srcRef: ValueRef, fiName: &String, acc: StepsResult) -> StepsResult
+    [{}]
+    [{
+        affirm size(return.steps) >= size(acc.steps);
+        affirm forall k in 0..size(acc.steps): get(return.steps, k) === get(acc.steps, k);
+    }] ~ {
+    accOk = acc.ok;
+    steps0 = acc.steps;
     stAcc = acc.state;
     fiFnId = internSymbol(ValidatorSymbol::Field { name: fiName.asStr() }, &mut stAcc);
     dAlloc = freshLocal(stAcc);
     dLoc = dAlloc.id;
     sAlloc = freshLocal(dAlloc.state);
     sLoc = sAlloc.id;
-    acc.steps.push(applySymStep(dLoc, fiFnId, [localRef(dest)]));
-    acc.steps.push(applySymStep(sLoc, fiFnId, [srcRef]));
-    acc.steps.push(assumeStep(0, localRef(dLoc), localRef(sLoc)));
-    p5t2 = mem::replace(&mut acc.steps, []);
-    return StepsResult { ok: acc.ok, steps: p5t2, state: sAlloc.state };
+    steps = pushAtomicGhostCtxFieldSteps(dest, srcRef, dLoc, sLoc, fiFnId, steps0);
+    return StepsResult { ok: accOk, steps: steps, state: sAlloc.state };
+};
+fn atomicGhostMinStep(hasMin: Bool, minRef: ValueRef, stateRef: ValueRef, steps: List<EncStep>) -> List<EncStep>
+    [{}]
+    [{
+        affirm size(return) >= size(steps);
+        affirm forall k in 0..size(steps): get(return, k) === get(steps, k);
+    }]
+{
+    if hasMin {
+        steps.push(assumeStep(3, minRef, stateRef));
+        return steps;
+    };
+    return steps;
 };
 fn atomicGhostStateSteps(
     penv: &ProgramEnv,
@@ -782,7 +1746,14 @@ fn atomicGhostStateSteps(
     ctxCount: Int,
     extra: List<AstNode>,
     acc: StepsResult
-) -> ArenaStepsResult ~ {
+) -> ArenaStepsResult
+    [{}]
+    [{
+        affirm size(return.steps) >= size(acc.steps);
+        affirm forall k in 0..size(acc.steps): get(return.steps, k) === get(acc.steps, k);
+    }] ~ {
+    n0 = size(&acc.steps);
+    ghost origSteps = ghostSnapSteps(&acc.steps);
     lt = localTypeOf(fnInfo, dest);
     if lt is Option::None { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
     ty = (lt as Option::Some).value;
@@ -799,98 +1770,176 @@ fn atomicGhostStateSteps(
         return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state };
     };
     acc.steps.push(havocStep(dest)); p5t0 = mem::replace(&mut acc.steps, []); steps = p5t0;
+    ghost agPre0 = ghostSnapSteps(&steps);
     st = acc.state;
-    if hasMin {
-        steps.push(assumeStep(3, minRef, stateRef));
-    };
+    steps = atomicGhostMinStep(hasMin, minRef, stateRef, steps);
     f0Name = &get((*decl).structFields, 0).name;
     f0FnId = internSymbol(ValidatorSymbol::Field { name: (*f0Name).asStr() }, &mut st);
     f0Alloc = freshLocal(st);
     f0Loc = f0Alloc.id;
     steps.push(applySymStep(f0Loc, f0FnId, [localRef(dest)]));
     steps.push(assumeStep(0, localRef(f0Loc), stateRef));
+    ghost agPre1 = ghostSnapSteps(&steps);
+    ghost dAg0 = lemmaPrefixTrans(&origSteps, &agPre0, &agPre1);
     curAcc = StepsResult { ok: true, steps: steps, state: f0Alloc.state };
     limit = 1 +| ctxCount;
     if limit > size(&(*decl).structFields) { limit = size(&(*decl).structFields); };
     if limit < 1 { limit = 1; };
     i = 1;
     while i < limit
-        [{ affirm i >= 1; affirm i <= limit; affirm limit <= size((*decl).structFields); }] ~ {
+        [{
+            affirm i >= 1;
+            affirm i <= limit;
+            affirm limit <= size((*decl).structFields);
+            affirm size(curAcc.steps) >= n0;
+            affirm forall k in 0..n0: get(curAcc.steps, k) === get(origSteps, k);
+        }]
+        shrinks limit - i
+    {
         fiName = &get((*decl).structFields, i).name;
+        ghost prevAccSteps = ghostSnapSteps(&curAcc.steps);
         curAcc = atomicGhostCtxField(dest, srcRef, fiName, curAcc);
+        ghost dAgT = lemmaPrefixTrans(&origSteps, &prevAccSteps, &curAcc.steps);
         i = i + 1;
     };
     return ArenaStepsResult { ok: true, extra: extra, steps: curAcc.steps, state: curAcc.state };
 };
-fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, extra: List<AstNode>, acc: StepsResult) -> ArenaStepsResult ~ {
-    if op.eqStr("atomicGhostDeposit") {
-        if argc != 1 || operandEnd(row, 5) != size(row) || !validOperand(row, 5, size(row)) {
-            return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state };
+fn floatToIntHiCheck(srcIs64: Bool, dstSigned: Bool, dstBits: Int, valRef: ValueRef, steps: List<EncStep>, st: BuildState) -> StepsResult
+    [{}]
+    [{
+        affirm size(return.steps) >= size(steps);
+        affirm forall k in 0..size(steps): get(return.steps, k) === get(steps, k);
+    }] ~ {
+    if !floatIntBoundHasHi(srcIs64, dstSigned, dstBits) {
+        return StepsResult { ok: true, steps: steps, state: st };
+    };
+    hiLit = literalFloat(srcIs64, floatIntBoundHiBits(srcIs64, dstSigned, dstBits), st);
+    if !hiLit.ok {
+        return StepsResult { ok: false, steps: steps, state: hiLit.state };
+    };
+    return floatCheckPredTrue(ValidatorBuiltin::FloatLt, [valRef, termRef(hiLit.id)], steps, hiLit.state);
+};
+fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row: &List<Token>, argc: Int, extra: List<AstNode>, acc: StepsResult) -> ArenaStepsResult
+    [{}]
+    [{
+        affirm size(return.steps) >= size(acc.steps);
+        affirm forall k in 0..size(acc.steps): get(return.steps, k) === get(acc.steps, k);
+        affirm return.ok === true
+            => scalarSafetyOpTag(op) = 1
+            => shiftCheckPost(return.steps, size(acc.steps)) === true;
+        affirm return.ok === true
+            => scalarSafetyOpTag(op) = 2
+            => narrowCheckPost(return.steps, size(acc.steps)) === true;
+        affirm return.ok === true
+            => scalarSafetyOpTag(op) = 3
+            => intCastPost(return.steps, size(acc.steps)) === true;
+        affirm return.ok === true
+            => scalarSafetyOpTag(op) = 4
+            => floatFromRawPost(return.steps, size(acc.steps)) === true;
+        affirm return.ok === true
+            => scalarSafetyOpTag(op) = 5
+            => destFloatKind(fnInfo, dest) is Option::Some;
+        affirm return.ok === true
+            => scalarSafetyOpTag(op) = 5
+            => isNonRawFloatKind(destFloatKind(fnInfo, dest)) === true
+            => binaryNonRawFloatPost(return.steps, size(acc.steps)) === true;
+        affirm return.ok === true
+            => scalarSafetyOpTag(op) = 6
+            => destFloatKind(fnInfo, dest) is Option::Some;
+        affirm return.ok === true
+            => scalarSafetyOpTag(op) = 6
+            => destFloatKind(fnInfo, dest) is Option::Some
+            => floatKindIsRaw((destFloatKind(fnInfo, dest) as Option::Some).value) === true;
+        affirm return.ok === true
+            => scalarSafetyOpTag(op) = 7
+            => floatCastNeedsCheck(fnInfo, dest, row) === true
+            => floatCastCheckPost(return.steps, size(acc.steps)) === true;
+    }] ~ {
+    n0 = size(&acc.steps);
+    ghost origSteps = ghostSnapSteps(&acc.steps);
+    opTag = scalarSafetyOpTag(op);
+    if opTag = 1 {
+        shRes = scalarShiftOp(fnInfo, op, dest, row, argc, acc);
+        return ArenaStepsResult { ok: shRes.ok, extra: extra, steps: shRes.steps, state: shRes.state };
+    };
+    if opTag = 0 && op.eqStr("atomicGhostDeposit") {
+        stAgd = acc.state;
+        if argc = 1 && operandEnd(row, 5) = size(row) && validOperand(row, 5, size(row)) {
+            val = operandAt(row, 5, size(row), stAgd); stAgd = val.state;
+            if val.ok {
+                zero = literalInt(0, stAgd); stAgd = zero.state;
+                if zero.ok {
+                    acc.steps.push(assignStep(dest, termRef(zero.id))); p5t1 = mem::replace(&mut acc.steps, []);
+                    return ArenaStepsResult { ok: true, extra: extra, steps: p5t1, state: stAgd };
+                };
+            };
         };
-        val = operandAt(row, 5, size(row), acc.state);
-        if !val.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: val.state }; };
-        zero = literalInt(0, val.state);
-        if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: zero.state }; };
-        acc.steps.push(assignStep(dest, termRef(zero.id))); p5t1 = mem::replace(&mut acc.steps, []);
-        return ArenaStepsResult { ok: true, extra: extra, steps: p5t1, state: zero.state };
+        return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: stAgd };
     };
-    if op.eqStr("atomicGhostSwap") {
-        if argc != 3 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
-        e1 = operandEnd(row, 5);
-        e2 = operandEnd(row, e1);
-        e3 = operandEnd(row, e2);
-        if e3 != size(row) || !validOperand(row, 5, e1) || !validOperand(row, e1, e2) || !validOperand(row, e2, e3) {
-            return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state };
+    if opTag = 0 && op.eqStr("atomicGhostSwap") {
+        stAgs = acc.state;
+        if argc = 3 {
+            e1 = operandEnd(row, 5);
+            e2 = operandEnd(row, e1);
+            e3 = operandEnd(row, e2);
+            if e3 = size(row) && validOperand(row, 5, e1) && validOperand(row, e1, e2) && validOperand(row, e2, e3) {
+                src = operandAt(row, 5, e1, stAgs); stAgs = src.state;
+                if src.ok {
+                    expVal = operandAt(row, e1, e2, stAgs); stAgs = expVal.state;
+                    if expVal.ok {
+                        ck = constIntOperand(row, e2, e3);
+                        if ck.ok && ck.value >= 0 {
+                            return atomicGhostStateSteps(penv, fnInfo, dest, src.refVal, expVal.refVal, false, termRef(0), ck.value, extra, StepsResult { ok: acc.ok, steps: acc.steps, state: stAgs });
+                        };
+                    };
+                };
+            };
         };
-        src = operandAt(row, 5, e1, acc.state);
-        if !src.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: src.state }; };
-        expVal = operandAt(row, e1, e2, src.state);
-        if !expVal.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: expVal.state }; };
-        ck = constIntOperand(row, e2, e3);
-        if !ck.ok || ck.value < 0 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: expVal.state }; };
-        return atomicGhostStateSteps(penv, fnInfo, dest, src.refVal, expVal.refVal, false, termRef(0), ck.value, extra, StepsResult { ok: acc.ok, steps: acc.steps, state: expVal.state });
+        return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: stAgs };
     };
-    if op.eqStr("atomicGhostRead") {
-        if argc != 4 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state }; };
-        e1 = operandEnd(row, 5);
-        e2 = operandEnd(row, e1);
-        e3 = operandEnd(row, e2);
-        e4 = operandEnd(row, e3);
-        if e4 != size(row) || !validOperand(row, 5, e1) || !validOperand(row, e1, e2) || !validOperand(row, e2, e3) || !validOperand(row, e3, e4) {
-            return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: acc.state };
+    if opTag = 0 && op.eqStr("atomicGhostRead") {
+        stAgr = acc.state;
+        if argc = 4 {
+            e1 = operandEnd(row, 5);
+            e2 = operandEnd(row, e1);
+            e3 = operandEnd(row, e2);
+            e4 = operandEnd(row, e3);
+            if e4 = size(row) && validOperand(row, 5, e1) && validOperand(row, e1, e2) && validOperand(row, e2, e3) && validOperand(row, e3, e4) {
+                ctxVal = operandAt(row, 5, e1, stAgr); stAgr = ctxVal.state;
+                if ctxVal.ok {
+                    curVal = operandAt(row, e1, e2, stAgr); stAgr = curVal.state;
+                    if curVal.ok {
+                        minVal = operandAt(row, e2, e3, stAgr); stAgr = minVal.state;
+                        if minVal.ok {
+                            ck = constIntOperand(row, e3, e4);
+                            if ck.ok && ck.value >= 0 {
+                                return atomicGhostStateSteps(penv, fnInfo, dest, ctxVal.refVal, curVal.refVal, true, minVal.refVal, ck.value, extra, StepsResult { ok: acc.ok, steps: acc.steps, state: stAgr });
+                            };
+                        };
+                    };
+                };
+            };
         };
-        ctxVal = operandAt(row, 5, e1, acc.state);
-        if !ctxVal.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: ctxVal.state }; };
-        curVal = operandAt(row, e1, e2, ctxVal.state);
-        if !curVal.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: curVal.state }; };
-        minVal = operandAt(row, e2, e3, curVal.state);
-        if !minVal.ok { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: minVal.state }; };
-        ck = constIntOperand(row, e3, e4);
-        if !ck.ok || ck.value < 0 { return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: minVal.state }; };
-        return atomicGhostStateSteps(penv, fnInfo, dest, ctxVal.refVal, curVal.refVal, true, minVal.refVal, ck.value, extra, StepsResult { ok: acc.ok, steps: acc.steps, state: minVal.state });
+        return ArenaStepsResult { ok: false, extra: extra, steps: acc.steps, state: stAgr };
     };
-    if op.eqStr("bitAnd") || op.eqStr("bitOr") || op.eqStr("bitXor") {
-        return withArenaSteps(extra, scalarBitwiseOp(fnInfo, op, dest, row, argc, acc));
+    if opTag = 0 && (op.eqStr("bitAnd") || op.eqStr("bitOr") || op.eqStr("bitXor")) {
+        bwRes = scalarBitwiseOp(fnInfo, op, dest, row, argc, acc);
+        return ArenaStepsResult { ok: bwRes.ok, extra: extra, steps: bwRes.steps, state: bwRes.state };
     };
-    if op.eqStr("shl") || op.eqStr("lshr") || op.eqStr("shr") {
-        return withArenaSteps(extra, scalarShiftOp(fnInfo, op, dest, row, argc, acc));
+    if opTag = 0 && (op.eqStr("wrapAdd") || op.eqStr("wrapSub") || op.eqStr("wrapMul") || op.eqStr("satAdd") || op.eqStr("satSub") || op.eqStr("satMul") || op.eqStr("rotl") || op.eqStr("rotr")) {
+        ibRes = scalarIntBinNoCheckOp(fnInfo, op, dest, row, argc, acc);
+        return ArenaStepsResult { ok: ibRes.ok, extra: extra, steps: ibRes.steps, state: ibRes.state };
     };
-    if op.eqStr("wrapAdd") || op.eqStr("wrapSub") || op.eqStr("wrapMul") || op.eqStr("satAdd") || op.eqStr("satSub") || op.eqStr("satMul") || op.eqStr("rotl") || op.eqStr("rotr") {
-        return withArenaSteps(extra, scalarIntBinNoCheckOp(fnInfo, op, dest, row, argc, acc));
+    if opTag = 0 && (op.eqStr("wrapNeg") || op.eqStr("bitNot") || op.eqStr("bswap") || op.eqStr("ctlz") || op.eqStr("cttz") || op.eqStr("ctpop")) {
+        iuRes = scalarIntUnaryOp(fnInfo, op, dest, row, argc, acc);
+        return ArenaStepsResult { ok: iuRes.ok, extra: extra, steps: iuRes.steps, state: iuRes.state };
     };
-    if op.eqStr("wrapNeg") || op.eqStr("bitNot") || op.eqStr("bswap") || op.eqStr("ctlz") || op.eqStr("cttz") || op.eqStr("ctpop") {
-        return withArenaSteps(extra, scalarIntUnaryOp(fnInfo, op, dest, row, argc, acc));
-    };
-    if op.eqStr("rawLoadByte") || op.eqStr("slotSize") || op.eqStr("slotAlign") || isHavocSystemOp(op)
+    if opTag = 0 && (op.eqStr("rawLoadByte") || op.eqStr("slotSize") || op.eqStr("slotAlign") || isHavocSystemOp(op)
         || op.eqStr("readByte") || op.eqStr("writeByte") || op.eqStr("writeError")
-        || op.eqStr("argCount") || op.eqStr("argByte")
-        || op.eqStr("fromByte") || op.eqStr("intCast") || op.eqStr("intBitCast")
-        || op.eqStr("floatIsNan") || op.eqStr("floatIsInf") || op.eqStr("floatIsFinite")
-        || op.eqStr("floatNeg") || op.eqStr("floatAbs") || op.eqStr("floatSqrt")
-        || op.eqStr("floatToRaw") || op.eqStr("floatFromRaw") || op.eqStr("floatToBits") || op.eqStr("floatFromBits") || op.eqStr("floatCast")
-        || narrowOpRange(op).isWord {
+        || op.eqStr("argCount") || op.eqStr("argByte") || op.eqStr("fromByte")
+        || op.eqStr("floatIsNan") || op.eqStr("floatIsInf") || op.eqStr("floatIsFinite") || op.eqStr("floatToRaw")) {
         ok = false;
-        steps = acc.steps;
+        let more: List<EncStep> = [];
         st = acc.state;
         if op.eqStr("rawLoadByte") {
             if argc = 1 && operandEnd(row, 5) = size(row) && validOperand(row, 5, size(row)) {
@@ -900,9 +1949,9 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
                     if zero.ok {
                         limit = literalInt(256, st); st = limit.state;
                         if limit.ok {
-                            steps.push(havocStep(dest));
-                            steps.push(assumeStep(3, termRef(zero.id), localRef(dest)));
-                            steps.push(assumeStep(2, localRef(dest), termRef(limit.id)));
+                            more.push(havocStep(dest));
+                            more.push(assumeStep(3, termRef(zero.id), localRef(dest)));
+                            more.push(assumeStep(2, localRef(dest), termRef(limit.id)));
                             ok = true;
                         };
                     };
@@ -914,15 +1963,15 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
                 minVal = if op.eqStr("slotAlign") { 1 } else { 0 };
                 bound = literalInt(minVal, st); st = bound.state;
                 if bound.ok {
-                    steps.push(havocStep(dest));
-                    steps.push(assumeStep(3, termRef(bound.id), localRef(dest)));
+                    more.push(havocStep(dest));
+                    more.push(assumeStep(3, termRef(bound.id), localRef(dest)));
                     ok = true;
                 };
             };
         } else if isHavocSystemOp(op) {
             args = evalListOpArgs(row, 5, argc, st); st = args.state;
             if args.ok {
-                steps.push(havocStep(dest));
+                more.push(havocStep(dest));
                 ok = true;
             };
         } else if op.eqStr("readByte") {
@@ -932,9 +1981,9 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
                 if minusOne.ok {
                     limit = literalInt(256, st); st = limit.state;
                     if limit.ok {
-                        steps.push(havocStep(dest));
-                        steps.push(assumeStep(3, termRef(minusOne.id), localRef(dest)));
-                        steps.push(assumeStep(2, localRef(dest), termRef(limit.id)));
+                        more.push(havocStep(dest));
+                        more.push(assumeStep(3, termRef(minusOne.id), localRef(dest)));
+                        more.push(assumeStep(2, localRef(dest), termRef(limit.id)));
                         ok = true;
                     };
                 };
@@ -943,9 +1992,9 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
             if argc = 1 && operandEnd(row, 5) = size(row) && validOperand(row, 5, size(row)) {
                 val = operandAt(row, 5, size(row), st); st = val.state;
                 if val.ok {
-                    steps.push(assignStep(dest, val.refVal));
-                    steps.push(assumeStep(3, val.refVal, localRef(dest)));
-                    steps.push(assumeStep(3, localRef(dest), val.refVal));
+                    more.push(assignStep(dest, val.refVal));
+                    more.push(assumeStep(3, val.refVal, localRef(dest)));
+                    more.push(assumeStep(3, localRef(dest), val.refVal));
                     ok = true;
                 };
             };
@@ -954,8 +2003,8 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
                 dAc = internSymbol(ValidatorSymbol::Op { name: "argCount" }, &mut st);
                 zero = literalInt(0, st); st = zero.state;
                 if zero.ok {
-                    steps.push(havocStep(dest));
-                    steps.push(assumeStep(3, termRef(zero.id), localRef(dest)));
+                    more.push(havocStep(dest));
+                    more.push(assumeStep(3, termRef(zero.id), localRef(dest)));
                     ok = true;
                 };
             };
@@ -967,22 +2016,37 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
                 if low.ok {
                     high = literalInt(256, st); st = high.state;
                     if high.ok {
-                        steps.push(havocStep(dest));
-                        steps.push(assumeStep(3, termRef(low.id), localRef(dest)));
-                        steps.push(assumeStep(2, localRef(dest), termRef(high.id)));
+                        more.push(havocStep(dest));
+                        more.push(assumeStep(3, termRef(low.id), localRef(dest)));
+                        more.push(assumeStep(2, localRef(dest), termRef(high.id)));
                         ok = true;
                     };
                 };
             };
-        } else if op.eqStr("fromByte") {
+        } else if op.eqStr("fromByte") || op.eqStr("floatToRaw") {
             if argc = 1 && operandEnd(row, 5) = size(row) && validOperand(row, 5, size(row)) {
                 val = operandAt(row, 5, size(row), st); st = val.state;
                 if val.ok {
-                    steps.push(assignStep(dest, val.refVal));
+                    more.push(assignStep(dest, val.refVal));
                     ok = true;
                 };
             };
-        } else if op.eqStr("intCast") {
+        } else {
+            if argc = 1 && operandEnd(row, 5) = size(row) && validOperand(row, 5, size(row)) {
+                val = operandAt(row, 5, size(row), st); st = val.state;
+                if val.ok {
+                    fPred = if op.eqStr("floatIsNan") { ValidatorBuiltin::FloatIsNan } else if op.eqStr("floatIsInf") { ValidatorBuiltin::FloatIsInf } else { ValidatorBuiltin::FloatIsFinite };
+                    more.push(applyBuiltinStep(dest, fPred, [val.refVal]));
+                    ok = true;
+                };
+            };
+        };
+        return ArenaStepsResult { ok: ok, extra: extra, steps: appendSteps(acc.steps, &more), state: st };
+    };
+    if opTag >= 2 || op.eqStr("intBitCast") || op.eqStr("floatNeg") || op.eqStr("floatAbs") || op.eqStr("floatToBits") {
+        steps = acc.steps;
+        st = acc.state;
+        if opTag = 3 {
             if argc = 1 && operandEnd(row, 5) = size(row) && validOperand(row, 5, size(row)) {
                 dlt = localTypeOf(fnInfo, dest);
                 if dlt is Option::Some {
@@ -1018,10 +2082,27 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
                                 if low.ok {
                                     high = literalBigInt(intKindMaxDecimal(dk).toString(), st); st = high.state;
                                     if high.ok {
-                                        if needLo { steps.push(checkStep(3, termRef(low.id), clone(val.refVal))); };
-                                        if needHi { steps.push(checkStep(3, clone(val.refVal), termRef(high.id))); };
+                                        if needLo {
+                                            steps.push(checkStep(3, termRef(low.id), clone(val.refVal)));
+                                            if needHi {
+                                                steps.push(checkStep(3, clone(val.refVal), termRef(high.id)));
+                                                steps.push(assignStep(dest, val.refVal));
+                                                ghost pIc11 = proveIntCastPost3(&steps, n0);
+                                                return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: st };
+                                            };
+                                            steps.push(assignStep(dest, val.refVal));
+                                            ghost pIc10 = proveIntCastPost2(&steps, n0);
+                                            return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: st };
+                                        };
+                                        if needHi {
+                                            steps.push(checkStep(3, clone(val.refVal), termRef(high.id)));
+                                            steps.push(assignStep(dest, val.refVal));
+                                            ghost pIc01 = proveIntCastPost2(&steps, n0);
+                                            return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: st };
+                                        };
                                         steps.push(assignStep(dest, val.refVal));
-                                        ok = true;
+                                        ghost pIc00 = proveIntCastPost1(&steps, n0);
+                                        return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: st };
                                     };
                                 };
                             };
@@ -1029,12 +2110,11 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
                     };
                 };
             };
-        } else if op.eqStr("intBitCast") {
+        } else if opTag = 0 && op.eqStr("intBitCast") {
             if argc = 1 && operandEnd(row, 5) = size(row) && validOperand(row, 5, size(row)) {
                 val = operandAt(row, 5, size(row), st); st = val.state;
                 if val.ok {
                     steps.push(havocStep(dest));
-                    ok = true;
                     dlt = localTypeOf(fnInfo, dest);
                     if dlt is Option::Some {
                         dty = (dlt as Option::Some).value;
@@ -1043,22 +2123,23 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
                             dkOpt = intKindFromWire(&dt1);
                             if dkOpt is Option::Some {
                                 dk = (dkOpt as Option::Some).value;
-                                ok = false;
                                 low = literalBigInt(intKindMinDecimal(dk).toString(), st); st = low.state;
                                 if low.ok {
                                     high = literalBigInt(intKindMaxDecimal(dk).toString(), st); st = high.state;
                                     if high.ok {
                                         steps.push(assumeStep(3, termRef(low.id), localRef(dest)));
                                         steps.push(assumeStep(3, localRef(dest), termRef(high.id)));
-                                        ok = true;
+                                        return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: st };
                                     };
                                 };
+                                return ArenaStepsResult { ok: false, extra: extra, steps: steps, state: st };
                             };
                         };
                     };
+                    return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: st };
                 };
             };
-        } else if narrowOpRange(op).isWord {
+        } else if opTag = 2 {
             nr = narrowOpRange(op);
             if argc = 1 && operandEnd(row, 5) = size(row) && validOperand(row, 5, size(row)) {
                 val = operandAt(row, 5, size(row), st); st = val.state;
@@ -1070,148 +2151,193 @@ fn scalarListOp(penv: &ProgramEnv, fnInfo: &FnInfo, op: &String, dest: Int, row:
                             steps.push(checkStep(3, termRef(low.id), val.refVal));
                             steps.push(checkStep(2, val.refVal, termRef(high.id)));
                             steps.push(assignStep(dest, val.refVal));
-                            ok = true;
+                            ghost dNr = proveNarrowCheckPost(&steps, n0);
+                            return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: st };
                         };
                     };
                 };
             };
         } else {
-            // floatIsNan / floatIsInf / floatIsFinite / floatNeg / floatAbs / floatSqrt / floatToRaw / floatFromRaw / floatToBits / floatFromBits / floatCast
+            // floatNeg / floatAbs / floatSqrt / floatFromRaw / floatToBits / floatFromBits / floatCast
             if argc = 1 && operandEnd(row, 5) = size(row) && validOperand(row, 5, size(row)) {
                 val = operandAt(row, 5, size(row), st); st = val.state;
                 if val.ok {
-                    if op.eqStr("floatIsNan") {
-                        steps.push(applyBuiltinStep(dest, ValidatorBuiltin::FloatIsNan, [val.refVal]));
-                        ok = true;
-                    } else if op.eqStr("floatIsInf") {
-                        steps.push(applyBuiltinStep(dest, ValidatorBuiltin::FloatIsInf, [val.refVal]));
-                        ok = true;
-                    } else if op.eqStr("floatIsFinite") {
-                        steps.push(applyBuiltinStep(dest, ValidatorBuiltin::FloatIsFinite, [val.refVal]));
-                        ok = true;
-                    } else if op.eqStr("floatToRaw") {
-                        steps.push(assignStep(dest, val.refVal));
-                        ok = true;
-                    } else if op.eqStr("floatFromRaw") {
+                    if opTag = 4 {
                         cur = floatCheckNotNan(clone(val.refVal), steps, st);
                         steps = cur.steps; st = cur.state;
                         if cur.ok {
                             steps.push(assignStep(dest, val.refVal));
-                            ok = true;
+                            ghost dFfr = proveFloatFromRawPost(&steps, n0);
+                            return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: st };
                         };
                     } else {
                         dfkOpt = destFloatKind(fnInfo, dest);
-                        isNonRawDst = dfkOpt is Option::Some && !floatKindIsRaw((dfkOpt as Option::Some).value);
-                        if op.eqStr("floatNeg") || op.eqStr("floatAbs") {
+                        isNonRawDst = isNonRawFloatKind(dfkOpt);
+                        if opTag = 0 && (op.eqStr("floatNeg") || op.eqStr("floatAbs")) {
                             sym = if op.eqStr("floatNeg") { ValidatorBuiltin::FloatNeg } else { ValidatorBuiltin::FloatAbs };
                             steps.push(applyBuiltinStep(dest, sym, [val.refVal]));
-                            ok = true;
                             if isNonRawDst {
+                                ghost fnPre = ghostSnapSteps(&steps);
                                 cur = floatAssumeNotNan(dest, steps, st);
-                                ok = cur.ok; steps = cur.steps; st = cur.state;
+                                ghost dFnT = lemmaPrefixTrans(&origSteps, &fnPre, &cur.steps);
+                                return ArenaStepsResult { ok: cur.ok, extra: extra, steps: cur.steps, state: cur.state };
                             };
-                        } else if op.eqStr("floatSqrt") {
-                            preOk = true;
-                            if isNonRawDst {
-                                cur = floatCheckPredTrue(ValidatorBuiltin::FloatSqrtOk, [clone(val.refVal)], steps, st);
-                                preOk = cur.ok; steps = cur.steps; st = cur.state;
-                            };
-                            if preOk {
-                                sqSym = if dfkOpt is Option::Some && floatKindBits((dfkOpt as Option::Some).value) = 32 { "floatSqrt:32" } else { "floatSqrt:64" };
-                                calledId = internSymbol(ValidatorSymbol::Op { name: sqSym }, &mut st);
-                                steps.push(applySymStep(dest, calledId, [val.refVal]));
-                                ok = true;
+                            return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: st };
+                        } else if opTag = 5 {
+                            if dfkOpt is Option::Some {
+                                sqSym = if floatKindBits((dfkOpt as Option::Some).value) = 32 { "floatSqrt:32" } else { "floatSqrt:64" };
                                 if isNonRawDst {
-                                    cur = floatAssumeNotNan(dest, steps, st);
-                                    ok = cur.ok; steps = cur.steps; st = cur.state;
+                                    cur = floatCheckPredTrue(ValidatorBuiltin::FloatSqrtOk, [clone(val.refVal)], steps, st);
+                                    steps = cur.steps; st = cur.state;
+                                    if cur.ok {
+                                        calledId = internSymbol(ValidatorSymbol::Op { name: sqSym }, &mut st);
+                                        steps.push(applySymStep(dest, calledId, [val.refVal]));
+                                        ghost sqPre = ghostSnapSteps(&steps);
+                                        affirm encStepKind(get(sqPre, n0)) = 8;
+                                        affirm encStepKind(get(sqPre, n0 + 1)) = 1;
+                                        affirm encStepKind(get(sqPre, n0 + 2)) = 8;
+                                        cur2 = floatAssumeNotNan(dest, steps, st);
+                                        ghost dSqT = lemmaPrefixTrans(&origSteps, &sqPre, &cur2.steps);
+                                        if cur2.ok {
+                                            ghost dSqP = lemmaPreservePrefix3(&sqPre, &cur2.steps, n0);
+                                            ghost dSq = proveBinaryNonRawFloatPost(&cur2.steps, n0);
+                                        };
+                                        return ArenaStepsResult { ok: cur2.ok, extra: extra, steps: cur2.steps, state: cur2.state };
+                                    };
+                                } else {
+                                    calledId = internSymbol(ValidatorSymbol::Op { name: sqSym }, &mut st);
+                                    steps.push(applySymStep(dest, calledId, [val.refVal]));
+                                    return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: st };
                                 };
                             };
-                        } else if op.eqStr("floatToBits") {
+                        } else if opTag = 0 && op.eqStr("floatToBits") {
                             tbFk = operandFloatKind(fnInfo, row, 5);
                             tbSym = if tbFk is Option::Some && floatKindBits((tbFk as Option::Some).value) = 32 { "floatToBits:32" } else { "floatToBits:64" };
                             calledId = internSymbol(ValidatorSymbol::Op { name: tbSym }, &mut st);
                             steps.push(applySymStep(dest, calledId, [val.refVal]));
+                            ghost tbPre = ghostSnapSteps(&steps);
                             cur = assumeDestIntRange(fnInfo, dest, steps, st);
-                            ok = cur.ok; steps = cur.steps; st = cur.state;
-                        } else if op.eqStr("floatFromBits") {
-                            fbSym = if dfkOpt is Option::Some && floatKindBits((dfkOpt as Option::Some).value) = 32 { "floatFromBits:32" } else { "floatFromBits:64" };
-                            calledId = internSymbol(ValidatorSymbol::Op { name: fbSym }, &mut st);
-                            steps.push(applySymStep(dest, calledId, [val.refVal]));
-                            ok = true;
-                        } else {
-                            srcIsFloat = false;
-                            srcIsRaw = false;
-                            srcIs64 = true;
+                            ghost dTbT = lemmaPrefixTrans(&origSteps, &tbPre, &cur.steps);
+                            return ArenaStepsResult { ok: cur.ok, extra: extra, steps: cur.steps, state: cur.state };
+                        } else if opTag = 6 {
+                            if dfkOpt is Option::Some && floatKindIsRaw((dfkOpt as Option::Some).value) {
+                                fbSym = if floatKindBits((dfkOpt as Option::Some).value) = 32 { "floatFromBits:32" } else { "floatFromBits:64" };
+                                calledId = internSymbol(ValidatorSymbol::Op { name: fbSym }, &mut st);
+                                steps.push(applySymStep(dest, calledId, [val.refVal]));
+                                return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: st };
+                            };
+                        } else if opTag = 7 {
+                            ghost dFnc = floatCastNeedsCheck(fnInfo, dest, row);
                             srcFkOpt = operandFloatKind(fnInfo, row, 5);
+                            dstIkOpt = destIntKind(fnInfo, dest);
                             if srcFkOpt is Option::Some {
                                 srcFk = (srcFkOpt as Option::Some).value;
-                                srcIsFloat = true;
                                 srcIsRaw = floatKindIsRaw(srcFk);
                                 srcIs64 = floatKindBits(srcFk) = 64;
-                            };
-                            srcIsU128 = !srcIsFloat && operandIsU128(fnInfo, row, 5);
-                            preOk = true;
-                            if srcIsFloat && isNonRawDst && srcIsRaw {
-                                cur = floatCheckNotNan(clone(val.refVal), steps, st);
-                                preOk = cur.ok; steps = cur.steps; st = cur.state;
-                            };
-                            if preOk {
-                                dstIkOpt = destIntKind(fnInfo, dest);
-                                if srcIsFloat && dstIkOpt is Option::Some {
+                                if dstIkOpt is Option::Some {
                                     dstIk = (dstIkOpt as Option::Some).value;
                                     dstSigned = intKindSigned(dstIk);
                                     dstBits = intKindBits(dstIk);
                                     cur = floatCheckPredTrue(ValidatorBuiltin::FloatIsFinite, [clone(val.refVal)], steps, st);
                                     steps = cur.steps; st = cur.state;
                                     if cur.ok {
+                                        ghost fcPre1 = ghostSnapSteps(&steps);
+                                        affirm encStepKind(get(fcPre1, n0)) = 8;
+                                        affirm encStepKind(get(fcPre1, n0 + 1)) = 1;
                                         loLit = literalFloat(srcIs64, floatIntBoundLoBits(srcIs64, dstSigned, dstBits), st); st = loLit.state;
                                         if loLit.ok {
                                             cur = floatCheckPredTrue(ValidatorBuiltin::FloatLe, [termRef(loLit.id), clone(val.refVal)], steps, st);
                                             steps = cur.steps; st = cur.state;
-                                            hiOk = cur.ok;
-                                            if hiOk && floatIntBoundHasHi(srcIs64, dstSigned, dstBits) {
-                                                hiLit = literalFloat(srcIs64, floatIntBoundHiBits(srcIs64, dstSigned, dstBits), st); st = hiLit.state;
-                                                hiOk = hiLit.ok;
-                                                if hiOk {
-                                                    cur = floatCheckPredTrue(ValidatorBuiltin::FloatLt, [clone(val.refVal), termRef(hiLit.id)], steps, st);
-                                                    hiOk = cur.ok; steps = cur.steps; st = cur.state;
+                                            ghost dFcT1 = lemmaPrefixTrans(&origSteps, &fcPre1, &steps);
+                                            if cur.ok {
+                                                ghost dFcP1 = lemmaPreservePrefix2(&fcPre1, &steps, n0);
+                                                ghost fcPre2 = ghostSnapSteps(&steps);
+                                                curHi = floatToIntHiCheck(srcIs64, dstSigned, dstBits, clone(val.refVal), steps, st);
+                                                steps = curHi.steps; st = curHi.state;
+                                                ghost dFcT2 = lemmaPrefixTrans(&origSteps, &fcPre2, &steps);
+                                                if curHi.ok {
+                                                    ghost dFcP2 = lemmaPreservePrefix2(&fcPre2, &steps, n0);
+                                                    ftiKey = "floatToInt:".concat(operandNumericTag(fnInfo, row, 5)).concatStr("->").concatStr(intKindSuffix(dstIk));
+                                                    calledId = internSymbol(ValidatorSymbol::Op { name: ftiKey.asStr() }, &mut st);
+                                                    steps.push(applySymStep(dest, calledId, [val.refVal]));
+                                                    ghost fcPreF = ghostSnapSteps(&steps);
+                                                    affirm get(fcPreF, n0) === get(fcPre1, n0);
+                                                    affirm get(fcPreF, n0 + 1) === get(fcPre1, n0 + 1);
+                                                    curF = assumeDestIntRange(fnInfo, dest, steps, st);
+                                                    ghost dFcTF = lemmaPrefixTrans(&origSteps, &fcPreF, &curF.steps);
+                                                    if curF.ok {
+                                                        ghost dFcPF = lemmaPreservePrefix2(&fcPreF, &curF.steps, n0);
+                                                        ghost dFti = proveFloatCastCheckPost(&curF.steps, n0);
+                                                    };
+                                                    return ArenaStepsResult { ok: curF.ok, extra: extra, steps: curF.steps, state: curF.state };
                                                 };
-                                            };
-                                            if hiOk {
-                                                ftiKey = "floatToInt:".concat(operandNumericTag(fnInfo, row, 5)).concatStr("->").concatStr(intKindSuffix(dstIk));
-                                                calledId = internSymbol(ValidatorSymbol::Op { name: ftiKey.asStr() }, &mut st);
-                                                steps.push(applySymStep(dest, calledId, [val.refVal]));
-                                                cur = assumeDestIntRange(fnInfo, dest, steps, st);
-                                                ok = cur.ok; steps = cur.steps; st = cur.state;
                                             };
                                         };
                                     };
                                 } else {
-                                    dstTagC = if dfkOpt is Option::Some { floatKindWire((dfkOpt as Option::Some).value) } else { "other" };
-                                    fcKey = "floatCast:".concat(operandNumericTag(fnInfo, row, 5)).concatStr("->").concatStr(dstTagC);
-                                    calledId = internSymbol(ValidatorSymbol::Op { name: fcKey.asStr() }, &mut st);
-                                    steps.push(applySymStep(dest, calledId, [val.refVal]));
-                                    ok = true;
-                                    if !srcIsFloat && dfkOpt is Option::Some {
-                                        if !(srcIsU128 && floatKindBits((dfkOpt as Option::Some).value) = 32) {
-                                            cur = floatAssumeFinite(dest, steps, st);
-                                            ok = cur.ok; steps = cur.steps; st = cur.state;
-                                        } else if isNonRawDst {
-                                            cur = floatAssumeNotNan(dest, steps, st);
-                                            ok = cur.ok; steps = cur.steps; st = cur.state;
+                                    dstTagF = if dfkOpt is Option::Some { floatKindWire((dfkOpt as Option::Some).value) } else { "other" };
+                                    fcKeyF = "floatCast:".concat(operandNumericTag(fnInfo, row, 5)).concatStr("->").concatStr(dstTagF);
+                                    if isNonRawDst {
+                                        if srcIsRaw {
+                                            curN = floatCheckNotNan(clone(val.refVal), steps, st);
+                                            steps = curN.steps; st = curN.state;
+                                            if curN.ok {
+                                                calledIdN = internSymbol(ValidatorSymbol::Op { name: fcKeyF.asStr() }, &mut st);
+                                                steps.push(applySymStep(dest, calledIdN, [val.refVal]));
+                                                ghost fcPreN = ghostSnapSteps(&steps);
+                                                affirm encStepKind(get(fcPreN, n0)) = 8;
+                                                affirm encStepKind(get(fcPreN, n0 + 1)) = 1;
+                                                curN2 = floatAssumeNotNan(dest, steps, st);
+                                                ghost dFcTN = lemmaPrefixTrans(&origSteps, &fcPreN, &curN2.steps);
+                                                if curN2.ok {
+                                                    ghost dFcPN = lemmaPreservePrefix2(&fcPreN, &curN2.steps, n0);
+                                                    ghost dFrc = proveFloatCastCheckPost(&curN2.steps, n0);
+                                                };
+                                                return ArenaStepsResult { ok: curN2.ok, extra: extra, steps: curN2.steps, state: curN2.state };
+                                            };
+                                        } else {
+                                            affirm dFnc === false;
+                                            calledIdF2 = internSymbol(ValidatorSymbol::Op { name: fcKeyF.asStr() }, &mut st);
+                                            steps.push(applySymStep(dest, calledIdF2, [val.refVal]));
+                                            ghost fcPreF2 = ghostSnapSteps(&steps);
+                                            curNnF = floatAssumeNotNan(dest, steps, st);
+                                            ghost dFcTF2 = lemmaPrefixTrans(&origSteps, &fcPreF2, &curNnF.steps);
+                                            return ArenaStepsResult { ok: curNnF.ok, extra: extra, steps: curNnF.steps, state: curNnF.state };
                                         };
-                                    } else if isNonRawDst {
-                                        cur = floatAssumeNotNan(dest, steps, st);
-                                        ok = cur.ok; steps = cur.steps; st = cur.state;
+                                    } else {
+                                        affirm dFnc === false;
+                                        calledIdF = internSymbol(ValidatorSymbol::Op { name: fcKeyF.asStr() }, &mut st);
+                                        steps.push(applySymStep(dest, calledIdF, [val.refVal]));
+                                        return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: st };
                                     };
                                 };
+                            } else {
+                                affirm dFnc === false;
+                                dstTagC = if dfkOpt is Option::Some { floatKindWire((dfkOpt as Option::Some).value) } else { "other" };
+                                fcKey = "floatCast:".concat(operandNumericTag(fnInfo, row, 5)).concatStr("->").concatStr(dstTagC);
+                                srcIsU128 = operandIsU128(fnInfo, row, 5);
+                                calledId = internSymbol(ValidatorSymbol::Op { name: fcKey.asStr() }, &mut st);
+                                steps.push(applySymStep(dest, calledId, [val.refVal]));
+                                ghost fcPreC = ghostSnapSteps(&steps);
+                                if dfkOpt is Option::Some {
+                                    if !(srcIsU128 && floatKindBits((dfkOpt as Option::Some).value) = 32) {
+                                        curFin = floatAssumeFinite(dest, steps, st);
+                                        ghost dFcTFin = lemmaPrefixTrans(&origSteps, &fcPreC, &curFin.steps);
+                                        return ArenaStepsResult { ok: curFin.ok, extra: extra, steps: curFin.steps, state: curFin.state };
+                                    } else if isNonRawDst {
+                                        curNn = floatAssumeNotNan(dest, steps, st);
+                                        ghost dFcTNn = lemmaPrefixTrans(&origSteps, &fcPreC, &curNn.steps);
+                                        return ArenaStepsResult { ok: curNn.ok, extra: extra, steps: curNn.steps, state: curNn.state };
+                                    };
+                                };
+                                return ArenaStepsResult { ok: true, extra: extra, steps: steps, state: st };
                             };
                         };
                     };
                 };
             };
         };
-        return ArenaStepsResult { ok: ok, extra: extra, steps: steps, state: st };
+        return ArenaStepsResult { ok: false, extra: extra, steps: steps, state: st };
     };
     result = pointerStatement(penv, op, dest, row, 5, argc, extra, acc.state);
     if result.ok && (op.eqStr("dynSharedWitnessNew") || op.eqStr("dynMutWitnessNew") || op.eqStr("dynOwnWitnessNew")) && argc = 3 {
@@ -1392,7 +2518,7 @@ fn scalarAssignment(
     if !wordIs(row, 2, "use") || !validOperand(row, 3, size(row)) {
         return BlockSteps { ok: false, extra: comp.extra, steps: comp.steps, state: comp.state, conditions: acc.conditions };
     };
-    source = operandAt(row, 3, size(row), comp.state);
+    source = operandAtIn(&penv.storage, &penv.table, row, 3, size(row), comp.state);
     if !source.ok { return BlockSteps { ok: false, extra: comp.extra, steps: comp.steps, state: source.state, conditions: acc.conditions }; };
     assign = assignStep(destId, source.refVal);
     comp.steps.push(assign); p4t14 = mem::replace(&mut comp.steps, []); result = StepsResult { ok: true, steps: p4t14, state: source.state };
@@ -1402,7 +2528,10 @@ fn scalarAssignment(
     };
     return finishTypedBlockSteps(penv, fnInfo, destId, true, ctx.refs.modelled, comp.extra, result, conds);
 };
-fn rejectedBlock(extra: List<AstNode>, state: BuildState) -> BlockEncoding ~ {
+fn rejectedBlock(extra: List<AstNode>, state: BuildState) -> BlockEncoding
+    [{}]
+    [{ affirm return.ok === false; affirm return.value.end === ExecutionEnd::Unsupported; }]
+{
     return BlockEncoding { ok: false, extra: extra, value: blockWire(0, [], ExecutionEnd::Unsupported), state: state };
 };
 fn scalarCall(
@@ -1443,16 +2572,24 @@ fn boolOperand(value: Bool, state: BuildState) -> RefResult ~ {
     text = if value { "true" } else { "false" };
     return operandAt([word(String::fromStr("const")), word(String::fromStr("bool")), word(text.toString())], 0, 3, state);
 };
-fn scalarBranch(extra: List<AstNode>, id: Int, yes: Int, no: Int, condition: RefResult, steps: List<EncStep>) -> BlockEncoding ~ {
+fn scalarBranch(extra: List<AstNode>, id: Int, yes: Int, no: Int, condition: RefResult, steps: List<EncStep>) -> BlockEncoding
+    [{}]
+    [{
+        affirm return.ok === true => size(return.value.steps) = size(steps) + 1;
+        affirm forall k in 0..size(steps): return.ok === true
+            => get(return.value.steps, k) === get(steps, k);
+        affirm return.ok === true => encStepKind(get(return.value.steps, size(steps))) = 10;
+    }] ~ {
+    condVal = condition.refVal;
     yesRef = boolOperand(true, condition.state);
     if !yesRef.ok { return rejectedBlock(extra, yesRef.state); };
     noRef = boolOperand(false, yesRef.state);
     if !noRef.ok { return rejectedBlock(extra, noRef.state); };
-    requirement = encStep(ExecutionStep::RequireDefined { value: condition.refVal });
+    requirement = encStep(ExecutionStep::RequireDefined { value: condVal });
     ending = ExecutionEnd::BooleanBranch {
         yes: yes,
         no: no,
-        value: condition.refVal,
+        value: condVal,
         trueValue: yesRef.refVal,
         falseValue: noRef.refVal,
     };
@@ -1561,7 +2698,18 @@ fn finishScalarBlock(
     row: &List<Token>,
     endDefined: &HashSet<Int>,
     acc: BlockSteps
-) -> BlockEncoding ~ {
+) -> BlockEncoding
+    [{}]
+    [{
+        affirm isFastLoop === false
+            => isUnreachableRow(row) === true
+            => return.ok === true
+            => size(block.lines) >= 2;
+        affirm isFastLoop === false
+            => isUnreachableRow(row) === true
+            => return.ok === true
+            => isTrapAssignRow(get(block.lines, size(block.lines) - 2)) === true;
+    }] ~ {
     if isFastLoop {
         loopIdx = loopIndexAt(fnInfo, block.id);
         if loopIdx >= 0 && loopIdx < size(&fnInfo.loops) {
@@ -1569,6 +2717,19 @@ fn finishScalarBlock(
         };
     };
     id = emitId;
+    if isUnreachableRow(row) {
+        // Only accept `unreachable` immediately after `listop trap 1 <code>`
+        // (emitted by `intrinsic::trap(code)`). Fall-off-the-end `unreachable`
+        // blocks remain rejected so non-returning paths cannot bypass checks.
+        nb = size(&block.lines);
+        if nb >= 2 {
+            prev = get(&block.lines, nb - 2);
+            if isTrapAssignRow(prev) {
+                return BlockEncoding { ok: true, extra: acc.extra, value: blockWire(id, acc.steps, ExecutionEnd::Done), state: acc.state };
+            };
+        };
+        return rejectedBlock(acc.extra, acc.state);
+    };
     if wordIs(row, 0, "call") { return scalarCall(penv, ctx, fnInfo, termInfo, id, block.id, hasLiveOut, liveOut, row, endDefined, acc); };
     if ctx.lifetimes.enabled && (wordIs(row, 0, "switch") || wordIs(row, 0, "goto")) {
         // Lifetime diamonds are indexed by MIR block ID, even when the test is emitted separately.
@@ -1599,20 +2760,6 @@ fn finishScalarBlock(
         tagged = tagStepsContext(checked.state.keepNotes, checked.steps, startLen, &outCtx);
         return BlockEncoding { ok: true, extra: checked.extra, value: blockWire(id, tagged, ExecutionEnd::Done), state: checked.state };
     };
-    if size(row) = 1 && wordIs(row, 0, "unreachable") {
-        // Only accept `unreachable` immediately after `listop trap 1 <code>`
-        // (emitted by `intrinsic::trap(code)`). Fall-off-the-end `unreachable`
-        // blocks remain rejected so non-returning paths cannot bypass checks.
-        nb = size(&block.lines);
-        if nb >= 2 {
-            prev = get(&block.lines, nb - 2);
-            if size(prev) >= 5 && wordIs(prev, 0, "assign") && wordIs(prev, 2, "listop")
-                && wordIs(prev, 3, "trap") && wordIs(prev, 4, "1") {
-                return BlockEncoding { ok: true, extra: acc.extra, value: blockWire(id, acc.steps, ExecutionEnd::Done), state: acc.state };
-            };
-        };
-        return rejectedBlock(acc.extra, acc.state);
-    };
     if size(row) = 2 && wordIs(row, 0, "goto") {
         target = integerAt(row, 1);
         if target is Option::None { return rejectedBlock(acc.extra, acc.state); };
@@ -1633,7 +2780,7 @@ fn finishScalarBlock(
     if !wordIs(row, 1, "copy") { return rejectedBlock(acc.extra, acc.state); };
     condLocal = integerAt(row, 2);
     if condLocal is Option::None { return rejectedBlock(acc.extra, acc.state); };
-    es = enumSwitchBranch(&penv.table, fnInfo, &ctx.preds, block, (condLocal as Option::Some).value, (yes as Option::Some).value, (no as Option::Some).value, acc.steps, acc.state);
+    es = enumSwitchBranch(&penv.storage, &penv.table, fnInfo, &ctx.preds, block, (condLocal as Option::Some).value, (yes as Option::Some).value, (no as Option::Some).value, acc.steps, acc.state);
     if es.matched {
         if !es.ok { return rejectedBlock(acc.extra, es.state); };
         return BlockEncoding { ok: true, extra: acc.extra, value: blockWire(id, es.steps, es.ending), state: es.state };
@@ -1809,10 +2956,12 @@ fn afterBlockStatement(
     };
     return acc;
 };
-fn tagLineSteps(acc: BlockSteps, startLen: Int) -> BlockSteps ~ {
+fn tagLineSteps(acc: BlockSteps, startLen: Int) -> BlockSteps
+    [{}]
+    [{ affirm return.ok === acc.ok; }] ~ {
     if !acc.state.keepNotes || acc.state.currentLine <= 0 { return acc; };
     ctxText = "line ".concatString(String::fromInt(acc.state.currentLine));
-    return BlockSteps { steps: tagStepsContext(true, acc.steps, startLen, &ctxText), ..acc };
+    return BlockSteps { ok: acc.ok, extra: acc.extra, steps: tagStepsContext(true, acc.steps, startLen, &ctxText), state: acc.state, conditions: acc.conditions };
 };
 fn runBlockStatementNoLive(
     penv: &ProgramEnv,
@@ -1914,7 +3063,15 @@ fn recordSourceMark(row: &List<Token>, step: Int, marks: &mut List<SourceMark>) 
     marks.push(SourceMark { span: Span { line: line, col: col }, step: step, statementStart: start });
     return 0;
 };
-fn attachSourceMarks(marks: List<SourceMark>, bodySteps: Int, terminator: &List<Token>, enc: BlockEncoding) -> BlockEncoding ~ {
+fn attachSourceMarks(marks: List<SourceMark>, bodySteps: Int, terminator: &List<Token>, enc: BlockEncoding) -> BlockEncoding
+    [{}]
+    [{
+        affirm return.ok === enc.ok;
+        affirm return.value.id = enc.value.id;
+        affirm return.value.steps === enc.value.steps;
+        affirm return.value.end === enc.value.end;
+    }]
+{
     if !enc.ok || size(&marks) = 0 { return enc; };
     // Calls encode ordinary statement steps. Exit contracts and branch bookkeeping do not.
     limit = if wordIs(terminator, 0, "call") { size(&enc.value.steps) } else { bodySteps };
@@ -2281,8 +3438,27 @@ fn recipePredecessors(info: &FnInfo) -> HashMap<Int, List<Int>> ~ {
     return incoming;
 };
 
-fn hasRecipe(list: &List<LambdaInfo>, registration: Int) -> Bool ~ {
-    for info in list { if info.registration = registration { return true; }; };
+fn hasRecipe(list: &List<LambdaInfo>, registration: Int) -> Bool
+    [{}]
+    [{
+        affirm forall i in 0..size(list): return === false
+            => get(list, i).registration != registration;
+    }]
+{
+    n = size(list);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(list);
+            affirm forall j in 0..i: get(list, j).registration != registration;
+        }]
+        shrinks n - i
+    {
+        if get(list, i).registration = registration { return true; };
+        i = i + 1;
+    };
     return false;
 };
 
@@ -2308,25 +3484,99 @@ fn incomingRecipes(preds: &List<Int>, outgoing: &HashMap<Int, List<LambdaInfo>>)
     return common;
 };
 
-fn replaySafeRecipe(info: &LambdaInfo, writtenSlots: &List<Int>, firstTemp: Int, nextTemp: Int) -> Bool ~ {
-    for capture in &info.captures {
-        if capture is ValueRef::Local {
-            slot = (capture as ValueRef::Local).local;
-            // These slots were allocated for value copies, not MIR places that aliases can update.
-            if slot < firstTemp || slot >= nextTemp { return false; };
-            for written in writtenSlots { if written = slot { return false; }; };
-        };
+fn slotInIntList(xs: &List<Int>, target: Int) -> Bool
+    [{}]
+    [{ affirm forall i in 0..size(xs): return === false => get(xs, i) != target; }]
+{
+    n = size(xs);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(xs);
+            affirm forall j in 0..i: get(xs, j) != target;
+        }]
+        shrinks n - i
+    {
+        if get(xs, i) = target { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+fn replaySafeCapture(capture: &ValueRef, writtenSlots: &List<Int>, firstTemp: Int, nextTemp: Int) -> Bool
+    [{}]
+    [{
+        affirm (*capture) is ValueRef::Local
+            => return === true
+            => ((*capture) as ValueRef::Local).local >= firstTemp;
+        affirm (*capture) is ValueRef::Local
+            => return === true
+            => ((*capture) as ValueRef::Local).local < nextTemp;
+        affirm (*capture) is ValueRef::Local
+            => return === true
+            => slotInIntList(writtenSlots, ((*capture) as ValueRef::Local).local) === false;
+    }]
+{
+    if (*capture) is ValueRef::Local {
+        slot = ((*capture) as ValueRef::Local).local;
+        // These slots were allocated for value copies, not MIR places that aliases can update.
+        if slot < firstTemp || slot >= nextTemp { return false; };
+        if slotInIntList(writtenSlots, slot) { return false; };
     };
     return true;
 };
 
-fn closedReplayPreds(preds: &List<Int>, region: &HashSet<Int>) -> Bool ~ {
-    hasPred = false;
-    for id in preds {
-        hasPred = true;
-        if !region.contains(&id) { return false; };
+fn replaySafeRecipe(info: &LambdaInfo, writtenSlots: &List<Int>, firstTemp: Int, nextTemp: Int) -> Bool
+    [{}]
+    [{
+        affirm forall i in 0..size(info.captures): return === true
+            => replaySafeCapture(get(info.captures, i), writtenSlots, firstTemp, nextTemp) === true;
+    }]
+{
+    n = size(&info.captures);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(info.captures);
+            affirm forall j in 0..i: replaySafeCapture(get(info.captures, j), writtenSlots, firstTemp, nextTemp) === true;
+        }]
+        shrinks n - i
+    {
+        if !replaySafeCapture(&get(info.captures, i), writtenSlots, firstTemp, nextTemp) { return false; };
+        i = i + 1;
     };
-    return hasPred;
+    return true;
+};
+
+fn closedReplayPreds(preds: &List<Int>, region: &HashSet<Int>) -> Bool
+    [{}]
+    [{
+        affirm return === true => size(preds) > 0;
+        affirm forall i in 0..size(preds): return === true
+            => HashSet::contains(region, get(preds, i)) === true;
+    }]
+{
+    n = size(preds);
+    if n <= 0 { return false; };
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(preds);
+            affirm forall j in 0..i: HashSet::contains(region, get(preds, j)) === true;
+        }]
+        shrinks n - i
+    {
+        id = get(preds, i);
+        if !region.contains(&id) { return false; };
+        i = i + 1;
+    };
+    return true;
 };
 
 fn fastLoopHeaderExit(ctx: &ScalarContext, info: &FnInfo, spec: &LoopInfo, block: &FullBlock) -> Int ~ {
@@ -2477,7 +3727,27 @@ fn emittedRecipes(recipes: List<LambdaInfo>, steps: &List<EncStep>, freshFrom: I
     return out;
 };
 
-fn snapshotWriteSlot(step: &ExecutionStep) -> Int ~ {
+fn snapshotWriteSlot(step: &ExecutionStep) -> Int
+    [{}]
+    [{
+        affirm (*step) is ExecutionStep::Assign
+            => return = ((*step) as ExecutionStep::Assign).local;
+        affirm (*step) is ExecutionStep::Apply => return = ((*step) as ExecutionStep::Apply).local;
+        affirm (*step) is ExecutionStep::ApplyFresh
+            => return = ((*step) as ExecutionStep::ApplyFresh).local;
+        affirm (*step) is ExecutionStep::Havoc => return = ((*step) as ExecutionStep::Havoc).local;
+        affirm (*step) is ExecutionStep::NewArray
+            => return = ((*step) as ExecutionStep::NewArray).local;
+        affirm (*step) is ExecutionStep::Push => return = ((*step) as ExecutionStep::Push).local;
+        affirm (*step) is ExecutionStep::Pop => return = ((*step) as ExecutionStep::Pop).local;
+        affirm (*step) is ExecutionStep::Set => return = ((*step) as ExecutionStep::Set).local;
+        affirm (*step) is ExecutionStep::Last => return = ((*step) as ExecutionStep::Last).local;
+        affirm (*step) is ExecutionStep::Check => return = 0 - 1;
+        affirm (*step) is ExecutionStep::Assume => return = 0 - 1;
+        affirm (*step) is ExecutionStep::RequireDefined => return = 0 - 1;
+        affirm (*step) is ExecutionStep::Scoped => return = 0 - 1;
+    }]
+{
     if (*step) is ExecutionStep::Assign { return ((*step) as ExecutionStep::Assign).local; };
     if (*step) is ExecutionStep::Apply { return ((*step) as ExecutionStep::Apply).local; };
     if (*step) is ExecutionStep::ApplyFresh { return ((*step) as ExecutionStep::ApplyFresh).local; };
@@ -2487,47 +3757,172 @@ fn snapshotWriteSlot(step: &ExecutionStep) -> Int ~ {
     if (*step) is ExecutionStep::Pop { return ((*step) as ExecutionStep::Pop).local; };
     if (*step) is ExecutionStep::Set { return ((*step) as ExecutionStep::Set).local; };
     if (*step) is ExecutionStep::Last { return ((*step) as ExecutionStep::Last).local; };
-    return -1;
+    return 0 - 1;
 };
-fn tapePreservesSnapshots(steps: &List<ExecutionStep>, protected: &HashSet<Int>, fuel: Int) -> Bool ~ {
+fn tapePreservesSnapshots(steps: &List<ExecutionStep>, protected: &HashSet<Int>, fuel: Int) -> Bool
+    [{ affirm fuel >= 0; }]
+    [{
+        affirm fuel <= 0 => return === false;
+        affirm forall i in 0..size(steps): return === true
+            => HashSet::contains(protected, snapshotWriteSlot(get(steps, i))) === false;
+    }]
+    shrinks fuel
+{
     if fuel <= 0 { return false; };
-    for s in steps {
+    n = size(steps);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(steps);
+            affirm forall j in 0..i: HashSet::contains(protected, snapshotWriteSlot(get(steps, j))) === false;
+        }]
+        shrinks n - i
+    {
+        s = &get(*steps, i);
         local = snapshotWriteSlot(s);
         if protected.contains(&local) { return false; };
-        if s is ExecutionStep::Scoped {
-            scoped = &((s as ExecutionStep::Scoped).steps);
+        if (*s) is ExecutionStep::Scoped {
+            scoped = &(((*s) as ExecutionStep::Scoped).steps);
             if !tapePreservesSnapshots(scoped, protected, fuel - 1) { return false; };
         };
+        i = i + 1;
     };
     return true;
 };
-fn endPreservesSnapshots(end: &ExecutionEnd, protected: &HashSet<Int>, fuel: Int) -> Bool ~ {
+fn havocPreservesSnapshots(havoc: &List<Int>, protected: &HashSet<Int>) -> Bool
+    [{}]
+    [{
+        affirm forall i in 0..size(havoc): return === true
+            => HashSet::contains(protected, get(havoc, i)) === false;
+    }]
+{
+    n = size(havoc);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(havoc);
+            affirm forall j in 0..i: HashSet::contains(protected, get(havoc, j)) === false;
+        }]
+        shrinks n - i
+    {
+        local = get(havoc, i);
+        if protected.contains(&local) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+fn endPreservesSnapshots(end: &ExecutionEnd, protected: &HashSet<Int>, fuel: Int) -> Bool
+    [{ affirm fuel >= 0; }]
+    [{
+        affirm (*end) is ExecutionEnd::Unsupported => return === false;
+        affirm (*end) is ExecutionEnd::Loop
+            => return === true
+            => havocPreservesSnapshots(((*end) as ExecutionEnd::Loop).havoc, protected) === true;
+        affirm (*end) is ExecutionEnd::Loop
+            => return === true
+            => tapePreservesSnapshots(((*end) as ExecutionEnd::Loop).assumptions, protected, fuel) === true;
+        affirm (*end) is ExecutionEnd::Loop
+            => return === true
+            => tapePreservesSnapshots(((*end) as ExecutionEnd::Loop).checks, protected, fuel) === true;
+        affirm (*end) is ExecutionEnd::Loop
+            => return === true
+            => tapePreservesSnapshots(((*end) as ExecutionEnd::Loop).measureSteps, protected, fuel) === true;
+        affirm (*end) is ExecutionEnd::LoopCfg
+            => return === true
+            => havocPreservesSnapshots(((*end) as ExecutionEnd::LoopCfg).havoc, protected) === true;
+        affirm (*end) is ExecutionEnd::LoopCfg
+            => return === true
+            => tapePreservesSnapshots(((*end) as ExecutionEnd::LoopCfg).assumptions, protected, fuel) === true;
+        affirm (*end) is ExecutionEnd::LoopCfg
+            => return === true
+            => tapePreservesSnapshots(((*end) as ExecutionEnd::LoopCfg).checks, protected, fuel) === true;
+        affirm (*end) is ExecutionEnd::LoopCfg
+            => return === true
+            => tapePreservesSnapshots(((*end) as ExecutionEnd::LoopCfg).measureSteps, protected, fuel) === true;
+        affirm (*end) is ExecutionEnd::Branch
+            => return === true
+            => tapePreservesSnapshots(((*end) as ExecutionEnd::Branch).yesSteps, protected, fuel) === true;
+        affirm (*end) is ExecutionEnd::Branch
+            => return === true
+            => tapePreservesSnapshots(((*end) as ExecutionEnd::Branch).noSteps, protected, fuel) === true;
+    }]
+{
     if (*end) is ExecutionEnd::Loop {
         lp = end as ExecutionEnd::Loop;
-        for local in &lp.havoc { if protected.contains(&local) { return false; }; };
-        return tapePreservesSnapshots(&lp.assumptions, protected, fuel)
-            && tapePreservesSnapshots(&lp.checks, protected, fuel) && tapePreservesSnapshots(&lp.measureSteps, protected, fuel);
+        if !havocPreservesSnapshots(&lp.havoc, protected) { return false; };
+        if !tapePreservesSnapshots(&lp.assumptions, protected, fuel) { return false; };
+        if !tapePreservesSnapshots(&lp.checks, protected, fuel) { return false; };
+        return tapePreservesSnapshots(&lp.measureSteps, protected, fuel);
     };
     if (*end) is ExecutionEnd::LoopCfg {
         lp = end as ExecutionEnd::LoopCfg;
-        for local in &lp.havoc { if protected.contains(&local) { return false; }; };
-        return tapePreservesSnapshots(&lp.assumptions, protected, fuel)
-            && tapePreservesSnapshots(&lp.checks, protected, fuel) && tapePreservesSnapshots(&lp.measureSteps, protected, fuel);
+        if !havocPreservesSnapshots(&lp.havoc, protected) { return false; };
+        if !tapePreservesSnapshots(&lp.assumptions, protected, fuel) { return false; };
+        if !tapePreservesSnapshots(&lp.checks, protected, fuel) { return false; };
+        return tapePreservesSnapshots(&lp.measureSteps, protected, fuel);
     };
     if (*end) is ExecutionEnd::Branch {
         br = end as ExecutionEnd::Branch;
-        return tapePreservesSnapshots(&br.yesSteps, protected, fuel) && tapePreservesSnapshots(&br.noSteps, protected, fuel);
+        if !tapePreservesSnapshots(&br.yesSteps, protected, fuel) { return false; };
+        return tapePreservesSnapshots(&br.noSteps, protected, fuel);
     };
-    return !((*end) is ExecutionEnd::Unsupported);
+    if (*end) is ExecutionEnd::Unsupported { return false; };
+    return true;
+};
+fn snapshotFuel() -> Int [{}] [{ affirm return >= 0; }] {
+    f = wireMaxScopeDepth() +| 1;
+    if f < 0 { return 0; };
+    return f;
+};
+fn blockEndPreservesSnapshots(block: &EncBlock, protected: &HashSet<Int>) -> Bool
+    [{}]
+    [{ affirm return === endPreservesSnapshots((*block).end, protected, snapshotFuel()); }]
+{
+    return endPreservesSnapshots(&(*block).end, protected, snapshotFuel());
 };
 // Any unexpected write in the final emitted tapes invalidates the replay proof.
-fn singleSnapshotWrites(blocks: &List<EncBlock>, protected: &HashSet<Int>) -> Bool ~ {
+fn singleSnapshotWrites(blocks: &List<EncBlock>, protected: &HashSet<Int>) -> Bool
+    [{}]
+    [{
+        affirm forall bi in 0..size(blocks): return === true
+            => HashSet::size(protected) > 0
+            => blockEndPreservesSnapshots(get(blocks, bi), protected) === true;
+    }]
+{
     if protected.size() <= 0 { return true; };
     let seen: HashSet<Int> = HashSet::new();
-    fuel = wireMaxScopeDepth() +| 1;
-    for block in blocks {
-        for enc in &block.steps {
-            step = &enc.step;
+    fuel = snapshotFuel();
+    nBlocks = size(blocks);
+    bi = 0;
+    while bi < nBlocks
+        [{
+            affirm bi >= 0;
+            affirm bi <= nBlocks;
+            affirm nBlocks = size(blocks);
+            affirm fuel >= 0;
+            affirm forall bj in 0..bi: blockEndPreservesSnapshots(get(blocks, bj), protected) === true;
+        }]
+        shrinks nBlocks - bi
+    {
+        block = &get(*blocks, bi);
+        nSteps = size(&(*block).steps);
+        si = 0;
+        while si < nSteps
+            [{
+                affirm si >= 0;
+                affirm si <= nSteps;
+                affirm nSteps = size((*block).steps);
+                affirm fuel >= 0;
+                affirm forall bj in 0..bi: blockEndPreservesSnapshots(get(blocks, bj), protected) === true;
+            }]
+            shrinks nSteps - si
+        {
+            enc = &get((*block).steps, si);
+            step = &(*enc).step;
             local = snapshotWriteSlot(step);
             if protected.contains(&local) {
                 if !((*step) is ExecutionStep::Assign) || seen.contains(&local) { return false; };
@@ -2536,8 +3931,10 @@ fn singleSnapshotWrites(blocks: &List<EncBlock>, protected: &HashSet<Int>) -> Bo
                 scoped = &(((*step) as ExecutionStep::Scoped).steps);
                 if !tapePreservesSnapshots(scoped, protected, fuel) { return false; };
             };
+            si = si + 1;
         };
-        if !endPreservesSnapshots(&block.end, protected, fuel) { return false; };
+        if !blockEndPreservesSnapshots(block, protected) { return false; };
+        bi = bi + 1;
     };
     return seen.size() = protected.size();
 };
@@ -2581,9 +3978,15 @@ fn selectRecipeCondition(ctx: &ScalarContext, info: &FnInfo, block: &FullBlock) 
     return Option::Some { value: analyzeLoopConditionCfg(&ctx.guardGraph, spec, region) };
 };
 
-fn onlyRecipePredecessor(preds: &List<Int>, expected: Int) -> Bool ~ {
+fn onlyRecipePredecessor(preds: &List<Int>, expected: Int) -> Bool
+    [{}]
+    [{
+        affirm return === true => size(preds) = 1;
+        affirm return === true => get(preds, 0) = expected;
+    }]
+{
     if size(preds) != 1 { return false; };
-    for id in preds { if id != expected { return false; }; };
+    if get(preds, 0) != expected { return false; };
     return true;
 };
 
@@ -2628,10 +4031,44 @@ fn guardRecipeEdge(info: &FnInfo, block: &FullBlock, cfg: &CondCfgInfo, incoming
     };
     return GuardRecipeEdge { target: target, recipes: out };
 };
-fn headerOutgoingRecipes(recipes: List<LambdaInfo>, incomingGuard: &List<LambdaInfo>, firstNew: Int, relocated: Bool) -> List<LambdaInfo> ~ {
-    out = [];
-    for recipe in &recipes {
-        if (!relocated || recipe.registration < firstNew) && !hasRecipe(incomingGuard, recipe.registration) { out.push(clone(recipe)); };
+fn keepHeaderRecipe(reg: Int, incomingGuard: &List<LambdaInfo>, firstNew: Int, relocated: Bool) -> Bool
+    [{}]
+    [{
+        affirm return === true => relocated === true => reg < firstNew;
+        affirm return === true => hasRecipe(incomingGuard, reg) === false;
+    }]
+{
+    if relocated {
+        if reg >= firstNew { return false; };
+        if hasRecipe(incomingGuard, reg) { return false; };
+        return true;
+    };
+    if hasRecipe(incomingGuard, reg) { return false; };
+    return true;
+};
+fn headerOutgoingRecipes(recipes: List<LambdaInfo>, incomingGuard: &List<LambdaInfo>, firstNew: Int, relocated: Bool) -> List<LambdaInfo>
+    [{}]
+    [{
+        affirm forall i in 0..size(return): keepHeaderRecipe(get(return, i).registration, incomingGuard, firstNew, relocated) === true;
+    }]
+{
+    let out: List<LambdaInfo> = [];
+    n = size(&recipes);
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(recipes);
+            affirm forall j in 0..size(out): keepHeaderRecipe(get(out, j).registration, incomingGuard, firstNew, relocated) === true;
+        }]
+        shrinks n - i
+    {
+        recipe = &get(recipes, i);
+        if keepHeaderRecipe((*recipe).registration, incomingGuard, firstNew, relocated) {
+            out.push(clone(*recipe));
+        };
+        i = i + 1;
     };
     return out;
 };
