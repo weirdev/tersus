@@ -223,4 +223,68 @@ assert 10 in dj_blocks, dj_origins
 assert any(o["block"] == 40 and o["phase"] == "branch_join" for o in dj_origins), dj_origins
 assert any(o["block"] == 40 and o["phase"] == "block_step" for o in dj_origins), dj_origins
 
+# E2c RequireVariant (tag 19 with IsVariant predicate) + legacy tag 14 + deep retry on hub-capped predicate.
+def function_full(*blocks, equalities=(), applications=(), constants=()):
+    app_flat = []
+    for app_id, sym_id, args in applications:
+        app_flat.extend([app_id, 1, sym_id, len(args), *args])
+    const_flat = []
+    for cid, kind_tag, val in constants:
+        const_flat.extend([cid, kind_tag, 0, val])
+    return [
+        10,
+        len(equalities), *(v for pair in equalities for v in pair),
+        len(applications), *app_flat,
+        len(constants), *const_flat,
+        *([0] * 7),
+        0, 100_000, 0,
+        len(blocks), *(v for b in blocks for v in b),
+    ]
+
+
+# Positive tag 19: IsVariant(pred=50)(obj=10) == true (const 20) directly proves RequireVariant and records VariantFact.
+rv_pos = function_full(
+    block(10, [(19, 1, 10, 40, 41, 50), (19, 1, 10, 40, 41, 50)]),
+    equalities=[(30, 20)],
+    applications=[(30, 50, [10])],
+    constants=[(20, 1, 1)],
+)
+assert run(1, *rv_pos) == "0 0 -1 -1 -1\n" + BASE_SUFFIX
+
+# Negative tag 19: IsVariant(pred=50)(obj=10) == false (const 21) must NOT prove RequireVariant.
+rv_false = function_full(
+    block(10, [(19, 1, 10, 40, 41, 50)]),
+    equalities=[(30, 21)],
+    applications=[(30, 50, [10])],
+    constants=[(20, 1, 1), (21, 1, 0)],
+)
+assert run(1, *rv_false) == "1 0 10 0 0\n" + BASE_SUFFIX
+rv_false_diag = diagnose(rv_false, deep=1)
+assert rv_false_diag["normal"] == {"code": 1, "hints": 0, "block": 10, "step": 0}
+assert rv_false_diag["visit"]["default"] == "unproved"
+assert rv_false_diag["visit"]["deep"] == "unproved"
+
+# Legacy tag 14 (no predicate) remains decoded cleanly and fails closed without VariantFact.
+rv_legacy = function_full(
+    block(10, [(14, 1, 10, 40, 41)]),
+    equalities=[(30, 20)],
+    applications=[(30, 50, [10])],
+    constants=[(20, 1, 1)],
+)
+assert run(1, *rv_legacy) == "1 0 10 0 0\n" + BASE_SUFFIX
+
+# Hub-capped tag 19: propagates LimitHints (sliceCapped=1) and succeeds under deep slice retry.
+rv_hubs = [(30, 20), *((30, n) for n in range(100, 350)), *((20, n) for n in range(1000, 1250))]
+rv_deep = function_full(
+    block(10, [(19, 1, 10, 40, 41, 50)]),
+    equalities=rv_hubs,
+    applications=[(30, 50, [10])],
+    constants=[(20, 1, 1)],
+)
+assert run(1, *rv_deep) == "1 1 10 0 0\n" + BASE_SUFFIX
+rv_deep_diag = diagnose(rv_deep, deep=1)
+assert rv_deep_diag["normal"] == {"code": 1, "hints": 1, "block": 10, "step": 0}
+assert rv_deep_diag["visit"]["default"] == "unproved"
+assert rv_deep_diag["visit"]["deep"] == "proved"
+assert rv_deep_diag["visit"]["trace"]["slice_capped"]
 print("validator proof diagnostics: passed")

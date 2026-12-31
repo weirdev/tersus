@@ -25,6 +25,7 @@ import data::validator::validator {
     VariantFact,
     emptyValidatorContext,
     fnBuiltin,
+    fnSymbol,
     isBuiltinFn,
     noLimitHints,
     sameRelation,
@@ -110,6 +111,7 @@ import validation::state {
     assumesForall,
     bindLocal,
     booleanCheck,
+    booleanConstant,
     emptyMergePairs,
     localsUndone,
     stateLocalsBefore,
@@ -1700,6 +1702,54 @@ fn stepAssumeVariant(initial: ExecutionState, step: &ExecutionStep, i: Int) -> E
     return ExecutionResult { outcome: StepOutcome::Malformed { step: i }, state: state };
 };
 
+fn hasPredicateEvidence(state: &ExecutionState, predicate: Int) -> Bool {
+    if predicate < 0 { return false; };
+    for ti in 0..size(state.templates) {
+        t = get(state.templates, ti);
+        for ni in 0..size(t.nodes) {
+            node = get(t.nodes, ni);
+            if (node.kind is TemplateNodeKind::Call) && (node.function is ValidatorFn::Symbol) && (node.function as ValidatorFn::Symbol).id = predicate {
+                return true;
+            };
+        };
+    };
+    for ai in 0..size(state.context.applications) {
+        app = get(state.context.applications, ai);
+        if (app.function is ValidatorFn::Symbol) && (app.function as ValidatorFn::Symbol).id = predicate {
+            return true;
+        };
+    };
+    return false;
+};
+
+fn proveVariantPredicate(state: &ExecutionState, facts: &FactIndex, term: Int, predicate: Int) -> RelationCheck {
+    predFn = ValidatorFn::Symbol { id: predicate };
+    existingApp = lookupExistingApp(state.context, facts, predFn, [term]);
+    existingTrue = booleanConstant(state.context, 1);
+    if (existingApp is ValueLookup::Found) && (existingTrue is ValueLookup::Found) {
+        return proveRelation(state, facts, ValidatorRelation::Equal, (existingApp as ValueLookup::Found).term, (existingTrue as ValueLookup::Found).term, false);
+    };
+    probe = clone(state);
+    predTerm = 0;
+    if existingApp is ValueLookup::Found {
+        predTerm = (existingApp as ValueLookup::Found).term;
+    } else {
+        predTerm = probe.alloc.nextTerm;
+        probe.alloc = TermAllocator { hostLimit: probe.alloc.hostLimit, nextTerm: predTerm +| 1 };
+        probe = stateWithApplication(probe, ApplicationTerm { id: predTerm, function: predFn, arguments: [term] });
+    };
+    trueTerm = 0;
+    if existingTrue is ValueLookup::Found {
+        trueTerm = (existingTrue as ValueLookup::Found).term;
+    } else {
+        trueTerm = probe.alloc.nextTerm;
+        probe.alloc = TermAllocator { hostLimit: probe.alloc.hostLimit, nextTerm: trueTerm +| 1 };
+        probe = stateWithConstant(probe, ConstantTerm { id: trueTerm, kind: ConstantKind::BoolConst, value: ValInt::Small { v: 1i128 } });
+    };
+    probeIndex = indexFacts(clone(facts), probe.context);
+    return proveRelation(probe, probeIndex, ValidatorRelation::Equal, predTerm, trueTerm, false);
+};
+
 fn stepRequireVariant(initial: ExecutionState, step: &ExecutionStep, i: Int, facts: FactIndex) -> Stepped {
     state = initial;
     if step is ExecutionStep::RequireVariant {
@@ -1708,8 +1758,14 @@ fn stepRequireVariant(initial: ExecutionState, step: &ExecutionStep, i: Int, fac
         if object is ValueLookup::Found {
             term = (object as ValueLookup::Found).term;
             if variantInSlices(state.context, facts, term, rv.family, rv.constructor) {
-                required = stateWithVariant(state, VariantFact { object: term, family: rv.family, constructor: rv.constructor, matches: true });
-                return stepOk(required, facts);
+                return stepOk(stateWithVariant(state, VariantFact { object: term, family: rv.family, constructor: rv.constructor, matches: true }), facts);
+            };
+            if hasPredicateEvidence(state, rv.predicate) {
+                checkedRel = proveVariantPredicate(state, facts, term, rv.predicate);
+                if checkedRel.holds {
+                    return stepOk(stateWithVariant(state, VariantFact { object: term, family: rv.family, constructor: rv.constructor, matches: true }), facts);
+                };
+                return stepped(StepOutcome::Unproved { step: i, hints: checkedRel.hints }, state, facts);
             };
             return stepUnproved(i, state, facts);
         };
