@@ -50,6 +50,8 @@ import mir::encode::analysis {
 import mir::encode::calls {
     assumeReturnIntBounds,
     checkProofArgBounds,
+    cyclicProofCallGate,
+    isProofCallCyclic,
     markProofCallReturn,
     markStored,
     proofCallFnAdmitted,
@@ -278,7 +280,8 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
         };
         argOps.push(tok.tokens);
     };
-    omitPost = state.inlineDepth > 0;
+    isCyclic = isProofCallCyclic(penv, callee, fnInfo, &state.callerCtx.fnName);
+    omitPost = state.inlineDepth > 1 || (state.inlineDepth > 0 && isCyclic);
     if omitPost && (!hasMandatoryPre || (state.inCalleeEnsures && !fnInfo.isSelected)) { return factsResult(true, extra, tagSteps, state); };
     if state.inlineDepth >= 8 { return factsResult(false, extra, [], state); };
     let bindings: HashMap<Int, List<Token>> = HashMap::new();
@@ -315,16 +318,36 @@ fn exprProofCallFactsFor(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, re
     if omitPost {
         return factsResult(true, reqRs.extra, reqRs.steps, withInlineDepth(reqRs.state, savedDepth));
     };
-    withRet = if reqRs.state.symbols.skipIntRangeChecks {
-        StepsResult { ok: true, steps: reqRs.steps, state: reqRs.state }
+    ensExtraIn = reqRs.extra;
+    ensStepsIn = reqRs.steps;
+    ensStateIn = reqRs.state;
+    if isCyclic {
+        gate = cyclicProofCallGate(penv, callee, fnInfo, &env, &argOps, resultLocal, ensExtraIn, ensStepsIn, ensStateIn);
+        if !gate.ok {
+            return factsResult(false, gate.extra, gate.steps, withInlineDepth(gate.state, savedDepth));
+        };
+        if gate.skipToImpl {
+            if !gate.state.isCopy {
+                implFacts0 = exprProofCallFacts(penv, &gate.implName, refs, resultLocal, gate.extra, withInlineDepth(gate.state, savedDepth));
+                if !implFacts0.ok { return implFacts0; };
+                return factsResult(true, implFacts0.extra, appendSteps(gate.steps, &implFacts0.steps), withInlineDepth(implFacts0.state, savedDepth));
+            };
+            return factsResult(true, gate.extra, gate.steps, withInlineDepth(gate.state, savedDepth));
+        };
+        ensExtraIn = gate.extra;
+        ensStepsIn = gate.steps;
+        ensStateIn = gate.state;
+    };
+    withRet = if ensStateIn.symbols.skipIntRangeChecks {
+        StepsResult { ok: true, steps: ensStepsIn, state: ensStateIn }
     } else {
-        assumeReturnIntBounds(penv, fnInfo, resultLocal, reqRs.steps, markProofCallReturn(fnInfo, refs, resultLocal, reqRs.state))
+        assumeReturnIntBounds(penv, fnInfo, resultLocal, ensStepsIn, markProofCallReturn(fnInfo, refs, resultLocal, ensStateIn))
     };
     if !withRet.ok {
-        return factsResult(false, reqRs.extra, [], withInlineDepth(withRet.state, savedDepth));
+        return factsResult(false, ensExtraIn, [], withInlineDepth(withRet.state, savedDepth));
     };
     savedEns = mem::replace(&mut withRet.state.inCalleeEnsures, true);
-    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: reqRs.extra, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
+    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: ensExtraIn, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
     promRs = promised.ruleState;
     dEns = mem::replace(&mut promRs.state.inCalleeEnsures, savedEns);
     if !promRs.ok {
