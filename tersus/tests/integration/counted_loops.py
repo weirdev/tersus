@@ -119,7 +119,9 @@ def main(compiler):
     ir = run(*cli, 'llvm', SOURCE).stdout.decode()
     for name in ('unitRange', 'unitDown', 'capturedBounds'):
         text = body(ir, name)
-        assert re.search(r'%lc\.\d+ = icmp ne i64 %[^,]+, %lb\.\d+', text), name
+        # The guard and latch must use the same bound, whether loaded once or already in SSA.
+        bound = re.search(r'%lc\.\d+ = icmp ne i64 %[^,]+, (%(?:lb|p)\.\d+)', text)
+        assert bound and re.search(r'icmp s(?:lt|gt) i64 [^\n]*' + re.escape(bound[1]) + r'\b', text), name
         assert re.search(r'(%c\d+) = icmp s(?:lt|gt) i64 [^\n]+\n    br i1 \1,', text), name
         assert '%loop.count' not in text, name
     for name, width, magnitude in (
@@ -151,6 +153,10 @@ def main(compiler):
             assert ('%loop.more' in text) == counted, (setup, mutation)
             if counted:
                 assert 'alloca i1' not in text, 'guard-only Boolean still has a stack slot'
+                assert '%l.2 =' not in text and 'i64 %p.2' in text, 'immutable bound spilled'
+                assert '%l.1 = alloca i64' in text, 'reassigned parameter lost its slot'
+            elif setup:
+                assert '%l.2 = alloca i64' in text, 'address-taken bound lost its slot'
 
         binary = Path(tmp) / 'loops'
         run(*cli, 'build', SOURCE, '-o', binary)
