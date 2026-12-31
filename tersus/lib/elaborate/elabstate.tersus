@@ -41,7 +41,16 @@ import data::meta::meta { Span, mirModelAttr };
 import data::reader::reader { OwnershipFacts };
 
 import elaborate::calls { teHead };
-import elaborate::common::common { BoundCallInfo };
+import elaborate::common::common {
+    BoundCallTable,
+    copyBoundCallTable,
+    emptyBoundCallTable,
+    boundCallInsert,
+    boundCallPos,
+    fnTraitKindTag,
+    fnTraitKindFromTag,
+    BoundCallInfo
+};
 pub import elaborate::common::common {
     DeclAttr,
     TyKind,
@@ -393,9 +402,9 @@ struct DefState {
     pub fnTargetName: HashMap<String, String>,
     pub localInvObsOwner: HashMap<String, String>,
     pub localInvMethodRole: HashMap<String, String>,
-    pub boundCalls: HashMap<String, BoundCallInfo>,
+    pub boundCalls: BoundCallTable,
     pub importedDefs: HashMap<String, DefEntry>,
-    pub fnTraitKinds: HashMap<String, FnTraitKind>,
+    pub fnTraitKinds: HashMap<String, Int>,
     pub pendingBoundCalls: List<PendingBoundCall>,
     pub allowDeferBoundCalls: Bool,
     pub tryPendingBoundCallsLens: List<Int>,
@@ -406,6 +415,9 @@ struct DefState {
     pub implQuantPool: List<List<QuantBoundInfo>>,
     pub quantBoundsOut: List<QuantBoundInfo>,
     pub hasDefine: Bool,
+    pub activeQuantBounds: List<QuantBoundInfo>,
+    // How many universal proofs are open: rigid lifetimes exist only while this is above zero.
+    pub rigidScope: Int,
 };
 fn emptyDefState() -> DefState ~ {
     return DefState {
@@ -423,7 +435,7 @@ fn emptyDefState() -> DefState ~ {
         fnTargetName: HashMap::new(),
         localInvObsOwner: HashMap::new(),
         localInvMethodRole: HashMap::new(),
-        boundCalls: HashMap::new(),
+        boundCalls: emptyBoundCallTable(),
         importedDefs: HashMap::new(),
         fnTraitKinds: HashMap::new(),
         pendingBoundCalls: [],
@@ -436,6 +448,8 @@ fn emptyDefState() -> DefState ~ {
         implQuantPool: [],
         quantBoundsOut: [],
         hasDefine: false,
+        activeQuantBounds: [],
+        rigidScope: 0,
     };
 };
 fn copyDefState(ds: &DefState) -> DefState ~ {
@@ -454,7 +468,7 @@ fn copyDefState(ds: &DefState) -> DefState ~ {
         fnTargetName: clone(ds.fnTargetName),
         localInvObsOwner: clone(ds.localInvObsOwner),
         localInvMethodRole: clone(ds.localInvMethodRole),
-        boundCalls: clone(ds.boundCalls),
+        boundCalls: copyBoundCallTable(&ds.boundCalls),
         importedDefs: clone(ds.importedDefs),
         fnTraitKinds: clone(ds.fnTraitKinds),
         pendingBoundCalls: clone(ds.pendingBoundCalls),
@@ -467,6 +481,8 @@ fn copyDefState(ds: &DefState) -> DefState ~ {
         implQuantPool: clone(ds.implQuantPool),
         quantBoundsOut: clone(ds.quantBoundsOut),
         hasDefine: ds.hasDefine,
+        activeQuantBounds: clone(ds.activeQuantBounds),
+        rigidScope: ds.rigidScope,
     };
 };
 
@@ -1745,6 +1761,41 @@ fn lStaticIn(st: &mut St) -> Int writes(st) ~ {
 fn lParamIn(st: &mut St, name: String) -> Int writes(st) ~ {
     return addTyIn(st, Ty { kind: TyKind::LifetimeParam, name: name, args: [], n: 0, flag: false, sizes: [], types: [] });
 };
+// A rigid lifetime is what a higher-ranked binder's slot is opened to: a LifetimeParam whose name no source lifetime can
+// have (the lexer takes no `$`), so it is the same lifetime as itself alone.
+fn isRigidLifetimeName(name: &String) -> Bool ~ { return name.startsWith("'$hrtb$"); };
+fn rigidLifetimeName(scope: Int, slot: Int) -> String ~ {
+    return catStrings(catSStr(catStrS("'$hrtb$", intText(scope)), "."), intText(slot));
+};
+fn lRigidIn(st: &mut St, name: String) -> Int writes(st) ~ { return lParamIn(st, name); };
+fn isRigidLifetime(st: &St, t: Int) -> Bool ~ {
+    xr = tyRef(st, resolve(st, t));
+    if !(xr is Option::Some) { return false; };
+    x = (xr as Option::Some).value;
+    return (*x).kind = TyKind::LifetimeParam && isRigidLifetimeName(&(*x).name);
+};
+fn tyMentionsRigid(st: &St, t: Int) -> Bool ~ {
+    r = resolve(st, t);
+    if isRigidLifetime(st, r) { return true; };
+    for i in 0..argsLen(st, r) { if tyMentionsRigid(st, argAt(st, r, i)) { return true; }; };
+    return false;
+};
+// The distinct inference variables of every kind left in a type (all kinds draw their numbers from st.next)
+fn collectUnknownVars(st: &St, t: Int, out: &mut List<Int>) -> Int writes(out) ~ {
+    r = resolve(st, t);
+    match kindOf(st, r) {
+        TyKind::Var | TyKind::SizeVar | TyKind::RegionVar | TyKind::LifetimeVar | TyKind::IfaceVar => {
+            n = numberOf(st, r);
+            known = false;
+            for i in 0..size(out) { if nth(out, i) = n { known = true; }; };
+            if !known { out.push(n); };
+            return 0;
+        },
+        _ => { },
+    };
+    for i in 0..argsLen(st, r) { d = collectUnknownVars(st, argAt(st, r, i), out); };
+    return 0;
+};
 fn lScoped(st: St) -> St ~ {
     dAt9 = lScopedIn(&mut st);
     return st;
@@ -1757,10 +1808,13 @@ fn lParam(st: St, name: String) -> St ~ {
     dAt9 = lParamIn(&mut st, name);
     return st;
 };
-fn freshLifetime(st: St) -> St ~ {
+fn freshLifetimeIn(st: &mut St) -> Int writes(st) ~ {
     n = st.next;
     stu6 = n +| 1; st.next = stu6;
-    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::LifetimeVar, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] });
+    return addTyIn(st, Ty { kind: TyKind::LifetimeVar, name: String::new(), args: [], n: n, flag: false, sizes: [], types: [] });
+};
+fn freshLifetime(st: St) -> St ~ {
+    dAt9 = freshLifetimeIn(&mut st);
     return st;
 };
 fn isStaticRefTy(st: &St, t: Int) -> Bool ~ {

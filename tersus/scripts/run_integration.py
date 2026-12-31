@@ -83,6 +83,7 @@ def manifest(compiler):
                 python('opt_replay'),
                 python('counted_loops'),
                 Suite('hrtb-pr1', ['bash', 'scripts/check-hrtb-pr1.sh', compiler]),
+                Suite('hrtb-pr2', ['bash', 'scripts/check-hrtb-pr2.sh', compiler]),
             ]),
             Lane(2, [
                 native('selected_imports', mir, checked=False, entry_finish=True),
