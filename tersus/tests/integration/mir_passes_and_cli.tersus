@@ -121,7 +121,7 @@ import data::defs::defs {
     langTypeOf,
     modelTypeOf
 };
-import data::meta::meta { FnKind, FnMeta };
+import data::meta::meta { FnKind, FnMeta, MirAttr };
 import data::reader::reader { parseAstLines, parseAstStr, tokenizeMir };
 import data::validator::decimal { viParseDecimalStr };
 import data::validator::validator {
@@ -198,19 +198,20 @@ import mir::full::full { FullBlock, FullFunction, FullRecord, fullAt };
 import mir::full::read { noFull, noFunction };
 import mir::full::write { outputFull, writeFull, writeProgram };
 import mir::moves::base {
+    MoveCache,
+    MoveProgram,
+    Place,
+    Step,
     buildMoveCache,
     buildMoveProgram,
     lookupFieldInType,
     mayHoldReference,
     mayHoldThreadHandle,
-    MoveCache,
-    MoveProgram,
     noPos,
     ownerOfStr,
-    Place,
+    placeListHas,
     samePlace,
-    samePlaceSet,
-    Step
+    samePlaceSet
 };
 import mir::moves::domain {
     FnCx,
@@ -218,12 +219,18 @@ import mir::moves::domain {
     MoveState,
     emptyMoveState,
     fieldLoansLookup,
+    handleLoanKey,
+    handleLoansOf,
+    incomingRoot,
     joinState,
     loanRows,
     loansOfState,
-    putFieldLoan
+    putFieldLoan,
+    sortedFieldLoanEntries
 };
 import mir::moves::engine { liveWithDrops, localsDropUses, runBlock };
+import mir::moves::handles { handleStepErrors, noHandleStep, seedHandleParams, setHandleLoans };
+import mir::moves::liveness { takeSiteKey };
 import mir::reader::reader { Field, TypeDecl, Variant, ghostProgramAt, programAt, typeDeclDefId };
 import mir::verify::verify { verifyProgram };
 import mir::writer::writer { writeProgramWithGhosts };
@@ -939,7 +946,7 @@ fn testDropLiveness(sample: &String) -> Int ~ {
         ghostSnapUnsafeLocals: HashSet::new(), mayHoldUpdateLocals: HashSet::new(), mayHoldRefLocals: intSetOf([5]), linearTypes: HashSet::new(),
         drops: clone(drops), dropRefLocals: localsDropUses(&mp, &cache, &f, intSetOf([]), &drops), lent: HashSet::new(), hasDropSelf: false, dropSelf: 0 - 1,
         isGhostFn: false, defsCount: HashMap::new(), takes: HashSet::new(), allViewLocals: HashSet::new(), fusedCasts: HashSet::new(),
-        fusedProjs: HashSet::new(), ghostOriginLocals: HashSet::new(), consumingBoxBlocks: HashSet::new()
+        fusedProjs: HashSet::new(), ghostOriginLocals: HashSet::new(), consumingBoxBlocks: HashSet::new(), tracksHandles: false
     };
     live = LocalBlockLiveness { afters: [], liveOut: HashSet::new() };
     st = emptyMoveState();
@@ -989,6 +996,215 @@ fn testDropLiveness(sample: &String) -> Int ~ {
     return 0;
 };
 
+// A function without a body, as a call sees it, that may be one of the list's own operations. It may update its parameter `n`.
+fn modelOf<'a>(like: &FullFunction, header: List<Token>, params: List<List<Token>>, model: Str<'a>) -> FullFunction ~ {
+    fun = calleeOf(like, header, []);
+    rows = [];
+    for i in 0..size(&params) { rows.push(FullRecord { name: String::fromInt(i + 1), defId: 0 - 1, tokens: clone(get(&params, i)) }); };
+    fun.locals = rows;
+    fun.spec = mirRow("spec requires -1 ensures -1 termination none writes 0 mutparams 1 \"n\"");
+    if !model.isEmpty() { fun.meta.attrs = [MirAttr { name: String::fromStr("model"), hasArg: true, arg: String::fromStr(model), isStr: false }]; };
+    return fun;
+};
+// Runs rows through the whole rule for a block, which applies what it knows of references and then of handles.
+fn handlesAfter(mp: &MoveProgram, cache: &MoveCache, f: &FnInfo, cx: &FnCx, start: &MoveState, rows: &List<String>) -> MoveState ~ {
+    live = LocalBlockLiveness { afters: [], liveOut: HashSet::new() };
+    st = clone(*start);
+    let errs: List<String> = [];
+    lines = [];
+    for row in rows { lines.push(mirRow(row.asStr())); };
+    lines.push(mirRow("return"));
+    d0 = runBlock(mp, cache, f, cx, &live, false, &mut st, &mut errs, FullBlock { id: 0, lines: lines });
+    return st;
+};
+fn handlesBorrow(mp: &MoveProgram, cache: &MoveCache, f: &FnInfo, st: &MoveState, owner: Int, want: &List<Int>) -> Bool ~ {
+    places = [];
+    for w in want { places.push(Place { root: w, steps: [] }); };
+    if !samePlaceSet(handleLoansOf(st, owner), &places) { return false; };
+    for p in &places {
+        seen = false;
+        for row in loanRows(mp, cache, f, st) { if row.refLocal = owner && samePlace(&row.place, &p) { seen = true; }; };
+        if !seen { return false; };
+    };
+    return true;
+};
+// The reference's own rules never see what the handle borrows: moving local 4 to 11 copies field `r` and nothing else.
+fn channelsApart(mp: &MoveProgram, cache: &MoveCache, f: &FnInfo, from: &MoveState, st: &MoveState) -> Bool ~ {
+    for e in sortedFieldLoanEntries(st) { if e.local = 11 && !e.field.eqStr("r") { return false; }; };
+    return samePlaceSet(loansOfState(st, 11), loansOfState(from, 4)) && !placeListHas(loansOfState(st, 11), Place { root: 1, steps: [] }) && handlesBorrow(mp, cache, f, st, 11, [1]);
+};
+// The locals that still wait for a drop after part 1 of `tuple`, a wrapper, is moved to local 13.
+fn waitingAfterTake(mp: &MoveProgram, cache: &MoveCache, f: &FnInfo, cx: &FnCx, start: &MoveState, tuple: Int) -> HashSet<Int> ~ {
+    st = clone(*start);
+    st.mayLiveDrop.insert(tuple);
+    return clone(handlesAfter(mp, cache, f, cx, &st, ["assign 13 tupleindex copy {} 1".format(tuple)]).mayLiveDrop);
+};
+fn placeOf(root: Int) -> Place ~ { return Place { root: root, steps: [] }; };
+// The errors one row, as the last of its block, gives when `live` is read after it.
+fn handleErrors(mp: &MoveProgram, cache: &MoveCache, f: &FnInfo, cx: &FnCx, start: &MoveState, live: &HashSet<Int>, rows: &List<String>) -> String ~ {
+    st = clone(*start);
+    let errs: List<String> = [];
+    lines = [];
+    for row in rows { lines.push(mirRow(row.asStr())); };
+    d0 = runBlock(mp, cache, f, cx, LocalBlockLiveness { afters: [], liveOut: clone(*live) }, true, &mut st, &mut errs, FullBlock { id: 1, lines: lines });
+    out = String::new();
+    for e in &errs { d1 = out.pushStr(e); d2 = out.pushStrView("; "); };
+    return out;
+};
+// Calls: what goes into a list that is lent, what comes out of one that is given, and what is live during the call.
+fn testHandleCalls(mp: &MoveProgram, cache: &MoveCache, f: &FnInfo, cx: &FnCx, start: &MoveState) -> Int ~ {
+    let none: HashSet<Int> = HashSet::new();
+    st = clone(*start);
+    st.loans.insert(16, Loan { place: placeOf(15), mutable: true, pos: noPos() });
+    st.loans.insert(17, Loan { place: placeOf(1), mutable: true, pos: noPos() });
+    d0 = setHandleLoans(&mut st, 13, [placeOf(6)]);
+    d1 = setHandleLoans(&mut st, 15, [placeOf(1)]);
+    for row in [String::fromStr("call const fn \"push\" 2 copy 16 move 13 1 1"), String::fromStr("call const fn \"write\" 3 copy 16 const int 0 move 13 1 1")] {
+        if !handlesBorrow(mp, cache, f, lentCall(mp, cache, f, cx, &st, &row), 15, [1, 6]) { return fail(String::fromStr("a list lost what it or the handle put in it borrows")); };
+    };
+    // `pop` gives a number and the list keeps its loans. `popValue` gives the rest and the value, which both carry them.
+    popped = lentCall(mp, cache, f, cx, &st, String::fromStr("call const fn \"pop\" 1 copy 16 1 1"));
+    if !handlesBorrow(mp, cache, f, &popped, 15, [1]) || popped.fieldLoans.contains(handleLoanKey(1)) { return fail(String::fromStr("discarding an element changed what the list borrows")); };
+    taken = lentCall(mp, cache, f, cx, &st, String::fromStr("call const fn \"popValue\" 1 move 15 18 1"));
+    if !handlesBorrow(mp, cache, f, &taken, 18, [1]) { return fail(String::fromStr("a list and its element lost their loans on the way out of a call")); };
+    parts = handlesAfter(mp, cache, f, cx, &taken, [String::fromStr("assign 15 tupleindex copy 18 0"), String::fromStr("assign 13 tupleindex copy 18 1")]);
+    if !handlesBorrow(mp, cache, f, &parts, 15, [1]) || !handlesBorrow(mp, cache, f, &parts, 13, [1]) { return fail(String::fromStr("the rest of a list or its element lost its loans")); };
+    // A bare handle, and whatever a `from` names, borrows the storage the call was lent, though that storage holds handles.
+    for g in [String::fromStr("call const fn \"peek\" 1 copy 16 9 1"), String::fromStr("call const fn \"declared\" 1 copy 16 13 1")] {
+        given = lentCall(mp, cache, f, cx, &st, &g);
+        d = if g.contains("declared") { 13 } else { 9 };
+        if !placeListHas(handleLoansOf(&given, d), placeOf(15)) { return fail("a call's result lost the storage it borrows: {}".format(g)); };
+    };
+    // A handle moved into a call runs during it, though nothing reads it later.
+    clash = handleErrors(mp, cache, f, cx, &st, &none, [String::fromStr("call const fn \"both\" 2 move 15 copy 17 1 1")]);
+    apart = handleErrors(mp, cache, f, cx, &st, &none, [String::fromStr("call const fn \"both\" 2 move 13 copy 17 1 1")]);
+    if clash.findStr("is borrowed by", 0) < 0 || apart.findStr("is borrowed by", 0) >= 0 { return fail("handles moved into a call: {} / {}".format(clash, apart)); };
+    return 0;
+};
+// The state a call leaves, without the block's own return.
+fn lentCall(mp: &MoveProgram, cache: &MoveCache, f: &FnInfo, cx: &FnCx, start: &MoveState, row: &String) -> MoveState ~ {
+    st = clone(*start);
+    let errs: List<String> = [];
+    d0 = runBlock(mp, cache, f, cx, LocalBlockLiveness { afters: [], liveOut: HashSet::new() }, false, &mut st, &mut errs, FullBlock { id: 1, lines: [mirRow(row.asStr())] });
+    return st;
+};
+// Where a handle outlives what it borrows: at a return, where a scope ends, and in storage the caller named.
+fn testHandleEnds(mp: &MoveProgram, cache: &MoveCache, f: &FnInfo, cx: &FnCx, start: &MoveState) -> Int ~ {
+    let none: HashSet<Int> = HashSet::new();
+    early = clone(*start);
+    early.mayLiveDrop.insert(13);
+    d0 = setHandleLoans(&mut early, 13, [placeOf(15)]);
+    late = clone(*start);
+    late.mayLiveDrop.insert(15);
+    d1 = setHandleLoans(&mut late, 15, [placeOf(13)]);
+    msg = "is declared after";
+    a = handleErrors(mp, cache, f, cx, &early, &none, [String::fromStr("return")]);
+    b = handleErrors(mp, cache, f, cx, &late, &none, [String::fromStr("return")]);
+    if a.findStr(msg, 0) < 0 || b.findStr(msg, 0) >= 0 { return fail("drop order at a return: {} / {}".format(a, b)); };
+    // Local 19 is a ghost block that keeps a handle.
+    kept = clone(*start);
+    d2 = setHandleLoans(&mut kept, 19, [placeOf(15)]);
+    c = handleErrors(mp, cache, f, cx, &kept, intSetOf([19]), [String::fromStr("scopeend -1 1 15"), String::fromStr("goto 2")]);
+    d = handleErrors(mp, cache, f, cx, &kept, intSetOf([19]), [String::fromStr("scopeend -1 1 13"), String::fromStr("goto 2")]);
+    left = "leaves scope while borrowed";
+    if c.findStr(left, 0) < 0 || d.findStr(left, 0) >= 0 { return fail("a handle in a ghost block at a scope's end: {} / {}".format(c, d)); };
+    for w in [(6, true), (0 - 1, false)] {
+        (root, refused) = w;
+        step = noHandleStep();
+        step.into.push(incomingRoot());
+        step.stored.push(placeOf(root));
+        let errs: List<String> = [];
+        d3 = handleStepErrors(mp, cache, f, cx, noPos(), start, &step, &mut errs);
+        if (size(&errs) > 0) != refused { return fail("storing a handle in the caller's storage, loan of {}".format(root)); };
+    };
+    return 0;
+};
+// Locals 1 and 6 are what handles borrow. 2, 3, 8 and 9 are handles, 4 holds a handle `t` beside a reference `r`, 5 is `&mut`
+// to a handle, and 7 is a parameter that holds one.
+fn testHandleMoves(sample: &String) -> Int ~ {
+    types = String::fromStr("def 1 struct \"T\" \"T\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 1 0 1 \"lang\" str \"thread\" lang thread\nstruct \"T\" 1 \"id\" int\nstruct \"H\" 2 \"t\" named \"T\" 0 \"r\" ref int\nstruct \"W\" 1 \"blk\" block named \"T\" 0\nstruct \"L\" 1 \"data\" block named \"W\" 0\nmain ");
+    locals = String::fromStr("local 1 user some \"x\" int\nlocal 2 temp none named \"T\" 0\nlocal 3 temp none named \"T\" 0\nlocal 4 temp none named \"H\" 0\nlocal 5 temp none mutref named \"T\" 0\nlocal 6 temp none int\nlocal 7 temp none named \"T\" 0\nlocal 8 temp none named \"T\" 0\nlocal 9 temp none named \"T\" 0\nlocal 10 temp none ref int\nlocal 11 temp none named \"H\" 0\nlocal 12 temp none tuple 2 int named \"W\" 0\nlocal 13 temp none named \"W\" 0\nlocal 14 temp none tuple 2 named \"W\" 0 named \"W\" 0\nlocal 15 temp none named \"L\" 0\nlocal 16 temp none mutref named \"L\" 0\nlocal 17 temp none mutref int\nlocal 18 temp none tuple 2 named \"L\" 0 named \"W\" 0\nlocal 19 ghost none block named \"T\" 0\n");
+    withModel = replaceFirst(sample, String::fromStr("defs 1"), String::fromStr("defs 2"));
+    src = replaceFirst(replaceFirst(&withModel, String::fromStr("main "), &types), String::fromStr("local 1 user some \"x\" int\n"), &locals);
+    parsed = fullAt(tokenizeMirText(&src));
+    if parsed.out is Option::None { return fail(String::fromStr("handle move fixture did not decode")); };
+    prog = clone((parsed.out as Option::Some).value);
+    prog.functions.push(modelOf(&prog.entry, mirRow("function \"push\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 1 1 mutborrowed 1 1 from 0"), [mirRow("local 1 user some \"n\" named \"L\" 0"), mirRow("local 2 temp none named \"W\" 0")], "seqPushMut"));
+    prog.functions.push(modelOf(&prog.entry, mirRow("function \"write\" params 3 1 2 3 returns some int sizeparams 0 typeparams 0 borrowed 1 1 mutborrowed 1 1 from 0"), [mirRow("local 1 user some \"n\" named \"L\" 0"), mirRow("local 2 temp none int"), mirRow("local 3 temp none named \"W\" 0")], "seqSetMut"));
+    prog.functions.push(modelOf(&prog.entry, mirRow("function \"pop\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 1 1 mutborrowed 1 1 from 0"), [mirRow("local 1 user some \"n\" named \"L\" 0")], "seqPopMut"));
+    prog.functions.push(modelOf(&prog.entry, mirRow("function \"popValue\" params 1 1 returns some tuple 2 named \"L\" 0 named \"W\" 0 sizeparams 0 typeparams 0 borrowed 0"), [mirRow("local 1 temp none named \"L\" 0")], ""));
+    prog.functions.push(modelOf(&prog.entry, mirRow("function \"peek\" params 1 1 returns some named \"T\" 0 sizeparams 0 typeparams 0 borrowed 1 1 mutborrowed 0 from 0"), [mirRow("local 1 user some \"n\" named \"L\" 0")], ""));
+    named = modelOf(&prog.entry, mirRow("function \"declared\" params 1 1 returns some named \"W\" 0 sizeparams 0 typeparams 0 borrowed 1 1 mutborrowed 0 from 1 1"), [mirRow("local 1 user some \"n\" named \"L\" 0")], "");
+    named.spec = mirRow("spec requires -1 ensures -1 termination none writes 0 mutparams 0 from 1 \"n\"");
+    prog.functions.push(named);
+    prog.functions.push(modelOf(&prog.entry, mirRow("function \"both\" params 2 1 2 returns some int sizeparams 0 typeparams 0 borrowed 1 2 mutborrowed 1 2 from 0"), [mirRow("local 1 temp none named \"W\" 0"), mirRow("local 2 user some \"n\" int")], ""));
+    mp = buildMoveProgram(&prog);
+    f = parseFnInfo(&prog.entry);
+    f.params = [7];
+    let none: HashSet<String> = HashSet::new();
+    let drops: HashSet<String> = HashSet::new();
+    drops.insert(String::fromStr("W"));
+    cache = buildMoveCache(&mp, &none, &none, &drops, &mp.fns.items);
+    cx = FnCx {
+        copies: HashSet::new(), baseCopies: true, nonCopyLocals: intSetOf([2, 3, 4, 7, 8, 9, 11, 12, 13, 14]), nonLinearGhostLocals: HashSet::new(),
+        ghostSnapUnsafeLocals: HashSet::new(), mayHoldUpdateLocals: HashSet::new(), mayHoldRefLocals: intSetOf([4, 5, 10, 11]), linearTypes: HashSet::new(),
+        drops: clone(drops), dropRefLocals: localsDropUses(&mp, &cache, &f, intSetOf([]), &drops), lent: HashSet::new(), hasDropSelf: false, dropSelf: 0 - 1,
+        isGhostFn: false, defsCount: HashMap::new(), takes: HashSet::new(), allViewLocals: HashSet::new(), fusedCasts: HashSet::new(),
+        fusedProjs: HashSet::new(), ghostOriginLocals: HashSet::new(), consumingBoxBlocks: HashSet::new(), tracksHandles: true
+    };
+    st = emptyMoveState();
+    d0 = seedHandleParams(&mp, &cache, &f, &mut st);
+    d1 = setHandleLoans(&mut st, 2, [Place { root: 1, steps: [] }]);
+    d2 = setHandleLoans(&mut st, 3, [Place { root: 6, steps: [] }]);
+    st.loans.insert(5, Loan { place: Place { root: 2, steps: [] }, mutable: true, pos: noPos() });
+    st.loans.insert(10, Loan { place: Place { root: 6, steps: [] }, mutable: false, pos: noPos() });
+    if !samePlaceSet(handleLoansOf(&st, 7), [incomingRoot()]) { return fail(String::fromStr("a parameter did not start with its caller's loans")); };
+
+    moved = handlesAfter(&mp, &cache, &f, &cx, &st, [String::fromStr("assign 8 use move 2")]);
+    if !handlesBorrow(&mp, &cache, &f, &moved, 8, [1]) { return fail(String::fromStr("a moved handle lost its loans")); };
+    swapped = handlesAfter(&mp, &cache, &f, &cx, &st, [String::fromStr("assign 8 listop swapRef 2 copy 5 move 3")]);
+    if !handlesBorrow(&mp, &cache, &f, &swapped, 8, [1]) || !handlesBorrow(&mp, &cache, &f, &swapped, 2, [6]) { return fail(String::fromStr("mem::replace did not exchange handle loans")); };
+
+    held = handlesAfter(&mp, &cache, &f, &cx, &st, [String::fromStr("assign 4 makedata \"H\" 2 \"t\" move 2 \"r\" copy 10")]);
+    refField = String::fromStr("r");
+    if !handlesBorrow(&mp, &cache, &f, &held, 4, [1]) || !samePlaceSet(fieldLoansLookup(&held, 4, &refField), [Place { root: 6, steps: [] }]) {
+        return fail(String::fromStr("a struct mixed up the loans of its handle and its reference"));
+    };
+    if !channelsApart(&mp, &cache, &f, &held, handlesAfter(&mp, &cache, &f, &cx, &held, [String::fromStr("assign 11 use move 4")])) { return fail(String::fromStr("a handle's loans got in among a reference's")); };
+    // A write to one field keeps the old loans, and so does a handle that may carry loans only the caller can name.
+    written = handlesAfter(&mp, &cache, &f, &cx, &held, [String::fromStr("assignref 4 1 field \"H\" \"t\" use move 3")]);
+    if !handlesBorrow(&mp, &cache, &f, &written, 4, [1, 6]) || !samePlaceSet(fieldLoansLookup(&written, 4, &refField), fieldLoansLookup(&held, 4, &refField)) {
+        return fail(String::fromStr("a field write dropped a handle loan or changed a reference's"));
+    };
+    given = handlesAfter(&mp, &cache, &f, &cx, &st, [String::fromStr("assign 8 use move 7"), String::fromStr("assignref 2 0 use move 8")]);
+    if !samePlaceSet(handleLoansOf(&given, 2), [incomingRoot()]) { return fail(String::fromStr("loans from the caller were lost on the way through a local")); };
+    read = handlesAfter(&mp, &cache, &f, &cx, &written, [String::fromStr("assign 9 readfield copy 4 \"H\" \"t\"")]);
+    if !handlesBorrow(&mp, &cache, &f, &read, 9, [1, 6]) { return fail(String::fromStr("a handle read out of a struct lost a loan")); };
+    // Only a whole new value takes loans away.
+    whole = handlesAfter(&mp, &cache, &f, &cx, &st, [String::fromStr("assignref 2 0 use move 3")]);
+    if !handlesBorrow(&mp, &cache, &f, &whole, 2, [6]) { return fail(String::fromStr("a whole new handle did not replace the old one's loans")); };
+    for j in [joinState(&st, &whole), joinState(&whole, &st)] {
+        if !handlesBorrow(&mp, &cache, &f, &j, 2, [1, 6]) { return fail(String::fromStr("a join dropped a handle loan")); };
+    };
+    // What only the caller can name stays recorded, but does not conflict with what the caller lent.
+    for row in loanRows(&mp, &cache, &f, &given) { if row.refLocal = 2 { return fail(String::fromStr("a loan only the caller can name conflicts here")); }; };
+    // A tuple waits for no drop once its one part with a destructor is out, but does while another is still in it.
+    cx.takes.insert(takeSiteKey(0, 0));
+    cx.takes.insert(takeSiteKey(0, 1));
+    one = waitingAfterTake(&mp, &cache, &f, &cx, &st, 12);
+    two = waitingAfterTake(&mp, &cache, &f, &cx, &st, 14);
+    if one.contains(12) || !two.contains(14) { return fail(String::fromStr("the wrong tuple waits for a drop after a part is taken")); };
+    if !one.contains(13) || !two.contains(13) { return fail(String::fromStr("a wrapper taken out of a tuple does not wait for its own drop")); };
+    rcCalls = testHandleCalls(&mp, &cache, &f, &cx, &st);
+    if rcCalls != 0 { return rcCalls; };
+    rcEnds = testHandleEnds(&mp, &cache, &f, &cx, &st);
+    if rcEnds != 0 { return rcEnds; };
+    // The same rows leave the loans of references as they are when handles are not followed.
+    cx.tracksHandles = false;
+    bare = handlesAfter(&mp, &cache, &f, &cx, &st, [String::fromStr("assign 4 makedata \"H\" 2 \"t\" move 2 \"r\" copy 10")]);
+    if !samePlaceSet(fieldLoansLookup(&bare, 4, &refField), fieldLoansLookup(&held, 4, &refField)) { return fail(String::fromStr("following handles changed a reference field")); };
+    return 0;
+};
 fn testMoveDeclarations(sample: &String, zFirst: Bool) -> Int ~ {
     // Variant owners use sorted names, but the first field in declaration order wins.
     z = String::fromStr("enum \"ZEnum\" 1 \"Shared\" 1 \"f\" bool\n");
@@ -2104,6 +2320,8 @@ fn testAll() -> Int ~ {
 
     rcDl = testDropLiveness(&sampleMir3);
     if rcDl != 0 { return rcDl; };
+    rcHm = testHandleMoves(&sampleMir3);
+    if rcHm != 0 { return rcHm; };
 
     // 7. Test std::io::Write MIR printers via Cursor + failing Write error propagation
     for zFirst in [true, false] {

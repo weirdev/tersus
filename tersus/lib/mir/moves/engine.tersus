@@ -79,6 +79,7 @@ import mir::moves::base {
     projectedTypeFrom
 };
 import mir::moves::domain {
+    concatPlaces,
     FnCx,
     isCopyLocal,
     isReferenceLocal,
@@ -103,6 +104,8 @@ import mir::moves::domain {
     ancestorsOrSelf,
     descendsFrom,
     loansOfState,
+    handleLoansOf,
+    sortedLoanEntries,
     loanRows,
     localKindOf,
     localSource,
@@ -121,6 +124,17 @@ import mir::moves::engineassign {
     updatePlace
 };
 import mir::moves::enginecalls { checkTerminator };
+import mir::moves::handles {
+    applyHandles,
+    assignHandles,
+    callHandles,
+    fnTracksHandles,
+    handleStepErrors,
+    noHandleStep,
+    seedHandleParams,
+    settleTakenTuple,
+    updateHandles
+};
 import mir::moves::liveness { buildFnBlockAsVar, computeTakes, computeFusedProjs };
 import mir::moves::operands { AccessItem, canonicalInt, constIntOf, stepOfRvalue };
 import mir::moves::types {
@@ -1530,13 +1544,13 @@ fn narrowRebindLoans(fnInfo: &FnInfo, st: &mut MoveState, d: Int) -> Int ~ {
         let updKeys: List<String> = [];
         let updVals: List<FieldLoanEntry> = [];
         for entry in (*st).fieldLoans.entryList() {
-            if entry.value.local = d {
+            if entry.value.local = d && !entry.value.handles {
                 keptF = narrowRebindPlaceList(fnInfo, &entry.value.places);
                 if size(&keptF) = 0 {
                     rmKeys.push(clone(entry.key));
                 } else if size(&keptF) != size(&entry.value.places) {
                     updKeys.push(clone(entry.key));
-                    updVals.push(FieldLoanEntry { local: d, field: clone(entry.value.field), places: keptF });
+                    updVals.push(FieldLoanEntry { local: d, field: clone(entry.value.field), places: keptF, handles: false });
                 };
             };
         };
@@ -1572,6 +1586,32 @@ fn scopeEndNeedsRuntimeDrop(
     return true;
 };
 
+fn checkScopeEndPlaces(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    fnInfo: &FnInfo,
+    cx0: &FnCx,
+    liveAfterSe: &HashSet<Int>,
+    pos: &Pos,
+    st: &MoveState,
+    seLocs: &List<Int>,
+    uSe: Int,
+    places: &List<Place>,
+    // A ghost `Block` can keep a handle whose thread runs all the same.
+    handles: Bool,
+    errs: &mut List<String>
+) -> Int writes(errs) ~ {
+    if liveAfterSe.contains(&uSe) && !intListContains(seLocs, uSe) && !(*st).mayLiveDrop.contains(&uSe) && (handles || !scopeEndLocalIsGhost(mp, fnInfo, uSe)) {
+        for pEl in places {
+            rootSe = pEl.root;
+            if uSe != rootSe && intListContains(seLocs, rootSe) && scopeEndNeedsRuntimeDrop(mp, cache, fnInfo, cx0, st, rootSe) {
+                txtLb = describeLocal(fnInfo, rootSe).concatStr(" leaves scope while borrowed by ").concat(describeLocal(fnInfo, uSe));
+                (*errs).push(message(fnInfo, pos, &txtLb));
+            };
+        };
+    };
+    return 0;
+};
 fn checkScopeEndLiveBorrows(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -1586,34 +1626,16 @@ fn checkScopeEndLiveBorrows(
     for liSe in 0..(*st).loans.size() {
         if liSe < (*st).loans.size() {
             lEnt = (*st).loans.entryRef(liSe);
-            uSe = (*lEnt).key;
-            rootSe = (*lEnt).value.place.root;
-            if uSe != rootSe && liveAfterSe.contains(&uSe) && !intListContains(seLocs, uSe) && !(*st).mayLiveDrop.contains(&uSe)
-                && !scopeEndLocalIsGhost(mp, fnInfo, uSe)
-                && intListContains(seLocs, rootSe) && scopeEndNeedsRuntimeDrop(mp, cache, fnInfo, cx0, st, rootSe)
-            {
-                txtLb = describeLocal(fnInfo, rootSe).concatStr(" leaves scope while borrowed by ").concat(describeLocal(fnInfo, uSe));
-                (*errs).push(message(fnInfo, pos, &txtLb));
-            };
+            d2 = checkScopeEndPlaces(mp, cache, fnInfo, cx0, liveAfterSe, pos, st, seLocs, (*lEnt).key, [clone((*lEnt).value.place)], false, &mut *errs);
         };
     };
     for eiSe in 0..(*st).extraLoans.size() {
         if eiSe < (*st).extraLoans.size() {
             eEnt = (*st).extraLoans.entryRef(eiSe);
-            uSe = (*eEnt).key;
-            if liveAfterSe.contains(&uSe) && !intListContains(seLocs, uSe) && !(*st).mayLiveDrop.contains(&uSe)
-                && !scopeEndLocalIsGhost(mp, fnInfo, uSe)
-            {
-                for pEl in &(*eEnt).value {
-                    rootSe = pEl.root;
-                    if uSe != rootSe && intListContains(seLocs, rootSe) && scopeEndNeedsRuntimeDrop(mp, cache, fnInfo, cx0, st, rootSe) {
-                        txtLb = describeLocal(fnInfo, rootSe).concatStr(" leaves scope while borrowed by ").concat(describeLocal(fnInfo, uSe));
-                        (*errs).push(message(fnInfo, pos, &txtLb));
-                    };
-                };
-            };
+            d0 = checkScopeEndPlaces(mp, cache, fnInfo, cx0, liveAfterSe, pos, st, seLocs, (*eEnt).key, &(*eEnt).value, false, &mut *errs);
         };
     };
+    for e in sortedLoanEntries(st, true) { d1 = checkScopeEndPlaces(mp, cache, fnInfo, cx0, liveAfterSe, pos, st, seLocs, e.local, &e.places, true, &mut *errs); };
     return 0;
 };
 
@@ -1666,6 +1688,7 @@ fn runBlock(
     };
 
     pos = noPos();
+    handleStep = noHandleStep();
     pendingRebindDest = 0 - 1;
     let deferredLiveRefs: HashSet<Int> = HashSet::new();
     stmtCount = n - 1;
@@ -1685,6 +1708,10 @@ fn runBlock(
                 d = integerAt(row, 1).unwrapOr(0);
                 if collectErrs && cx0.hasDropSelf && d = cx0.dropSelf {
                     (*errs).push(message(fnInfo, &pos, String::fromStr("self cannot be reassigned inside Drop::drop")));
+                };
+                if cx0.tracksHandles {
+                    dHs = assignHandles(mp, cache, fnInfo, &*st, d, row, 2, &mut handleStep);
+                    if collectErrs { dHe = handleStepErrors(mp, cache, fnInfo, cx0, &pos, &*st, &handleStep, &mut *errs); };
                 };
                 if (*st).mayLiveDrop.size() = 0 {
                     if i < size(&liveInfo.afters) {
@@ -1706,6 +1733,10 @@ fn runBlock(
                 if pendingRebindDest >= 0 && d = pendingRebindDest {
                     dNrl = narrowRebindLoans(fnInfo, &mut *st, d);
                 };
+                if cx0.tracksHandles {
+                    dHa = applyHandles(mp, cache, fnInfo, &mut *st, &handleStep, d);
+                    if wordIs(row, 2, "tupleindex") { dHt = settleTakenTuple(mp, cache, fnInfo, &cx0.drops, &mut *st, row); };
+                };
                 pendingRebindDest = 0 - 1;
                 // Keep deferredLiveRefs ONLY across anonymous compiler arg temps feeding the block's call terminator;
                 // clear immediately after any user-variable assignment (so `affirm live(r);` scopes to one statement/call).
@@ -1718,6 +1749,10 @@ fn runBlock(
                 deferredLiveRefs = HashSet::new();
                 root = integerAt(row, 1).unwrapOr(0);
                 pr = parseRefSteps(row, 2);
+                if cx0.tracksHandles {
+                    dHs = updateHandles(mp, cache, fnInfo, &*st, root, &pr.steps, row, pr.next, &mut handleStep);
+                    if collectErrs { dHe = handleStepErrors(mp, cache, fnInfo, cx0, &pos, &*st, &handleStep, &mut *errs); };
+                };
                 if (*st).mayLiveDrop.size() = 0 {
                     if i < size(&liveInfo.afters) {
                         dUpd = updatePlace(mp, cache, fnInfo, cx0, get(&liveInfo.afters, i), &pos, collectErrs, &mut *st, &mut *errs, root, &pr.steps, row, pr.next);
@@ -1728,6 +1763,7 @@ fn runBlock(
                     effLiveU = if i < size(&liveInfo.afters) { liveWithDrops(&*st, get(&liveInfo.afters, i), 0 - 1) } else { liveWithDrops(&*st, &liveInfo.liveOut, 0 - 1) };
                     dUpd = updatePlace(mp, cache, fnInfo, cx0, &effLiveU, &pos, collectErrs, &mut *st, &mut *errs, root, &pr.steps, row, pr.next);
                 };
+                if cx0.tracksHandles { dHa = applyHandles(mp, cache, fnInfo, &mut *st, &handleStep, 0 - 1); };
             } else if wordIs(row, 0, "scopeend") {
                 seGuard = integerAt(row, 1).unwrapOr(0 - 1);
                 seN = integerAt(row, 2).unwrapOr(0);
@@ -1753,7 +1789,7 @@ fn runBlock(
                                             wSe = *(*st).mayLiveDrop.elementRef(wi);
                                             wLeaves = intListContains(&seLocs, wSe);
                                             if wSe != seH && (!wLeaves || seH > wSe) {
-                                                for pSe in loansOfState(&*st, wSe) {
+                                                for pSe in concatPlaces(loansOfState(&*st, wSe), handleLoansOf(&*st, wSe)) {
                                                     if pSe.root = seH {
                                                         txtSe = describeLocal(fnInfo, seH).concatStr(" is declared after ").concat(describeLocal(fnInfo, wSe))
                                                             .concatStr(", so it would be dropped before ").concat(describeLocal(fnInfo, wSe))
@@ -1769,7 +1805,7 @@ fn runBlock(
                             };
                         };
                     };
-                    if (*st).loans.size() > 0 || (*st).extraLoans.size() > 0 {
+                    if (*st).loans.size() > 0 || (*st).extraLoans.size() > 0 || cx0.tracksHandles {
                         if i < size(&liveInfo.afters) {
                             dLb1 = checkScopeEndLiveBorrows(mp, cache, fnInfo, cx0, get(&liveInfo.afters, i), &pos, &*st, &seLocs, errs);
                         } else {
@@ -1798,6 +1834,11 @@ fn runBlock(
         };
     };
 
+    handlesCall = cx0.tracksHandles && wordIs(term, 0, "call");
+    if handlesCall {
+        dHs = callHandles(mp, cache, fnInfo, &cx0.drops, &*st, parseCallTerm(term), &mut handleStep);
+        if collectErrs { dHe = handleStepErrors(mp, cache, fnInfo, cx0, &pos, &*st, &handleStep, &mut *errs); };
+    };
     if (*st).mayLiveDrop.size() = 0 {
         dTrm1 = checkTerminator(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &pos, collectErrs, &mut *st, &mut *errs, block.id, term, &deferredLiveRefs);
     } else {
@@ -1806,6 +1847,7 @@ fn runBlock(
     };
     if wordIs(term, 0, "call") {
         ct0 = parseCallTerm(term);
+        if handlesCall { dHa = applyHandles(mp, cache, fnInfo, &mut *st, &handleStep, ct0.dest); };
         if ct0.isCall && HashSet::contains(&cx0.dropRefLocals, &ct0.dest) {
             if !(*st).views.contains(&ct0.dest) {
                 (*st).mayLiveDrop.insert(ct0.dest);
@@ -2020,6 +2062,7 @@ fn buildEntryState(
     entrySt.fieldLoans = incomingFields;
     entrySt.extraLoans = incomingExtras;
     entrySt.mayLiveDrop = entryMayLiveDrop;
+    if cx.tracksHandles { dSeed = seedHandleParams(mp, cache, fnInfo, &mut entrySt); };
     return entrySt;
 };
 fn addKeepWork(keep: &mut HashSet<Int>, work: &mut List<Int>, id: Int) -> Int ~ {
@@ -2419,7 +2462,8 @@ fn checkFunction(
         fusedCasts: HashSet::new(),
         fusedProjs: HashSet::new(),
         ghostOriginLocals: computeGhostOriginLocals(mp, fnInfo),
-        consumingBoxBlocks: HashSet::new()
+        consumingBoxBlocks: HashSet::new(),
+        tracksHandles: fnTracksHandles(mp, cache, fnInfo)
     };
     fnAsVar = buildFnBlockAsVar(fnInfo, &cx);
     let allFused: HashSet<Int> = HashSet::new();

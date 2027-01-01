@@ -1,0 +1,257 @@
+import std::core::types { Option };
+import std::set::set { HashSet };
+
+import data::codec::codec { Token };
+import data::defs::defs { ModelKind, modelKindIs };
+
+import mir::analysis::fninfo { FnInfo };
+import mir::analysis::rows { RefStepVal, ParsedCall, operandLocalAt, operandLocalTok };
+import mir::full::tokens { isClosureTypeTag, operandEnd, textAt, textStrAt, wordIs };
+import mir::instances::names { instanceNameAt };
+import mir::moves::base {
+    MoveCache,
+    MoveProgram,
+    Place,
+    Pos,
+    Step,
+    cachedHoldsDrop,
+    cachedMayHoldRef,
+    cachedKeepsThreadHandle,
+    cachedMayHoldUpdate,
+    intListContains,
+    localTypeRefOr,
+    placeKey,
+    unionPlacesList
+};
+import mir::moves::domain {
+    FieldLoanEntry,
+    FnCx,
+    MoveState,
+    callersPlace,
+    handleLoansOf,
+    describePlace,
+    handleLoanKey,
+    incomingRoot,
+    isReferenceLocal,
+    knownCallee,
+    lentArguments,
+    loansOfState,
+    mayPlacesOf,
+    message,
+    ownPlacesOf,
+    resultSourcePlaces
+};
+import mir::moves::engineassign { assignRefTargets };
+import mir::moves::enginecalls { calleeModelKind, computeCallSources };
+import mir::moves::operands { mapRefSteps, rvalueAccesses };
+import mir::moves::types { isThreadHandleType, namedTypeArgs, referenceFields };
+
+// What thread handles borrow is kept per owner, apart from the loans of references. A local that can hold a handle has an
+// entry from its first value on, empty when its handles are known to borrow nothing, and a parameter starts with a loan only
+// its caller can name. An owner's set only grows until the owner is given a whole new value. It is followed through moves in
+// one function, `mem::replace`, and the list operations named in `callHandles`; a call that is lent storage for handles is
+// not followed.
+
+// What one statement does with handle loans, read from the state before it.
+struct HandleStep {
+    // What the value it gives carries.
+    pub result: List<Place>,
+    // The storage it puts handles into, what those handles carry, and what that storage carried before.
+    pub into: List<Place>,
+    pub stored: List<Place>,
+    pub kept: List<Place>,
+    // It replaces all of the one owner in `into`.
+    pub whole: Bool
+};
+fn noHandleStep() -> HandleStep ~ {
+    return HandleStep { result: [], into: [], stored: [], kept: [], whole: false };
+};
+fn resetHandleStep(step: &mut HandleStep) -> Int ~ {
+    *step = noHandleStep();
+    return 0;
+};
+fn localHoldsHandle(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    return local >= 0 && cachedKeepsThreadHandle(mp, cache, localTypeRefOr(fnInfo, local, &mp.intTy));
+};
+// A closure's type does not always show what it captured, so what is already known of a local counts as well.
+fn carriesHandle(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &MoveState, local: Int) -> Bool ~ {
+    return st.fieldLoans.contains(handleLoanKey(local)) || localHoldsHandle(mp, cache, fnInfo, local);
+};
+fn givesHandle(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, d: Int) -> Bool ~ {
+    if d < 0 || isReferenceLocal(fnInfo, d) { return false; };
+    return localHoldsHandle(mp, cache, fnInfo, d) || isClosureTypeTag(textStrAt(localTypeRefOr(fnInfo, d, &mp.intTy), 0));
+};
+fn fnTracksHandles(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo) -> Bool ~ {
+    for l in &fnInfo.localIds { if localHoldsHandle(mp, cache, fnInfo, l) { return true; }; };
+    return false;
+};
+fn pushPlaces(out: &mut List<Place>, places: &List<Place>) -> Int ~ {
+    for p in places { (*out).push(clone(p)); };
+    return 0;
+};
+fn seedHandleParams(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &mut MoveState) -> Int ~ {
+    for p in &fnInfo.params {
+        if localHoldsHandle(mp, cache, fnInfo, p) && !isReferenceLocal(fnInfo, p) { d0 = setHandleLoans(&mut *st, p, [incomingRoot()]); };
+    };
+    return 0;
+};
+// Adds what the handles in `local`, or behind it when it is a reference, carry. Without an entry every loan counts.
+fn addHandleContents(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &MoveState, local: Int, out: &mut List<Place>) -> Int ~ {
+    work = [];
+    if isReferenceLocal(fnInfo, local) {
+        for p in ownPlacesOf(st, local) { work.push(p.root); };
+    } else {
+        work.push(local);
+        for p in mayPlacesOf(st, local) { work.push(p.root); };
+    };
+    let seen: HashSet<Int> = HashSet::new();
+    while size(&work) > 0 ~ {
+        r = last(&work);
+        work.pop();
+        if r = 0 - 1 { (*out).push(incomingRoot()); };
+        if !seen.contains(&r) && carriesHandle(mp, cache, fnInfo, st, r) {
+            seen.insert(r);
+            isRef = isReferenceLocal(fnInfo, r);
+            others = loansOfState(st, r);
+            if st.fieldLoans.contains(handleLoanKey(r)) { d0 = pushPlaces(&mut *out, handleLoansOf(st, r)); } else if !isRef { d1 = pushPlaces(&mut *out, &others); };
+            if isRef || cachedMayHoldUpdate(mp, cache, localTypeRefOr(fnInfo, r, &mp.intTy)) { for p in &others { work.push(p.root); }; };
+        };
+    };
+    return 0;
+};
+fn ownsWhole(fnInfo: &FnInfo, into: &List<Place>) -> Bool ~ {
+    if size(into) != 1 { return false; };
+    t = &get(into, 0);
+    return size(&(*t).steps) = 0 && !isReferenceLocal(fnInfo, (*t).root) && !intListContains(&fnInfo.borrowed, (*t).root);
+};
+fn storeHandles(st: &MoveState, step: &mut HandleStep, into: &List<Place>, whole: Bool) -> Int ~ {
+    (*step).whole = whole;
+    for t in into {
+        if !whole { d0 = pushPlaces(&mut (*step).kept, handleLoansOf(st, t.root)); };
+        (*step).into.push(clone(t));
+    };
+    return 0;
+};
+fn assignHandles(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &MoveState, d: Int, line: &List<Token>, rvPos: Int, step: &mut HandleStep) -> Int ~ {
+    d00 = resetHandleStep(&mut *step);
+    gives = givesHandle(mp, cache, fnInfo, d);
+    swaps = wordIs(line, rvPos, "listop") && wordIs(line, rvPos +| 1, "swapRef");
+    for a in rvalueAccesses(line, rvPos) {
+        // A reference put into a new value still names its storage, which keeps the loans.
+        if carriesHandle(mp, cache, fnInfo, st, a.local) && !(a.consume && isReferenceLocal(fnInfo, a.local)) {
+            if swaps && !a.consume {
+                into = assignRefTargets(fnInfo, st, a.local, []);
+                d0 = storeHandles(st, &mut *step, &into, ownsWhole(fnInfo, &into));
+            };
+            if swaps && a.consume {
+                d1 = addHandleContents(mp, cache, fnInfo, st, a.local, &mut (*step).stored);
+            } else if gives {
+                d2 = addHandleContents(mp, cache, fnInfo, st, a.local, &mut (*step).result);
+            };
+        };
+    };
+    return 0;
+};
+fn updateHandles(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &MoveState, root: Int, steps: &List<RefStepVal>, line: &List<Token>, rvPos: Int, step: &mut HandleStep) -> Int ~ {
+    d00 = resetHandleStep(&mut *step);
+    into = assignRefTargets(fnInfo, st, root, mapRefSteps(steps));
+    d0 = storeHandles(st, &mut *step, &into, ownsWhole(fnInfo, &into) && !wordIs(line, rvPos, "listop"));
+    for a in rvalueAccesses(line, rvPos) {
+        if carriesHandle(mp, cache, fnInfo, st, a.local) && !isReferenceLocal(fnInfo, a.local) {
+            d1 = addHandleContents(mp, cache, fnInfo, st, a.local, &mut (*step).stored);
+        };
+    };
+    return 0;
+};
+// A handle given to a call by value, or captured by the closure it calls, may be in what the call gives. Of the calls that
+// are lent storage for handles, only a list's push and element write are followed.
+fn callHandles(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, drops: &HashSet<String>, st: &MoveState, call: &ParsedCall, step: &mut HandleStep) -> Int ~ {
+    d00 = resetHandleStep(&mut *step);
+    callee = knownCallee(st, &call.calleeOp);
+    tag = calleeModelKind(mp, &callee);
+    writes = modelKindIs(tag, ModelKind::SeqPushMut) || modelKindIs(tag, ModelKind::SeqSetMut);
+    gives = givesHandle(mp, cache, fnInfo, call.dest);
+    lent = lentArguments(mp, fnInfo, &call.calleeOp, size(&call.args));
+    for i in 0..size(&call.args) {
+        l = operandLocalTok(get(&call.args, i)).unwrapOr(0 - 1);
+        if l >= 0 && carriesHandle(mp, cache, fnInfo, st, l) {
+            if isReferenceLocal(fnInfo, l) || (i < size(&lent) && get(&lent, i)) {
+                if writes && i = 0 { d0 = storeHandles(st, &mut *step, ownPlacesOf(st, l), false); };
+            } else if writes {
+                d1 = addHandleContents(mp, cache, fnInfo, st, l, &mut (*step).stored);
+            } else if gives {
+                d2 = addHandleContents(mp, cache, fnInfo, st, l, &mut (*step).result);
+            };
+        };
+    };
+    if !gives { return 0; };
+    receiver = operandLocalTok(&call.calleeOp).unwrapOr(0 - 1);
+    if carriesHandle(mp, cache, fnInfo, st, receiver) { d3 = addHandleContents(mp, cache, fnInfo, st, receiver, &mut (*step).result); };
+    // What the call's own rule says its result borrows. Without a `from`, a value that only contains a handle is not taken to
+    // borrow storage for handles that the call was lent.
+    ty = localTypeRefOr(fnInfo, call.dest, &mp.intTy);
+    found = computeCallSources(mp, cache, fnInfo, st, callee.unwrapOr(String::new()), &call.calleeOp, &call.args, &lent, ty, drops);
+    all = size(&found.declared) > 0 || (wordIs(ty, 0, "named") && isThreadHandleType(mp, textAt(ty, 1), instanceNameAt(ty, 0)));
+    kept = [];
+    for s in &found.sources {
+        l = operandLocalTok(&s.op).unwrapOr(0 - 1);
+        if all || !(s.borrowed || isReferenceLocal(fnInfo, l)) || !storesHandles(mp, cache, fnInfo, l) { kept.push(clone(s)); };
+    };
+    d4 = pushPlaces(&mut (*step).result, resultSourcePlaces(fnInfo, st, &kept));
+    return 0;
+};
+
+// A tuple waits for no drop once its only part that has one is moved out of it.
+fn settleTakenTuple(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, drops: &HashSet<String>, st: &mut MoveState, row: &List<Token>) -> Int ~ {
+    t = operandLocalAt(row, 3).unwrapOr(0 - 1);
+    if !(*st).mayLiveDrop.contains(&t) || !localHoldsHandle(mp, cache, fnInfo, t) { return 0; };
+    part = textAt(row, operandEnd(row, 3));
+    for f in referenceFields(mp, localTypeRefOr(fnInfo, t, &mp.intTy)) { if f.name != part && cachedHoldsDrop(mp, cache, drops, &f.ty) { return 0; }; };
+    taken = Place { root: t, steps: [Step::SField { owner: String::fromStr("$tuple"), field: part }] };
+    if (*st).moved.contains(placeKey(&taken)) { (*st).mayLiveDrop.remove(&t); };
+    return 0;
+};
+
+// A handle put into the caller's storage may not borrow a local, which ends first.
+fn handleStepErrors(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnCx, pos: &Pos, st: &MoveState, step: &HandleStep, errs: &mut List<String>) -> Int ~ {
+    for t in &step.into {
+        // Storage reached through an `&mut` inside a parameter is the caller's too, though no local here names it.
+        if callersPlace(fnInfo, cx, st, t) && (t.root = 0 - 1 || localHoldsHandle(mp, cache, fnInfo, t.root)) {
+            for p in &step.stored {
+                if !callersPlace(fnInfo, cx, st, p) {
+                    txt = describePlace(fnInfo, p);
+                    d0 = txt.pushStrView(" is borrowed by a thread stored for the caller, and ends with this function: join the thread first");
+                    (*errs).push(message(fnInfo, pos, &txt));
+                    return 0;
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn setHandleLoans(st: &mut MoveState, owner: Int, places: &List<Place>) -> Int ~ {
+    (*st).fieldLoans.insert(handleLoanKey(owner), FieldLoanEntry { local: owner, field: String::new(), places: unionPlacesList([], places), handles: true });
+    return 0;
+};
+// Applies a step to the state its statement leaves. The loans of references are the statement's own rule's to keep.
+fn applyHandles(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &mut MoveState, step: &HandleStep, d: Int) -> Int ~ {
+    all = clone(step.stored);
+    d0 = pushPlaces(&mut all, &step.kept);
+    for t in &step.into {
+        if localHoldsHandle(mp, cache, fnInfo, t.root) {
+            d1 = setHandleLoans(&mut *st, t.root, &all);
+            // All its loans were handles': the ones it had left with the old value.
+            if step.whole && !cachedMayHoldRef(mp, cache, localTypeRefOr(fnInfo, t.root, &mp.intTy)) { (*st).extraLoans.remove(&t.root); };
+        };
+    };
+    if givesHandle(mp, cache, fnInfo, d) {
+        d2 = setHandleLoans(&mut *st, d, &step.result);
+    };
+    return 0;
+};
+fn storesHandles(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, local: Int) -> Bool ~ {
+    if local < 0 { return false; };
+    if localHoldsHandle(mp, cache, fnInfo, local) { return true; };
+    for arg in namedTypeArgs(localTypeRefOr(fnInfo, local, &mp.intTy)) { if cachedKeepsThreadHandle(mp, cache, &arg) { return true; }; };
+    return false;
+};

@@ -104,7 +104,8 @@ struct FnCx {
     pub fusedCasts: HashSet<Int>,
     pub fusedProjs: HashSet<Int>,
     pub ghostOriginLocals: HashSet<Int>,
-    pub consumingBoxBlocks: HashSet<Int>
+    pub consumingBoxBlocks: HashSet<Int>,
+    pub tracksHandles: Bool
 };
 
 fn isCopyLocal(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnCx, local: Int) -> Bool ~ {
@@ -125,6 +126,11 @@ fn readLentParam(fnInfo: &FnInfo, local: Int) -> Bool ~ {
 };
 fn incomingRoot() -> Place ~ {
     return Place { root: 0 - 1, steps: [] };
+};
+fn handleLoanKey(local: Int) -> String ~ {
+    out = String::new();
+    d0 = Format::writeTo(local, &mut out);
+    return out;
 };
 fn fieldLoanKey(local: Int, field: &String) -> String ~ {
     out = String { bytes: List::withCapacity(size(&field.bytes) + 12) };
@@ -173,7 +179,9 @@ impl Clone for RuledOutEntry { };
 struct Loan { pub place: Place, pub mutable: Bool, pub pos: Pos };
 impl Clone for Loan { };
 
-struct FieldLoanEntry { pub local: Int, pub field: String, pub places: List<Place> };
+// `handles` marks what the thread handles in all of `local` borrow. It is no field's, is kept under `handleLoanKey`, and is
+// read only by `handleLoansOf` and the rules in `handles`.
+struct FieldLoanEntry { pub local: Int, pub field: String, pub places: List<Place>, pub handles: Bool };
 impl Clone for FieldLoanEntry { };
 
 struct MoveState {
@@ -823,10 +831,21 @@ fn sortedHeldEntries(st: &MoveState) -> List<HeldEntry> ~ {
     };
     return raw;
 };
-fn sortedFieldLoanEntries(st: &MoveState) -> List<FieldLoanEntry> ~ {
+fn sortedFieldLoanEntries(st: &MoveState) -> List<FieldLoanEntry> ~ { return sortedLoanEntries(st, false); };
+fn handleLoansOf(st: &MoveState, owner: Int) -> List<Place> ~ {
+    i = st.fieldLoans.lookupIndex(handleLoanKey(owner));
+    if i < 0 { return []; };
+    return clone((*st.fieldLoans.valueRefAt(i)).places);
+};
+fn sortedLoanEntries(st: &MoveState, handles: Bool) -> List<FieldLoanEntry> ~ {
     n = st.fieldLoans.size();
     raw = List::withCapacity(n);
-    for i in 0..n { if i < st.fieldLoans.size() { raw.push(clone((*st.fieldLoans.entryRef(i)).value)); }; };
+    for i in 0..n {
+        if i < st.fieldLoans.size() {
+            e = &(*st.fieldLoans.entryRef(i)).value;
+            if (*e).handles = handles { raw.push(clone(*e)); };
+        };
+    };
     d = sortByInPlace(&mut raw, fn(a: &FieldLoanEntry, b: &FieldLoanEntry) -> Bool {
         if (*a).local != (*b).local { return (*a).local < (*b).local; };
         return (*a).field.cmp(&(*b).field) < 0;
@@ -866,7 +885,7 @@ fn fieldLoansHas(st: &MoveState, local: Int, field: &String) -> Bool ~ {
 };
 fn putFieldLoan(fl: &mut HashMap<String, FieldLoanEntry>, local: Int, field: String, places: List<Place>) -> Int ~ {
     k = fieldLoanKey(local, &field);
-    (*fl).insert(k, FieldLoanEntry { local: local, field: field, places: places });
+    (*fl).insert(k, FieldLoanEntry { local: local, field: field, places: places, handles: false });
     return 0;
 };
 fn removeFieldLoansFor(fl: &HashMap<String, FieldLoanEntry>, local: Int) -> HashMap<String, FieldLoanEntry> ~ {
@@ -1112,6 +1131,10 @@ fn loanRows(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &MoveState
                 };
             };
         };
+    };
+    // A parameter's handle may borrow what only the caller can name. The caller keeps that apart from what it lends here.
+    for e in sortedLoanEntries(st, true) {
+        for p in &e.places { if p.root != 0 - 1 { direct.push(LoanRow { refLocal: e.local, place: clone(p), mutable: false, hasVia: false, via: 0 }); }; };
     };
     out = [];
     for d in &direct {
@@ -1826,7 +1849,7 @@ fn returnedArgumentLoans(
                 merged = nubPlaces(concatPlaces(&places, &(*feMut).places));
                 (*feMut).places = merged;
             } else {
-                (*st).fieldLoans.insert(k, FieldLoanEntry { local: rec.owner, field: clone(f.name), places: places });
+                (*st).fieldLoans.insert(k, FieldLoanEntry { local: rec.owner, field: clone(f.name), places: places, handles: false });
             };
         };
         addExtras = clone(sources);
