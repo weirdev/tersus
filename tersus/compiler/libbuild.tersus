@@ -35,7 +35,7 @@ import compiler::nativeabi::interfaces {
     projectNativeInterfaceWithoutEncode, toSelectedImport, trailerHas
 };
 import compiler::nativeabi::obligations {
-    AttributedAssumption, GlobalContributions, ObligationSummary, ParsedLibObligations, VerifiedBridgeEntry,
+    AttributedAssumption, GlobalContributions, ObligationSummary, ParsedLibObligations, ReconciledFrames, VerifiedBridgeEntry,
     buildVerifiedPhysicalBridges, collectAttributedAssumptionsFromUnits, collectGlobalContributions,
     parseExpectedObligationsFromE0, reconcileAndFilterObligations
 };
@@ -267,6 +267,13 @@ fn resolveQualifiedExport(
     return Result::Ok { value: clone(get(&matches, 0)) };
 };
 
+fn printKv(k: &Str<'static>, v: &String) -> Int ~ {
+    d0 = k.print();
+    d1 = v.print();
+    d2 = "\n".print();
+    return 0;
+};
+
 fn libBuildIncompatibleNativeOption(cli: &CliArgs) -> String ~ {
     if cli.checked {
         return String::fromStr("lib-build: --freestanding-checked is incompatible with reproducible library objects");
@@ -289,24 +296,26 @@ fn libBuildIncompatibleNativeOption(cli: &CliArgs) -> String ~ {
     return String::new();
 };
 
-fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, cli: &CliArgs, stdRoot: String) -> Int ~ {
-    e0 = e0In;
-    optErr = libBuildIncompatibleNativeOption(cli);
-    if size(&optErr.bytes) > 0 {
-        dc1 = f0.close();
-        dc2 = e0.close();
-        d = eprintLine(&optErr);
-        return 2;
-    };
-    cfg = parseLibBuildArgs(&cli.extraArgs);
-    if !cfg.ok {
-        dc1 = f0.close();
-        dc2 = e0.close();
-        d = eprintLine(&cfg.error);
-        return 2;
-    };
+struct LibBuildElabOut {
+    pub hasStd: Bool,
+    pub units: List<ElaboratedUnit>,
+    pub resolver: ResolverInventory,
+    pub resDigest: String,
+    pub resolvedDecls: List<String>,
+    pub assumptions: List<AttributedAssumption>,
+    pub projected: List<ProjectedInterface>,
+    pub exportSyms: List<String>,
+    pub expectedSymSet: HashSet<String>,
+    pub exportRootSet: HashSet<String>
+};
 
-    // 1. Dependency-role elaboration via synthetic internal validation carrier (`<native-lib-carrier>`).
+fn libBuildElaborateAndProject(
+    f0: Worker,
+    cfg: &LibBuildCfg,
+    cli: &CliArgs,
+    stdRoot: String,
+    runtimeSha: &String
+) -> Result<Box<LibBuildElabOut>, String> ~ {
     capOpts = CaptureOpts {
         noPrelude: false,
         stdRoot: stdRoot,
@@ -316,112 +325,52 @@ fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, c
     cap = captureLibraryPackageSync(&capOpts, &cfg.pkgDir, &cfg.pkgName);
     if !cap.ok {
         dc1 = f0.close();
-        dc2 = e0.close();
-        d = eprintLine(&cap.error);
-        return 1;
+        return Result::Err { error: cap.error };
     };
-
     f0Res = callF0Worker(&f0, &cap.request);
     dcF0 = f0.close();
     if !f0Res.ok || (f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0) {
-        dc2 = e0.close();
         err = if size(&f0Res.stderr.bytes) > 0 { f0Res.stderr } else { String::fromStr("elaborator failed during lib-build") };
-        d = eprintLine(&err);
-        return 1;
+        return Result::Err { error: err };
     };
-
     parsed = parseLibraryReplyText(&f0Res.stdout);
-    if !parsed.ok {
-        dc2 = e0.close();
-        d = eprintLine(&parsed.error);
-        return 1;
-    };
-
+    if !parsed.ok { return Result::Err { error: parsed.error }; };
     carrierChk = verifyCarrierUnit(&parsed.units);
-    if carrierChk is Result::Err {
-        dc2 = e0.close();
-        err = (carrierChk as Result::Err).error;
-        d = eprintLine(&err);
-        return 1;
-    };
-
+    if carrierChk is Result::Err { return Result::Err { error: (carrierChk as Result::Err).error }; };
     rpOpt = findResolverPkg(&parsed.resolver, &cfg.pkgName);
     if rpOpt is Option::None {
-        dc2 = e0.close();
-        err = "resolver inventory missing target package: ".concatString(&cfg.pkgName);
-        d = eprintLine(&err);
-        return 1;
+        return Result::Err { error: "resolver inventory missing target package: ".concatString(&cfg.pkgName) };
     };
     rp = (rpOpt as Option::Some).value;
-
-    // 2. Resolve and deduplicate explicit qualified exports (NEVER pub/@export/extern fn).
     let resolvedDecls: List<String> = [];
     let seenExportDecls: HashSet<String> = HashSet::new();
     for rawEx in &cfg.exports {
         rEx = resolveQualifiedExport(&parsed.units, rp, &cfg.pkgName, rawEx);
-        if rEx is Result::Err {
-            dc2 = e0.close();
-            err = (rEx as Result::Err).error;
-            d = eprintLine(&err);
-            return 1;
-        };
+        if rEx is Result::Err { return Result::Err { error: (rEx as Result::Err).error }; };
         canon = (rEx as Result::Ok).value;
         if !seenExportDecls.insert(clone(canon)) {
-            dc2 = e0.close();
-            err = "duplicate --export declaration: ".concatString(&canon);
-            d = eprintLine(&err);
-            return 1;
+            return Result::Err { error: "duplicate --export declaration: ".concatString(&canon) };
         };
         resolvedDecls.push(canon);
     };
     dSortEx = sortStringsInPlace(&mut resolvedDecls);
-
-    // 3. Collect attributed assumptions from EVERY ORIGINAL elaborated unit BEFORE merge!
     assumptions = collectAttributedAssumptionsFromUnits(&parsed.units);
-
-    // 4. Compute exact runtime/compiler identities & project checked + native interfaces for every export.
-    rtShaRes = sha256FileStd(&tc.runtimeObj);
-    if !rtShaRes.ok {
-        dc2 = e0.close();
-        d = eprintStr("lib-build: could not hash runtime object for compatibility binding");
-        return 1;
-    };
-    runtimeSha = rtShaRes.value;
-    compShaRes = e0.exeIdentity().digest;
-    if !compShaRes.ok {
-        dc2 = e0.close();
-        d = eprintStr("lib-build: could not hash active compiler binary");
-        return 1;
-    };
-    compilerSha = compShaRes.value;
-
     let emptySel: List<SelectedImport> = [];
     worldReaders = computeUnitGraphReaders(&parsed.units, &emptySel, true);
     inputReaders = computeUnitGraphReaders(&parsed.units, &emptySel, false);
-
     let projected: List<ProjectedInterface> = [];
     let exportSyms: List<String> = [];
     let expectedSymSet: HashSet<String> = HashSet::new();
     let exportRootSet: HashSet<String> = HashSet::new();
-
     for decl in &resolvedDecls {
         sym = nativeExportSymbol(decl);
         foundUnit = false;
         for u in &parsed.units {
             if !foundUnit && u.pkg = cfg.pkgName && trailerHas(&u.program, "declared", decl) && fnIndex(&u.program.functions, decl) >= 0 {
                 foundUnit = true;
-                nUnit = makeNativeProjectionUnit(
-                    clone(u),
-                    clone(worldReaders),
-                    clone(inputReaders)
-                );
-                projRes = projectNativeInterfaceWithoutEncode(&nUnit, decl, &sym, &runtimeSha);
-                if projRes is Result::Err {
-                    dc2 = e0.close();
-                    err = (projRes as Result::Err).error;
-                    d = eprintLine(&err);
-                    return 1;
-                };
+                nUnit = makeNativeProjectionUnit(clone(u), clone(worldReaders), clone(inputReaders));
+                projRes = projectNativeInterfaceWithoutEncode(&nUnit, decl, &sym, runtimeSha);
+                if projRes is Result::Err { return Result::Err { error: (projRes as Result::Err).error }; };
                 projected.push((projRes as Result::Ok).value);
                 exportSyms.push(clone(sym));
                 expectedSymSet.insert(clone(sym));
@@ -429,34 +378,50 @@ fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, c
             };
         };
         if !foundUnit {
-            dc2 = e0.close();
-            err = "lib-build: could not locate declaring unit for ".concatString(decl);
-            d = eprintLine(&err);
-            return 1;
+            return Result::Err { error: "lib-build: could not locate declaring unit for ".concatString(decl) };
         };
     };
+    resDigest = resolverDigest(&parsed.resolver);
+    return Result::Ok {
+        value: Box::new(LibBuildElabOut {
+            hasStd: cap.hasStd,
+            units: parsed.units,
+            resolver: parsed.resolver,
+            resDigest: resDigest,
+            resolvedDecls: resolvedDecls,
+            assumptions: assumptions,
+            projected: projected,
+            exportSyms: exportSyms,
+            expectedSymSet: expectedSymSet,
+            exportRootSet: exportRootSet
+        })
+    };
+};
 
-    // 5. Finish units + link with explicit export roots threaded through copies.
-    let workUnits: List<ElaboratedUnit> = clone(parsed.units);
+struct LibBuildValidatedOut {
+    pub linkedProg: FullProgram,
+    pub contributions: GlobalContributions,
+    pub obligations: ObligationSummary
+};
+
+fn libBuildLinkUnits(
+    e0: &Worker,
+    pkgName: &String,
+    hasStd: Bool,
+    units: &List<ElaboratedUnit>,
+    resolvedDecls: &List<String>
+) -> Result<Box<LinkOut>, String> ~ {
+    let workUnits: List<ElaboratedUnit> = clone(*units);
     finAll = if size(&workUnits) < 4 {
-        finishUnitsSeq(&e0, &mut workUnits, false)
+        finishUnitsSeq(e0, &mut workUnits, false)
     } else {
-        finishUnitsParallel(&e0, &mut workUnits)
+        finishUnitsParallel(e0, &mut workUnits)
     };
-    if !finAll.ok {
-        dc2 = e0.close();
-        d = eprintLine(&finAll.error);
-        return 1;
-    };
-    if !finAll.hasProgs {
-        dc2 = e0.close();
-        d = eprintStr("lib-build requires direct E0 finish-lowered");
-        return 1;
-    };
-
+    if !finAll.ok { return Result::Err { error: finAll.error }; };
+    if !finAll.hasProgs { return Result::Err { error: String::fromStr("lib-build requires direct E0 finish-lowered") }; };
     sc = RefCell::new(emptyStdCache());
     ws = RefCell::new(emptyWorkerCache());
-    pf = parseFinishedUnitsDirect(&workUnits, finAll.progs, cap.hasStd, false, &sc);
+    pf = parseFinishedUnitsDirect(&workUnits, finAll.progs, hasStd, false, &sc);
     ParsedFinUnits {
         ok: pfOk, error: pfError,
         libUnits: libUnits, libProgs: libProgs, libMirs: libMirs, libKeys: libKeys,
@@ -464,22 +429,17 @@ fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, c
         hasCore: hasCore, coreProg: coreProg, coreMir: coreMir,
         returnedStd: pfReturnedStd, neededStd: pfNeededStd
     } = pf;
-    if !pfOk {
-        dc2 = e0.close();
-        d = eprintLine(&pfError);
-        return 1;
-    };
-
+    if !pfOk { return Result::Err { error: pfError }; };
     // Protect all explicit exports AND every function declared in the target library package during
     // pre-validation link/prune so no uncalled library function or generic can ever be silently dropped
     // before obligation enumeration and validation (while still pruning unreachable std library code).
     let linkRoots: List<String> = [];
     let seenLinkRoots: HashSet<String> = HashSet::new();
-    for rd in &resolvedDecls {
+    for rd in resolvedDecls {
         if seenLinkRoots.insert(clone(rd)) { linkRoots.push(clone(rd)); };
     };
-    for u in &parsed.units {
-        if u.pkg = cfg.pkgName {
+    for u in units {
+        if u.pkg = *pkgName {
             for f in &u.program.functions {
                 if size(&f.header) > 1 {
                     fnm = textAt(&f.header, 1);
@@ -490,64 +450,56 @@ fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, c
             };
         };
     };
-
     linked = finishLinkAndCheckCellWithRoots(
-        &e0, libUnits, libProgs, libMirs, libKeys,
+        e0, libUnits, libProgs, libMirs, libKeys,
         pfUserUnits, pfUserProgs, pfUserMirs,
         hasCore, coreProg, coreMir,
         &ws, true, false, linkRoots
     );
-    if !linked.ok {
-        dc2 = e0.close();
-        d = eprintLine(&linked.error);
-        return 1;
-    };
+    if !linked.ok { return Result::Err { error: linked.error }; };
+    return Result::Ok { value: Box::new(linked) };
+};
 
-    // 6. Compute resolver digest + run complete pre-filtering obligation ledger + fresh uncached validation (`useCache = false`, checking exitedZero).
-    resDigest = resolverDigest(&parsed.resolver);
+fn libBuildValidateProgram(
+    e0: &Worker,
+    tc: &Toolchain,
+    val: &ValInfo,
+    pkgName: &String,
+    elab: &LibBuildElabOut
+) -> Result<Box<LibBuildValidatedOut>, String> ~ {
+    linkRes = libBuildLinkUnits(e0, pkgName, elab.hasStd, &elab.units, &elab.resolvedDecls);
+    if linkRes is Result::Err { return Result::Err { error: (linkRes as Result::Err).error }; };
+    LinkOut {
+        ok: dLkOk,
+        refused: dLkRef,
+        error: dLkErr,
+        linkedMir: dLkMir,
+        linkedProg: linkedProg,
+        hasCore: hasCore,
+        coreProg: coreProg,
+        coreMir: dCoreMir
+    } = Box::unbox((linkRes as Result::Ok).value);
 
     let verifiedBridges: HashMap<String, VerifiedBridgeEntry> = HashMap::new();
-    if linked.hasCore {
-        corePrep = extractModelStorage(linked.coreProg.clone());
-        if !corePrep.ok {
-            dc2 = e0.close();
-            d = eprintLine(&corePrep.error);
-            return 1;
-        };
-        sEncRes = encodeProgramFrames(&e0, corePrep.view.clone(), true, true);
-        if sEncRes is Result::Err {
-            dc2 = e0.close();
-            err = (sEncRes as Result::Err).error;
-            d = eprintLine(&err);
-            return 1;
-        };
+    if hasCore {
+        corePrep = extractModelStorage(coreProg);
+        if !corePrep.ok { return Result::Err { error: corePrep.error }; };
+        sEncRes = encodeProgramFrames(e0, corePrep.view.clone(), true, true);
+        if sEncRes is Result::Err { return Result::Err { error: (sEncRes as Result::Err).error }; };
         sFrames = (sEncRes as Result::Ok).value;
         let sNames: List<String> = [];
         for sf in &sFrames { sNames.push(clone(sf.name)); };
-        sVal = runValidatorFramesDetailed(&val.path, &val.hash16, &val.verdictNs, &tc.cacheDir, sFrames, false, false, false, &e0, true, String::new(), false, &corePrep.view, false, false);
-        if !sVal.ok {
-            dc2 = e0.close();
-            d = eprintLine(&sVal.error);
-            return 1;
-        };
+        sVal = runValidatorFramesDetailed(&val.path, &val.hash16, &val.verdictNs, &tc.cacheDir, sFrames, false, false, false, e0, true, String::new(), false, &corePrep.view, false, false);
+        if !sVal.ok { return Result::Err { error: sVal.error }; };
         vbRes = buildVerifiedPhysicalBridges(&corePrep.view, &sNames);
-        if vbRes is Result::Err {
-            dc2 = e0.close();
-            err = (vbRes as Result::Err).error;
-            d = eprintLine(&err);
-            return 1;
-        };
+        if vbRes is Result::Err { return Result::Err { error: (vbRes as Result::Err).error }; };
         verifiedBridges = (vbRes as Result::Ok).value;
     };
 
-    prep = prepareProofView(linked.linkedProg.clone());
-    if !prep.ok {
-        dc2 = e0.close();
-        d = eprintLine(&prep.error);
-        return 1;
-    };
+    prep = prepareProofView(linkedProg.clone());
+    if !prep.ok { return Result::Err { error: prep.error }; };
     let contractUnits: List<E0DirectUnit> = [];
-    for pi in &projected {
+    for pi in &elab.projected {
         si = toSelectedImport(&pi.checked);
         sb = SelectedBinding {
             declaration: si.declaration,
@@ -567,88 +519,84 @@ fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, c
         cProg.selected = [sb];
         contractUnits.push(E0DirectUnit { pkg: String::new(), modu: String::new(), hasModule: false, program: cProg });
     };
-    preparedRes = prepareLibValidation(&e0, prep.view, linked.linkedProg.clone(), prep.mono, clone(resolvedDecls), contractUnits);
-    if preparedRes is Result::Err {
-        dc2 = e0.close();
-        err = (preparedRes as Result::Err).error;
-        d = eprintLine(&err);
-        return 1;
-    };
+    preparedRes = prepareLibValidation(e0, prep.view, linkedProg.clone(), prep.mono, elab.resolvedDecls.clone(), contractUnits);
+    if preparedRes is Result::Err { return Result::Err { error: (preparedRes as Result::Err).error }; };
     prepVal = (preparedRes as Result::Ok).value;
     preparedProg = prepVal.program;
     parsedOblig = parseExpectedObligationsFromE0(&prepVal.obligationsText);
     expected = parsedOblig.expected;
-    contributions = collectGlobalContributions(&parsed.units, &linked.linkedProg, &parsedOblig.linkedConversions, &cfg.pkgName);
+    contributions = collectGlobalContributions(&elab.units, &linkedProg, &parsedOblig.linkedConversions, pkgName);
 
-    rawEncRes = encodeProgramFrames(&e0, preparedProg, false, false);
-    if rawEncRes is Result::Err {
-        dc2 = e0.close();
-        err = (rawEncRes as Result::Err).error;
-        d = eprintLine(&err);
-        return 1;
-    };
+    rawEncRes = encodeProgramFrames(e0, preparedProg, false, false);
+    if rawEncRes is Result::Err { return Result::Err { error: (rawEncRes as Result::Err).error }; };
     rawFrames = (rawEncRes as Result::Ok).value;
+    ReconciledFrames {
+        ok: recOk,
+        error: recErr,
+        framesToCheck: recFrames,
+        summary: recSummary
+    } = reconcileAndFilterObligations(&linkedProg, &expected, rawFrames, &verifiedBridges, hasCore);
+    if !recOk { return Result::Err { error: recErr }; };
 
-    reconciled = reconcileAndFilterObligations(&linked.linkedProg, &expected, rawFrames, &verifiedBridges, linked.hasCore);
-    if !reconciled.ok {
-        dc2 = e0.close();
-        d = eprintLine(&reconciled.error);
-        return 1;
+    vRes = runValidatorFramesDetailed(&val.path, &val.hash16, &val.verdictNs, &tc.cacheDir, recFrames, false, false, false, e0, prep.mono, String::new(), false, &linkedProg, false, false);
+    if !vRes.ok { return Result::Err { error: vRes.error }; };
+    return Result::Ok {
+        value: Box::new(LibBuildValidatedOut {
+            linkedProg: linkedProg,
+            contributions: contributions,
+            obligations: recSummary
+        })
     };
+};
 
-    vRes = runValidatorFramesDetailed(&val.path, &val.hash16, &val.verdictNs, &tc.cacheDir, reconciled.framesToCheck, false, false, false, &e0, prep.mono, String::new(), false, &linked.linkedProg, false, false);
-    if !vRes.ok {
-        dc2 = e0.close();
-        d = eprintLine(&vRes.error);
-        return 1;
-    };
-
-    // Restart E0 before erase + fused library LLVM IR emission.
-    dcE0Pre = e0.close();
+fn libBuildEmitAndPublish(
+    tc: &Toolchain,
+    val: &ValInfo,
+    pkgName: String,
+    compilerSha: String,
+    runtimeSha: String,
+    elab: LibBuildElabOut,
+    validated: LibBuildValidatedOut
+) -> Int ~ {
     e0 = startWorker(&tc.e0Path, false);
     if !e0.ok {
         d = eprintStr("lib-build: could not restart emitter worker");
         return 1;
     };
+    LibBuildElabOut {
+        hasStd: dStd, units: dUnits, resolver: resolver, resDigest: resDigest,
+        resolvedDecls: resolvedDecls, assumptions: assumptions, projected: projected,
+        exportSyms: exportSyms, expectedSymSet: expectedSymSet, exportRootSet: exportRootSet
+    } = elab;
+    LibBuildValidatedOut {
+        linkedProg: linkedProg, contributions: contributions, obligations: obligations
+    } = validated;
 
-    // 8. Emit library LLVM IR with protected export roots, internalized/namespaced private helpers, no @main.
-    prefixSeed = clone(cfg.pkgName).concatStr(":").concat(&resDigest).concatStr(":").concat(&contributions.digest);
+    prefixSeed = clone(pkgName).concatStr(":").concat(&resDigest).concatStr(":").concat(&contributions.digest);
     prefixHash = sha256String(&prefixSeed);
     pHeadLen = if size(&prefixHash.bytes) >= 16 { 16 } else { size(&prefixHash.bytes) };
     prefixHead = prefixHash.sub(0, pHeadLen).toString();
     libPrefix = "lib_".concatString(&prefixHead).concatStr("_");
-    irOut = lowerAndEmitLibraryFused(&e0, linked.linkedProg, &exportRootSet, libPrefix, clone(resolvedDecls), clone(exportSyms));
+    irOut = lowerAndEmitLibraryFused(&e0, linkedProg, &exportRootSet, libPrefix, resolvedDecls, exportSyms);
     dcE0Post = e0.close();
-    if !irOut.ok {
-        d = eprintLine(&irOut.error);
-        return 1;
-    };
+    if !irOut.ok { d = eprintLine(&irOut.error); return 1; };
     if irOut.hosted {
         d = eprintStr("lib-build refused: Phase 1 static library object cannot carry reachable foreign extern fn");
         return 1;
     };
 
-    // 9. Compile isolated ET_REL object in a kernel-exclusive staging dir (ignores TERSUS_PROFILE_BUILD,
-    //    derives compileFlags directly from the exact clang argv, and binds the clang binary SHA-256).
     clangShaRes = sha256FileStd(&tc.clangPath);
     if !clangShaRes.ok || size(&clangShaRes.value.bytes) != 64 {
         d = eprintStr("lib-build: could not compute clang binary SHA-256");
         return 1;
     };
-    clangSha = clangShaRes.value;
     storeRoot = joinPathStr(&tc.cacheDir, "native-artifacts-v1");
     stagingDir = joinPathStr(&storeRoot, "staging");
     reproIr = "source_filename = \"tersus-lib.ll\"\n".concatString(&irOut.ir);
     objStaged = compileIrToObjectLibrary(tc.clangPath.clone(), reproIr, String::fromStr("-O2"), stagingDir);
-    if !objStaged.ok {
-        d = eprintLine(&objStaged.error);
-        return 1;
-    };
+    if !objStaged.ok { d = eprintLine(&objStaged.error); return 1; };
     objTmp = objStaged.objectPath;
     stageSub = objStaged.stageDir;
-    compileFlags = objStaged.compileFlags;
-
-    // 10. Dedicated Linux x86-64 ET_REL verification (exact defined globals + exact allowed undefineds).
     allowedUndef = defaultAllowedRuntimeUndefined();
     aud = auditRelocObjectPath(&objTmp, &expectedSymSet, &allowedUndef);
     if !aud.ok {
@@ -656,60 +604,102 @@ fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, c
         d = eprintLine(&aud.error);
         return 1;
     };
-
     objRd = readFileAll(&objTmp);
     dRmTmp = removeTree(&stageSub, 4);
-    if !objRd.ok {
-        d = eprintStr("lib-build: could not read verified staged object bytes");
-        return 1;
-    };
+    if !objRd.ok { d = eprintStr("lib-build: could not read verified staged object bytes"); return 1; };
     objBytes = objRd.value;
     objSha = sha256String(&objBytes);
     objSize = size(&objBytes.bytes);
 
-    // 11. Atomically publish immutable record in private compiler-managed store.
     pubInp = PublishInputs {
-        packageName: clone(cfg.pkgName),
+        packageName: pkgName,
         compilerSha: compilerSha,
         validatorHash: clone(val.hash16),
         verdictNs: clone(val.verdictNs),
         runtimeSha: runtimeSha,
         clangPath: clone(tc.clangPath),
-        clangSha: clangSha,
-        compileFlags: compileFlags,
+        clangSha: clangShaRes.value,
+        compileFlags: objStaged.compileFlags,
         objectSha: clone(objSha),
         objectSize: objSize,
         definedGlobals: aud.definedGlobals,
         undefinedSymbols: aud.undefinedSymbols,
         exports: projected,
-        resolver: parsed.resolver,
+        resolver: resolver,
         resolverDigest: clone(resDigest),
         contributions: contributions,
         assumptions: assumptions,
-        obligations: reconciled.summary
+        obligations: obligations
     };
     pubRes = publishLibraryArtifact(&storeRoot, &pubInp, &objBytes);
-    if !pubRes.ok {
-        d = eprintLine(&pubRes.error);
-        return 1;
-    };
+    if !pubRes.ok { d = eprintLine(&pubRes.error); return 1; };
 
     "LIB_BUILD_OK\n".print();
-    "ARTIFACT_KEY=".print(); pubRes.artifactKey.print(); "\n".print();
-    "STORE_DIR=".print(); storeRoot.print(); "\n".print();
-    "RECORD_DIR=".print(); pubRes.recordDir.print(); "\n".print();
-    "OBJECT_PATH=".print(); pubRes.objectPath.print(); "\n".print();
-    "MANIFEST_PATH=".print(); pubRes.manifestPath.print(); "\n".print();
-    "OBJECT_SHA256=".print(); objSha.print(); "\n".print();
-    "RESOLVER_DIGEST=".print(); resDigest.print(); "\n".print();
-    "COMPOSITION_DIGEST=".print(); pubInp.contributions.digest.print(); "\n".print();
-    "LEDGER_DIGEST=".print(); pubInp.obligations.ledgerDigest.print(); "\n".print();
+    d0 = printKv("ARTIFACT_KEY=", &pubRes.artifactKey);
+    d1 = printKv("STORE_DIR=", &storeRoot);
+    d2 = printKv("RECORD_DIR=", &pubRes.recordDir);
+    d3 = printKv("OBJECT_PATH=", &pubRes.objectPath);
+    d4 = printKv("MANIFEST_PATH=", &pubRes.manifestPath);
+    d5 = printKv("OBJECT_SHA256=", &objSha);
+    d6 = printKv("RESOLVER_DIGEST=", &resDigest);
+    d7 = printKv("COMPOSITION_DIGEST=", &pubInp.contributions.digest);
+    d8 = printKv("LEDGER_DIGEST=", &pubInp.obligations.ledgerDigest);
+    sp = " ";
+    nl = "\n";
     for ex in &pubInp.exports {
         "EXPORT ".print();
-        ex.expectation.declaration.print(); " ".print();
-        ex.native.symbol.print(); " ".print();
-        ex.expectation.contractFingerprint.print(); " ".print();
-        ex.expectation.nativeFingerprint.print(); "\n".print();
+        ex.expectation.declaration.print(); sp.print();
+        ex.native.symbol.print(); sp.print();
+        ex.expectation.contractFingerprint.print(); sp.print();
+        ex.expectation.nativeFingerprint.print(); nl.print();
     };
     return 0;
+};
+
+fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, cli: &CliArgs, stdRoot: String) -> Int ~ {
+    optErr = libBuildIncompatibleNativeOption(cli);
+    if size(&optErr.bytes) > 0 {
+        dc1 = f0.close(); dc2 = e0In.close();
+        d = eprintLine(&optErr);
+        return 2;
+    };
+    cfg = parseLibBuildArgs(&cli.extraArgs);
+    if !cfg.ok {
+        dc1 = f0.close(); dc2 = e0In.close();
+        d = eprintLine(&cfg.error);
+        return 2;
+    };
+    rtShaRes = sha256FileStd(&tc.runtimeObj);
+    if !rtShaRes.ok {
+        dc1 = f0.close(); dc2 = e0In.close();
+        d = eprintStr("lib-build: could not hash runtime object for compatibility binding");
+        return 1;
+    };
+    compShaRes = e0In.exeIdentity().digest;
+    if !compShaRes.ok {
+        dc1 = f0.close(); dc2 = e0In.close();
+        d = eprintStr("lib-build: could not hash active compiler binary");
+        return 1;
+    };
+    runtimeSha = rtShaRes.value;
+    compilerSha = compShaRes.value;
+
+    elabRes = libBuildElaborateAndProject(f0, &cfg, cli, stdRoot, &runtimeSha);
+    if elabRes is Result::Err {
+        dc2 = e0In.close();
+        err = (elabRes as Result::Err).error;
+        d = eprintLine(&err);
+        return 1;
+    };
+    elab = Box::unbox((elabRes as Result::Ok).value);
+
+    valRes = libBuildValidateProgram(&e0In, tc, val, &cfg.pkgName, &elab);
+    dcE0Pre = e0In.close();
+    if valRes is Result::Err {
+        err = (valRes as Result::Err).error;
+        d = eprintLine(&err);
+        return 1;
+    };
+    validated = Box::unbox((valRes as Result::Ok).value);
+    return libBuildEmitAndPublish(tc, val, cfg.pkgName, compilerSha, runtimeSha, elab, validated);
 };

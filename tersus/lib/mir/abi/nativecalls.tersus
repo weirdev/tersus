@@ -1,6 +1,6 @@
 import std::core::types { Option, Result };
 
-import data::codec::codec { Type };
+import data::codec::codec { GenericArg, Region, Size, Type, typeNamedKey };
 
 import mir::abi::layout {
     LayoutGraph,
@@ -11,8 +11,8 @@ import mir::abi::layout {
     llvmType,
     pointerRegAggregateTextOf
 };
-import mir::reader::reader { TypeDecl };
-import mir::support::support { Layout, isAggregate };
+import mir::reader::reader { Field, TypeDecl, typeDeclDefId };
+import mir::support::support { Layout, declName, isAggregate };
 
 enum NativeMode { Owned, Shared, Update };
 impl Clone for NativeMode { };
@@ -24,9 +24,395 @@ enum NativePass {
     Shared,
     Update,
 };
+impl Clone for NativePass { };
 
 struct NativeValueShape { pub ty: Type, pub layout: Layout, pub pass: NativePass };
+impl Clone for NativeValueShape { };
 struct NativeCallShape { pub params: List<NativeValueShape>, pub result: Option<NativeValueShape> };
+impl Clone for NativeCallShape { };
+
+enum NativeSupportRole {
+    DropInPlace,
+    CloneCall,
+    DerefCall,
+};
+impl Clone for NativeSupportRole { };
+
+// Explicit receiver classification for generated ownership support edges:
+// Drop ALWAYS uses InPlaceOwnedPtr (mutable/owning in-place pointer), NEVER SharedRefPtr.
+enum NativeSupportReceiver {
+    InPlaceOwnedPtr,
+    SharedRefPtr,
+    DirectValue { llvm: String },
+};
+impl Clone for NativeSupportReceiver { };
+
+enum NativeSupportLinkage {
+    CoLocatedInternal,
+    CrossObjectUnsupported,
+};
+impl Clone for NativeSupportLinkage { };
+
+struct NativeSupportEdge {
+    pub ownerType: String,
+    pub role: NativeSupportRole,
+    pub receiver: NativeSupportReceiver,
+    pub resultPass: NativePass,
+    pub linkage: NativeSupportLinkage,
+};
+impl Clone for NativeSupportEdge { };
+
+fn sameNativePass(a: &NativePass, b: &NativePass) -> Bool ~ {
+    if (*a) is NativePass::Direct && (*b) is NativePass::Direct {
+        return ((*a) as NativePass::Direct).llvm = ((*b) as NativePass::Direct).llvm;
+    };
+    if (*a) is NativePass::Indirect { return (*b) is NativePass::Indirect; };
+    if (*a) is NativePass::Shared { return (*b) is NativePass::Shared; };
+    if (*a) is NativePass::Update { return (*b) is NativePass::Update; };
+    return false;
+};
+
+fn sameNativeSupportRole(a: &NativeSupportRole, b: &NativeSupportRole) -> Bool ~ {
+    if (*a) is NativeSupportRole::DropInPlace { return (*b) is NativeSupportRole::DropInPlace; };
+    if (*a) is NativeSupportRole::CloneCall { return (*b) is NativeSupportRole::CloneCall; };
+    return (*b) is NativeSupportRole::DerefCall;
+};
+
+fn sameNativeSupportReceiver(a: &NativeSupportReceiver, b: &NativeSupportReceiver) -> Bool ~ {
+    if (*a) is NativeSupportReceiver::InPlaceOwnedPtr { return (*b) is NativeSupportReceiver::InPlaceOwnedPtr; };
+    if (*a) is NativeSupportReceiver::SharedRefPtr { return (*b) is NativeSupportReceiver::SharedRefPtr; };
+    if (*a) is NativeSupportReceiver::DirectValue && (*b) is NativeSupportReceiver::DirectValue {
+        return ((*a) as NativeSupportReceiver::DirectValue).llvm = ((*b) as NativeSupportReceiver::DirectValue).llvm;
+    };
+    return false;
+};
+
+fn sameNativeSupportLinkage(a: &NativeSupportLinkage, b: &NativeSupportLinkage) -> Bool ~ {
+    if (*a) is NativeSupportLinkage::CoLocatedInternal { return (*b) is NativeSupportLinkage::CoLocatedInternal; };
+    return (*b) is NativeSupportLinkage::CrossObjectUnsupported;
+};
+
+fn sameNativeSupportEdge(a: &NativeSupportEdge, b: &NativeSupportEdge) -> Bool ~ {
+    return a.ownerType = b.ownerType
+        && sameNativeSupportRole(&a.role, &b.role)
+        && sameNativeSupportReceiver(&a.receiver, &b.receiver)
+        && sameNativePass(&a.resultPass, &b.resultPass)
+        && sameNativeSupportLinkage(&a.linkage, &b.linkage);
+};
+
+fn sameNativeSupportList(a: &List<NativeSupportEdge>, b: &List<NativeSupportEdge>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if !sameNativeSupportEdge(&get(*a, i), &get(*b, i)) { return false; };
+    };
+    return true;
+};
+
+fn nativeSupportEdgeError(edge: &NativeSupportEdge) -> String ~ {
+    if size(&edge.ownerType.bytes) = 0 {
+        return String::fromStr("native support edge: empty owner type");
+    };
+    if !(edge.linkage is NativeSupportLinkage::CoLocatedInternal) {
+        return String::fromStr("native support edge: unsupported cross-object support linkage");
+    };
+    if edge.role is NativeSupportRole::DropInPlace {
+        if edge.receiver is NativeSupportReceiver::SharedRefPtr {
+            return "native support edge: Drop receiver cannot be classified as a shared loan for ".concatString(&edge.ownerType);
+        };
+        if !(edge.receiver is NativeSupportReceiver::InPlaceOwnedPtr) {
+            return "native support edge: Drop requires an in-place owned pointer receiver for ".concatString(&edge.ownerType);
+        };
+        if !(edge.resultPass is NativePass::Direct) || !((edge.resultPass as NativePass::Direct).llvm.eqStr("i64")) {
+            return "native support edge: Drop must return direct i64 for ".concatString(&edge.ownerType);
+        };
+        return String::new();
+    };
+    if edge.role is NativeSupportRole::CloneCall {
+        if edge.receiver is NativeSupportReceiver::InPlaceOwnedPtr {
+            return "native support edge: Clone cannot take an in-place drop receiver for ".concatString(&edge.ownerType);
+        };
+        if edge.receiver is NativeSupportReceiver::DirectValue && size(&((edge.receiver as NativeSupportReceiver::DirectValue).llvm).bytes) = 0 {
+            return "native support edge: Clone direct receiver missing LLVM type for ".concatString(&edge.ownerType);
+        };
+        if !(edge.resultPass is NativePass::Direct) && !(edge.resultPass is NativePass::Indirect) {
+            return "native support edge: Clone must return direct or indirect value for ".concatString(&edge.ownerType);
+        };
+        return String::new();
+    };
+    if !(edge.receiver is NativeSupportReceiver::SharedRefPtr) {
+        return "native support edge: Deref requires a shared pointer receiver for ".concatString(&edge.ownerType);
+    };
+    if !(edge.resultPass is NativePass::Direct) || !((edge.resultPass as NativePass::Direct).llvm.eqStr("ptr")) {
+        return "native support edge: Deref must return direct ptr for ".concatString(&edge.ownerType);
+    };
+    return String::new();
+};
+
+fn validNativeSupportEdge(edge: &NativeSupportEdge) -> Result<(), String> ~ {
+    err = nativeSupportEdgeError(edge);
+    if size(&err.bytes) > 0 { return Result::Err { error: err }; };
+    return Result::Ok { value: () };
+};
+
+fn isSystemListIntType(ty: &Type) -> Bool ~ {
+    if !((*ty) is Type::TNamed) { return false; };
+    nt = (*ty) as Type::TNamed;
+    if nt.base.eqStr("std$core$types$List<Int>") && size(&nt.args) = 0 { return true; };
+    if !nt.base.eqStr("std$core$types$List") { return false; };
+    nArgs = size(&nt.args);
+    if nArgs = 1 {
+        a0 = get(&nt.args, 0);
+        return a0 is GenericArg::TypeArg && (a0 as GenericArg::TypeArg).ty is Type::TInt;
+    };
+    if nArgs = 2 {
+        a0 = get(&nt.args, 0);
+        a1 = get(&nt.args, 1);
+        return a0 is GenericArg::TypeArg && (a0 as GenericArg::TypeArg).ty is Type::TInt
+            && a1 is GenericArg::RegionArg && (a1 as GenericArg::RegionArg).rg is Region::RSystem;
+    };
+    return false;
+};
+
+fn canonicalSystemListIntType() -> Type ~ {
+    return Type::TNamed {
+        defId: 0 - 1,
+        base: String::fromStr("std$core$types$List"),
+        args: [
+            GenericArg::TypeArg { ty: Type::TInt },
+            GenericArg::RegionArg { rg: Region::RSystem }
+        ]
+    };
+};
+
+fn hasNonSystemRegionType(ty: &Type) -> Bool ~ {
+    if (*ty) is Type::TRef { return hasNonSystemRegionType(Box::unbox(((*ty) as Type::TRef).inner)); };
+    if (*ty) is Type::TMutRef { return hasNonSystemRegionType(Box::unbox(((*ty) as Type::TMutRef).inner)); };
+    if (*ty) is Type::TAddr { return hasNonSystemRegionType(Box::unbox(((*ty) as Type::TAddr).inner)); };
+    if (*ty) is Type::TArray { return hasNonSystemRegionType(Box::unbox(((*ty) as Type::TArray).elem)); };
+    if (*ty) is Type::TBlock {
+        b = (*ty) as Type::TBlock;
+        return !(b.region is Region::RSystem) || hasNonSystemRegionType(Box::unbox(b.inner));
+    };
+    if (*ty) is Type::TTuple {
+        for e in &((*ty) as Type::TTuple).elems {
+            if hasNonSystemRegionType(e) { return true; };
+        };
+        return false;
+    };
+    if (*ty) is Type::TNamed {
+        for arg in &((*ty) as Type::TNamed).args {
+            if arg is GenericArg::RegionArg && !((arg as GenericArg::RegionArg).rg is Region::RSystem) { return true; };
+            if arg is GenericArg::TypeArg && hasNonSystemRegionType(&(arg as GenericArg::TypeArg).ty) { return true; };
+        };
+        return false;
+    };
+    return false;
+};
+
+fn isScalarBoundaryType(ty: &Type) -> Bool ~ {
+    return (*ty) is Type::TInt || (*ty) is Type::TBool || (*ty) is Type::TByte || (*ty) is Type::TWord;
+};
+
+fn isSupportedNativeBoundaryValueType(ty: &Type) -> Bool ~ {
+    if isScalarBoundaryType(ty) { return true; };
+    if (*ty) is Type::TAddr {
+        return isSupportedNativeBoundaryValueType(Box::unbox(((*ty) as Type::TAddr).inner));
+    };
+    if (*ty) is Type::TTuple {
+        for e in &((*ty) as Type::TTuple).elems {
+            if !isSupportedNativeBoundaryValueType(e) { return false; };
+        };
+        return true;
+    };
+    if (*ty) is Type::TArray {
+        arr = (*ty) as Type::TArray;
+        if !(arr.size is Size::SConst) || (arr.size as Size::SConst).n < 0 { return false; };
+        return isSupportedNativeBoundaryValueType(Box::unbox(arr.elem));
+    };
+    return isSystemListIntType(ty);
+};
+
+fn sameBoundaryType(a: &Type, b: &Type) -> Bool ~ {
+    if isSystemListIntType(a) && isSystemListIntType(b) { return true; };
+    if (*a) is Type::TAddr && (*b) is Type::TAddr {
+        return sameBoundaryType(Box::unbox(((*a) as Type::TAddr).inner), Box::unbox(((*b) as Type::TAddr).inner));
+    };
+    if (*a) is Type::TRef && (*b) is Type::TRef {
+        ra = (*a) as Type::TRef;
+        rb = (*b) as Type::TRef;
+        return ra.lt = rb.lt && sameBoundaryType(Box::unbox(ra.inner), Box::unbox(rb.inner));
+    };
+    if (*a) is Type::TMutRef && (*b) is Type::TMutRef {
+        ra = (*a) as Type::TMutRef;
+        rb = (*b) as Type::TMutRef;
+        return ra.lt = rb.lt && sameBoundaryType(Box::unbox(ra.inner), Box::unbox(rb.inner));
+    };
+    if (*a) is Type::TTuple && (*b) is Type::TTuple {
+        ea = &((*a) as Type::TTuple).elems;
+        eb = &((*b) as Type::TTuple).elems;
+        if size(ea) != size(eb) { return false; };
+        for i in 0..size(ea) {
+            if !sameBoundaryType(&get(*ea, i), &get(*eb, i)) { return false; };
+        };
+        return true;
+    };
+    if (*a) is Type::TArray && (*b) is Type::TArray {
+        aa = (*a) as Type::TArray;
+        ab = (*b) as Type::TArray;
+        return aa.size = ab.size && sameBoundaryType(Box::unbox(aa.elem), Box::unbox(ab.elem));
+    };
+    return *a = *b;
+};
+
+fn canonicalSystemListIntDeclWithDefId(defId: Int) -> TypeDecl ~ {
+    return TypeDecl::DStruct {
+        defId: defId,
+        name: String::fromStr("std$core$types$List<Int>"),
+        fields: [
+            Field { name: String::fromStr("addr"), ty: Type::TAddr { inner: Box::new(Type::TInt) } },
+            Field { name: String::fromStr("len"), ty: Type::TInt },
+            Field { name: String::fromStr("cap"), ty: Type::TInt }
+        ]
+    };
+};
+
+fn boundaryTypesWithSystemList(types: &List<TypeDecl>) -> List<TypeDecl> ~ {
+    listKey = String::fromStr("std$core$types$List<Int>");
+    maxDef = 0;
+    for i in 0..size(types) {
+        td = &get(*types, i);
+        if declName(td) = listKey { return clone(*types); };
+        did = typeDeclDefId(td);
+        if did >= maxDef { maxDef = did +| 1; };
+    };
+    out = clone(*types);
+    out.push(canonicalSystemListIntDeclWithDefId(maxDef));
+    return out;
+};
+
+fn resolveBoundaryTypeDefIds(types: &List<TypeDecl>, ty: &Type) -> Type ~ {
+    if (*ty) is Type::TAddr {
+        return Type::TAddr { inner: Box::new(resolveBoundaryTypeDefIds(types, Box::unbox(((*ty) as Type::TAddr).inner))) };
+    };
+    if (*ty) is Type::TRef {
+        r = (*ty) as Type::TRef;
+        return Type::TRef { inner: Box::new(resolveBoundaryTypeDefIds(types, Box::unbox(r.inner))), lt: clone(r.lt) };
+    };
+    if (*ty) is Type::TMutRef {
+        r = (*ty) as Type::TMutRef;
+        return Type::TMutRef { inner: Box::new(resolveBoundaryTypeDefIds(types, Box::unbox(r.inner))), lt: clone(r.lt) };
+    };
+    if (*ty) is Type::TTuple {
+        let out: List<Type> = [];
+        for e in &((*ty) as Type::TTuple).elems { out.push(resolveBoundaryTypeDefIds(types, e)); };
+        return Type::TTuple { elems: out };
+    };
+    if (*ty) is Type::TArray {
+        arr = (*ty) as Type::TArray;
+        return Type::TArray { elem: Box::new(resolveBoundaryTypeDefIds(types, Box::unbox(arr.elem))), size: clone(arr.size) };
+    };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        key = typeNamedKey(ty);
+        resolvedId = nt.defId;
+        for i in 0..size(types) {
+            td = &get(*types, i);
+            if declName(td) = key { resolvedId = typeDeclDefId(td); };
+        };
+        let newArgs: List<GenericArg<Type>> = [];
+        for arg in &nt.args {
+            if arg is GenericArg::TypeArg {
+                newArgs.push(GenericArg::TypeArg { ty: resolveBoundaryTypeDefIds(types, &(arg as GenericArg::TypeArg).ty) });
+            } else {
+                newArgs.push(clone(arg));
+            };
+        };
+        return Type::TNamed { defId: resolvedId, base: clone(nt.base), args: newArgs };
+    };
+    return clone(*ty);
+};
+
+fn typeMentionsSystemListInt(ty: &Type) -> Bool ~ {
+    if isSystemListIntType(ty) { return true; };
+    if (*ty) is Type::TRef { return typeMentionsSystemListInt(Box::unbox(((*ty) as Type::TRef).inner)); };
+    if (*ty) is Type::TMutRef { return typeMentionsSystemListInt(Box::unbox(((*ty) as Type::TMutRef).inner)); };
+    if (*ty) is Type::TAddr { return typeMentionsSystemListInt(Box::unbox(((*ty) as Type::TAddr).inner)); };
+    if (*ty) is Type::TArray { return typeMentionsSystemListInt(Box::unbox(((*ty) as Type::TArray).elem)); };
+    if (*ty) is Type::TTuple {
+        for e in &((*ty) as Type::TTuple).elems {
+            if typeMentionsSystemListInt(e) { return true; };
+        };
+    };
+    return false;
+};
+
+fn supportEdgesForBoundary(
+    types: &List<TypeDecl>,
+    params: &List<NativeParam>,
+    result: &Option<Type>
+) -> Result<List<NativeSupportEdge>, String> ~ {
+    needsList = false;
+    for p in params {
+        if typeMentionsSystemListInt(&p.ty) { needsList = true; };
+    };
+    if (*result) is Option::Some {
+        if typeMentionsSystemListInt(&((*result) as Option::Some).value) { needsList = true; };
+    };
+    let edges: List<NativeSupportEdge> = [];
+    if needsList {
+        shapeTypes = boundaryTypesWithSystemList([]);
+        baseListTy = canonicalSystemListIntType();
+        listTy = resolveBoundaryTypeDefIds(&shapeTypes, &baseListTy);
+        ownedMode = NativeMode::Owned;
+        g = layoutGraph(&shapeTypes, true);
+        listShapeRes = nativeValueShape(&shapeTypes, &listTy, &ownedMode, &mut g);
+        if listShapeRes is Result::Err {
+            return Result::Err { error: (listShapeRes as Result::Err).error };
+        };
+        listShape = (listShapeRes as Result::Ok).value;
+        dropEdge = NativeSupportEdge {
+            ownerType: String::fromStr("std$core$types$List<Int>"),
+            role: NativeSupportRole::DropInPlace,
+            receiver: NativeSupportReceiver::InPlaceOwnedPtr,
+            resultPass: NativePass::Direct { llvm: String::fromStr("i64") },
+            linkage: NativeSupportLinkage::CoLocatedInternal
+        };
+        cloneEdge = NativeSupportEdge {
+            ownerType: String::fromStr("std$core$types$List<Int>"),
+            role: NativeSupportRole::CloneCall,
+            receiver: NativeSupportReceiver::SharedRefPtr,
+            resultPass: listShape.pass,
+            linkage: NativeSupportLinkage::CoLocatedInternal
+        };
+        chkDrop = validNativeSupportEdge(&dropEdge);
+        if chkDrop is Result::Err { return Result::Err { error: (chkDrop as Result::Err).error }; };
+        chkClone = validNativeSupportEdge(&cloneEdge);
+        if chkClone is Result::Err { return Result::Err { error: (chkClone as Result::Err).error }; };
+        edges.push(dropEdge);
+        edges.push(cloneEdge);
+    };
+    return Result::Ok { value: edges };
+};
+
+fn nativeShapeReturnsSret(shape: &NativeCallShape) -> Bool ~ {
+    if shape.result is Option::Some {
+        return (shape.result as Option::Some).value.pass is NativePass::Indirect;
+    };
+    return false;
+};
+
+fn nativeShapeLlvmReturnType(shape: &NativeCallShape) -> String ~ {
+    if shape.result is Option::None { return String::fromStr("void"); };
+    rv = &(shape.result as Option::Some).value;
+    if (*rv).pass is NativePass::Direct { return clone(((*rv).pass as NativePass::Direct).llvm); };
+    if (*rv).pass is NativePass::Indirect { return String::fromStr("void"); };
+    return String::fromStr("ptr");
+};
+
+fn nativeShapeParamLlvmType(vs: &NativeValueShape) -> String ~ {
+    if vs.pass is NativePass::Direct { return clone((vs.pass as NativePass::Direct).llvm); };
+    return String::fromStr("ptr");
+};
 
 fn nativeValueShape(types: &List<TypeDecl>, ty: &Type, mode: &NativeMode, graph: &mut LayoutGraph) -> Result<NativeValueShape, String> ~ {
     checked = checkNativeLayout(types, ty, &mut *graph);

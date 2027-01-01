@@ -1,0 +1,875 @@
+// Phase 1 D4b.1 integration suite: ABI widening, aliasing sret, provider non-direct refusal,
+// explicit System-specialized List<Int, System> with generated Drop/Clone support conventions,
+// checked-runtime leak/double-free verification, support-convention-only refusal, and non-System region deferral.
+import std::core::types { Option, Result };
+import std::io::io { SeekFrom, readAll, writeAll };
+import std::os::linux { Memfd };
+import std::process { Command, Stdio, id };
+import std::set::set { HashSet };
+import std::sys::exit { rtEntryFinish };
+
+import compiler::elf { auditElfPath };
+import compiler::nativeabi::interfaces { NativeInterface, nativeFingerprint };
+import compiler::os {
+    ExecOut,
+    ensureDir,
+    execOutFromStatus,
+    getEnvStr,
+    isDir,
+    isFile,
+    joinPath,
+    joinPathStr,
+    readFileAll,
+    removeTree,
+    sha256String,
+    writeFileMode
+};
+import data::codec::codec { Type };
+import mir::abi::nativecalls {
+    NativeCallShape,
+    NativeMode,
+    NativeParam,
+    NativePass,
+    NativeSupportEdge,
+    NativeSupportLinkage,
+    NativeSupportReceiver,
+    NativeSupportRole,
+    boundaryTypesWithSystemList,
+    canonicalSystemListIntType,
+    nativeCallShape,
+    resolveBoundaryTypeDefIds,
+    supportEdgesForBoundary,
+    validNativeSupportEdge
+};
+import mir::reader::reader {
+    Constant,
+    MirBlock,
+    Operand,
+    Rvalue,
+    Statement,
+    Terminator,
+    noProgram
+};
+import mir::verify::verify { verifyProviderExportNonDirectUses };
+
+fn fail(msg: &Str<'static>) -> Int ~ {
+    d0 = "FAIL native_abi_widening: ".printError();
+    d1 = msg.printError();
+    d2 = "\n".printError();
+    return 1;
+};
+
+fn failDetail(msg: &Str<'static>, out: &ExecOut) -> Int ~ {
+    d0 = fail(msg);
+    d1 = "--- stdout ---\n".printError();
+    d2 = out.stdout.printError();
+    d3 = "--- stderr ---\n".printError();
+    d4 = out.stderr.printError();
+    return 1;
+};
+
+fn writeStr<'a>(path: &String, text: &Str<'a>) -> Bool ~ {
+    return writeFileMode(path, text.toString(), 420);
+};
+
+fn runCmd(exe: &String, args: &List<String>) -> ExecOut ~ {
+    bad = ExecOut { ok: false, exitedZero: false, signaled: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    outR = Memfd::create("nw-out", false);
+    if outR is Result::Err { return bad; };
+    outM = outR.unwrap();
+    errR = Memfd::create("nw-err", false);
+    if errR is Result::Err { return bad; };
+    errM = errR.unwrap();
+    cmd = Command::new(exe.asStr())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::fromRawFd(outM.asRawFd()))
+        .stderr(Stdio::fromRawFd(errM.asRawFd()));
+    sr = cmd.status();
+    if sr is Result::Err { return bad; };
+    st = (sr as Result::Ok).value;
+    if (outM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) || (errM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) {
+        return bad;
+    };
+    outRead = readAll(&mut outM, 67108864);
+    errRead = readAll(&mut errM, 16777216);
+    if (outRead is Result::Err) || (errRead is Result::Err) { return bad; };
+    return execOutFromStatus(st, String::fromBytes((outRead as Result::Ok).value), String::fromBytes((errRead as Result::Ok).value));
+};
+
+fn runCmdWithStdin(exe: &String, args: &List<String>, input: &String) -> ExecOut ~ {
+    bad = ExecOut { ok: false, exitedZero: false, signaled: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    inR = Memfd::create("nw-in", false);
+    if inR is Result::Err { return bad; };
+    inM = inR.unwrap();
+    wIn = writeAll(&mut inM, input.asStr().bytes);
+    if (wIn is Result::Err) || (inM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) { return bad; };
+    outR = Memfd::create("nw-out", false);
+    if outR is Result::Err { return bad; };
+    outM = outR.unwrap();
+    errR = Memfd::create("nw-err", false);
+    if errR is Result::Err { return bad; };
+    errM = errR.unwrap();
+    cmd = Command::new(exe.asStr())
+        .args(args)
+        .stdin(Stdio::fromRawFd(inM.asRawFd()))
+        .stdout(Stdio::fromRawFd(outM.asRawFd()))
+        .stderr(Stdio::fromRawFd(errM.asRawFd()));
+    sr = cmd.status();
+    if sr is Result::Err { return bad; };
+    st = (sr as Result::Ok).value;
+    if (outM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) || (errM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) {
+        return bad;
+    };
+    outRead = readAll(&mut outM, 67108864);
+    errRead = readAll(&mut errM, 16777216);
+    if (outRead is Result::Err) || (errRead is Result::Err) { return bad; };
+    return execOutFromStatus(st, String::fromBytes((outRead as Result::Ok).value), String::fromBytes((errRead as Result::Ok).value));
+};
+
+fn lineValue<'a>(text: &String, prefix: &Str<'a>) -> String ~ {
+    n = size(&text.bytes);
+    pos = 0;
+    while pos < n [{ affirm pos >= 0; affirm pos <= n; }] ~ {
+        nl = text.find(toByte(10), pos);
+        line = text.sub(pos, nl);
+        rest = line.stripPrefix(prefix);
+        if rest is Option::Some {
+            return (rest as Option::Some).value.toString();
+        };
+        pos = if nl < n { nl + 1 } else { n };
+    };
+    return String::new();
+};
+
+fn replaceAllStr<'a, 'b>(src: &String, needle: Str<'a>, repl: Str<'b>) -> String ~ {
+    n = size(&src.bytes);
+    nLen = needle.bytes.len;
+    if nLen = 0 || nLen > n { return clone(*src); };
+    out = String { bytes: List::withCapacity(n) };
+    pos = 0;
+    while pos < n [{ affirm pos >= 0; affirm pos <= n; }] ~ {
+        hit = src.findStr(needle, pos);
+        if hit >= pos && hit <= n - nLen {
+            seg = src.sub(pos, hit);
+            d0 = out.pushStrView(seg);
+            d1 = out.pushStrView(repl);
+            pos = hit + nLen;
+        } else {
+            tail = src.sub(pos, n);
+            d2 = out.pushStrView(tail);
+            pos = n;
+        };
+    };
+    return out;
+};
+
+fn libBuildArgs(repoRoot: &String, cacheDir: &String, pkgDir: &String, pkgName: &String, exports: &List<String>) -> List<String> ~ {
+    let args: List<String> = [
+        String::fromStr("--repo-root"), clone(*repoRoot),
+        String::fromStr("--cache-dir"), clone(*cacheDir),
+        String::fromStr("lib-build"), clone(*pkgDir),
+        String::fromStr("--package"), clone(*pkgName)
+    ];
+    for ex in exports {
+        args.push(String::fromStr("--export"));
+        args.push(clone(ex));
+    };
+    return args;
+};
+
+fn consumerArgs(repoRoot: &String, cacheDir: &String, globals: &List<String>, cmd: &Str<'static>, target: &String, extra: &List<String>) -> List<String> ~ {
+    let args: List<String> = [
+        String::fromStr("--repo-root"), clone(*repoRoot),
+        String::fromStr("--cache-dir"), clone(*cacheDir)
+    ];
+    for g in globals { args.push(clone(g)); };
+    args.push(cmd.toString());
+    args.push(clone(*target));
+    for e in extra { args.push(clone(e)); };
+    return args;
+};
+
+fn testAll() -> Int ~ {
+    binEnv = getEnvStr("TERSUS_BIN");
+    rootEnv = getEnvStr("TERSUS_ROOT");
+    if !binEnv.ok || size(&binEnv.value.bytes) = 0 {
+        return fail("TERSUS_BIN must be set");
+    };
+    tersusBin = binEnv.value;
+    repoRoot = if rootEnv.ok && size(&rootEnv.value.bytes) > 0 { rootEnv.value } else { String::fromStr(".") };
+
+    work = "/tmp/tersus-native-abi-widening-test-".concatString(String::fromInt(id()));
+    dClean = removeTree(&work, 8);
+    if !ensureDir(&work) { return fail("could not create work dir"); };
+    cacheDir = joinPathStr(&work, "cache");
+    consDir = joinPathStr(&work, "consumers");
+    if !ensureDir(&cacheDir) || !ensureDir(&consDir) { return fail("could not create work subdirs"); };
+    let noExtra: List<String> = [];
+
+    // =========================================================================
+    // Test 1: (Addr<Int>, Bool) round-trip + pointer-preserving packing + wide
+    //         sret + zero-size sret + aliasing result storage + direct internal call
+    // =========================================================================
+    pairSrc = joinPathStr(&work, "pairpkg_src");
+    pairPkg = joinPathStr(&pairSrc, "pairpkg");
+    pairApi = joinPathStr(&pairPkg, "api");
+    if !ensureDir(&pairApi) { return fail("create pairpkg dirs"); };
+    if !writeStr(joinPathStr(&pairPkg, "package.tersus"), "\n") { return fail("write pairpkg marker"); };
+    if !writeStr(joinPathStr(&pairApi, "api.tersus"),
+        String::fromStr("fn flipPair(p: (Addr<Int>, Bool)) -> (Addr<Int>, Bool) [{ }] [{ }] {\n")
+        .concatStr("    return (p.0, !p.1);\n")
+        .concatStr("};\n")
+        .concatStr("fn swapOrUpdate(p: &(Addr<Int>, Bool)) -> (Addr<Int>, Bool) [{ }] [{ }] {\n")
+        .concatStr("    return ((*p).0, !(*p).1);\n")
+        .concatStr("};\n")
+        .concatStr("fn flipMut(p: &mut (Addr<Int>, Bool)) -> (Addr<Int>, Bool) writes(p) [{ }] [{ }] {\n")
+        .concatStr("    cur = *p;\n")
+        .concatStr("    next = (cur.0, !cur.1);\n")
+        .concatStr("    *p = next;\n")
+        .concatStr("    return next;\n")
+        .concatStr("};\n")
+        .concatStr("fn callDirectInternal(p: (Addr<Int>, Bool)) -> (Addr<Int>, Bool) [{ }] [{ }] {\n")
+        .concatStr("    mid = flipPair(p);\n")
+        .concatStr("    return flipPair(mid);\n")
+        .concatStr("};\n")
+        .concatStr("fn packPtrInt(p: (Addr<Int>, Int)) -> (Addr<Int>, Int) [{ }] [{ }] {\n")
+        .concatStr("    return (p.0, p.1 +| 10);\n")
+        .concatStr("};\n")
+        .concatStr("fn wideTuple(t: (Int, Int, Int, Int)) -> (Int, Int, Int, Int) [{ }] [{ }] {\n")
+        .concatStr("    return (t.3, t.2, t.1, t.0);\n")
+        .concatStr("};\n")
+        .concatStr("fn unitFn(x: Int) -> () [{ }] [{ }] {\n")
+        .concatStr("    return ();\n")
+        .concatStr("};\n")
+        .concatStr("fn readI128Ref(x: &I128) -> I128 [{ }] [{ }] {\n")
+        .concatStr("    return *x;\n")
+        .concatStr("};\n")
+        .concatStr("fn readU128Ref(x: &U128) -> U128 [{ }] [{ }] {\n")
+        .concatStr("    return *x;\n")
+        .concatStr("};\n")
+        .concatStr("fn flipAddrI128(p: &(Addr<Int>, I128)) -> (Addr<Int>, I128) [{ }] [{ }] {\n")
+        .concatStr("    return ((*p).0, (*p).1 +% 1i128);\n")
+        .concatStr("};\n").asStr()
+    ) { return fail("write pairpkg/api/api.tersus"); };
+
+    lbPair = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &pairPkg, String::fromStr("pairpkg"), [
+        String::fromStr("pairpkg::api::flipPair"),
+        String::fromStr("pairpkg::api::swapOrUpdate"),
+        String::fromStr("pairpkg::api::flipMut"),
+        String::fromStr("pairpkg::api::callDirectInternal"),
+        String::fromStr("pairpkg::api::packPtrInt"),
+        String::fromStr("pairpkg::api::wideTuple"),
+        String::fromStr("pairpkg::api::unitFn"),
+        String::fromStr("pairpkg::api::readI128Ref"),
+        String::fromStr("pairpkg::api::readU128Ref"),
+        String::fromStr("pairpkg::api::flipAddrI128")
+    ]));
+    if !lbPair.ok || !lbPair.exitedZero || !lbPair.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1: pairpkg lib-build failed", &lbPair);
+    };
+    pairKey = lineValue(&lbPair.stdout, "ARTIFACT_KEY=");
+    if size(&pairKey.bytes) != 64 {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1: missing pairpkg ARTIFACT_KEY", &lbPair);
+    };
+
+    // Physically DELETE provider source directory before consumer check/build/run!
+    dDelPair = removeTree(&pairSrc, 8);
+    if isDir(&pairSrc) || isDir(&pairPkg) {
+        dRm = removeTree(&work, 8);
+        return fail("Test 1: failed to delete pairpkg source directory");
+    };
+
+    consPair = joinPathStr(&consDir, "cons_pair.tersus");
+    if !writeStr(&consPair,
+        String::fromStr("import pairpkg::api { flipPair, swapOrUpdate, flipMut, callDirectInternal, packPtrInt, wideTuple, unitFn, readI128Ref, readU128Ref, flipAddrI128 };\n")
+        .concatStr("a0 = Addr::fromInt(4096);\n")
+        .concatStr("p = (a0, true);\n")
+        .concatStr("// Aliasing by-value sret: dest == input local\n")
+        .concatStr("p = flipPair(p);\n")
+        .concatStr("// Aliasing shared-borrow sret: dest == borrowed local\n")
+        .concatStr("p = swapOrUpdate(&p);\n")
+        .concatStr("// Aliasing mut-borrow sret: dest == mut-borrowed local\n")
+        .concatStr("p = flipMut(&mut p);\n")
+        .concatStr("// Provider-internal direct call to flipPair (two flips -> unchanged)\n")
+        .concatStr("p = callDirectInternal(p);\n")
+        .concatStr("addrOut = Addr::toInt(p.0);\n")
+        .concatStr("flagBonus = if !p.1 { 1 } else { 1000 };\n")
+        .concatStr("pi = packPtrInt((a0, 7));\n")
+        .concatStr("piScore = if Addr::toInt(pi.0) = 4096 { pi.1 } else { 10000 };\n")
+        .concatStr("w = (1, 2, 3, 4);\n")
+        .concatStr("w = wideTuple(w);\n")
+        .concatStr("wScore = w.0 *| 1000 +| w.1 *| 100 +| w.2 *| 10 +| w.3;\n")
+        .concatStr("u = unitFn(9);\n")
+        .concatStr("// Constant &I128 / &U128 (align 16, 16-byte temp) and aliasing align-16 (Addr<Int>, I128) sret\n")
+        .concatStr("ci = readI128Ref(100000000000000000000000i128);\n")
+        .concatStr("cu = readU128Ref(340282366920938463463374607431768211455u128);\n")
+        .concatStr("q = (a0, 100000000000000000000000i128);\n")
+        .concatStr("q = flipAddrI128(&q);\n")
+        .concatStr("i128Score = if ci = 100000000000000000000000i128 && cu = 340282366920938463463374607431768211455u128 && Addr::toInt(q.0) = 4096 && q.1 = 100000000000000000000001i128 { 100 } else { 99999 };\n")
+        .concatStr("return addrOut +| flagBonus +| piScore +| wScore +| i128Score;\n").asStr()
+    ) { return fail("write cons_pair.tersus"); };
+
+    pairFlags = [
+        String::fromStr("--freestanding-checked"),
+        String::fromStr("--native-package"),
+        "pairpkg=".concatString(&pairKey),
+    ];
+    outPairChk = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &pairFlags, "check", &consPair, &noExtra));
+    if !outPairChk.ok || !outPairChk.exitedZero || !outPairChk.stdout.contains("OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1: source-free pairpkg consumer check failed", &outPairChk);
+    };
+    pairExe = joinPathStr(&work, "cons_pair_exe");
+    outPairBld = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &pairFlags, "build", &consPair, [String::fromStr("-o"), clone(pairExe)]));
+    if !outPairBld.ok || !outPairBld.exitedZero || !isFile(&pairExe) {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1: source-free pairpkg consumer build failed", &outPairBld);
+    };
+    pairAud = auditElfPath(&pairExe);
+    if !pairAud.ok {
+        dRm = removeTree(&work, 8);
+        return fail("Test 1: ET_EXEC audit failed on pairpkg consumer executable");
+    };
+    // Expected: 4096 + 1 + 17 + 4321 + 100 = 8535
+    runPairExe = runCmd(&pairExe, &noExtra);
+    if !runPairExe.ok || !runPairExe.exitedZero || !runPairExe.stdout.eqStr("8535\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1: pairpkg executable output mismatch (expected 8535)", &runPairExe);
+    };
+    outPairRun = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &pairFlags, "run", &consPair, &noExtra));
+    if !outPairRun.ok || !outPairRun.exitedZero || !outPairRun.stdout.eqStr("8535\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1: pairpkg consumer run output mismatch (expected 8535)", &outPairRun);
+    };
+
+    // =========================================================================
+    // Test 2: Provider-internal non-direct uses of an export whose boundary and
+    //         private conventions differ MUST BE REFUSED by lib-build!
+    // =========================================================================
+    // 2a: Constant::CFn passed as argument to a higher-order helper
+    nd2aSrc = joinPathStr(&work, "nd2a_src");
+    nd2aPkg = joinPathStr(&nd2aSrc, "nd2a");
+    nd2aApi = joinPathStr(&nd2aPkg, "api");
+    if !ensureDir(&nd2aApi) { return fail("create nd2a dirs"); };
+    if !writeStr(joinPathStr(&nd2aPkg, "package.tersus"), "\n") { return fail("write nd2a marker"); };
+    if !writeStr(joinPathStr(&nd2aApi, "api.tersus"),
+        String::fromStr("fn flipPair(p: (Addr<Int>, Bool)) -> (Addr<Int>, Bool) [{ }] [{ }] { return (p.0, !p.1); };\n")
+        .concatStr("@noinline\n")
+        .concatStr("fn applyPair(f: fn((Addr<Int>, Bool)) -> (Addr<Int>, Bool), p: (Addr<Int>, Bool)) -> (Addr<Int>, Bool) [{ }] [{ }] { return f(p); };\n")
+        .concatStr("fn badUse(p: (Addr<Int>, Bool)) -> (Addr<Int>, Bool) [{ }] [{ }] { return applyPair(flipPair, p); };\n").asStr()
+    ) { return fail("write nd2a api"); };
+    lbNd2a = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &nd2aPkg, String::fromStr("nd2a"), [
+        String::fromStr("nd2a::api::flipPair"),
+        String::fromStr("nd2a::api::badUse")
+    ]));
+    if lbNd2a.exitedZero || !lbNd2a.stderr.contains("boundary/private ABI mismatch") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 2a: provider Constant::CFn call-arg use of differing export was not refused", &lbNd2a);
+    };
+
+    // 2b: Constant::CFn stored into a function-typed variable and called indirectly
+    nd2bSrc = joinPathStr(&work, "nd2b_src");
+    nd2bPkg = joinPathStr(&nd2bSrc, "nd2b");
+    nd2bApi = joinPathStr(&nd2bPkg, "api");
+    if !ensureDir(&nd2bApi) { return fail("create nd2b dirs"); };
+    if !writeStr(joinPathStr(&nd2bPkg, "package.tersus"), "\n") { return fail("write nd2b marker"); };
+    if !writeStr(joinPathStr(&nd2bApi, "api.tersus"),
+        String::fromStr("fn flipPair(p: (Addr<Int>, Bool)) -> (Addr<Int>, Bool) [{ }] [{ }] { return (p.0, !p.1); };\n")
+        .concatStr("fn idPair(p: (Addr<Int>, Bool)) -> (Addr<Int>, Bool) [{ }] [{ }] { return p; };\n")
+        .concatStr("fn badIndirect(cond: Bool, p: (Addr<Int>, Bool)) -> (Addr<Int>, Bool) [{ }] [{ }] {\n")
+        .concatStr("    f = if cond { flipPair } else { idPair };\n")
+        .concatStr("    return f(p);\n")
+        .concatStr("};\n").asStr()
+    ) { return fail("write nd2b api"); };
+    lbNd2b = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &nd2bPkg, String::fromStr("nd2b"), [
+        String::fromStr("nd2b::api::flipPair"),
+        String::fromStr("nd2b::api::badIndirect")
+    ]));
+    if lbNd2b.exitedZero || !lbNd2b.stderr.contains("boundary/private ABI mismatch") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 2b: provider indirect function-variable call to differing export was not refused", &lbNd2b);
+    };
+
+    // 2c: Struct-stored function constant + direct PackClosure/SpawnTask trampoline MIR refusal
+    nd2cSrc = joinPathStr(&work, "nd2c_src");
+    nd2cPkg = joinPathStr(&nd2cSrc, "nd2c");
+    nd2cApi = joinPathStr(&nd2cPkg, "api");
+    if !ensureDir(&nd2cApi) { return fail("create nd2c dirs"); };
+    if !writeStr(joinPathStr(&nd2cPkg, "package.tersus"), "\n") { return fail("write nd2c marker"); };
+    if !writeStr(joinPathStr(&nd2cApi, "api.tersus"),
+        String::fromStr("struct Holder { cb: fn((Addr<Int>, Bool)) -> (Addr<Int>, Bool) };\n")
+        .concatStr("fn flipPair(p: (Addr<Int>, Bool)) -> (Addr<Int>, Bool) [{ }] [{ }] { return (p.0, !p.1); };\n")
+        .concatStr("fn badWrap(p: (Addr<Int>, Bool)) -> (Addr<Int>, Bool) [{ }] [{ }] {\n")
+        .concatStr("    h = Holder { cb: flipPair };\n")
+        .concatStr("    f = h.cb;\n")
+        .concatStr("    return f(p);\n")
+        .concatStr("};\n").asStr()
+    ) { return fail("write nd2c api"); };
+    lbNd2c = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &nd2cPkg, String::fromStr("nd2c"), [
+        String::fromStr("nd2c::api::flipPair"),
+        String::fromStr("nd2c::api::badWrap")
+    ]));
+    if lbNd2c.exitedZero || !lbNd2c.stderr.contains("boundary/private ABI mismatch") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 2c: provider struct-stored fn constant of differing export was not refused", &lbNd2c);
+    };
+
+    // Direct verifier check: PackClosure trampoline targeting a differing-convention export MUST be refused
+    trampProg = noProgram();
+    trampBlock = MirBlock {
+        id: 0,
+        stmts: [
+            Statement::Assign {
+                local: 2,
+                rv: Rvalue::PackClosure {
+                    env: Operand::Copy { local: 1 },
+                    defId: 0 - 1,
+                    thunk: String::fromStr("pkg$flipPair")
+                }
+            }
+        ],
+        term: Terminator::Return
+    };
+    trampProg.entry.blocks.push(trampBlock);
+    let diffSet: HashSet<String> = HashSet::new();
+    diffSet.insert(String::fromStr("pkg$flipPair"));
+    trampProb = verifyProviderExportNonDirectUses(&trampProg, &diffSet);
+    if !trampProb.contains("boundary/private ABI mismatch") {
+        dRm = removeTree(&work, 8);
+        return fail("Test 2c: PackClosure trampoline targeting differing export was not refused by verifier");
+    };
+
+    // =========================================================================
+    // Test 3: Explicit System-specialized List<Int, System> (source-free) +
+    //         generated Drop/Clone IR & role verification + independent clone
+    //         mutation + resize + checked runtime leak/double-free check +
+    //         refusal when ONLY the support convention changes!
+    // =========================================================================
+    listSrc = joinPathStr(&work, "listpkg_src");
+    listPkg = joinPathStr(&listSrc, "listpkg");
+    listApi = joinPathStr(&listPkg, "api");
+    if !ensureDir(&listApi) { return fail("create listpkg dirs"); };
+    if !writeStr(joinPathStr(&listPkg, "package.tersus"), "\n") { return fail("write listpkg marker"); };
+    if !writeStr(joinPathStr(&listApi, "api.tersus"),
+        String::fromStr("import std::core::ownership { System };\n")
+        .concatStr("fn mkList(n: Int) -> List<Int, System> [{ affirm n >= 0; affirm n <= 1000; }] [{ }] {\n")
+        .concatStr("    let out: List<Int, System> = [];\n")
+        .concatStr("    i = 0;\n")
+        .concatStr("    while i < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {\n")
+        .concatStr("        out.push(i);\n")
+        .concatStr("        i = i + 1;\n")
+        .concatStr("    };\n")
+        .concatStr("    return out;\n")
+        .concatStr("};\n")
+        .concatStr("fn lenList(xs: &List<Int, System>) -> Int [{ }] [{ affirm return >= 0; }] {\n")
+        .concatStr("    return size(xs);\n")
+        .concatStr("};\n")
+        .concatStr("fn sumList(xs: &List<Int, System>) -> Int [{ }] [{ }] {\n")
+        .concatStr("    total = 0;\n")
+        .concatStr("    i = 0;\n")
+        .concatStr("    n = size(xs);\n")
+        .concatStr("    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(xs); }] shrinks n - i {\n")
+        .concatStr("        total = total +| get(xs, i);\n")
+        .concatStr("        i = i + 1;\n")
+        .concatStr("    };\n")
+        .concatStr("    return total;\n")
+        .concatStr("};\n")
+        .concatStr("fn pushGrow(xs: &mut List<Int, System>, count: Int) -> Int writes(xs) [{ affirm count >= 0; affirm count <= 1000; }] [{ }] {\n")
+        .concatStr("    i = 0;\n")
+        .concatStr("    while i < count [{ affirm i >= 0; affirm i <= count; }] shrinks count - i {\n")
+        .concatStr("        xs.push(10 + i);\n")
+        .concatStr("        i = i + 1;\n")
+        .concatStr("    };\n")
+        .concatStr("    return size(xs);\n")
+        .concatStr("};\n")
+        .concatStr("fn cloneList(xs: &List<Int, System>) -> List<Int, System> [{ }] [{ }] {\n")
+        .concatStr("    return clone(xs);\n")
+        .concatStr("};\n")
+        .concatStr("fn consumeList(xs: List<Int, System>) -> Int [{ }] [{ }] {\n")
+        .concatStr("    return sumList(&xs);\n")
+        .concatStr("};\n")
+        .concatStr("fn makeListPair(n: Int, flag: Bool) -> (List<Int, System>, Bool) [{ affirm n >= 0; affirm n <= 1000; }] [{ }] {\n")
+        .concatStr("    return (mkList(n), flag);\n")
+        .concatStr("};\n")
+        .concatStr("fn readAddrList(a: Addr<List<Int, System>>) -> Int [{ }] [{ }] {\n")
+        .concatStr("    return Addr::toInt(a);\n")
+        .concatStr("};\n").asStr()
+    ) { return fail("write listpkg/api/api.tersus"); };
+
+    lbList = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &listPkg, String::fromStr("listpkg"), [
+        String::fromStr("listpkg::api::mkList"),
+        String::fromStr("listpkg::api::lenList"),
+        String::fromStr("listpkg::api::sumList"),
+        String::fromStr("listpkg::api::pushGrow"),
+        String::fromStr("listpkg::api::cloneList"),
+        String::fromStr("listpkg::api::consumeList"),
+        String::fromStr("listpkg::api::makeListPair"),
+        String::fromStr("listpkg::api::readAddrList")
+    ]));
+    if !lbList.ok || !lbList.exitedZero || !lbList.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3a: listpkg lib-build failed", &lbList);
+    };
+    listKey = lineValue(&lbList.stdout, "ARTIFACT_KEY=");
+    if size(&listKey.bytes) != 64 {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3a: missing listpkg ARTIFACT_KEY", &lbList);
+    };
+
+    // Physically DELETE listpkg source dir before consumer check/build/run!
+    dDelList = removeTree(&listSrc, 8);
+    if isDir(&listSrc) || isDir(&listPkg) {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3a: failed to delete listpkg source directory");
+    };
+
+    consList = joinPathStr(&consDir, "cons_list.tersus");
+    if !writeStr(&consList,
+        String::fromStr("import std::core::ownership { System };\n")
+        .concatStr("import listpkg::api { mkList, lenList, sumList, pushGrow, cloneList, consumeList, makeListPair, readAddrList };\n")
+        .concatStr("fn passAddrViaRef(ra: &Addr<List<Int, System>>) -> Int [{ }] [{ }] {\n")
+        .concatStr("    return readAddrList(ra);\n")
+        .concatStr("};\n")
+        .concatStr("xs = mkList(4);\n")
+        .concatStr("// Independent clones: one cloned in consumer, one cloned in provider\n")
+        .concatStr("ys = clone(xs);\n")
+        .concatStr("zs = cloneList(&xs);\n")
+        .concatStr("// Mutate consumer clone ys independently\n")
+        .concatStr("if size(&ys) > 0 { ys.set(0, 100); };\n")
+        .concatStr("ys.push(200);\n")
+        .concatStr("// Resize provider clone zs past capacity across multiple reallocs\n")
+        .concatStr("zLen = pushGrow(&mut zs, 20);\n")
+        .concatStr("// Verify original xs was NOT mutated by ys or zs! sum(0..4) = 6, len = 4\n")
+        .concatStr("origLen = lenList(&xs);\n")
+        .concatStr("origSum = sumList(&xs);\n")
+        .concatStr("// Resize xs in consumer across reallocs, then transfer ownership to provider to drop\n")
+        .concatStr("k = 0;\n")
+        .concatStr("while k < 16 [{ affirm k >= 0; affirm k <= 16; }] shrinks 16 - k {\n")
+        .concatStr("    xs.push(1);\n")
+        .concatStr("    k = k + 1;\n")
+        .concatStr("};\n")
+        .concatStr("consumedSum = consumeList(xs);\n")
+        .concatStr("// 32-byte sret tuple carrying owned List<Int, System>\n")
+        .concatStr("(ps, pf) = makeListPair(5, true);\n")
+        .concatStr("pSum = if pf { sumList(&ps) } else { 0 };\n")
+        .concatStr("// Auto-deref &Addr<List<Int, System>> -> Direct Addr<List<Int, System>> across native boundary\n")
+        .concatStr("let aList: Addr<List<Int, System>> = Addr::fromInt(8192);\n")
+        .concatStr("addrVal = passAddrViaRef(&aList);\n")
+        .concatStr("ySum = sumList(&ys);\n")
+        .concatStr("zSum = sumList(&zs);\n")
+        .concatStr("// Expected: origLen(4) + origSum(6) + consumedSum(22) + pSum(10) + ySum(306) + zLen(24) + zSum(396) + addrVal(8192) = 8960\n")
+        .concatStr("return origLen +| origSum +| consumedSum +| pSum +| ySum +| zLen +| zSum +| addrVal;\n").asStr()
+    ) { return fail("write cons_list.tersus"); };
+
+    listFlags = [
+        String::fromStr("--freestanding-checked"),
+        String::fromStr("--native-package"),
+        "listpkg=".concatString(&listKey),
+    ];
+    outListChk = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &listFlags, "check", &consList, &noExtra));
+    if !outListChk.ok || !outListChk.exitedZero || !outListChk.stdout.contains("OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3a: source-free listpkg consumer check failed", &outListChk);
+    };
+    listExe = joinPathStr(&work, "cons_list_exe");
+    outListBld = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &listFlags, "build", &consList, [String::fromStr("-o"), clone(listExe)]));
+    if !outListBld.ok || !outListBld.exitedZero || !isFile(&listExe) {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3a: source-free listpkg consumer build failed", &outListBld);
+    };
+    listAud = auditElfPath(&listExe);
+    if !listAud.ok {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3a: ET_EXEC audit failed on listpkg consumer executable");
+    };
+    runListExe = runCmd(&listExe, &noExtra);
+    if !runListExe.ok || !runListExe.exitedZero || !runListExe.stdout.eqStr("8960\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3a: checked-runtime listpkg executable failed or output mismatch (expected 8960)", &runListExe);
+    };
+    outListRun = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &listFlags, "run", &consList, &noExtra));
+    if !outListRun.ok || !outListRun.exitedZero || !outListRun.stdout.eqStr("8960\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3a: checked-runtime listpkg consumer run failed (expected 8960)", &outListRun);
+    };
+
+    // 3b: Unit & IR verification of generated Drop/Clone support roles and conventions
+    badDropAsShared = NativeSupportEdge {
+        ownerType: String::fromStr("std$core$types$List<Int>"),
+        role: NativeSupportRole::DropInPlace,
+        receiver: NativeSupportReceiver::SharedRefPtr,
+        resultPass: NativePass::Direct { llvm: String::fromStr("i64") },
+        linkage: NativeSupportLinkage::CoLocatedInternal
+    };
+    vBadDrop = validNativeSupportEdge(&badDropAsShared);
+    if vBadDrop is Result::Ok || !(vBadDrop as Result::Err).error.contains("shared loan") {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3b: DropInPlace classified as SharedRefPtr was not refused");
+    };
+
+    shapeTypes = boundaryTypesWithSystemList([]);
+    baseListTy = canonicalSystemListIntType();
+    listTy = resolveBoundaryTypeDefIds(&shapeTypes, &baseListTy);
+    mkParams = [NativeParam { ty: Type::TInt, mode: NativeMode::Owned }];
+    mkRetOpt = Option::Some { value: clone(listTy) };
+    mkShapeRes = nativeCallShape(&shapeTypes, &mkParams, clone(mkRetOpt));
+    mkSupRes = supportEdgesForBoundary(&shapeTypes, &mkParams, &mkRetOpt);
+    if mkShapeRes is Result::Err || mkSupRes is Result::Err {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3b: could not compute native shape/support for mkList");
+    };
+    mkShape = (mkShapeRes as Result::Ok).value;
+    mkSup = (mkSupRes as Result::Ok).value;
+    if size(&mkSup) != 2 {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3b: expected DropInPlace + CloneCall support edges for List<Int, System>");
+    };
+    altSup = clone(mkSup);
+    altCloneEdge = NativeSupportEdge {
+        ownerType: String::fromStr("std$core$types$List<Int>"),
+        role: NativeSupportRole::CloneCall,
+        receiver: NativeSupportReceiver::SharedRefPtr,
+        resultPass: NativePass::Indirect,
+        linkage: NativeSupportLinkage::CoLocatedInternal
+    };
+    altSup.set(1, altCloneEdge);
+    natOrig = NativeInterface {
+        declaration: String::fromStr("listpkg$api$mkList"),
+        symbol: String::fromStr("__tersus_native_v1_listpkg_dapi_dmkList"),
+        runtime: String::fromStr("rt-sha"),
+        shape: clone(mkShape),
+        support: mkSup
+    };
+    natAlt = NativeInterface {
+        declaration: String::fromStr("listpkg$api$mkList"),
+        symbol: String::fromStr("__tersus_native_v1_listpkg_dapi_dmkList"),
+        runtime: String::fromStr("rt-sha"),
+        shape: mkShape,
+        support: altSup
+    };
+    if nativeFingerprint(&natOrig) = nativeFingerprint(&natAlt) {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3b: changing ONLY a support convention did not change nativeFingerprint");
+    };
+
+    // Inspect generated Drop/Clone IR directly on a minimal List<Int, System> program
+    irProbe = joinPathStr(&consDir, "ir_probe.tersus");
+    if !writeStr(&irProbe,
+        String::fromStr("import std::core::ownership { System };\n")
+        .concatStr("let xs: List<Int, System> = [1, 2];\n")
+        .concatStr("ys = clone(xs);\n")
+        .concatStr("return size(&xs) +| size(&ys);\n").asStr()
+    ) { return fail("write ir_probe.tersus"); };
+    outIr = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &noExtra, "llvm", &irProbe, &noExtra));
+    if !outIr.ok || !outIr.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3b: llvm probe for List<Int, System> failed", &outIr);
+    };
+    if !outIr.stdout.contains("define hidden i64 @\"fn.<std$core$types$List as std$core$ownership$Drop>::drop<Int>\"(ptr nonnull dereferenceable(24) align 8 ")
+        || outIr.stdout.contains("Drop>::drop<Int>\"(ptr readonly ") {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3b: generated List<Int> Drop::drop IR must take mutable in-place ptr (never readonly/shared)");
+    };
+    if !outIr.stdout.contains("define hidden { ptr, i64, i64 } @\"fn.<std$core$types$List as std$core$ownership$Clone>::clone[Int]\"(ptr readonly nonnull dereferenceable(24) align 8 ") {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3b: generated List<Int> Clone::clone IR did not match expected ptr -> { ptr, i64, i64 } convention");
+    };
+
+    // Direct E0 boundary-emission test: passing a TRef(TAddr(erased List<Int>)) local directly to a
+    // boundary export taking Direct Addr<List<Int, System>> must auto-deref via sameBoundaryType
+    // (two loads: load TRef ptr from %l.2, then load Addr value from that ptr before the call).
+    derefMir = String::fromStr("pass emit lib-export \"listpkg$api$readAddrList\" \"__tersus_native_v1_listpkg_dapi_dreadAddrList\" lib-export \"listpkg$api$callFromRef\" \"__tersus_native_v1_listpkg_dapi_dcallFromRef\"\n")
+        .concatStr("tersus-mir 1\n")
+        .concatStr("defs 3\n")
+        .concatStr("def 0 fn \"listpkg$api$readAddrList\" \"readAddrList\" \"listpkg\" \"api\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\n")
+        .concatStr("def 1 fn \"listpkg$api$callFromRef\" \"callFromRef\" \"listpkg\" \"api\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\n")
+        .concatStr("def 2 entry \"main\" \"main\" \"\" \"\" \"\" 3 1 -1 -1 -1 \"\" 0 0 0 0\n")
+        .concatStr("function \"listpkg$api$readAddrList\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\n")
+        .concatStr("fnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 0\n")
+        .concatStr("local 0 return none int\n")
+        .concatStr("local 1 user some \"a\" addr named \"std$core$types$List\" 2 type int region rsys\n")
+        .concatStr("block 0\n")
+        .concatStr("assign 0 use const int 0\n")
+        .concatStr("return\n")
+        .concatStr("end\n")
+        .concatStr("function \"listpkg$api$callFromRef\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\n")
+        .concatStr("fnmeta kind fn span 2 1 extern none flags 0 0 attrs 0 def 1\n")
+        .concatStr("local 0 return none int\n")
+        .concatStr("local 1 user some \"ra\" ref addr named \"std$core$types$List<Int>\" 0\n")
+        .concatStr("block 0\n")
+        .concatStr("call const fn \"listpkg$api$readAddrList\" 1 copy 1 0 1\n")
+        .concatStr("block 1\n")
+        .concatStr("return\n")
+        .concatStr("end\n")
+        .concatStr("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\n")
+        .concatStr("fnmeta kind entry span 3 1 extern none flags 0 0 attrs 0 def 2\n")
+        .concatStr("local 0 return none int\n")
+        .concatStr("block 0\n")
+        .concatStr("assign 0 use const int 0\n")
+        .concatStr("return\n")
+        .concatStr("end\n");
+    outDerefEm = runCmdWithStdin(&tersusBin, [String::fromStr("__tersus_em")], &derefMir);
+    if !outDerefEm.ok || !outDerefEm.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3b: E0 emission failed on TRef(TAddr(erased List<Int>)) auto-deref probe", &outDerefEm);
+    };
+    emIr = outDerefEm.stdout;
+    emLen = size(&emIr.bytes);
+    emPos = 0;
+    inCallFromRef = false;
+    sawRefLoad = false;
+    sawDerefLoad = false;
+    sawCallWithDeref = false;
+    refReg = String::new();
+    derefReg = String::new();
+    while emPos < emLen [{ affirm emPos >= 0; affirm emPos <= emLen; }] ~ {
+        nl = emIr.find(toByte(10), emPos);
+        ln = emIr.sub(emPos, nl).toString();
+        if ln.contains("define i64 @__tersus_native_v1_listpkg_dapi_dcallFromRef(") {
+            inCallFromRef = true;
+        } else if inCallFromRef && ln.eqStr("}") {
+            inCallFromRef = false;
+        } else if inCallFromRef {
+            if !sawRefLoad && ln.contains(" = load ptr, ptr %l.1") {
+                eqPos = ln.findStr(" = load ptr, ptr %l.1", 0);
+                if eqPos > 0 {
+                    regStr = ln.sub(0, eqPos).toString();
+                    pPos = regStr.findStr("%", 0);
+                    if pPos >= 0 && pPos < size(&regStr.bytes) {
+                        refReg = regStr.sub(pPos, size(&regStr.bytes)).toString();
+                        sawRefLoad = true;
+                    };
+                };
+            } else if sawRefLoad && !sawDerefLoad {
+                wantLoad = " = load ptr, ptr ".concatString(&refReg);
+                if ln.contains(wantLoad.asStr()) {
+                    eqPos2 = ln.findStr(wantLoad.asStr(), 0);
+                    if eqPos2 > 0 {
+                        regStr2 = ln.sub(0, eqPos2).toString();
+                        pPos2 = regStr2.findStr("%", 0);
+                        if pPos2 >= 0 && pPos2 < size(&regStr2.bytes) {
+                            derefReg = regStr2.sub(pPos2, size(&regStr2.bytes)).toString();
+                            sawDerefLoad = true;
+                        };
+                    };
+                };
+            } else if sawDerefLoad {
+                wantCall = "call i64 @__tersus_native_v1_listpkg_dapi_dreadAddrList(ptr ".concatString(&derefReg).concatStr(")");
+                if ln.contains(wantCall.asStr()) {
+                    sawCallWithDeref = true;
+                };
+            };
+        };
+        emPos = if nl < emLen { nl + 1 } else { emLen };
+    };
+    if !sawRefLoad || !sawDerefLoad || !sawCallWithDeref {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3b: callBoundary did not auto-deref TRef(TAddr(erased List<Int>)) via double load before calling readAddrList", &outDerefEm);
+    };
+
+    // 3c: Manifest refusal when ONLY the support convention changes (same export signature & object.o!)
+    listRecDir = joinPathStr(&cacheDir, "native-artifacts-v1/records").concatStr("/").concat(&listKey);
+    origManRd = readFileAll(joinPathStr(&listRecDir, "manifest.rec"));
+    origObjRd = readFileAll(joinPathStr(&listRecDir, "object.o"));
+    if !origManRd.ok || !origObjRd.ok {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3c: could not read listpkg manifest.rec or object.o");
+    };
+    origMan = origManRd.value;
+    origObj = origObjRd.value;
+
+    // Tamper 1: alter ONLY Drop receiver from in-place-owned-ptr -> shared-ref-ptr, rekey manifest
+    if !origMan.contains("18:in-place-owned-ptr") {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3c: manifest missing in-place-owned-ptr support convention record");
+    };
+    tamperDropMan = replaceAllStr(&origMan, "18:in-place-owned-ptr", "14:shared-ref-ptr");
+    tamperDropKey = sha256String(&tamperDropMan);
+    tamperDropDir = joinPathStr(&cacheDir, "native-artifacts-v1/records").concatStr("/").concat(&tamperDropKey);
+    if !ensureDir(&tamperDropDir)
+        || !writeFileMode(joinPathStr(&tamperDropDir, "manifest.rec"), &tamperDropMan, 420)
+        || !writeFileMode(joinPathStr(&tamperDropDir, "object.o"), &origObj, 420) {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3c: could not stage tamperDrop artifact");
+    };
+    tamperDropFlags = [
+        String::fromStr("--native-package"),
+        "listpkg=".concatString(&tamperDropKey),
+    ];
+    outTamperDrop = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &tamperDropFlags, "check", &consList, &noExtra));
+    if outTamperDrop.exitedZero || !outTamperDrop.stderr.contains("shared loan") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3c: manifest with Drop classified as shared loan was not refused", &outTamperDrop);
+    };
+
+    // Tamper 2: alter ONLY Clone result pass from direct { ptr, i64, i64 } -> indirect, rekey manifest
+    if !origMan.contains("6:direct17:{ ptr, i64, i64 }") {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3c: manifest missing Clone direct { ptr, i64, i64 } support convention record");
+    };
+    tamperCloneMan = replaceAllStr(&origMan, "6:direct17:{ ptr, i64, i64 }", "8:indirect");
+    tamperCloneKey = sha256String(&tamperCloneMan);
+    tamperCloneDir = joinPathStr(&cacheDir, "native-artifacts-v1/records").concatStr("/").concat(&tamperCloneKey);
+    if !ensureDir(&tamperCloneDir)
+        || !writeFileMode(joinPathStr(&tamperCloneDir, "manifest.rec"), &tamperCloneMan, 420)
+        || !writeFileMode(joinPathStr(&tamperCloneDir, "object.o"), &origObj, 420) {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3c: could not stage tamperClone artifact");
+    };
+    tamperCloneFlags = [
+        String::fromStr("--native-package"),
+        "listpkg=".concatString(&tamperCloneKey),
+    ];
+    outTamperClone = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &tamperCloneFlags, "check", &consList, &noExtra));
+    if outTamperClone.exitedZero || !outTamperClone.stderr.contains("support convention mismatch") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3c: manifest with altered Clone support convention was not refused", &outTamperClone);
+    };
+
+    // =========================================================================
+    // Test 4: Non-System region deferral (bare List<Int>, <r: Alloc>, returning List<Int>)
+    // =========================================================================
+    regSrc = joinPathStr(&work, "regpkg_src");
+    regPkg = joinPathStr(&regSrc, "regpkg");
+    regApi = joinPathStr(&regPkg, "api");
+    if !ensureDir(&regApi) { return fail("create regpkg dirs"); };
+    if !writeStr(joinPathStr(&regPkg, "package.tersus"), "\n") { return fail("write regpkg marker"); };
+    if !writeStr(joinPathStr(&regApi, "api.tersus"),
+        String::fromStr("fn bareList(xs: &List<Int>) -> Int [{ }] [{ }] { return size(xs); };\n")
+        .concatStr("fn polyList<r: Alloc>(xs: &List<Int, r>) -> Int [{ }] [{ }] { return size(xs); };\n")
+        .concatStr("fn retBareList() -> List<Int> [{ }] [{ }] { let xs: List<Int> = []; return xs; };\n").asStr()
+    ) { return fail("write regpkg/api/api.tersus"); };
+
+    lbRegBare = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &regPkg, String::fromStr("regpkg"), [
+        String::fromStr("regpkg::api::bareList")
+    ]));
+    if lbRegBare.exitedZero || !lbRegBare.stderr.contains("non-System region") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 4a: bare region-polymorphic List<Int> export was not refused", &lbRegBare);
+    };
+
+    lbRegPoly = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &regPkg, String::fromStr("regpkg"), [
+        String::fromStr("regpkg::api::polyList")
+    ]));
+    if lbRegPoly.exitedZero || !lbRegPoly.stderr.contains("non-System region") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 4b: explicit <r: Alloc> region parameter export was not refused", &lbRegPoly);
+    };
+
+    lbRegRet = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &regPkg, String::fromStr("regpkg"), [
+        String::fromStr("regpkg::api::retBareList")
+    ]));
+    if lbRegRet.exitedZero || !lbRegRet.stderr.contains("non-System region") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 4c: returning non-System region List<Int> export was not refused", &lbRegRet);
+    };
+
+    dRmAll = removeTree(&work, 8);
+    "NATIVE_ABI_WIDENING_OK\n".print();
+    return 0;
+};
+
+rtEntryFinish(testAll());

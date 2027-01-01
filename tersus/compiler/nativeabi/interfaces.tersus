@@ -7,7 +7,7 @@ import data::ast::ast {
     AstAttrs, AstEntries, AstEntry, AstInterface, AstNode, AstOptName, AstProgram, AstProofs,
     AstSignature, AstValidation
 };
-import data::codec::codec { Lifetime, Token, Type, wordKindName };
+import data::codec::codec { Lifetime, Size, Token, Type, isRegionParamName, wordKindName };
 import data::defs::defs {
     DefEntry,
     DefKind,
@@ -26,8 +26,20 @@ import mir::abi::nativecalls {
     NativeMode,
     NativeParam,
     NativePass,
+    NativeSupportEdge,
+    NativeSupportLinkage,
+    NativeSupportReceiver,
+    NativeSupportRole,
     NativeValueShape,
-    nativeCallShape
+    boundaryTypesWithSystemList,
+    canonicalSystemListIntType,
+    hasNonSystemRegionType,
+    isSupportedNativeBoundaryValueType,
+    isSystemListIntType,
+    nativeCallShape,
+    resolveBoundaryTypeDefIds,
+    sameBoundaryType,
+    supportEdgesForBoundary
 };
 import mir::abi::selected { SelectedImport, SelectedParam, SelectedParamBinding };
 import mir::analysis::rows { parseCallTerm, rvalueOperands };
@@ -48,7 +60,10 @@ import mir::reader::reader { headerAt, localDeclAt };
 
 import compiler::handoff { ElaboratedUnit, parsePackageReplyTextWithIface };
 import compiler::nativeabi::contract {
-    ContractSlotSpec, ContractSummary, preflightAndSerializeClauses, strictBlockClauses,
+    ContractErr, ContractSlotSpec, ContractSummary, ceFail, ceFailStr,
+    ceStrictBlockClauses, ceStrictName, ceStrictNames, ceStrictSourceTerm, ceStrictTermPayload,
+    ceStrictTypes, ceStrictValidations,
+    preflightAndSerializeClauses, strictBlockClauses,
     strictNameValue, strictNamesList, strictSourceTermination, strictTerminationPayload,
     strictTypesList, strictValidationList
 };
@@ -407,7 +422,13 @@ struct CheckedInterface {
     pub readsWorld: Bool,
     pub readsInput: Bool,
 };
-struct NativeInterface { pub declaration: String, pub symbol: String, pub runtime: String, pub shape: NativeCallShape };
+struct NativeInterface {
+    pub declaration: String,
+    pub symbol: String,
+    pub runtime: String,
+    pub shape: NativeCallShape,
+    pub support: List<NativeSupportEdge>,
+};
 struct ImportExpectation { pub declaration: String, pub contractFingerprint: String, pub nativeFingerprint: String };
 struct ProjectedInterface { pub checked: CheckedInterface, pub native: NativeInterface, pub expectation: ImportExpectation };
 
@@ -420,6 +441,8 @@ struct SourceFunctionEntry {
     pub term: Int,
     pub exports: Int,
 };
+impl Clone for SourceFunctionEntry { };
+impl Copy for SourceFunctionEntry { };
 
 struct CheckedContractData {
     pub headerBytes: String,
@@ -432,7 +455,7 @@ fn ifaceErr<T>(msg: &Str<'static>) -> Result<T, String> ~ {
     return Result::Err { error: "native interface: ".toString().concatStr(msg) };
 };
 
-fn unsupported(msg: &Str<'static>) -> Result<ProjectedInterface, String> ~ {
+fn unsupportedBoxed(msg: &Str<'static>) -> Result<Box<ProjectedInterface>, String> ~ {
     return ifaceErr(msg);
 };
 
@@ -442,15 +465,60 @@ fn cloneMode(mode: &NativeMode) -> NativeMode ~ {
     return NativeMode::Owned;
 };
 
-fn isScalarType(ty: &Type) -> Bool ~ {
-    return (*ty) is Type::TInt || (*ty) is Type::TBool || (*ty) is Type::TByte || (*ty) is Type::TWord;
+fn normalizeBoundaryType(ty: &Type) -> Type ~ {
+    if isSystemListIntType(ty) { return canonicalSystemListIntType(); };
+    if (*ty) is Type::TAddr {
+        return Type::TAddr { inner: Box::new(normalizeBoundaryType(Box::unbox(((*ty) as Type::TAddr).inner))) };
+    };
+    if (*ty) is Type::TRef {
+        r = (*ty) as Type::TRef;
+        return Type::TRef { inner: Box::new(normalizeBoundaryType(Box::unbox(r.inner))), lt: clone(r.lt) };
+    };
+    if (*ty) is Type::TMutRef {
+        r = (*ty) as Type::TMutRef;
+        return Type::TMutRef { inner: Box::new(normalizeBoundaryType(Box::unbox(r.inner))), lt: clone(r.lt) };
+    };
+    if (*ty) is Type::TTuple {
+        let out: List<Type> = [];
+        for e in &((*ty) as Type::TTuple).elems { out.push(normalizeBoundaryType(e)); };
+        return Type::TTuple { elems: out };
+    };
+    if (*ty) is Type::TArray {
+        arr = (*ty) as Type::TArray;
+        return Type::TArray { elem: Box::new(normalizeBoundaryType(Box::unbox(arr.elem))), size: clone(arr.size) };
+    };
+    return clone(*ty);
 };
 
-fn scalar(out: &mut String, ty: &Type) -> Bool writes(out) ~ {
+fn canonicalBoundaryType(out: &mut String, ty: &Type) -> Bool writes(out) ~ {
     if (*ty) is Type::TInt { atom(out, "int"); return true; };
     if (*ty) is Type::TBool { atom(out, "bool"); return true; };
     if (*ty) is Type::TByte { atom(out, "byte"); return true; };
     if (*ty) is Type::TWord { atom(out, "word"); atom(out, wordKindName(((*ty) as Type::TWord).kind)); return true; };
+    if (*ty) is Type::TAddr {
+        atom(out, "addr");
+        return canonicalBoundaryType(out, Box::unbox(((*ty) as Type::TAddr).inner));
+    };
+    if (*ty) is Type::TTuple {
+        es = &((*ty) as Type::TTuple).elems;
+        atom(out, "tuple");
+        integer(out, size(es));
+        for i in 0..size(es) {
+            if !canonicalBoundaryType(out, &get(*es, i)) { return false; };
+        };
+        return true;
+    };
+    if (*ty) is Type::TArray {
+        arr = (*ty) as Type::TArray;
+        if !(arr.size is Size::SConst) || (arr.size as Size::SConst).n < 0 { return false; };
+        atom(out, "array");
+        integer(out, (arr.size as Size::SConst).n);
+        return canonicalBoundaryType(out, Box::unbox(arr.elem));
+    };
+    if isSystemListIntType(ty) {
+        atom(out, "list-int-system");
+        return true;
+    };
     return false;
 };
 
@@ -463,13 +531,13 @@ fn modeWord(mode: &NativeMode) -> Str<'static> ~ {
 fn exactParam(source: &Type, lowered: &Type, mode: &NativeMode) -> Bool ~ {
     if (*mode) is NativeMode::Shared && (*source) is Type::TRef {
         ref = (*source) as Type::TRef;
-        return ref.lt is Lifetime::LScoped && Box::unbox(ref.inner) = *lowered;
+        return ref.lt is Lifetime::LScoped && sameBoundaryType(Box::unbox(ref.inner), lowered);
     };
     if (*mode) is NativeMode::Update && (*source) is Type::TMutRef {
         ref = (*source) as Type::TMutRef;
-        return ref.lt is Lifetime::LScoped && Box::unbox(ref.inner) = *lowered;
+        return ref.lt is Lifetime::LScoped && sameBoundaryType(Box::unbox(ref.inner), lowered);
     };
-    return (*mode) is NativeMode::Owned && *source = *lowered;
+    return (*mode) is NativeMode::Owned && sameBoundaryType(source, lowered);
 };
 
 fn validBorrowOrigins(params: &List<CheckedParam>, result: &Type, origins: &List<Int>) -> Bool ~ {
@@ -482,13 +550,13 @@ fn validBorrowOrigins(params: &List<CheckedParam>, result: &Type, origins: &List
         ref = (*result) as Type::TRef;
         if !(ref.lt is Lifetime::LScoped) { return false; };
         if !(param.mode is NativeMode::Shared) && !(param.mode is NativeMode::Update) { return false; };
-        return Box::unbox(ref.inner) = param.ty;
+        return sameBoundaryType(Box::unbox(ref.inner), &param.ty);
     };
     if (*result) is Type::TMutRef {
         ref = (*result) as Type::TMutRef;
         if !(ref.lt is Lifetime::LScoped) { return false; };
         if !(param.mode is NativeMode::Update) { return false; };
-        return Box::unbox(ref.inner) = param.ty;
+        return sameBoundaryType(Box::unbox(ref.inner), &param.ty);
     };
     return false;
 };
@@ -586,95 +654,91 @@ fn sourceInterfaceOf(ast: &AstProgram) -> Result<AstInterface, String> ~ {
     return Result::Ok { value: clone((top as AstNode::Interface).value) };
 };
 
-fn sourceFunctionEntry(ast: &AstProgram, d: &DefEntry) -> Result<SourceFunctionEntry, String> ~ {
+fn sourceFunctionEntrySt(st: &mut ContractErr, ast: &AstProgram, d: &DefEntry, out: &mut SourceFunctionEntry) -> Int writes(st, out) ~ {
     ifaceRes = sourceInterfaceOf(ast);
-    if ifaceRes is Result::Err { return Result::Err { error: (ifaceRes as Result::Err).error }; };
+    if ifaceRes is Result::Err { return ceFailStr(st, (ifaceRes as Result::Err).error); };
     iface = (ifaceRes as Result::Ok).value;
 
-    pkgRes = strictNameValue(&ast.nodes, iface.pkg);
-    if pkgRes is Result::Err { return Result::Err { error: (pkgRes as Result::Err).error }; };
-    if (pkgRes as Result::Ok).value != d.pkg { return ifaceErr("source interface package mismatch"); };
+    pkgVal = ceStrictName(st, &ast.nodes, iface.pkg);
+    if !(*st).ok { return 0; };
+    if pkgVal != d.pkg { return ceFail(st, "source interface package mismatch"); };
 
     if iface.modu < 0 || iface.modu >= size(&ast.nodes) || !(get(&ast.nodes, iface.modu) is AstNode::OptName) {
-        return ifaceErr("invalid source interface module name");
+        return ceFail(st, "invalid source interface module name");
     };
     modName = (get(&ast.nodes, iface.modu) as AstNode::OptName).value;
     if modName is AstOptName::SomeName {
-        mn = strictNameValue(&ast.nodes, (modName as AstOptName::SomeName).n);
-        if mn is Result::Err { return Result::Err { error: (mn as Result::Err).error }; };
-        if (mn as Result::Ok).value != d.modu { return ifaceErr("source interface module mismatch"); };
+        mnVal = ceStrictName(st, &ast.nodes, (modName as AstOptName::SomeName).n);
+        if !(*st).ok { return 0; };
+        if mnVal != d.modu { return ceFail(st, "source interface module mismatch"); };
     } else if !d.modu.eqStr("") {
-        return ifaceErr("source interface module mismatch");
+        return ceFail(st, "source interface module mismatch");
     };
 
     isExt = namesListContains(&ast.nodes, iface.externs, &d.canonicalName);
-    if isExt is Result::Err { return Result::Err { error: (isExt as Result::Err).error }; };
-    if (isExt as Result::Ok).value { return ifaceErr("source function is extern"); };
+    if isExt is Result::Err { return ceFailStr(st, (isExt as Result::Err).error); };
+    if (isExt as Result::Ok).value { return ceFail(st, "source function is extern"); };
 
     if iface.ghostFns >= 0 {
         isGh = namesListContains(&ast.nodes, iface.ghostFns, &d.canonicalName);
-        if isGh is Result::Err { return Result::Err { error: (isGh as Result::Err).error }; };
-        if (isGh as Result::Ok).value { return ifaceErr("source function is ghost"); };
+        if isGh is Result::Err { return ceFailStr(st, (isGh as Result::Err).error); };
+        if (isGh as Result::Ok).value { return ceFail(st, "source function is ghost"); };
     };
 
     isTmpl = entriesHasTemplate(&ast.nodes, iface.templates, &d.canonicalName);
-    if isTmpl is Result::Err { return Result::Err { error: (isTmpl as Result::Err).error }; };
-    if (isTmpl as Result::Ok).value { return ifaceErr("source function is a template"); };
+    if isTmpl is Result::Err { return ceFailStr(st, (isTmpl as Result::Err).error); };
+    if (isTmpl as Result::Ok).value { return ceFail(st, "source function is a template"); };
 
     hasAt = entriesHasAttrs(&ast.nodes, iface.attrs, &d.canonicalName);
-    if hasAt is Result::Err { return Result::Err { error: (hasAt as Result::Err).error }; };
-    if (hasAt as Result::Ok).value { return ifaceErr("source function carries unsupported attributes"); };
+    if hasAt is Result::Err { return ceFailStr(st, (hasAt as Result::Err).error); };
+    if (hasAt as Result::Ok).value { return ceFail(st, "source function carries unsupported attributes"); };
 
     at = iface.functions;
     let seen: HashSet<Int> = HashSet::new();
     found = false;
-    foundEntry = SourceFunctionEntry { n: -1, ps: -1, sig: -1, ins: -1, outs: -1, term: -1, exports: -1 };
     while at >= 0 && at < size(&ast.nodes) ~ {
-        if seen.contains(&at) { return ifaceErr("cyclic source functions entries list"); };
+        if seen.contains(&at) { return ceFail(st, "cyclic source functions entries list"); };
         seen.insert(at);
         n = get(&ast.nodes, at);
-        if !(n is AstNode::Entries) { return ifaceErr("expected AstEntries in source functions"); };
+        if !(n is AstNode::Entries) { return ceFail(st, "expected AstEntries in source functions"); };
         ev = (n as AstNode::Entries).value;
         if ev is AstEntries::End {
-            if found { return Result::Ok { value: foundEntry }; };
-            return ifaceErr("missing resolved source function entry");
+            if found { return 0; };
+            return ceFail(st, "missing resolved source function entry");
         };
         cell = ev as AstEntries::Cons;
-        if cell.head < 0 || cell.head >= size(&ast.nodes) { return ifaceErr("source function entry index out of range"); };
+        if cell.head < 0 || cell.head >= size(&ast.nodes) { return ceFail(st, "source function entry index out of range"); };
         item = get(&ast.nodes, cell.head);
         if item is AstNode::Entry && (item as AstNode::Entry).value is AstEntry::FunctionEntry {
             f = (item as AstNode::Entry).value as AstEntry::FunctionEntry;
-            nm = strictNameValue(&ast.nodes, f.n);
-            if nm is Result::Err { return Result::Err { error: (nm as Result::Err).error }; };
-            if (nm as Result::Ok).value = d.canonicalName {
-                if found { return ifaceErr("duplicate source FunctionEntry for declaration"); };
+            nmVal = ceStrictName(st, &ast.nodes, f.n);
+            if !(*st).ok { return 0; };
+            if nmVal = d.canonicalName {
+                if found { return ceFail(st, "duplicate source FunctionEntry for declaration"); };
                 found = true;
-                foundEntry = SourceFunctionEntry { n: f.n, ps: f.ps, sig: f.sig, ins: f.ins, outs: f.outs, term: f.term, exports: f.exports };
+                *out = SourceFunctionEntry { n: f.n, ps: f.ps, sig: f.sig, ins: f.ins, outs: f.outs, term: f.term, exports: f.exports };
             };
         };
         at = cell.tail;
     };
-    return ifaceErr("unterminated source functions entries list");
+    return ceFail(st, "unterminated source functions entries list");
 };
 
-fn mapNamesToSlots(names: &List<String>, nameToSlot: &HashMap<String, Int>) -> Result<List<Int>, String> ~ {
+fn mapNamesToSlotsSt(st: &mut ContractErr, names: &List<String>, nameToSlot: &HashMap<String, Int>) -> List<Int> writes(st) ~ {
     out = [];
+    if !(*st).ok { return out; };
     for name in names {
         slot = nameToSlot.lookup(name, -1);
-        if slot < 0 { return ifaceErr("source effect names unknown parameter"); };
+        if slot < 0 { d = ceFail(st, "source effect names unknown parameter"); return out; };
         out.push(slot);
     };
-    return Result::Ok { value: out };
+    return out;
 };
 
-fn checkedContractData(c: &CheckedInterface) -> Result<CheckedContractData, String> ~ {
-    if size(&c.declaration.bytes) = 0 { return ifaceErr("empty declaration identity"); };
-    if !validBorrowOrigins(&c.params, &c.result, &c.from) {
-        return ifaceErr("invalid result borrow origin or referent type");
-    };
-    if !validWrites(&c.params, &c.writes) {
-        return ifaceErr("writes must name distinct update scalar parameters");
-    };
+fn checkedContractDataSt(st: &mut ContractErr, c: &CheckedInterface, out: &mut CheckedContractData) -> Int writes(st, out) ~ {
+    if size(&c.declaration.bytes) = 0 { return ceFail(st, "empty declaration identity"); };
+    if !validBorrowOrigins(&c.params, &c.result, &c.from) { return ceFail(st, "invalid result borrow origin or referent type"); };
+    if !validWrites(&c.params, &c.writes) { return ceFail(st, "writes must name distinct update scalar parameters"); };
     bytes = String::new();
     atom(&mut bytes, "tersus-checked-contract-v1"); atom(&mut bytes, c.declaration.asStr());
     n = size(&c.params);
@@ -683,77 +747,67 @@ fn checkedContractData(c: &CheckedInterface) -> Result<CheckedContractData, Stri
     let seenNames: HashSet<String> = HashSet::new();
     let slotSpecs: List<ContractSlotSpec> = [];
     for p in &c.params {
-        if p.local <= 0 || seenLocals.contains(&p.local) {
-            return ifaceErr("invalid or duplicate parameter local id");
-        };
-        if size(&p.name.bytes) = 0 || p.name.eqStr("return") || seenNames.contains(&p.name) {
-            return ifaceErr("invalid, reserved, or duplicate parameter name");
-        };
+        if p.local <= 0 || seenLocals.contains(&p.local) { return ceFail(st, "invalid or duplicate parameter local id"); };
+        if size(&p.name.bytes) = 0 || p.name.eqStr("return") || seenNames.contains(&p.name) { return ceFail(st, "invalid, reserved, or duplicate parameter name"); };
         seenLocals.insert(p.local);
         seenNames.insert(clone(p.name));
         atom(&mut bytes, modeWord(&p.mode));
-        if !scalar(&mut bytes, &p.ty) { return ifaceErr("non-scalar parameter type"); };
+        if !canonicalBoundaryType(&mut bytes, &p.ty) { return ceFail(st, "unsupported boundary parameter type"); };
         slotSpecs.push(ContractSlotSpec { name: clone(p.name), ty: clone(p.ty), mode: cloneMode(&p.mode) });
     };
     if c.result is Type::TRef {
         ref = c.result as Type::TRef;
-        if !(ref.lt is Lifetime::LScoped) { return ifaceErr("unsupported result lifetime"); };
+        if !(ref.lt is Lifetime::LScoped) { return ceFail(st, "unsupported result lifetime"); };
         atom(&mut bytes, "shared-result");
-        if !scalar(&mut bytes, Box::unbox(ref.inner)) { return ifaceErr("non-scalar result referent type"); };
+        if !canonicalBoundaryType(&mut bytes, Box::unbox(ref.inner)) { return ceFail(st, "unsupported boundary result referent type"); };
     } else if c.result is Type::TMutRef {
         ref = c.result as Type::TMutRef;
-        if !(ref.lt is Lifetime::LScoped) { return ifaceErr("unsupported result lifetime"); };
+        if !(ref.lt is Lifetime::LScoped) { return ceFail(st, "unsupported result lifetime"); };
         atom(&mut bytes, "update-result");
-        if !scalar(&mut bytes, Box::unbox(ref.inner)) { return ifaceErr("non-scalar result referent type"); };
+        if !canonicalBoundaryType(&mut bytes, Box::unbox(ref.inner)) { return ceFail(st, "unsupported boundary result referent type"); };
     } else {
         atom(&mut bytes, "owned-result");
-        if !scalar(&mut bytes, &c.result) { return ifaceErr("non-scalar result type"); };
+        if !canonicalBoundaryType(&mut bytes, &c.result) { return ceFail(st, "unsupported boundary result type"); };
     };
     integer(&mut bytes, size(&c.from)); for i in &c.from { integer(&mut bytes, i); };
     integer(&mut bytes, size(&c.writes)); for i in &c.writes { integer(&mut bytes, i); };
 
-    termRes = strictTerminationPayload(&c.arena, c.terminationNode);
-    if termRes is Result::Err { return Result::Err { error: (termRes as Result::Err).error }; };
-    if (termRes as Result::Ok).value { atom(&mut bytes, "may-diverge"); }
-    else { atom(&mut bytes, "terminates"); };
-    if c.readsInput && !c.readsWorld {
-        return ifaceErr("input reader must also be a world reader");
-    };
+    mayDiv = ceStrictTermPayload(st, &c.arena, c.terminationNode);
+    if !(*st).ok { return 0; };
+    if mayDiv { atom(&mut bytes, "may-diverge"); } else { atom(&mut bytes, "terminates"); };
+    if c.readsInput && !c.readsWorld { return ceFail(st, "input reader must also be a world reader"); };
     atom(&mut bytes, if c.readsWorld { "reads-world" } else { "no-world-read" });
     atom(&mut bytes, if c.readsInput { "reads-input" } else { "no-input-read" });
 
-    if size(&c.bindings) != n { return ifaceErr("parameter binding count mismatch"); };
+    if size(&c.bindings) != n { return ceFail(st, "parameter binding count mismatch"); };
     let seenSlots: HashSet<Int> = HashSet::new();
     let seenBindNames: HashSet<String> = HashSet::new();
     for b in &c.bindings {
-        if b.param < 0 || b.param >= n || seenSlots.contains(&b.param) || seenBindNames.contains(&b.name) {
-            return ifaceErr("invalid or duplicate parameter slot binding");
-        };
-        if b.name.eqStr("return") || get(&c.params, b.param).name != b.name {
-            return ifaceErr("parameter binding does not match slot name");
-        };
+        if b.param < 0 || b.param >= n || seenSlots.contains(&b.param) || seenBindNames.contains(&b.name) { return ceFail(st, "invalid or duplicate parameter slot binding"); };
+        if b.name.eqStr("return") || get(&c.params, b.param).name != b.name { return ceFail(st, "parameter binding does not match slot name"); };
         seenSlots.insert(b.param);
         seenBindNames.insert(clone(b.name));
     };
 
-    reqRes = strictBlockClauses(&c.arena, c.requiresNode);
-    if reqRes is Result::Err { return Result::Err { error: (reqRes as Result::Err).error }; };
-    ensRes = strictBlockClauses(&c.arena, c.ensuresNode);
-    if ensRes is Result::Err { return Result::Err { error: (ensRes as Result::Err).error }; };
-    reqIds = (reqRes as Result::Ok).value;
-    ensIds = (ensRes as Result::Ok).value;
-
+    reqIds = ceStrictBlockClauses(st, &c.arena, c.requiresNode);
+    ensIds = ceStrictBlockClauses(st, &c.arena, c.ensuresNode);
+    if !(*st).ok { return 0; };
     summaryRes = preflightAndSerializeClauses(&c.arena, &slotSpecs, &c.result, &reqIds, &ensIds);
-    if summaryRes is Result::Err { return Result::Err { error: (summaryRes as Result::Err).error }; };
+    if summaryRes is Result::Err { return ceFailStr(st, (summaryRes as Result::Err).error); };
     summary = (summaryRes as Result::Ok).value;
-    return Result::Ok {
-        value: CheckedContractData {
-            headerBytes: bytes,
-            contractBytes: summary.bytes,
-            reqDefs: summary.reqDefs,
-            ensDefs: summary.ensDefs,
-        }
-    };
+    (*out).headerBytes = bytes;
+    (*out).contractBytes = summary.bytes;
+    (*out).reqDefs = summary.reqDefs;
+    (*out).ensDefs = summary.ensDefs;
+    return 0;
+};
+
+fn checkedContractData(c: &CheckedInterface) -> Result<CheckedContractData, String> ~ {
+    st = ContractErr { ok: true, error: String::new() };
+    out = CheckedContractData { headerBytes: String::new(), contractBytes: String::new(), reqDefs: [], ensDefs: [] };
+    d = checkedContractDataSt(&mut st, c, &mut out);
+    if !st.ok { return Result::Err { error: st.error }; };
+    return Result::Ok { value: out };
 };
 
 fn checkedDigestWithoutEncode(c: &CheckedInterface) -> Result<String, String> ~ {
@@ -767,113 +821,92 @@ fn checkedDigestWithoutEncode(c: &CheckedInterface) -> Result<String, String> ~ 
     return Result::Ok { value: digest };
 };
 
+fn verifySourceEntrySt(
+    st: &mut ContractErr,
+    source: &AstProgram,
+    d: &DefEntry,
+    checked: &CheckedInterface,
+    loweredContractBytes: &String
+) -> Int writes(st) ~ {
+    fe = SourceFunctionEntry { n: -1, ps: -1, sig: -1, ins: -1, outs: -1, term: -1, exports: -1 };
+    dFe = sourceFunctionEntrySt(st, source, d, &mut fe);
+    if !(*st).ok { return 0; };
+    if fe.exports < 0 || fe.exports >= size(&source.nodes) || !(get(&source.nodes, fe.exports) is AstNode::Proofs) || !((get(&source.nodes, fe.exports) as AstNode::Proofs).value is AstProofs::End) {
+        return ceFail(st, "unsupported source function exports metadata");
+    };
+    if fe.sig < 0 || fe.sig >= size(&source.nodes) || !(get(&source.nodes, fe.sig) is AstNode::Signature) {
+        return ceFail(st, "invalid source signature node");
+    };
+    sig = (get(&source.nodes, fe.sig) as AstNode::Signature).value;
+    ssList = ceStrictNames(st, &source.nodes, sig.ss);
+    if !(*st).ok { return 0; };
+    for sp in &ssList {
+        if isRegionParamName(sp) { return ceFail(st, "non-System region parameter is deferred"); };
+    };
+    if size(&ssList) != 0 { return ceFail(st, "unsupported source size parameters"); };
+    spList = ceStrictNames(st, &source.nodes, sig.ps);
+    if !(*st).ok { return 0; };
+    if size(&spList) != 0 { return ceFail(st, "unsupported source generic or lifetime parameters"); };
+    srcNames = ceStrictNames(st, &source.nodes, fe.ps);
+    srcTypes = ceStrictTypes(st, &source.nodes, sig.ts);
+    if !(*st).ok { return 0; };
+    n = size(&checked.params);
+    if size(&srcNames) != n || size(&srcTypes) != n { return ceFail(st, "source and lowered parameter counts differ"); };
+    if sig.ret < 0 || sig.ret >= size(&source.nodes) || !(get(&source.nodes, sig.ret) is AstNode::Type) {
+        return ceFail(st, "invalid source return type node");
+    };
+    srcRetTy = (get(&source.nodes, sig.ret) as AstNode::Type).value;
+    if !sameBoundaryType(&srcRetTy, &checked.result) { return ceFail(st, "source result does not match lowering"); };
+    let srcNameToSlot: HashMap<String, Int> = HashMap::new();
+    let srcSlotSpecs: List<ContractSlotSpec> = [];
+    for j in 0..n {
+        sname = get(&srcNames, j);
+        if size(&sname.bytes) = 0 || sname.eqStr("return") || srcNameToSlot.contains(&sname) {
+            return ceFail(st, "invalid or duplicate source parameter name");
+        };
+        lp = get(&checked.params, j);
+        if !exactParam(get(&srcTypes, j), &lp.ty, &lp.mode) {
+            return ceFail(st, "unsupported lifetime or parameter mismatch");
+        };
+        srcNameToSlot.insert(clone(sname), j);
+        srcSlotSpecs.push(ContractSlotSpec { name: clone(sname), ty: clone(lp.ty), mode: cloneMode(&lp.mode) });
+    };
+
+    srcFromNames = ceStrictNames(st, &source.nodes, sig.fs);
+    srcFromSlots = mapNamesToSlotsSt(st, &srcFromNames, &srcNameToSlot);
+    if !(*st).ok { return 0; };
+    if srcFromSlots != checked.from { return ceFail(st, "source and lowered borrow origins differ"); };
+
+    srcWriteNames = ceStrictNames(st, &source.nodes, sig.ws);
+    srcWriteSlots = mapNamesToSlotsSt(st, &srcWriteNames, &srcNameToSlot);
+    if !(*st).ok { return 0; };
+    if srcWriteSlots != checked.writes { return ceFail(st, "source and lowered writes differ"); };
+
+    srcTerm = ceStrictSourceTerm(st, &source.nodes, fe.term);
+    lowTerm = ceStrictTermPayload(st, &checked.arena, checked.terminationNode);
+    if !(*st).ok { return 0; };
+    if srcTerm != lowTerm { return ceFail(st, "source and lowered termination differ"); };
+
+    srcReqIds = ceStrictValidations(st, &source.nodes, fe.ins);
+    srcEnsIds = ceStrictValidations(st, &source.nodes, fe.outs);
+    if !(*st).ok { return 0; };
+    srcSummaryRes = preflightAndSerializeClauses(&source.nodes, &srcSlotSpecs, &checked.result, &srcReqIds, &srcEnsIds);
+    if srcSummaryRes is Result::Err { return ceFailStr(st, (srcSummaryRes as Result::Err).error); };
+    if (srcSummaryRes as Result::Ok).value.bytes != *loweredContractBytes {
+        return ceFail(st, "source and lowered contract clauses differ");
+    };
+    return 0;
+};
+
 fn verifySourceEntryCorrespondenceWithBytes(
     source: &AstProgram,
     d: &DefEntry,
     checked: &CheckedInterface,
     loweredContractBytes: &String
 ) -> Result<(), String> ~ {
-    feRes = sourceFunctionEntry(source, d);
-    if feRes is Result::Err { return Result::Err { error: (feRes as Result::Err).error }; };
-    fe = (feRes as Result::Ok).value;
-
-    if fe.exports < 0 || fe.exports >= size(&source.nodes) || !(get(&source.nodes, fe.exports) is AstNode::Proofs) || !((get(&source.nodes, fe.exports) as AstNode::Proofs).value is AstProofs::End) {
-        return ifaceErr("unsupported source function exports metadata");
-    };
-    if fe.sig < 0 || fe.sig >= size(&source.nodes) || !(get(&source.nodes, fe.sig) is AstNode::Signature) {
-        return ifaceErr("invalid source signature node");
-    };
-    sig = (get(&source.nodes, fe.sig) as AstNode::Signature).value;
-
-    ssRes = strictNamesList(&source.nodes, sig.ss);
-    if ssRes is Result::Err { return Result::Err { error: (ssRes as Result::Err).error }; };
-    ssList = (ssRes as Result::Ok).value;
-    if size(&ssList) != 0 { return ifaceErr("unsupported source size parameters"); };
-
-    spRes = strictNamesList(&source.nodes, sig.ps);
-    if spRes is Result::Err { return Result::Err { error: (spRes as Result::Err).error }; };
-    spList = (spRes as Result::Ok).value;
-    if size(&spList) != 0 { return ifaceErr("unsupported source generic or lifetime parameters"); };
-
-    srcNamesRes = strictNamesList(&source.nodes, fe.ps);
-    if srcNamesRes is Result::Err { return Result::Err { error: (srcNamesRes as Result::Err).error }; };
-    srcNames = (srcNamesRes as Result::Ok).value;
-
-    srcTypesRes = strictTypesList(&source.nodes, sig.ts);
-    if srcTypesRes is Result::Err { return Result::Err { error: (srcTypesRes as Result::Err).error }; };
-    srcTypes = (srcTypesRes as Result::Ok).value;
-
-    n = size(&checked.params);
-    if size(&srcNames) != n || size(&srcTypes) != n {
-        return ifaceErr("source and lowered parameter counts differ");
-    };
-
-    if sig.ret < 0 || sig.ret >= size(&source.nodes) || !(get(&source.nodes, sig.ret) is AstNode::Type) {
-        return ifaceErr("invalid source return type node");
-    };
-    if (get(&source.nodes, sig.ret) as AstNode::Type).value != checked.result {
-        return ifaceErr("source result does not match lowering");
-    };
-
-    let srcNameToSlot: HashMap<String, Int> = HashMap::new();
-    let srcSlotSpecs: List<ContractSlotSpec> = [];
-    for j in 0..n {
-        sname = get(&srcNames, j);
-        if size(&sname.bytes) = 0 || sname.eqStr("return") || srcNameToSlot.contains(&sname) {
-            return ifaceErr("invalid or duplicate source parameter name");
-        };
-        lp = get(&checked.params, j);
-        if !exactParam(get(&srcTypes, j), &lp.ty, &lp.mode) {
-            return ifaceErr("unsupported lifetime or parameter mismatch");
-        };
-        srcNameToSlot.insert(clone(sname), j);
-        srcSlotSpecs.push(ContractSlotSpec { name: clone(sname), ty: clone(lp.ty), mode: cloneMode(&lp.mode) });
-    };
-
-    srcFromNamesRes = strictNamesList(&source.nodes, sig.fs);
-    if srcFromNamesRes is Result::Err { return Result::Err { error: (srcFromNamesRes as Result::Err).error }; };
-    srcFromNames = (srcFromNamesRes as Result::Ok).value;
-    srcFromSlotsRes = mapNamesToSlots(&srcFromNames, &srcNameToSlot);
-    if srcFromSlotsRes is Result::Err { return Result::Err { error: (srcFromSlotsRes as Result::Err).error }; };
-    if (srcFromSlotsRes as Result::Ok).value != checked.from {
-        return ifaceErr("source and lowered borrow origins differ");
-    };
-
-    srcWriteNamesRes = strictNamesList(&source.nodes, sig.ws);
-    if srcWriteNamesRes is Result::Err { return Result::Err { error: (srcWriteNamesRes as Result::Err).error }; };
-    srcWriteNames = (srcWriteNamesRes as Result::Ok).value;
-    srcWriteSlotsRes = mapNamesToSlots(&srcWriteNames, &srcNameToSlot);
-    if srcWriteSlotsRes is Result::Err { return Result::Err { error: (srcWriteSlotsRes as Result::Err).error }; };
-    if (srcWriteSlotsRes as Result::Ok).value != checked.writes {
-        return ifaceErr("source and lowered writes differ");
-    };
-
-    srcTermRes = strictSourceTermination(&source.nodes, fe.term);
-    if srcTermRes is Result::Err { return Result::Err { error: (srcTermRes as Result::Err).error }; };
-    lowTermRes = strictTerminationPayload(&checked.arena, checked.terminationNode);
-    if lowTermRes is Result::Err { return Result::Err { error: (lowTermRes as Result::Err).error }; };
-    if (srcTermRes as Result::Ok).value != (lowTermRes as Result::Ok).value {
-        return ifaceErr("source and lowered termination differ");
-    };
-
-    srcReqRes = strictValidationList(&source.nodes, fe.ins);
-    if srcReqRes is Result::Err { return Result::Err { error: (srcReqRes as Result::Err).error }; };
-    srcEnsRes = strictValidationList(&source.nodes, fe.outs);
-    if srcEnsRes is Result::Err { return Result::Err { error: (srcEnsRes as Result::Err).error }; };
-    srcReqIds = (srcReqRes as Result::Ok).value;
-    srcEnsIds = (srcEnsRes as Result::Ok).value;
-
-    srcSummaryRes = preflightAndSerializeClauses(
-        &source.nodes,
-        &srcSlotSpecs,
-        &checked.result,
-        &srcReqIds,
-        &srcEnsIds
-    );
-    if srcSummaryRes is Result::Err { return Result::Err { error: (srcSummaryRes as Result::Err).error }; };
-    if (srcSummaryRes as Result::Ok).value.bytes != *loweredContractBytes {
-        return ifaceErr("source and lowered contract clauses differ");
-    };
+    st = ContractErr { ok: true, error: String::new() };
+    dv = verifySourceEntrySt(&mut st, source, d, checked, loweredContractBytes);
+    if !st.ok { return Result::Err { error: st.error }; };
     return Result::Ok { value: () };
 };
 
@@ -884,13 +917,35 @@ fn verifySourceEntryCorrespondence(source: &AstProgram, d: &DefEntry, checked: &
     return verifySourceEntryCorrespondenceWithBytes(source, d, checked, &data.contractBytes);
 };
 
+fn machinePass(out: &mut String, pass: &NativePass) -> () writes(out) ~ {
+    if (*pass) is NativePass::Direct {
+        atom(out, "direct"); atom(out, ((*pass) as NativePass::Direct).llvm.asStr());
+    } else if (*pass) is NativePass::Indirect { atom(out, "indirect"); }
+    else if (*pass) is NativePass::Shared { atom(out, "shared"); }
+    else { atom(out, "update"); };
+    return ();
+};
+
 fn machineValue(out: &mut String, value: &NativeValueShape) -> () writes(out) ~ {
     integer(out, value.layout.size); integer(out, value.layout.align);
-    if value.pass is NativePass::Direct {
-        atom(out, "direct"); atom(out, (value.pass as NativePass::Direct).llvm.asStr());
-    } else if value.pass is NativePass::Indirect { atom(out, "indirect"); }
-    else if value.pass is NativePass::Shared { atom(out, "shared"); }
-    else { atom(out, "update"); };
+    machinePass(out, &value.pass);
+    return ();
+};
+
+fn machineSupportEdge(out: &mut String, edge: &NativeSupportEdge) -> () writes(out) ~ {
+    atom(out, edge.ownerType.asStr());
+    if edge.role is NativeSupportRole::DropInPlace { atom(out, "drop-in-place"); }
+    else if edge.role is NativeSupportRole::CloneCall { atom(out, "clone-call"); }
+    else { atom(out, "deref-call"); };
+    if edge.receiver is NativeSupportReceiver::InPlaceOwnedPtr { atom(out, "in-place-owned-ptr"); }
+    else if edge.receiver is NativeSupportReceiver::SharedRefPtr { atom(out, "shared-ref-ptr"); }
+    else if edge.receiver is NativeSupportReceiver::DirectValue {
+        atom(out, "direct-receiver");
+        atom(out, (edge.receiver as NativeSupportReceiver::DirectValue).llvm.asStr());
+    };
+    machinePass(out, &edge.resultPass);
+    if edge.linkage is NativeSupportLinkage::CoLocatedInternal { atom(out, "co-located-internal"); }
+    else { atom(out, "cross-object-unsupported"); };
     return ();
 };
 
@@ -905,6 +960,9 @@ fn nativeFingerprint(n: &NativeInterface) -> String ~ {
         v = (*result) as Option::Some;
         atom(&mut bytes, "result"); machineValue(&mut bytes, &v.value);
     } else { atom(&mut bytes, "void"); };
+    atom(&mut bytes, "support");
+    integer(&mut bytes, size(&n.support));
+    for e in &n.support { machineSupportEdge(&mut bytes, e); };
     return sha256String(&bytes);
 };
 
@@ -1005,28 +1063,57 @@ fn parseLocalFnSpec(f: &FullFunction) -> LocalFnSpec ~ {
     };
 };
 
-fn projectNativeInterfaceWithoutEncode(input: &NativeProjectionUnit, declaration: &String, symbol: &String, runtime: &String) -> Result<ProjectedInterface, String> ~ {
-    p = &input.unit.program;
-    if trailerHas(p, "stubs", declaration) { return unsupported("selected declaration is a source stub"); };
-    i = fnIndex(&(*p).functions, declaration);
-    if i < 0 || i >= size(&(*p).functions) || !trailerHas(p, "declared", declaration) { return unsupported("selected definition is missing"); };
-    f = &get((*p).functions, i);
-    id = (*f).defId;
-    if id < 0 || id >= size(&(*p).defs) { return unsupported("definition has no resolved identity"); };
-    d = &get((*p).defs, id);
-    if (*d).id != id || (*d).canonicalName != declaration || (*d).pkg.eqStr("") || (*d).fileStem.eqStr("") || (*d).kind != DefKind::Fn || (*d).isGhost || (*d).isGeneric || size(&(*d).attrs) != 0 || (*f).meta.kind != FnKind::Fn || (*f).meta.hasExtern || (*f).meta.hasDispatch || (*f).meta.isGeneric || size(&(*f).meta.attrs) != 0 || size(&(*f).blocks) = 0 || symbol.eqStr("") || runtime.eqStr("") {
-        return unsupported("expected an ordinary, qualified definition");
+struct ProjectedParamsOut {
+    pub params: List<CheckedParam>,
+    pub nativeParams: List<NativeParam>,
+    pub slotSpecs: List<ContractSlotSpec>,
+    pub normRet: Type,
+    pub from: List<Int>,
+    pub writes: List<Int>,
+    pub bindings: List<CheckedParamBinding>,
+};
+
+fn emptyProjectedParamsOut() -> ProjectedParamsOut ~ {
+    return ProjectedParamsOut {
+        params: [],
+        nativeParams: [],
+        slotSpecs: [],
+        normRet: Type::TInt,
+        from: [],
+        writes: [],
+        bindings: []
     };
-    iface = parseAstLines(&input.unit.ifaceLines);
-    if iface.out is Option::None { return unsupported("missing resolved source interface"); };
-    source = (iface.out as Option::Some).value;
+};
+
+fn checkBoundaryValueType(st: &mut ContractErr, ty: &Type, isParam: Bool) -> Int writes(st) ~ {
+    if hasNonSystemRegionType(ty) { return ceFail(st, "non-System region type is deferred"); };
+    if (*ty) is Type::TFloat {
+        return ceFail(st, if isParam { "floating-point parameter is not supported" } else { "floating-point result is not supported" });
+    };
+    if (*ty) is Type::TNamed && !isSystemListIntType(ty) {
+        return ceFail(st, if isParam { "nominal parameter requires source visibility evidence" } else { "nominal result requires source visibility evidence" });
+    };
+    if !isSupportedNativeBoundaryValueType(ty) {
+        return ceFail(st, if isParam { "unsupported boundary parameter type" } else { "unsupported boundary result type" });
+    };
+    return 0;
+};
+
+fn projectNativeParamsSt(
+    st: &mut ContractErr,
+    f: &FullFunction,
+    spec: &LocalFnSpec,
+    out: &mut ProjectedParamsOut
+) -> Int writes(st, out) ~ {
     header = headerAt(&(*f).header);
-    if header.out is Option::None { return unsupported("invalid lowered signature"); };
+    if header.out is Option::None { return ceFail(st, "invalid lowered signature"); };
     h = (header.out as Option::Some).value;
-    if size(&h.sizeParams) != 0 || size(&h.typeParams) != 0 || !h.hasReturn {
-        return unsupported("unsupported signature");
+    for sp in &h.sizeParams {
+        if isRegionParamName(sp) { return ceFail(st, "non-System region parameter is deferred"); };
     };
-    spec = parseLocalFnSpec(f);
+    if size(&h.sizeParams) != 0 || size(&h.typeParams) != 0 || !h.hasReturn {
+        return ceFail(st, "unsupported signature");
+    };
     params = [];
     nativeParams = [];
     let slotSpecs: List<ContractSlotSpec> = [];
@@ -1037,37 +1124,47 @@ fn projectNativeInterfaceWithoutEncode(input: &NativeProjectionUnit, declaration
     for j in 0..size(&h.params) {
         local = get(&h.params, j);
         rowIdx = localRowById.lookup(local, 0 - 1);
-        if rowIdx = 0 - 1 { return unsupported("missing parameter local"); };
-        if rowIdx < 0 || rowIdx >= size(&(*f).locals) { return unsupported("unsupported parameter local"); };
+        if rowIdx = 0 - 1 { return ceFail(st, "missing parameter local"); };
+        if rowIdx < 0 || rowIdx >= size(&(*f).locals) { return ceFail(st, "unsupported parameter local"); };
         row = &get((*f).locals, rowIdx);
         parsed = localDeclAt(&(*row).tokens);
-        if parsed.out is Option::None { return unsupported("invalid parameter local"); };
+        if parsed.out is Option::None { return ceFail(st, "invalid parameter local"); };
         param = (parsed.out as Option::Some).value;
         if !param.named || param.kind != LocalKind::User || slots.contains(&local) || param.name.eqStr("return") || names.contains(&param.name) {
-            return unsupported("unsupported parameter local");
+            return ceFail(st, "unsupported parameter local");
         };
         mode = if unitIntListHas(&h.mutBorrowed, local) { NativeMode::Update } else if unitIntListHas(&h.borrowed, local) { NativeMode::Shared } else { NativeMode::Owned };
-        if param.ty is Type::TFloat { return unsupported("floating-point parameter is not supported"); };
-        if param.ty is Type::TNamed { return unsupported("nominal parameter requires source visibility evidence"); };
-        if !isScalarType(&param.ty) { return unsupported("non-scalar parameter is not supported"); };
+        dcP = checkBoundaryValueType(st, &param.ty, true);
+        if !(*st).ok { return 0; };
+        normTy = normalizeBoundaryType(&param.ty);
         if mode is NativeMode::Update { updates.push(clone(param.name)); };
         slots.insert(local, j); names.insert(clone(param.name), j);
-        nativeParams.push(NativeParam { ty: clone(param.ty), mode: cloneMode(&mode) });
-        slotSpecs.push(ContractSlotSpec { name: clone(param.name), ty: clone(param.ty), mode: cloneMode(&mode) });
-        params.push(CheckedParam { local: local, name: param.name, ty: param.ty, mode: mode });
+        nativeParams.push(NativeParam { ty: clone(normTy), mode: cloneMode(&mode) });
+        slotSpecs.push(ContractSlotSpec { name: clone(param.name), ty: clone(normTy), mode: cloneMode(&mode) });
+        params.push(CheckedParam { local: local, name: param.name, ty: normTy, mode: mode });
     };
-    if updates != spec.specMutParams { return unsupported("lowered update parameters differ from spec"); };
+    if hasNonSystemRegionType(&h.returns) { return ceFail(st, "non-System region type is deferred"); };
+    if h.returns is Type::TRef {
+        dcR = checkBoundaryValueType(st, Box::unbox((h.returns as Type::TRef).inner), false);
+    } else if h.returns is Type::TMutRef {
+        dcR = checkBoundaryValueType(st, Box::unbox((h.returns as Type::TMutRef).inner), false);
+    } else {
+        dcR = checkBoundaryValueType(st, &h.returns, false);
+    };
+    if !(*st).ok { return 0; };
+    normRet = normalizeBoundaryType(&h.returns);
+    if updates != spec.specMutParams { return ceFail(st, "lowered update parameters differ from spec"); };
     from = [];
-    if h.returns is Type::TRef || h.returns is Type::TMutRef {
-        if size(&h.from) != 1 || size(&spec.specFrom) != 1 { return unsupported("expected one result borrow origin"); };
+    if normRet is Type::TRef || normRet is Type::TMutRef {
+        if size(&h.from) != 1 || size(&spec.specFrom) != 1 { return ceFail(st, "expected one result borrow origin"); };
         slot = slots.lookup(get(&h.from, 0), -1);
-        if slot < 0 || slot != names.lookup(get(&spec.specFrom, 0), -1) { return unsupported("result borrow origins differ"); };
+        if slot < 0 || slot != names.lookup(get(&spec.specFrom, 0), -1) { return ceFail(st, "result borrow origins differ"); };
         from.push(slot);
-    } else if size(&h.from) != 0 || size(&spec.specFrom) != 0 { return unsupported("owned result has borrow origins"); };
-    if !validBorrowOrigins(&params, &h.returns, &from) { return unsupported("invalid result borrow mode or referent type"); };
+    } else if size(&h.from) != 0 || size(&spec.specFrom) != 0 { return ceFail(st, "owned result has borrow origins"); };
+    if !validBorrowOrigins(&params, &normRet, &from) { return ceFail(st, "invalid result borrow mode or referent type"); };
     writes = [];
     for path in &spec.specWrites { writes.push(names.lookup(path, -1)); };
-    if !validWrites(&params, &writes) { return unsupported("writes must name distinct update scalar parameters"); };
+    if !validWrites(&params, &writes) { return ceFail(st, "writes must name distinct update parameters"); };
     bindings = [];
     for e in &spec.ownEnv {
         if wordIs(&e.value, 0, "copy") {
@@ -1075,18 +1172,91 @@ fn projectNativeInterfaceWithoutEncode(input: &NativeProjectionUnit, declaration
             if slot >= 0 { bindings.push(CheckedParamBinding { name: clone(e.name), param: slot }); };
         };
     };
+    (*out).params = params;
+    (*out).nativeParams = nativeParams;
+    (*out).slotSpecs = slotSpecs;
+    (*out).normRet = normRet;
+    (*out).from = from;
+    (*out).writes = writes;
+    (*out).bindings = bindings;
+    return 0;
+};
+
+fn projectNativeShapeAndSupport(
+    declaration: &String,
+    symbol: &String,
+    runtime: &String,
+    nativeParams: &List<NativeParam>,
+    normRet: &Type
+) -> Result<Box<NativeInterface>, String> ~ {
+    shapeTypes = boundaryTypesWithSystemList([]);
+    let resolvedNativeParams: List<NativeParam> = [];
+    for np in nativeParams {
+        resolvedNativeParams.push(NativeParam { ty: resolveBoundaryTypeDefIds(&shapeTypes, &np.ty), mode: cloneMode(&np.mode) });
+    };
+    resolvedRet = resolveBoundaryTypeDefIds(&shapeTypes, normRet);
+    retOpt = Option::Some { value: clone(resolvedRet) };
+    shaped = nativeCallShape(&shapeTypes, &resolvedNativeParams, clone(retOpt));
+    if shaped is Result::Err { return Result::Err { error: (shaped as Result::Err).error }; };
+    supRes = supportEdgesForBoundary(&shapeTypes, &resolvedNativeParams, &retOpt);
+    if supRes is Result::Err { return Result::Err { error: (supRes as Result::Err).error }; };
+    return Result::Ok {
+        value: Box::new(NativeInterface {
+            declaration: clone(*declaration),
+            symbol: clone(*symbol),
+            runtime: clone(*runtime),
+            shape: (shaped as Result::Ok).value,
+            support: (supRes as Result::Ok).value
+        })
+    };
+};
+
+fn projectNativeInterfaceBoxed(input: &NativeProjectionUnit, declaration: &String, symbol: &String, runtime: &String) -> Result<Box<ProjectedInterface>, String> ~ {
+    st = ContractErr { ok: true, error: String::new() };
+    p = &input.unit.program;
+    if trailerHas(p, "stubs", declaration) { return unsupportedBoxed("selected declaration is a source stub"); };
+    i = fnIndex(&(*p).functions, declaration);
+    if i < 0 || i >= size(&(*p).functions) || !trailerHas(p, "declared", declaration) { return unsupportedBoxed("selected definition is missing"); };
+    f = &get((*p).functions, i);
+    id = (*f).defId;
+    if id < 0 || id >= size(&(*p).defs) { return unsupportedBoxed("definition has no resolved identity"); };
+    d = &get((*p).defs, id);
+    header0 = headerAt(&(*f).header);
+    if header0.out is Option::None { return unsupportedBoxed("invalid lowered signature"); };
+    h0 = (header0.out as Option::Some).value;
+    if (*d).id != id || (*d).canonicalName != declaration || (*d).pkg.eqStr("") || (*d).fileStem.eqStr("") || (*d).kind != DefKind::Fn || (*d).isGhost || size(&(*d).attrs) != 0 || (*f).meta.kind != FnKind::Fn || (*f).meta.hasExtern || (*f).meta.hasDispatch || size(&(*f).meta.attrs) != 0 || size(&(*f).blocks) = 0 || symbol.eqStr("") || runtime.eqStr("") {
+        return unsupportedBoxed("expected an ordinary, qualified definition");
+    };
+    for sp in &h0.sizeParams {
+        if isRegionParamName(sp) { return unsupportedBoxed("non-System region parameter is deferred"); };
+    };
+    if (*d).isGeneric || (*f).meta.isGeneric {
+        return unsupportedBoxed("expected an ordinary, qualified definition");
+    };
+    iface = parseAstLines(&input.unit.ifaceLines);
+    if iface.out is Option::None { return unsupportedBoxed("missing resolved source interface"); };
+    source = (iface.out as Option::Some).value;
+    spec = parseLocalFnSpec(f);
+    prOut = emptyProjectedParamsOut();
+    dPr = projectNativeParamsSt(&mut st, f, &spec, &mut prOut);
+    if !st.ok { return Result::Err { error: st.error }; };
+    ProjectedParamsOut {
+        params: params,
+        nativeParams: nativeParams,
+        slotSpecs: slotSpecs,
+        normRet: normRet,
+        from: from,
+        writes: writes,
+        bindings: bindings
+    } = prOut;
 
     // Establish structural, sort, literal, and expanded-work invariants BEFORE compactArenaRoots.
     rawTermId = if spec.hasTerm { spec.termNode } else { -1 };
-    rawTermCheck = strictTerminationPayload(&(*p).arena, rawTermId);
-    if rawTermCheck is Result::Err { return Result::Err { error: (rawTermCheck as Result::Err).error }; };
-    rawReqRes = strictBlockClauses(&(*p).arena, spec.requiresNode);
-    if rawReqRes is Result::Err { return Result::Err { error: (rawReqRes as Result::Err).error }; };
-    rawEnsRes = strictBlockClauses(&(*p).arena, spec.ensuresNode);
-    if rawEnsRes is Result::Err { return Result::Err { error: (rawEnsRes as Result::Err).error }; };
-    rawReqIds = (rawReqRes as Result::Ok).value;
-    rawEnsIds = (rawEnsRes as Result::Ok).value;
-    rawPre = preflightAndSerializeClauses(&(*p).arena, &slotSpecs, &h.returns, &rawReqIds, &rawEnsIds);
+    dTerm = ceStrictTermPayload(&mut st, &(*p).arena, rawTermId);
+    rawReqIds = ceStrictBlockClauses(&mut st, &(*p).arena, spec.requiresNode);
+    rawEnsIds = ceStrictBlockClauses(&mut st, &(*p).arena, spec.ensuresNode);
+    if !st.ok { return Result::Err { error: st.error }; };
+    rawPre = preflightAndSerializeClauses(&(*p).arena, &slotSpecs, &normRet, &rawReqIds, &rawEnsIds);
     if rawPre is Result::Err { return Result::Err { error: (rawPre as Result::Err).error }; };
     rawPreVal = (rawPre as Result::Ok).value;
 
@@ -1094,39 +1264,41 @@ fn projectNativeInterfaceWithoutEncode(input: &NativeProjectionUnit, declaration
     req = intAtOr(&compact.map, spec.requiresNode, -1);
     ens = intAtOr(&compact.map, spec.ensuresNode, -1);
     term = if spec.hasTerm { intAtOr(&compact.map, spec.termNode, -1) } else { -1 };
-    if req < 0 || ens < 0 || (spec.hasTerm && term < 0) { return unsupported("missing compacted roots"); };
-    arena = compact.program.nodes;
+    if req < 0 || ens < 0 || (spec.hasTerm && term < 0) { return unsupportedBoxed("missing compacted roots"); };
     isInput = input.inputReaders.contains(declaration);
-    isWorld = isInput || input.worldReaders.contains(declaration);
     checked = CheckedInterface {
         declaration: clone(*declaration),
         params: params,
-        result: clone(h.returns),
+        result: clone(normRet),
         from: from,
         writes: writes,
         bindings: bindings,
-        arena: arena,
+        arena: compact.program.nodes,
         requiresNode: req,
         ensuresNode: ens,
         terminationNode: term,
-        readsWorld: isWorld,
+        readsWorld: isInput || input.worldReaders.contains(declaration),
         readsInput: isInput,
     };
 
-    srcCheck = verifySourceEntryCorrespondenceWithBytes(&source, d, &checked, &rawPreVal.bytes);
-    if srcCheck is Result::Err { return Result::Err { error: (srcCheck as Result::Err).error }; };
-
+    dvSrc = verifySourceEntrySt(&mut st, &source, d, &checked, &rawPreVal.bytes);
+    if !st.ok { return Result::Err { error: st.error }; };
     digestRes = checkedDigestWithoutEncode(&checked);
     if digestRes is Result::Err { return Result::Err { error: (digestRes as Result::Err).error }; };
     digest = (digestRes as Result::Ok).value;
-
-    shaped = nativeCallShape([], &nativeParams, Option::Some { value: h.returns });
-    if shaped is Result::Err { return Result::Err { error: (shaped as Result::Err).error }; };
-    native = NativeInterface { declaration: clone(*declaration), symbol: clone(*symbol), runtime: clone(*runtime), shape: (shaped as Result::Ok).value };
+    natRes = projectNativeShapeAndSupport(declaration, symbol, runtime, &nativeParams, &normRet);
+    if natRes is Result::Err { return Result::Err { error: (natRes as Result::Err).error }; };
+    native = Box::unbox((natRes as Result::Ok).value);
     abi = nativeFingerprint(&native);
-    if size(&digest.bytes) != 64 || size(&abi.bytes) != 64 { return unsupported("could not hash interface"); };
+    if size(&digest.bytes) != 64 || size(&abi.bytes) != 64 { return unsupportedBoxed("could not hash interface"); };
     expectation = ImportExpectation { declaration: clone(*declaration), contractFingerprint: digest, nativeFingerprint: abi };
-    return Result::Ok { value: ProjectedInterface { checked: checked, native: native, expectation: expectation } };
+    return Result::Ok { value: Box::new(ProjectedInterface { checked: checked, native: native, expectation: expectation }) };
+};
+
+fn projectNativeInterfaceWithoutEncode(input: &NativeProjectionUnit, declaration: &String, symbol: &String, runtime: &String) -> Result<ProjectedInterface, String> ~ {
+    r = projectNativeInterfaceBoxed(input, declaration, symbol, runtime);
+    if r is Result::Err { return Result::Err { error: (r as Result::Err).error }; };
+    return Result::Ok { value: Box::unbox((r as Result::Ok).value) };
 };
 
 fn toSelectedImport(c: &CheckedInterface) -> SelectedImport ~ {
