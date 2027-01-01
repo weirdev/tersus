@@ -1,0 +1,238 @@
+import data::codec::codec { Type };
+import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic };
+import data::meta::meta { LocalKind };
+
+import mir::opt::arith { negateCmp };
+import mir::opt::common { remapTermTargets, replaceRvalueLocal, replaceTermReadLocal };
+import mir::ownership::common { stmtDef };
+import mir::reader::reader {
+    Program, Function, LocalDecl, MirBlock, Statement, Terminator, Operand, Constant, Rvalue,
+    isSequenceStorageStruct
+};
+import mir::support::cfg {
+    blockSpan, localSpan, intAtDef, intSetHas, operandLocal, makeInts, safeSetInt,
+    rvalueReadLocals, termReadLocals
+};
+
+struct Checks {
+    pub next: Int, pub slow: Int, pub fresh: Int,
+    pub locals: List<LocalDecl>, pub blocks: List<MirBlock>, pub pending: List<Statement>
+};
+fn slot(id: Int) -> Operand { return Operand::Copy { local: id }; };
+fn number(n: Int) -> Operand { return Operand::Const { value: Constant::CInt { n: n } }; };
+fn temp(id: Int, ty: Type) -> LocalDecl ~ {
+    return LocalDecl { id: id, kind: LocalKind::Temp, named: false, name: String::new(), ty: ty };
+};
+fn defineTemp(c: &mut Checks, rv: Rvalue, ty: Type) -> Int ~ {
+    id = c.fresh;
+    c.fresh = id +| 1;
+    c.locals.push(temp(id, ty));
+    c.pending.push(Statement::Assign { local: id, rv: rv });
+    return id;
+};
+fn requireTest(c: &mut Checks, rv: Rvalue, fail: Int) -> Int ~ {
+    id = defineTemp(c, rv, Type::TBool);
+    term = Terminator::Switch { cond: slot(id), yes: c.next +| 1, no: fail };
+    block = MirBlock { id: c.next, stmts: clone(c.pending), term: term };
+    c.blocks.push(block);
+    c.pending = [];
+    c.next = c.next +| 1;
+    return 0;
+};
+// Exact extrema also fall back. Checking *each* result before use is essential:
+// cancellation can conceal overflow, and the last iteration might never execute.
+fn checked(c: &mut Checks, op: MirIntrinsic, a: Operand, b: Operand) -> Int ~ {
+    d = defineTemp(c, Rvalue::ListOp { op: op, args: [a, b] }, Type::TInt);
+    slow = c.slow;
+    lo = requireTest(c, Rvalue::BinaryOp { op: MirBinOp::Gt, a: slot(d), b: number(-9223372036854775808) }, slow);
+    hi = requireTest(c, Rvalue::BinaryOp { op: MirBinOp::Lt, a: slot(d), b: number(9223372036854775807) }, slow);
+    return d;
+};
+fn mapped(o: &Operand, values: &List<Int>) -> Operand ~ {
+    if o is Operand::Const { return clone(o); };
+    return slot(intAtDef(values, operandLocal(o), 0));
+};
+fn known(o: &Operand, values: &List<Int>) -> Bool ~ {
+    if o is Operand::Const { return (o as Operand::Const).value is Constant::CInt; };
+    return o is Operand::Copy && intAtDef(values, operandLocal(o), 0) > 0;
+};
+
+// Every integer we materialize is affine on the *same* interval. In particular,
+// multiplication needs an invariant operand, but makes no sign assumption.
+fn endpoint(p: &Program, f: &Function, path: &List<Int>, pos: &List<Int>, defs: &List<Int>, reads: &List<Int>, iv: Int, value: Int, c: &mut Checks) -> List<Int> ~ {
+    if size(path) < 2 { return []; };
+    n = localSpan(&f.locals);
+    values = makeInts(n, 0);
+    headers = makeInts(n, 0);
+    for d in &f.locals {
+        if d.id <= 0 || intSetHas(defs, d.id) { continue; };
+        if intSetHas(&f.borrowed, d.id) {
+            if intSetHas(&f.params, d.id) && isSequenceStorageStruct(p, &d.ty) { headers = safeSetInt(headers, d.id, d.id); };
+        } else if d.ty is Type::TInt && !intSetHas(&f.mutBorrowed, d.id) {
+            values = safeSetInt(values, d.id, d.id);
+        };
+    };
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Peek { values = safeSetInt(values, stmtDef(st), 0); };
+            headers = safeSetInt(headers, stmtDef(st), 0);
+        };
+        if b.term is Terminator::Call { headers = safeSetInt(headers, (b.term as Terminator::Call).dest, 0); };
+    };
+    values = safeSetInt(values, iv, value);
+    varying = [iv];
+    removed = [];
+    slow = c.slow;
+    for j in 1..size(path) {
+        i = size(path) - 1 - j;
+        bi = intAtDef(pos, get(path, i), -1);
+        if bi < 0 || bi >= size(&f.blocks) { return []; };
+        b = &get(f.blocks, bi);
+        for s in &(*b).stmts {
+            d = stmtDef(s);
+            if d = iv { continue; };
+            if s is Statement::Peek {
+                rv = (s as Statement::Peek).rv;
+                if rv is Rvalue::Deref {
+                    root = operandLocal(&(rv as Rvalue::Deref).o);
+                    headers = safeSetInt(headers, d, intAtDef(&headers, root, 0));
+                };
+                continue;
+            };
+            if !(s is Statement::Assign) { return []; };
+            rv = &(s as Statement::Assign).rv;
+            if *rv is Rvalue::ReadField {
+                field = (*rv) as Rvalue::ReadField;
+                src = operandLocal(&field.o);
+                root = intAtDef(&headers, src, 0);
+                if root > 0 && field.o is Operand::Copy {
+                    for decl in &f.locals {
+                        if decl.id = d && decl.ty is Type::TInt {
+                            id = defineTemp(c, replaceRvalueLocal(rv, src, root), Type::TInt);
+                            values = safeSetInt(values, d, id);
+                        };
+                    };
+                };
+            } else if *rv is Rvalue::Use {
+                o = ((*rv) as Rvalue::Use).o;
+                if o is Operand::Copy {
+                    src = operandLocal(&o);
+                    values = safeSetInt(values, d, intAtDef(&values, src, 0));
+                    if intSetHas(&varying, src) { varying.push(d); };
+                };
+            } else if *rv is Rvalue::BinaryOp {
+                op = (*rv) as Rvalue::BinaryOp;
+                if !known(&op.a, &values) || !known(&op.b, &values) { continue; };
+                left = intSetHas(&varying, operandLocal(&op.a));
+                right = intSetHas(&varying, operandLocal(&op.b));
+                a = mapped(&op.a, &values);
+                rhs = mapped(&op.b, &values);
+                add = op.op is MirBinOp::Add || op.op is MirBinOp::AddNsw;
+                sub = op.op is MirBinOp::Sub || op.op is MirBinOp::SubNsw;
+                mul = op.op is MirBinOp::Mul || op.op is MirBinOp::MulNsw;
+                if add || sub || (mul && !(left && right)) {
+                    sat = if add { MirIntrinsic::SatAdd } else if sub { MirIntrinsic::SatSub } else { MirIntrinsic::SatMul };
+                    id = checked(c, sat, a, rhs);
+                    values = safeSetInt(values, d, id);
+                    if left || right { varying.push(d); };
+                } else if i > 0 && (*b).term is Terminator::Switch && !(left && right) && intAtDef(reads, d, 0) = 1
+                    && (op.op is MirBinOp::Lt || op.op is MirBinOp::LtEq || op.op is MirBinOp::Gt || op.op is MirBinOp::GtEq) {
+                    sw = (*b).term as Terminator::Switch;
+                    if operandLocal(&sw.cond) = d {
+                        passes = if sw.yes = get(path, i - 1) { op.op } else { negateCmp(op.op) };
+                        r = requireTest(c, Rvalue::BinaryOp { op: passes, a: a, b: rhs }, slow);
+                        removed.push(d);
+                    };
+                };
+            };
+        };
+    };
+    return removed;
+};
+
+fn renameValue(rv: &Rvalue, names: &List<Int>) -> Rvalue ~ {
+    out = clone(rv);
+    for l in rvalueReadLocals(rv) {
+        to = intAtDef(names, l, l);
+        if to != l { out = replaceRvalueLocal(&out, l, to); };
+    };
+    return out;
+};
+fn copyBlock(b: &MirBlock, targets: &List<Int>, names: &List<Int>, removed: &List<Int>, next: Int) -> MirBlock ~ {
+    stmts = [];
+    for st in &b.stmts {
+        d = stmtDef(st);
+        if intSetHas(removed, d) { continue; };
+        dest = intAtDef(names, d, d);
+        match st {
+            Statement::Assign { local: original, rv: rv } => { stmts.push(Statement::Assign { local: dest, rv: renameValue(rv, names) }); },
+            Statement::Peek { local: original, rv: rv } => { stmts.push(Statement::Peek { local: dest, rv: renameValue(rv, names) }); },
+            _ => { return MirBlock { id: -1, stmts: [], term: Terminator::Unreachable }; },
+        };
+    };
+    term = remapTermTargets(&b.term, targets);
+    if b.term is Terminator::Switch && intSetHas(removed, operandLocal(&(b.term as Terminator::Switch).cond)) {
+        term = Terminator::Goto { block: next };
+    } else {
+        for l in termReadLocals(&b.term) {
+            to = intAtDef(names, l, l);
+            if to != l { term = replaceTermReadLocal(&term, l, to); };
+        };
+        if term is Terminator::Call {
+            call = term as Terminator::Call;
+            term = Terminator::Call { callee: clone(call.callee), args: clone(call.args), dest: intAtDef(names, call.dest, call.dest), next: call.next };
+        };
+    };
+    return MirBlock { id: intAtDef(targets, b.id, b.id), stmts: stmts, term: term };
+};
+fn versionLoop(p: &Program, f: &Function, path: &List<Int>, pos: &List<Int>, defs: &List<Int>, reads: &List<Int>, pre: Int, iv: Int, bound: &Operand, exit: Int, out: &mut Function) -> Int ~ {
+    if size(path) < 2 || pre < 0 || pre >= size(&f.blocks) || pre >= size(&out.blocks) { return 0; };
+    limit = operandLocal(bound);
+    for b in &f.blocks {
+        for st in &b.stmts {
+            if st is Statement::Peek && (stmtDef(st) = iv || stmtDef(st) = limit) { return 0; };
+        };
+    };
+    if bound is Operand::Copy {
+        if intSetHas(&f.borrowed, limit) || intSetHas(&f.mutBorrowed, limit) { return 0; };
+    } else if !(bound is Operand::Const) || !((bound as Operand::Const).value is Constant::CInt) { return 0; };
+    header = get(path, size(path) - 1);
+    slow = blockSpan(&f.blocks);
+    entry = slow +| 1;
+    c = Checks { next: entry, slow: slow, fresh: localSpan(&f.locals), locals: [], blocks: [], pending: [] };
+    r = requireTest(&mut c, Rvalue::BinaryOp { op: MirBinOp::Lt, a: slot(iv), b: clone(bound) }, exit);
+    removed = endpoint(p, f, path, pos, defs, reads, iv, iv, &mut c);
+    if size(&removed) = 0 { return 0; };
+    last = checked(&mut c, MirIntrinsic::SatSub, clone(bound), number(1));
+    again = endpoint(p, f, path, pos, defs, reads, iv, last, &mut c);
+    if size(&again) != size(&removed) { return 0; };
+    // A single predecessor for every failed check keeps both counted loops intact.
+    targets = makeInts(slow, 0);
+    for b in &f.blocks { targets = safeSetInt(targets, b.id, b.id); };
+    for j in 0..size(path) { targets = safeSetInt(targets, get(path, size(path) - 1 - j), c.next +| j); };
+    names = makeInts(localSpan(&f.locals), 0);
+    for d in &f.locals {
+        id = d.id;
+        if intSetHas(defs, id) && !intSetHas(&removed, id) {
+            id = c.fresh;
+            c.fresh = id +| 1;
+            c.locals.push(temp(id, clone(d.ty)));
+        };
+        names = safeSetInt(names, d.id, id);
+    };
+    for j in 0..size(path) {
+        i = size(path) - 1 - j;
+        bi = intAtDef(pos, get(path, i), -1);
+        if bi < 0 || bi >= size(&f.blocks) { return 0; };
+        copy = copyBlock(&get(f.blocks, bi), &targets, &names, &removed, c.next +| j +| 1);
+        if copy.id < 0 { return 0; };
+        c.blocks.push(copy);
+    };
+    before = clone(get(&f.blocks, pre));
+    before.term = Terminator::Goto { block: entry };
+    out.blocks.set(pre, before);
+    out.blocks.push(MirBlock { id: slow, stmts: [], term: Terminator::Goto { block: header } });
+    for b in &c.blocks { out.blocks.push(clone(b)); };
+    for d in &c.locals { out.locals.push(clone(d)); };
+    return size(&removed);
+};

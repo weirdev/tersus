@@ -77,6 +77,7 @@ def manifest(compiler):
                 python('opt_replay'),
                 python('counted_loops'),
                 python('list_noalias'),
+                python('loop_precheck'),
                 python('native_build_options', env=('TERSUS_THINLTO_JOBS=2',)),
                 Suite('hrtb-pr1', ['bash', 'scripts/check-hrtb-pr1.sh', compiler]),
             ]),

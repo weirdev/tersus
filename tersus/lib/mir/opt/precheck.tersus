@@ -1,0 +1,199 @@
+import data::codec::codec { Type };
+import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic };
+import data::meta::meta { FnKind };
+
+import mir::opt::arith { calleeNameOf };
+import mir::opt::cfg { computeReadCounts };
+import mir::opt::common { cloneDropIsScalar };
+import mir::opt::endpoints { versionLoop };
+import mir::ownership::analysis { buildPredsById };
+import mir::ownership::common { stmtDef, termDef };
+import mir::reader::reader {
+    Program, Function, MirBlock, Statement, Terminator, Operand, Constant, Rvalue, RefStep,
+    sequenceElemOf
+};
+import mir::support::cfg {
+    blockSpan, localSpan, blockPosMap, localPosMap, intAtDef, intSetHas, operandLocal,
+    stmtReadLocals, termReadLocals
+};
+
+// A leaf can write elements, but not headers or any of the caller's scalar slots.
+// Whitelist the operations, not just their destinations (e.g. swap writes its arguments).
+fn plainValue(rv: &Rvalue) -> Bool ~ {
+    if rv is Rvalue::ListOp {
+        op = (rv as Rvalue::ListOp).op;
+        return op is MirIntrinsic::AddrGetRef || op is MirIntrinsic::WriteByte || op is MirIntrinsic::WriteError;
+    };
+    return rv is Rvalue::BinaryOp || rv is Rvalue::Use || rv is Rvalue::ReadField || rv is Rvalue::Deref || rv is Rvalue::Borrow;
+};
+fn listParam(p: &Program, f: &Function, l: Int) -> Bool ~ {
+    if !intSetHas(&f.borrowed, l) || !intSetHas(&f.params, l) { return false; };
+    for d in &f.locals {
+        if d.id = l {
+            elem = sequenceElemOf(p, &d.ty);
+            return elem.out is Option::Some && cloneDropIsScalar(&(elem.out as Option::Some).value);
+        };
+    };
+    return false;
+};
+fn elementRef(p: &Program, f: &Function, l: Int) -> Bool ~ {
+    if intSetHas(&f.params, l) { return false; };
+    found = false;
+    for b in &f.blocks {
+        for s in &b.stmts {
+            if stmtDef(s) != l { continue; };
+            if found || !(s is Statement::Assign) { return false; };
+            rv = &(s as Statement::Assign).rv;
+            if !(*rv is Rvalue::Borrow) { return false; };
+            place = (*rv) as Rvalue::Borrow;
+            if !place.mutable || size(&place.steps) != 1 || !(get(&place.steps, 0) is RefStep::Index)
+                || !listParam(p, f, place.root) { return false; };
+            found = true;
+        };
+    };
+    return found;
+};
+fn elementOnlyLeaf(p: &Program, f: &Function) -> Bool ~ {
+    if !(f.meta.kind is FnKind::Fn) || f.meta.hasExtern || !cloneDropIsScalar(&f.returns)
+        || size(&f.blocks) = 0 || size(&f.blocks) > 32 || size(&f.locals) > 128 { return false; };
+    for b in &f.blocks {
+        if b.term is Terminator::Call { return false; };
+        for s in &b.stmts {
+            if s is Statement::AssignRef {
+                r = s as Statement::AssignRef;
+                if size(&r.steps) != 0 || !(r.rv is Rvalue::Use) || !elementRef(p, f, r.local) { return false; };
+            } else if !(s is Statement::Assign) || intSetHas(&f.borrowed, stmtDef(s))
+                || !plainValue(&(s as Statement::Assign).rv) { return false; };
+        };
+    };
+    return true;
+};
+
+// Walking unique predecessors from the latch admits only one straight-line path
+// around the loop. Side exits cannot rejoin it except through the entry edge.
+fn pathToHeader(preds: &List<List<Int>>, latch: Int, header: Int) -> List<Int> ~ {
+    path = [];
+    id = latch;
+    while id != header ~ {
+        if id <= 0 || id >= size(preds) || size(&get(preds, id)) != 1 || intSetHas(&path, id) { return []; };
+        path.push(id);
+        id = get(&get(preds, id), 0);
+    };
+    path.push(header);
+    return path;
+};
+fn unitUpdate(b: &MirBlock, index: Int) -> Bool ~ {
+    n = size(&b.stmts);
+    if n = 0 { return false; };
+    s = &get(b.stmts, n - 1);
+    if !(*s is Statement::Assign) || stmtDef(s) != index { return false; };
+    rv = &((*s) as Statement::Assign).rv;
+    if !(*rv is Rvalue::BinaryOp) { return false; };
+    a = (*rv) as Rvalue::BinaryOp;
+    if !(a.op is MirBinOp::Add || a.op is MirBinOp::AddNsw) || operandLocal(&a.a) != index || !(a.b is Operand::Const) { return false; };
+    c = (a.b as Operand::Const).value;
+    return c is Constant::CInt && (c as Constant::CInt).n = 1;
+};
+
+// Only the induction variable is shared writable storage. All other definitions
+// must be private to this path, including call destinations and the header test.
+fn privateDefs(f: &Function, path: &List<Int>, index: Int, leaves: &HashSet<String>) -> List<Int> ~ {
+    defs = [];
+    updates = 0;
+    for b in &f.blocks {
+        if !intSetHas(path, b.id) { continue; };
+        for s in &b.stmts {
+            if s is Statement::Assign {
+                if !plainValue(&(s as Statement::Assign).rv) { return []; };
+            } else if !(s is Statement::Peek) || !((s as Statement::Peek).rv is Rvalue::Deref) { return []; };
+            d = stmtDef(s);
+            if d = index { updates = updates +| 1; }
+            else { if intSetHas(&defs, d) { return []; }; defs.push(d); };
+        };
+        if b.term is Terminator::Call {
+            call = b.term as Terminator::Call;
+            name = calleeNameOf(&call.callee);
+            if !(call.callee is Operand::Const) || !((call.callee as Operand::Const).value is Constant::CFn)
+                || !leaves.contains(&name) || call.dest = index || intSetHas(&defs, call.dest) { return []; };
+            defs.push(call.dest);
+        };
+    };
+    if updates != 1 || intSetHas(&defs, 0) { return []; };
+    for d in &defs { if intSetHas(&f.params, d) { return []; }; };
+    for b in &f.blocks {
+        if intSetHas(path, b.id) { continue; };
+        if intSetHas(&defs, termDef(&b.term)) { return []; };
+        for l in termReadLocals(&b.term) { if intSetHas(&defs, l) { return []; }; };
+        for s in &b.stmts {
+            if intSetHas(&defs, stmtDef(s)) { return []; };
+            for l in stmtReadLocals(s) { if intSetHas(&defs, l) { return []; }; };
+        };
+    };
+    return defs;
+};
+struct Counts { pub copies: Int, pub guards: Int, pub shape: Int, pub effects: Int, pub cost: Int, pub noGuard: Int };
+fn tryFunction(p: &Program, f: &Function, leaves: &HashSet<String>, out: &mut Function, counts: &mut Counts) -> Int ~ {
+    if !(f.meta.kind is FnKind::Fn) || f.meta.hasExtern || size(&f.blocks) < 4 { return 0; };
+    span = blockSpan(&f.blocks);
+    n = localSpan(&f.locals);
+    if span > 512 || n > 1024 { counts.cost = counts.cost +| 1; return 0; };
+    preds = buildPredsById(&f.blocks, span);
+    pos = blockPosMap(&f.blocks, span);
+    lp = localPosMap(&f.locals, n);
+    reads = computeReadCounts(&f.blocks, n);
+    for h in &f.blocks {
+        if h.id <= 0 || h.id >= size(&preds) || !(h.term is Terminator::Switch) || size(&get(preds, h.id)) != 2 { continue; };
+        sw = h.term as Terminator::Switch;
+        if size(&h.stmts) != 1 || !(get(&h.stmts, 0) is Statement::Assign) { continue; };
+        test = get(&h.stmts, 0) as Statement::Assign;
+        if test.local != operandLocal(&sw.cond) || intAtDef(&reads, test.local, 0) != 1 || !(test.rv is Rvalue::BinaryOp) { continue; };
+        cmp = test.rv as Rvalue::BinaryOp;
+        iv = operandLocal(&cmp.a);
+        ip = intAtDef(&lp, iv, -1);
+        if !(cmp.op is MirBinOp::Lt) || !(cmp.a is Operand::Copy) || iv <= 0 || ip < 0 || ip >= size(&f.locals) || !(get(&f.locals, ip).ty is Type::TInt)
+            || intSetHas(&f.borrowed, iv) || intSetHas(&f.mutBorrowed, iv) { continue; };
+        for latch in &get(preds, h.id) {
+            bi = intAtDef(&pos, latch, -1);
+            if bi < 0 || bi >= size(&f.blocks) { continue; };
+            b = &get(f.blocks, bi);
+            if !((*b).term is Terminator::Goto) || !unitUpdate(b, iv) { continue; };
+            path = pathToHeader(&preds, latch, h.id);
+            pre = -1;
+            for fromId in &get(preds, h.id) { if fromId != latch { pre = intAtDef(&pos, fromId, -1); }; };
+            if size(&path) < 2 || get(&path, size(&path) - 2) != sw.yes || intSetHas(&path, sw.no)
+                || pre < 0 || pre >= size(&f.blocks) || !(get(&f.blocks, pre).term is Terminator::Goto)
+                || intSetHas(&path, get(&f.blocks, pre).id) {
+                counts.shape = counts.shape +| 1; continue;
+            };
+            cost = size(&path);
+            for block in &f.blocks { if intSetHas(&path, block.id) { cost = cost +| size(&block.stmts); }; };
+            if cost > 64 { counts.cost = counts.cost +| 1; continue; };
+            defs = privateDefs(f, &path, iv, leaves);
+            if size(&defs) = 0 || intSetHas(&defs, operandLocal(&cmp.b)) || operandLocal(&cmp.b) = iv {
+                counts.effects = counts.effects +| 1; continue;
+            };
+            guards = versionLoop(p, f, &path, &pos, &defs, &reads, pre, iv, &cmp.b, sw.no, out);
+            if guards > 0 {
+                counts.copies = counts.copies +| 1;
+                counts.guards = counts.guards +| guards;
+                return 0;
+            };
+            counts.noGuard = counts.noGuard +| 1;
+        };
+    };
+    return 0;
+};
+fn precheckLoops(p: Program) -> Program ~ {
+    let leaves: HashSet<String> = HashSet::new();
+    for f in &p.functions { if elementOnlyLeaf(&p, f) { leaves.insert(clone(f.name)); }; };
+    counts = Counts { copies: 0, guards: 0, shape: 0, effects: 0, cost: 0, noGuard: 0 };
+    functions = [];
+    for f in &p.functions {
+        out = clone(f);
+        r = tryFunction(&p, f, &leaves, &mut out, &mut counts);
+        functions.push(out);
+    };
+    p.functions = functions;
+    "loop-precheck: copies={} guards={} shape={} effects={} cost={} no-guard={}\n".format(counts.copies, counts.guards, counts.shape, counts.effects, counts.cost, counts.noGuard).printError();
+    return p;
+};
