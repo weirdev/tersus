@@ -123,6 +123,10 @@ import mir::moves::enginecalls { checkTerminator };
 import mir::moves::liveness { buildFnBlockAsVar, computeTakes, computeFusedProjs };
 import mir::moves::operands { AccessItem, canonicalInt, constIntOf, stepOfRvalue };
 import mir::moves::types {
+    DropVerdict,
+    dropVerdictOwed,
+    hookSelfLinearParts,
+    typeDropVerdict,
     variantFieldLinearParts,
     tupleElementTypes,
     isCopyType,
@@ -1159,7 +1163,16 @@ fn extractRvaluePreMoveHeld(
         return extractLocalPreMoveHeld(mp, fnInfo, cx, st0, src, [fStep], pos, &mut *out);
     };
     if tag.same("makedata") {
-        if wordIs(targetTy, 0, "named") {
+        owed = false;
+        if mp.hasDropFamilies {
+            cond = typeDropVerdict(mp, &cx.linearTypes, &cx.drops, targetTy);
+            if cond is DropVerdict::Selected { return true; };
+            owed = dropVerdictOwed(cond);
+        };
+        if owed {
+            // Without cleanup permission the value is owed whole, as a nominal linear one, and keeps its fields' parts.
+            (*out).push(HeldEntry { place: Place { root: 0, steps: [] }, kind: LinearPartKind::Nominal, variant: String::new(), pos: clone(*pos) });
+        } else if wordIs(targetTy, 0, "named") {
             base = textStrAt(targetTy, 1);
             if cx.drops.contains(&base) { return true; };
             if cx.linearTypes.contains(&base) {
@@ -1978,10 +1991,9 @@ fn buildEntryState(
         };
     };
     if hasDropSelf {
-        dropsWithoutOwner = clone(drops); dropsWithoutOwner.remove(dropOwnerBase);
         // An enum payload (or cycle) holding a linear value gives a whole-value part; the lent self cannot discharge it,
         // so keeping it refuses the drop instead of letting the payload leak.
-        for lp in linearParts(mp, linearTypes, &dropsWithoutOwner, localTypeRefOr(fnInfo, dropSelf, &mp.intTy)) {
+        for lp in hookSelfLinearParts(mp, linearTypes, drops, localTypeRefOr(fnInfo, dropSelf, &mp.intTy), dropOwnerBase) {
             pl = Place { root: dropSelf, steps: clone(lp.steps) };
             k = heldKey(&pl, lp.kind, &lp.variant);
             entryHeld.insert(k, HeldEntry { place: pl, kind: lp.kind, variant: clone(lp.variant), pos: noPos() });
@@ -2295,15 +2307,8 @@ fn checkFunction(
                 lIdx = fnInfo.locals.lookupIndex(&lid);
                 if lIdx >= 0 {
                     lTy = &(*fnInfo.locals.valueRefAt(lIdx)).ty;
-                    k = typeKey(lTy);
-                    fIdx = cache.flags.lookupIndex(&k);
-                    if fIdx >= 0 {
-                        fb = *cache.flags.valueRefAt(fIdx);
-                        if intrinsic::bitAnd(fb, 64) != 0 { hasLinearOrMut = true; };
-                    } else {
-                        lpsG = linearParts(mp, linearTypes, drops, lTy);
-                        if size(&lpsG) > 0 { hasLinearOrMut = true; };
-                    };
+                    // The cache was built for the base linear types; a ?Drop function needs its own.
+                    if cachedHasLinearParts(mp, cache, linearTypes, drops, lTy) { hasLinearOrMut = true; };
                 };
             };
         };

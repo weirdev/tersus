@@ -380,11 +380,36 @@ unknown type or field type, a variant whose owner's arguments are unknown,
 an inference variable, or the wrong number of type arguments. It is
 `Recursive` when deciding it needs the verdict itself, through any
 declaration or family on the path. `Malformed` and `Recursive` are errors,
-never assumptions. Until the move sites enforce verdicts, `finishLowered`
-and `check-spawns` refuse every program that has candidates, and report
-malformed metadata as such. `python3 scripts/check_conditional_drop.py
-./tersus` checks the verdicts of named locals in real producer MIR with
-synthesized candidates, four undecidable shapes, and both refusals.
+never assumptions: any local or declared field with one fails before a
+function is checked, and malformed metadata fails at both entries.
+
+A candidate family has a drop of its own for every structural rule. A
+`Selected` value is dropped by its hook. An `Absent` value is owed whole,
+like a nominal linear one, with its fields' obligations, even when no field
+is linear. Only taking it apart discharges it: a destructuring assignment
+that reads its fields. Reading a field, testing a variant or matching does
+not, even in the family's own impl, and a value with no fields to read
+cannot be discharged (a fieldless variant included). A drop hook's own
+value keeps its fields' obligations, each judged by its own verdict. A value
+that owes a conditional drop may be given by value only to a parameter that
+owes the same parts in the callee's own `?Drop` context; a callee whose
+parameter types are unknown here (an indirect, bound or unknown call) is
+refused. The same verdict decides await containment, async spec capture and
+runtime linearity, for named and narrowed variant types alike.
+`check-spawns` refuses candidates where it would specialize, and every
+production input still refuses them.
+
+`python3 scripts/check_conditional_drop.py ./tersus [CONTROL_LIB_MIR]`
+replays real producer MIR, compiled with unconditional hooks, with
+synthesized candidates. It checks the verdicts of named locals, four
+undecidable shapes, the accepted and refused move shapes, a hook that leaves
+its own field, a transfer to a parameter that may drop, an absent value held
+across an await, and malformed metadata. Every refused move shape except two
+is accepted by the same replay without the candidates (the unconditional
+control). The exceptions are regression guards that the unconditional
+checker refuses too: a payload field of the relaxed type (`dropPayload`,
+`<Bin>::peek`) and the hook that leaves its field. With a control `lib/mir`
+the move cases also run through that tree.
 
 The production transformations are `insertOwnership` and `expandRefWrites` in
 `lib/mir/ownership/`, dispatched by `compiler/backend/` through

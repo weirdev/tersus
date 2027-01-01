@@ -115,6 +115,10 @@ import mir::moves::engine {
 import mir::moves::engineassign { readOutLoanRule, readOutParents, setExtrasIn };
 import mir::moves::operands { AccessItem, refStepConst };
 import mir::moves::types {
+    calleeLinearTypes,
+    linearParts,
+    partCovers,
+    typeOwesConditionalDrop,
     isCopyType,
     ownsHeap,
     mayHoldReference,
@@ -767,6 +771,42 @@ fn markForwardedPackIn(moved: &mut HashMap<String, MovedEntry>, pk: &String) -> 
     };
     return 0;
 };
+// A value without cleanup permission may be given only to a parameter that owes it too, judged in the callee's own
+// ?Drop context; a callee whose parameters are not known here has no instantiation to check it against.
+fn conditionalTransferErrors(mp: &MoveProgram, fnInfo: &FnInfo, cx: &FnCx, pos: &Pos, callName: &Option<String>, args: &List<List<Token>>, lent: &List<Bool>) -> List<String> ~ {
+    out = [];
+    if !mp.hasDropFamilies { return out; };
+    cname = if (*callName) is Option::Some { clone(((*callName) as Option::Some).value) } else { String::new() };
+    fi = fnTableIndex(&mp.fns, &cname);
+    for i in 0..size(args) {
+        al = operandLocalTok(&get(*args, i));
+        byValue = i >= size(lent) || !get(lent, i);
+        if byValue && al is Option::Some {
+            aty = localTypeRefOr(fnInfo, (al as Option::Some).value, &mp.intTy);
+            if typeOwesConditionalDrop(mp, &cx.linearTypes, &cx.drops, aty) {
+                covered = false;
+                if fi >= 0 && fi < size(&mp.fns.items) && i < size(&get(mp.fns.items, fi).params) {
+                    f = &get(mp.fns.items, fi);
+                    pty = localTypeRefOr(f, get(&(*f).params, i), &mp.intTy);
+                    clt = calleeLinearTypes(mp, &cx.linearTypes, &fnInfo.name, &cname);
+                    calleeParts = linearParts(mp, &clt, &cx.drops, pty);
+                    covered = true;
+                    callerParts = linearParts(mp, &cx.linearTypes, &cx.drops, aty);
+                    for p in &callerParts {
+                        hit = false;
+                        for q in &calleeParts { if partCovers(q, p) { hit = true; }; };
+                        if !hit { covered = false; };
+                    };
+                };
+                if !covered {
+                    txt = describeLocal(fnInfo, (al as Option::Some).value).concatStr(" has no Drop for its type arguments and cannot be given to a parameter that may drop it");
+                    out.push(message(fnInfo, pos, &txt));
+                };
+            };
+        };
+    };
+    return out;
+};
 fn checkCallTerminator(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -812,6 +852,10 @@ fn checkCallTerminator(
         };
     };
 
+    if collectErrs && mp.hasDropFamilies {
+        transferErrs = conditionalTransferErrors(mp, fnInfo, cx, pos, &callName0, &call.args, &lent);
+        for e in &transferErrs { (*errsOut).push(clone(e)); };
+    };
     argLocals = [];
     updLocals = [];
     for la in &loanArgs {

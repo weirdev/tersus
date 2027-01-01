@@ -59,6 +59,7 @@ import mir::full::tokens {
 };
 import mir::instances::names { instanceNameAt, renderCopyType };
 import mir::moves::base {
+    sameStep,
     LinearPart,
     LinearPartKind,
     MoveProgram,
@@ -422,21 +423,21 @@ fn namedTypeArgs(ty: &List<Token>) -> List<List<Token>> ~ {
     return out;
 };
 fn holdsDropGo(mp: &MoveProgram, drops: &HashSet<String>, seen: HashSet<String>, ty: &List<Token>) -> Bool ~ {
-    tag = textStrAt(ty, 0);
-    if isClosureTypeTag(tag) { return true; };
-    if tag.same("array") {
+    t = tyTagAt(ty, 0);
+    if t is TyTag::Closure { return true; };
+    if t is TyTag::Array {
         return holdsDropGo(mp, drops, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
     };
-    if tag.same("tuple") {
+    if t is TyTag::Tuple {
         for et in tupleElementTypes(ty) {
             if holdsDropGo(mp, drops, clone(seen), &et) { return true; };
         };
         return false;
     };
-    if tag.same("uninit") || tag.same("addr") {
+    if t is TyTag::Uninit || t is TyTag::Addr {
         return holdsDropGo(mp, drops, seen, sliceTokens(ty, 1, size(ty)));
     };
-    if tag.same("named") {
+    if t is TyTag::Named {
         base = textStrAt(ty, 1);
         inst = instanceNameAt(ty, 0);
         targs = namedTypeArgs(ty);
@@ -458,7 +459,7 @@ fn holdsDropGo(mp: &MoveProgram, drops: &HashSet<String>, seen: HashSet<String>,
         };
         return false;
     };
-    if tag.same("variant") {
+    if t is TyTag::Variant {
         v = textStrAt(ty, 1);
         own = ownerOfStr(mp, v);
         if size(own.bytes) = 0 { return false; };
@@ -503,13 +504,15 @@ fn holdsDrop(mp: &MoveProgram, drops: &HashSet<String>, ty: &List<Token>) -> Boo
     return holdsDropGo(mp, drops, HashSet::new(), ty);
 };
 // The constructor of a type, classified once for the conditional Drop evidence walk
-enum TyTag { Leaf, Param, Permission, Proj, Array, Tuple, Uninit, Named, Variant, Unknown };
+enum TyTag { Leaf, Addr, Closure, Param, Permission, Proj, Array, Tuple, Uninit, Named, Variant, Unknown };
 impl Clone for TyTag { };
 impl Copy for TyTag { };
 fn tyTagAt(ty: &List<Token>, at: Int) -> TyTag ~ {
     if at < 0 || at >= size(ty) || get(ty, at).quoted { return TyTag::Unknown; };
     tag = textStrAt(ty, at);
-    if isNonLinearLeafTag(tag) || isClosureTypeTag(tag) { return TyTag::Leaf; };
+    if isClosureTypeTag(tag) { return TyTag::Closure; };
+    if tag.same("addr") { return TyTag::Addr; };
+    if isNonLinearLeafTag(tag) { return TyTag::Leaf; };
     if tag.same("param") { return TyTag::Param; };
     if tag.same("block") || tag.same("blockr") { return TyTag::Permission; };
     if tag.same("proj") { return TyTag::Proj; };
@@ -552,7 +555,7 @@ fn dropEvidenceGo(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashS
     if size(ty) = 0 || typeEnd(ty, 0) != size(ty) { return DropVerdict::Malformed; };
     t = tyTagAt(ty, 0);
     match t {
-        TyTag::Leaf => { return DropVerdict::Selected; },
+        TyTag::Leaf | TyTag::Addr | TyTag::Closure => { return DropVerdict::Selected; },
         TyTag::Param => {
             if isLinearParam(linearTypes, textStrAt(ty, 1)) { return DropVerdict::Absent; };
             return DropVerdict::Selected;
@@ -640,77 +643,118 @@ fn linearPartsGo(
     ty: &List<Token>
 ) -> List<LinearPart> ~ {
     if size(ty) = 0 { return []; };
-    tag = textStrAt(ty, 0);
-    if tag.same("block") || tag.same("blockr") {
-        return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
-    };
-    if tag.same("param") {
-        if isLinearParam(linearTypes, textStrAt(ty, 1)) {
-            return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
-        };
-        return [];
-    };
-    if isNonLinearLeafTag(tag) || isClosureTypeTag(tag) {
-        return [];
-    };
-    if tag.same("array") {
-        elem = sliceTokens(ty, 1, typeEnd(ty, 1));
-        subArr = linearPartsGo(mp, linearTypes, drops, seen, &elem);
-        if size(&subArr) > 0 {
-            return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
-        };
-        return [];
-    };
-    if tag.same("tuple") {
-        out = [];
-        ets = tupleElementTypes(ty);
-        for i in 0..size(&ets) {
-            sub = linearPartsGo(mp, linearTypes, drops, seen, get(&ets, i));
-            for lp in &sub {
-                row = [Step::SField { owner: String::fromStr("$tuple"), field: String::fromInt(i) }];
-                for st in &lp.steps { row.push(clone(st)); };
-                out.push(LinearPart { steps: row, kind: lp.kind, variant: clone(lp.variant) });
+    t = tyTagAt(ty, 0);
+    match t {
+        TyTag::Permission => { return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }]; },
+        TyTag::Param => {
+            if isLinearParam(linearTypes, textStrAt(ty, 1)) {
+                return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
             };
-        };
-        return out;
+            return [];
+        },
+        TyTag::Array => {
+            elem = sliceTokens(ty, 1, typeEnd(ty, 1));
+            subArr = linearPartsGo(mp, linearTypes, drops, seen, &elem);
+            if size(&subArr) > 0 {
+                return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
+            };
+            return [];
+        },
+        TyTag::Tuple => {
+            out = [];
+            ets = tupleElementTypes(ty);
+            for i in 0..size(&ets) {
+                sub = linearPartsGo(mp, linearTypes, drops, seen, get(&ets, i));
+                for lp in &sub {
+                    row = [Step::SField { owner: String::fromStr("$tuple"), field: String::fromInt(i) }];
+                    for st in &lp.steps { row.push(clone(st)); };
+                    out.push(LinearPart { steps: row, kind: lp.kind, variant: clone(lp.variant) });
+                };
+            };
+            return out;
+        },
+        TyTag::Uninit => {
+            inner = sliceTokens(ty, 1, size(ty));
+            subUn = linearPartsGo(mp, linearTypes, drops, seen, &inner);
+            if ownsHeap(mp, &inner) || holdsDrop(mp, drops, &inner) || size(&subUn) > 0 {
+                return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
+            };
+            return [];
+        },
+        TyTag::Named | TyTag::Variant => { return linearPartsNamed(mp, linearTypes, drops, seen, ty, t is TyTag::Named); },
+        TyTag::Leaf | TyTag::Addr | TyTag::Closure | TyTag::Proj | TyTag::Unknown => { return []; },
     };
-    if tag.same("uninit") {
-        inner = sliceTokens(ty, 1, size(ty));
-        subUn = linearPartsGo(mp, linearTypes, drops, seen, &inner);
-        if ownsHeap(mp, &inner) || holdsDrop(mp, drops, &inner) || size(&subUn) > 0 {
-            return [LinearPart { steps: [], kind: LinearPartKind::Value, variant: String::new() }];
-        };
+};
+fn linearPartsNamed(
+    mp: &MoveProgram,
+    linearTypes: &HashSet<String>,
+    drops: &HashSet<String>,
+    seen: &mut HashSet<String>,
+    ty: &List<Token>,
+    named: Bool
+) -> List<LinearPart> writes(seen) ~ {
+    name = textStrAt(ty, 1);
+    own = if named { instanceNameAt(ty, 0) } else { ownerOfStr(mp, name) };
+    if !named && size(own.bytes) = 0 { return []; };
+    // Without cleanup permission a conditional Drop value is owed whole, as a nominal linear one, with its fields' parts.
+    cond = if mp.hasDropFamilies { typeDropVerdictAt(mp, linearTypes, drops, seen, ty, 0) } else { DropVerdict::Unconditional };
+    if cond is DropVerdict::Selected { return []; };
+    owed = !(cond is DropVerdict::Unconditional);
+    base = if named { name.toString() } else { baseNameOf(&own) };
+    if !owed && drops.contains(&base) { return []; };
+    out = [];
+    if owed || linearTypes.contains(&base) {
+        out.push(LinearPart { steps: [], kind: LinearPartKind::Nominal, variant: String::new() });
+    } else if named && base.endsWith("$Spec") && isGhostNamedBaseStr(mp, name) {
         return [];
     };
-    if tag.same("named") {
-        base = textStrAt(ty, 1);
-        if drops.contains(&base) { return []; };
-        out = [];
-        if linearTypes.contains(&base) {
-            out.push(LinearPart { steps: [], kind: LinearPartKind::Nominal, variant: String::new() });
-        } else if base.endsWith("$Spec") && isGhostNamedBaseStr(mp, base) {
-            return [];
-        };
-        inst = instanceNameAt(ty, 0);
-        sub = linearPartsDecl(mp, linearTypes, drops, seen, &inst);
-        for lp in &sub { out.push(clone(lp)); };
-        return out;
+    sub = linearPartsDecl(mp, linearTypes, drops, seen, &own);
+    for lp in &sub { out.push(clone(lp)); };
+    return out;
+};
+// Whether a value of the type owes a conditional Drop it has no permission for, anywhere in it
+fn typeOwesConditionalDrop(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    if !mp.hasDropFamilies { return false; };
+    for i in 0..size(ty) {
+        let seen: HashSet<String> = HashSet::new();
+        v = typeDropVerdictAt(mp, linearTypes, drops, &mut seen, ty, i);
+        if !(v is DropVerdict::Unconditional) && !(v is DropVerdict::Selected) { return true; };
     };
-    if tag.same("variant") {
-        v = textStrAt(ty, 1);
-        own = ownerOfStr(mp, v);
-        if size(own.bytes) = 0 { return []; };
-        base = baseNameOf(&own);
-        if HashSet::contains(drops, &base) { return []; };
-        out = [];
-        if HashSet::contains(linearTypes, &base) {
-            out.push(LinearPart { steps: [], kind: LinearPartKind::Nominal, variant: String::new() });
-        };
-        sub = linearPartsDecl(mp, linearTypes, drops, seen, &own);
-        for lp in &sub { out.push(clone(lp)); };
-        return out;
+    return false;
+};
+fn dropVerdictOwed(v: DropVerdict) -> Bool ~ { return !(v is DropVerdict::Unconditional) && !(v is DropVerdict::Selected); };
+// The obligations a drop hook's own value keeps. For a conditional family its fields keep theirs, judged by their own
+// verdicts; otherwise the owner's drop is set aside for the whole walk, as before.
+fn hookSelfLinearParts(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, selfTy: &List<Token>, ownerBase: &String) -> List<LinearPart> ~ {
+    if mp.hasDropFamilies && tyTagAt(selfTy, 0) is TyTag::Named && dropFamilyDefAt(mp, selfTy, 0, true) >= 0 {
+        let seen: HashSet<String> = HashSet::new();
+        inst = instanceNameAt(selfTy, 0);
+        return linearPartsDecl(mp, linearTypes, drops, &mut seen, &inst);
     };
-    return [];
+    without = clone(*drops);
+    without.remove(ownerBase);
+    return linearParts(mp, linearTypes, &without, selfTy);
+};
+// A function's linear types with its own ?Drop parameters in place of the checked function's
+fn calleeLinearTypes(mp: &MoveProgram, linearTypes: &HashSet<String>, caller: &String, callee: &String) -> HashSet<String> ~ {
+    out = clone(*linearTypes);
+    ci = mp.nonDropParams.lookupIndex(caller);
+    if ci >= 0 { for p in mp.nonDropParams.valueRefAt(ci) { key = parameterCopy(p); out.remove(&key); }; };
+    ki = mp.nonDropParams.lookupIndex(callee);
+    if ki >= 0 { for p in mp.nonDropParams.valueRefAt(ki) { out.insert(parameterCopy(p)); }; };
+    return out;
+};
+// Whether a part `outer` owes covers `inner`: it is at a prefix of inner's path (fields compared by name)
+fn partCovers(outer: &LinearPart, inner: &LinearPart) -> Bool ~ {
+    if size(&outer.steps) > size(&inner.steps) { return false; };
+    for i in 0..size(&outer.steps) {
+        a = &get(outer.steps, i);
+        b = &get(inner.steps, i);
+        if (*a) is Step::SField && (*b) is Step::SField {
+            if ((*a) as Step::SField).field != ((*b) as Step::SField).field { return false; };
+        } else if !sameStep(a, b) { return false; };
+    };
+    return true;
 };
 // `seen` holds the declaration instances on the current path only, so a type repeated in sibling fields is
 // traversed once per field; revisiting an active one is a cycle, kept fail-closed as a whole-value obligation.
@@ -2041,6 +2085,7 @@ fn mayContainLinearSeen(
         inner = (be as Option::Some).value;
         return mayContainLinearSeen(mp, linearTypes, &inner, seen, allowPolyParam);
     };
+    if mp.hasDropFamilies && dropVerdictOwed(typeDropVerdict(mp, linearTypes, &mp.moveDrops, ty)) { return true; };
     if tag.same("named") {
         nm = textAt(ty, 1);
         base = baseNameOf(&nm);
@@ -2164,29 +2209,29 @@ fn hasRuntimeLinearPartGo(
     ty: &List<Token>
 ) -> Bool ~ {
     if size(ty) = 0 { return false; };
-    tag = textStrAt(ty, 0);
-    if isNonLinearLeafTag(tag) || tag.same("block") || tag.same("blockr") || isClosureTypeTag(tag) {
+    t = tyTagAt(ty, 0);
+    if t is TyTag::Leaf || t is TyTag::Addr || t is TyTag::Permission || t is TyTag::Closure {
         return false;
     };
-    if tag.same("param") {
+    if t is TyTag::Param {
         return isLinearParam(linearTypes, textStrAt(ty, 1));
     };
-    if tag.same("array") {
+    if t is TyTag::Array {
         elem = sliceTokens(ty, 1, typeEnd(ty, 1));
         return hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, &elem);
     };
-    if tag.same("tuple") {
+    if t is TyTag::Tuple {
         ets = tupleElementTypes(ty);
         for i in 0..size(&ets) {
             if hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, get(&ets, i)) { return true; };
         };
         return false;
     };
-    if tag.same("uninit") {
+    if t is TyTag::Uninit {
         inner = sliceTokens(ty, 1, size(ty));
         return ownsHeap(mp, &inner) || holdsDrop(mp, drops, &inner) || hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, &inner);
     };
-    if tag.same("named") && size(ty) >= 2 {
+    if t is TyTag::Named && size(ty) >= 2 {
         baseStr = textStrAt(ty, 1);
         base = baseNameOfStr(baseStr).toString();
         inst = instanceNameAt(ty, 0);
@@ -2196,6 +2241,7 @@ fn hasRuntimeLinearPartGo(
         if isLocalCellType(mp, &base, &inst) || isThreadHandleType(mp, &base, &inst) { return true; };
         isGhost = isGhostNamedBase(mp, &base) || HashSet::contains(&mp.ghostStructs, &inst);
         if !isGhost {
+            if mp.hasDropFamilies && dropVerdictOwed(typeDropVerdict(mp, linearTypes, drops, ty)) { return true; };
             if HashSet::contains(drops, &base) {
                 targs = namedTypeArgs(ty);
                 for ai in 0..size(&targs) {
@@ -2207,7 +2253,7 @@ fn hasRuntimeLinearPartGo(
         };
         return hasRuntimeLinearDecl(mp, linearTypes, drops, seen, &inst);
     };
-    if tag.same("variant") && size(ty) >= 2 {
+    if t is TyTag::Variant && size(ty) >= 2 {
         v = textStrAt(ty, 1);
         own = ownerOfStr(mp, v);
         if size(&own.bytes) = 0 { return false; };
@@ -2215,6 +2261,14 @@ fn hasRuntimeLinearPartGo(
         if isLocalCellType(mp, &base, &own) || isThreadHandleType(mp, &base, &own) { return true; };
         isGhost = isGhostNamedBase(mp, &base) || HashSet::contains(&mp.ghostStructs, &own);
         if !isGhost {
+            famV = if mp.hasDropFamilies { typeDropVerdict(mp, linearTypes, drops, ty) } else { DropVerdict::Unconditional };
+            if dropVerdictOwed(famV) { return true; };
+            // A selected instance keeps the named rule: its other type arguments may still be linear.
+            if famV is DropVerdict::Selected {
+                targsV = ownerTypeArgs(mp, &own);
+                for ta in &targsV { if hasRuntimeLinearPartGo(mp, linearTypes, drops, seen, ta) { return true; }; };
+                return false;
+            };
             if HashSet::contains(drops, &base) { return false; };
             if HashSet::contains(linearTypes, &base) { return true; };
         };
@@ -2269,27 +2323,27 @@ fn hasRuntimeLinearPart(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: 
 };
 fn hasCustomDropGo(mp: &MoveProgram, drops: &HashSet<String>, seen: &mut HashSet<String>, ty: &List<Token>) -> Bool ~ {
     if size(ty) = 0 { return false; };
-    tag = textStrAt(ty, 0);
-    if isNonLinearLeafTag(tag) || tag.same("block") || tag.same("blockr") {
+    t = tyTagAt(ty, 0);
+    if t is TyTag::Leaf || t is TyTag::Addr || t is TyTag::Permission {
         return false;
     };
-    if isClosureTypeTag(tag) { return true; };
-    if tag.same("array") {
+    if t is TyTag::Closure { return true; };
+    if t is TyTag::Array {
         elem = sliceTokens(ty, 1, typeEnd(ty, 1));
         return hasCustomDropGo(mp, drops, seen, &elem);
     };
-    if tag.same("tuple") {
+    if t is TyTag::Tuple {
         ets = tupleElementTypes(ty);
         for i in 0..size(&ets) {
             if hasCustomDropGo(mp, drops, seen, get(&ets, i)) { return true; };
         };
         return false;
     };
-    if tag.same("uninit") {
+    if t is TyTag::Uninit {
         inner = sliceTokens(ty, 1, size(ty));
         return hasCustomDropGo(mp, drops, seen, &inner);
     };
-    if tag.same("named") && size(ty) >= 2 {
+    if t is TyTag::Named && size(ty) >= 2 {
         base = textStrAt(ty, 1);
         inst = instanceNameAt(ty, 0);
         if drops.contains(&base) && !isTrustedStorageMove(mp, ty) { return true; };
@@ -2327,7 +2381,7 @@ fn hasCustomDropGo(mp: &MoveProgram, drops: &HashSet<String>, seen: &mut HashSet
         (*seen).remove(&inst);
         return found;
     };
-    if tag.same("variant") && size(ty) >= 2 {
+    if t is TyTag::Variant && size(ty) >= 2 {
         v = textStrAt(ty, 1);
         own = ownerOfStr(mp, v);
         if size(&own.bytes) = 0 { return false; };

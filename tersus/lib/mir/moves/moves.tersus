@@ -77,7 +77,18 @@ import mir::moves::base {
     intListContains
 };
 import mir::moves::engine { checkFunction };
-import mir::moves::types { isLinearParam, isNonLinearLeafTag };
+import mir::moves::types {
+    DropVerdict,
+    TyTag,
+    tyTagAt,
+    declFieldTypes,
+    dropVerdictFault,
+    dropVerdictOwed,
+    isLinearParam,
+    ownerTypeArgs,
+    typeDropVerdict,
+    typeDropVerdictAt
+};
 
 struct MoveCheckResult {
     pub ok: Bool,
@@ -310,6 +321,8 @@ fn checkMovesFiltered(
         fns.push(parseFnInfo(&program.entry));
     };
     dpPf = profEnd(String::fromStr("PROF:E0"), String::fromStr("moves_parse_fns"), &spPf);
+    condErrs = conditionalDropErrors(&mp, linearTypes, drops, &fns);
+    if size(&condErrs) > 0 { return condErrs; };
     spCache = profWorkerStart(prof);
     cache = buildMoveCache(&mp, copies, linearTypes, drops, &fns);
     dpCache = profEnd(String::fromStr("PROF:E0"), String::fromStr("moves_cache"), &spCache);
@@ -411,20 +424,62 @@ fn formatMoveErrors(errs: &List<String>, cap: Bool) -> String ~ {
     };
     return out;
 };
-// Conditional Drop candidates stay refused here until the move sites enforce their verdicts.
 fn conditionalDropGate(program: &FullProgram) -> String ~ {
     if !hasExtendedOwnership(program) { return String::new(); };
     let slots: HashMap<Int, List<Int>> = HashMap::new();
     let arity: HashMap<Int, Int> = HashMap::new();
     if !conditionalDropFamilies(program, &mut slots, &mut arity) { return String::fromStr("the conditional Drop metadata is malformed"); };
-    return String::fromStr("conditional Drop candidates are not move checked yet");
+    return String::new();
+};
+// The trailer's Drop owners and each conditional Drop family (MoveProgram.moveDrops, read without building one)
+fn movesDropSet(program: &FullProgram) -> HashSet<String> ~ {
+    out = trailerNameSet(&program.trailer, 2);
+    if !hasExtendedOwnership(program) { return out; };
+    for r in &program.ownership { if size(&r.tokens) != 9 { out.insertBorrowed(&r.name); }; };
+    return out;
+};
+fn conditionalDropFaultIn(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
+    for i in 0..size(ty) {
+        let seen: HashSet<String> = HashSet::new();
+        if dropVerdictFault(typeDropVerdictAt(mp, linearTypes, drops, &mut seen, ty, i)) { return true; };
+    };
+    return false;
+};
+// Undecidable or self-dependent evidence in any local or declared field fails before any function is checked.
+fn conditionalDropErrors(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, fns: &List<FnInfo>) -> List<String> ~ {
+    if !mp.dropFamiliesOk { return [String::fromStr("the conditional Drop metadata is malformed")]; };
+    if !mp.hasDropFamilies { return []; };
+    for d in mp.table.decls.keys() {
+        di = mp.table.decls.lookupIndex(&d);
+        if di >= 0 {
+            for ft in declFieldTypes(mp.table.decls.valueRefAt(di)) {
+                if conditionalDropFaultIn(mp, linearTypes, drops, &ft) {
+                    return [
+                        "the conditional Drop evidence cannot be decided from type arguments in a field of ".concatString(&d),
+                    ];
+                };
+            };
+        };
+    };
+    for fnInfo in fns {
+        ls = linearTypesInFunction(mp, linearTypes, &fnInfo.name);
+        for lid in &fnInfo.localIds {
+            li = fnInfo.locals.lookupIndex(&lid);
+            if li >= 0 && conditionalDropFaultIn(mp, &ls, drops, &(*fnInfo.locals.valueRefAt(li)).ty) {
+                return [
+                    "the conditional Drop evidence cannot be decided from type arguments in ".concatString(&fnInfo.name),
+                ];
+            };
+        };
+    };
+    return [];
 };
 fn finishLowered(program: FullProgram, keepPositions: Bool) -> MoveCheckResult ~ {
     gate = conditionalDropGate(&program);
     if !gate.isEmpty() { return MoveCheckResult { ok: false, program: program, error: gate }; };
     copies = trailerNameSet(&program.trailer, 0);
     linearSet = trailerNameSet(&program.trailer, 1);
-    drops = trailerNameSet(&program.trailer, 2);
+    drops = movesDropSet(&program);
     stubs = trailerNameSet(&program.trailer, 3);
     completed = completeInstances(program);
     skipMoves = clone(stubs);
@@ -766,24 +821,24 @@ fn coroDeclHasValueCycle(mp: &MoveProgram, name: &String, color: &mut HashMap<St
 };
 fn coroTypeHasLinear(mp: &MoveProgram, linearSet: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>, seen: &mut HashSet<String>) -> Bool ~ {
     if size(ty) = 0 { return false; };
-    tagView = textStrAt(ty, 0);
-    if tagView.same("block") || tagView.same("blockr") { return true; };
-    if tagView.same("param") {
+    t = tyTagAt(ty, 0);
+    if t is TyTag::Permission { return true; };
+    if t is TyTag::Param {
         if size(ty) < 2 { return false; };
         return isLinearParam(linearSet, textStrAt(ty, 1));
     };
-    if isNonLinearLeafTag(tagView) || isClosureTypeTag(tagView) {
+    if t is TyTag::Leaf || t is TyTag::Addr || t is TyTag::Closure {
         return false;
     };
-    if tagView.same("array") {
+    if t is TyTag::Array {
         elem = sliceTokens(ty, 1, typeEnd(ty, 1));
         return coroTypeHasLinear(mp, linearSet, drops, &elem, seen);
     };
-    if tagView.same("uninit") {
+    if t is TyTag::Uninit {
         inner = sliceTokens(ty, 1, size(ty));
         return ownsHeap(mp, &inner) || holdsDrop(mp, drops, &inner) || coroTypeHasLinear(mp, linearSet, drops, &inner, seen);
     };
-    if tagView.same("tuple") {
+    if t is TyTag::Tuple {
         n = numberAt(ty, 1);
         at = 2;
         if n > 0 {
@@ -798,22 +853,30 @@ fn coroTypeHasLinear(mp: &MoveProgram, linearSet: &HashSet<String>, drops: &Hash
         };
         return false;
     };
-    if tagView.same("variant") {
+    if t is TyTag::Variant {
         if size(ty) < 2 { return false; };
         v = &(*(&get(*ty, 1))).text;
         own = ownerOf(mp, v);
         if size(&own.bytes) = 0 { return false; };
         vbase = baseNameOf(&own);
         if HashSet::contains(linearSet, &vbase) { return true; };
+        vcond = if mp.hasDropFamilies { typeDropVerdict(mp, linearSet, drops, ty) } else { DropVerdict::Unconditional };
+        if dropVerdictOwed(vcond) { return true; };
+        if vcond is DropVerdict::Selected {
+            targsV = ownerTypeArgs(mp, &own);
+            for ta in &targsV { if coroTypeHasLinear(mp, linearSet, drops, ta, seen) { return true; }; };
+            return false;
+        };
         if isModelBoxName(&mp.storage, &vbase) || isModelSequenceName(&mp.storage, &vbase) || HashSet::contains(drops, &vbase) {
             return false;
         };
         return coroDeclHasLinear(mp, linearSet, drops, &own, seen);
     };
-    if tagView.same("named") {
+    if t is TyTag::Named {
         if size(ty) < 2 { return false; };
         base = &(*(&get(*ty, 1))).text;
         if HashSet::contains(linearSet, base) { return true; };
+        if mp.hasDropFamilies && dropVerdictOwed(typeDropVerdict(mp, linearSet, drops, ty)) { return true; };
         if isModelBoxName(&mp.storage, base) || isModelSequenceName(&mp.storage, base) || HashSet::contains(drops, base) {
             nA = numberAt(ty, 2);
             p = 3;
@@ -972,7 +1035,7 @@ fn coroValueCycleErrors(program: &FullProgram, mp: &MoveProgram, errs: List<Stri
 };
 fn checkCoroStateSafetyWith(program: &FullProgram, mp: &MoveProgram, allowPoly: Bool, errs: List<String>) -> List<String> ~ {
     linearSet = trailerNameSet(&program.trailer, 1);
-    drops = trailerNameSet(&program.trailer, 2);
+    drops = movesDropSet(program);
     errs = coroValueCycleErrors(program, mp, errs);
     nTypes = size(&program.types);
     for ti in 0..nTypes {
@@ -1350,11 +1413,15 @@ fn checkSpawns(program: FullProgram) -> MoveCheckResult ~ {
     if size(&errs) = 0 && hasPolyA {
         copiesA = trailerNameSet(&program.trailer, 0);
         linearA = trailerNameSet(&program.trailer, 1);
-        dropsA = trailerNameSet(&program.trailer, 2);
+        dropsA = movesDropSet(&program);
         compA = completeInstances(clone(program));
         errs = checkMovesFiltered(&copiesA, &linearA, &dropsA, &polyScan.setA, true, false, &compA);
     };
     needSpawnMono = templateMono || coroMono || (hasMonoTemplates(&program) && (sendPack || programHasSymbolicBoxCapture(&program)));
+    // Specialization does not select conditional Drop instances yet.
+    if size(&errs) = 0 && (needSpawnMono || hasPolyB) && hasExtendedOwnership(&program) {
+        errs.push(String::fromStr("conditional Drop is not supported through specialization"));
+    };
     // Worker boxes, parameter-typed box captures, generic coroutine specs or unbounded generic functions using poly ghost structs trigger monomorphize.
     if size(&errs) = 0 && (needSpawnMono || hasPolyB) {
         monoRes = if hasPolyB { monomorphizeForMoves(clone(program)) } else { monomorphize(clone(program)) };

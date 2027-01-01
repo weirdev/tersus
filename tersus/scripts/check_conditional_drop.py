@@ -88,7 +88,7 @@ import mir::full::tokens { intToken };
 import mir::full::full { FullRecord };
 import mir::instances::complete { completeInstances };
 import mir::moves::base { buildMoveProgram };
-import mir::moves::moves { linearTypesInFunction, trailerNameSet };
+import mir::moves::moves { MoveCheckResult, linearTypesInFunction, trailerNameSet };
 import mir::moves::types { DropVerdict, typeDropVerdict };
 '''
 # Importing emit.tersus as a library is not allowed: replace only its CLI entry.
@@ -142,9 +142,10 @@ fn overlayMain() -> Int ~ {
     mode = String::arg(0, 100);
     if mode.eqStr("verdicts") { return printVerdicts(clone(p0)); };
     p = if mode.eqStr("corrupt") { corrupted(clone(p0)) } else { clone(p0) };
-    a = finishLowered(clone(p), false);
-    b = checkSpawns(clone(p));
-    for res in [a, b] {
+    let results: List<MoveCheckResult> = [];
+    if !mode.eqStr("spawns") { results.push(finishLowered(clone(p), false)); };
+    if !mode.eqStr("moves") { results.push(checkSpawns(clone(p))); };
+    for res in &results {
         if res.ok { "ok\\n".print(); } else { res.error.print(); "\\n".print(); };
     };
     return 0;
@@ -272,8 +273,170 @@ def check_verdicts(binary, tmp_text, failures):
         failures.append(f'unknown reachable field: locals.sw got {g.get(("locals", "sw"))}, expected malformed')
 
 
+MOVE_DECLS = DECLS + """struct Tk<T: ?Drop> { t: Ticket, m: Addr<T> };
+impl Ticket {
+    fn redeem(self: Self) -> Int { Ticket { id: v } = self; return v; };
+};
+"""
+MOVE_FAMILIES = FAMILIES + ('Bin', 'Tk', 'Z')
+
+POSITIVE = MOVE_DECLS + """impl<T: ?Drop> Shell<T> {
+    fn finish(self: Self) -> Int { Shell { marker: m, n: k } = self; return k; };
+};
+fn keep<U: ?Drop>(s: Shell<U>) -> Shell<U> { return s; };
+fn lose2<U>(s: Shell<U>) -> Int { return 0; };
+fn relaxed<U: ?Drop>(s: Shell<U>) -> Int { Shell { marker: m, n: k } = s; return k; };
+fn unwrapOuter<U: ?Drop>(w: Outer<U>) -> Int { Outer { s: s, k: k } = w; return s.finish() +| k; };
+fn look<U: ?Drop>(s: &Shell<U>) -> Int { return (*s).n; };
+fn xfer(s: Shell<Ticket>) -> Int { return relaxed(s); };
+a = Shell<Int> { marker: Addr::null(), n: 0 };
+b = keep(Shell<Ticket> { marker: Addr::null(), n: 37 });
+seen = look(&b);
+w = Outer<Ticket> { s: Shell<Ticket> { marker: Addr::null(), n: 1 }, k: 1 };
+d = Outer<Int> { s: Shell<Int> { marker: Addr::null(), n: 0 }, k: 0 };
+e = Opt<Int>::None;
+pi = Pair<Int, Int> { a: Addr::null(), b: Addr::null() };
+return b.finish() +| lose2(a) +| unwrapOuter(w) +| seen -| 37 +| xfer(Shell<Ticket> { marker: Addr::null(), n: 0 }) +| 42;
+"""
+
+# Each entry is one refused function; the value says whether the base (unconditional) checker accepts it.
+NEGATIVES = {
+    'dropMarker': (True, 'fn dropMarker() -> Int { b = Shell<Ticket> { marker: Addr::null(), n: 1 }; return 0; };'),
+    'dropEmpty': (True, 'fn dropEmpty() -> Int { o = Opt<Ticket>::None; return 0; };'),
+    'lose': (True, 'fn lose<U: ?Drop>(s: Shell<U>) -> Int { return 0; };'),
+    'readOnly': (True, 'fn readOnly() -> Int { b = Shell<Ticket> { marker: Addr::null(), n: 2 }; return b.n; };'),
+    'dropNested': (True, 'fn dropNested() -> Int { w = Outer<Ticket> { s: Shell<Ticket> { marker: Addr::null(), n: 1 }, k: 1 }; return w.k; };'),
+    'dropTuple': (True, 'fn dropTuple() -> Int { t = (Shell<Ticket> { marker: Addr::null(), n: 1 }, 1); return 0; };'),
+    'overwrite': (True, """fn overwrite() -> Int {
+    b = Shell<Ticket> { marker: Addr::null(), n: 1 };
+    b = Shell<Ticket> { marker: Addr::null(), n: 2 };
+    Shell { marker: m, n: k } = b;
+    return k;
+};"""),
+    'testOnly': (True, 'fn testOnly() -> Int { o = Opt<Ticket>::None; if o is Opt::None { return 0; }; return 1; };'),
+    'matchOutside': (True, 'fn matchOutside(o: Opt<Ticket>) -> Int { match o { Opt::None => { return 0; }, Opt::Some { at: a } => { return 1; } }; };'),
+    '<Shell>::peekDone': (True, 'impl<T: ?Drop> Shell<T> { fn peekDone(self: Self) -> Int { return self.n; }; };'),
+    '<Opt>::settle': (True, 'impl<T: ?Drop> Opt<T> { fn settle(self: Self) -> Int { match self { Opt::None => { return 0; }, Opt::Some { at: a } => { return 1; } }; }; };'),
+}
+NEGATIVE = MOVE_DECLS + '\n'.join(v for _, v in NEGATIVES.values()) + '\nreturn 0;\n'
+
+# A payload of the relaxed type. The base refuses the unconditional hook itself (it leaves self.v), so these are
+# regression guards rather than base replays: an absent instance keeps its payload's obligation.
+PAYLOAD = MOVE_DECLS + """struct Bin<T: ?Drop> { v: T, n: Int };
+impl<X: ?Drop> Drop for Bin<X> {
+    fn drop(self: Self) -> Int { writeByte(68); return 0; };
+};
+impl<T: ?Drop> Bin<T> {
+    fn open(self: Self) -> T { Bin { v: v, n: k } = self; return v; };
+};
+"""
+PAYLOAD_POSITIVE = PAYLOAD + """f = Bin<Int> { v: 5, n: 0 };
+bt = Bin<Ticket> { v: Ticket { id: 2 }, n: 0 };
+t = bt.open();
+return t.redeem();
+"""
+PAYLOAD_NEGATIVES = {
+    'dropPayload': 'fn dropPayload() -> Int { x = Bin<Ticket> { v: Ticket { id: 1 }, n: 0 }; return 0; };',
+    '<Bin>::peek': 'impl<T: ?Drop> Bin<T> { fn peek(self: Self) -> Int { return self.n; }; };',
+}
+PAYLOAD_NEGATIVE = PAYLOAD + '\n'.join(PAYLOAD_NEGATIVES.values()) + '\nreturn 0;\n'
+
+# A hook is lent its own value, so it cannot discharge an independent linear field: the base refuses it, and a
+# selected verdict must not hide the field (regression guard).
+HOOK_LEAK = MOVE_DECLS + """impl<X: ?Drop> Drop for Tk<X> {
+    fn drop(self: Self) -> Int { return 0; };
+};
+return 0;
+"""
+
+# Zero-field destructuring reaches MIR only as an erased dissolve with no field read: unsupported, so refused.
+ZERO = MOVE_DECLS + """struct Z<T: ?Drop> { };
+impl<X: ?Drop> Drop for Z<X> { fn drop(self: Self) -> Int { writeByte(90); return 0; }; };
+fn zeroField(z: Z<Ticket>) -> Int { Z { } = z; return 0; };
+return zeroField(Z<Ticket> { });
+"""
+
+ASYNC = """import std::future::future { ready };
+import std::async::block { blockOn };
+""" + DECLS + """async fn holds() -> Int {
+    s = Shell<Ticket> { marker: Addr::null(), n: 1 };
+    x = await ready(2);
+    Shell { marker: m, n: k } = s;
+    return x + k;
+};
+return blockOn(holds());
+"""
+
+
+def refused_functions(got):
+    return set(re.findall(r'^Move error: in (.+?), line ', got, re.M))
+
+
+def check_moves(compiler, root, binary, control, tmp, failures):
+    global FAMILIES
+    FAMILIES = MOVE_FAMILIES
+    absent = ('Shell<Ticket>', 'Opt<Ticket>', 'Bin<Ticket>', 'Pair<Ticket, Int>')
+    out, pos = producer_mir(compiler, root, POSITIVE, tmp, 'positive')
+    # Unconditional control: the hooks run once each for lose2's a, d.s, e and pi.
+    if sorted(c for c in out.decode() if c.isalpha()) != sorted('AABC'):
+        failures.append(f'control: unconditional positive printed {out!r}')
+    _, neg = producer_mir(compiler, root, NEGATIVE, tmp, 'negative')
+    _, ppos = producer_mir(compiler, root, PAYLOAD_POSITIVE, tmp, 'payload-positive', expect_ok=False)
+    _, pneg = producer_mir(compiler, root, PAYLOAD_NEGATIVE, tmp, 'payload-negative', expect_ok=False)
+    _, leak = producer_mir(compiler, root, HOOK_LEAK, tmp, 'hook-leak', expect_ok=False)
+    _, asy = producer_mir(compiler, root, ASYNC, tmp, 'async')
+    _, zero = producer_mir(compiler, root, ZERO, tmp, 'zero')
+
+    def run(label, text, mode, ok=None, contains=(), refused=None, exe=binary):
+        got = dispatch(exe, text, mode)
+        print(f'--- {label}: {got.splitlines()[0] if got else got!r}')
+        if ok is not None and got.startswith('ok\n') != ok:
+            failures.append(f'{label}: expected {"ok" if ok else "refusal"}, got {got!r}')
+        for c in contains:
+            if c not in got:
+                failures.append(f'{label}: missing {c!r} in {got!r}')
+        if refused is not None and refused_functions(got) != refused:
+            failures.append(f'{label}: refused {sorted(refused_functions(got))}, expected {sorted(refused)}')
+        return got
+
+    run('unconditional positive', pos, 'moves', ok=True)
+    run('unconditional negative', neg, 'moves', ok=True)
+    run('conditional positive', conditional(pos, absent=absent), 'moves', ok=True)
+    run('conditional negative', conditional(neg, absent=absent), 'moves', ok=False, refused=set(NEGATIVES))
+    # The family's hook on an instance row grants nothing: the verdict comes from the type arguments.
+    run('hook on absent rows', conditional(neg), 'moves', ok=False, refused=set(NEGATIVES))
+    run('conditional payload positive', conditional(ppos, absent=absent), 'moves', ok=True)
+    run('conditional payload negative', conditional(pneg, absent=absent), 'moves', ok=False, refused=set(PAYLOAD_NEGATIVES))
+    got = run('hook keeps its fields', conditional(leak, absent=absent), 'moves', ok=False)
+    if '<Tk as std$core$ownership$Drop>::drop' not in refused_functions(got):
+        failures.append(f'hook keeps its fields: the hook was not refused: {got!r}')
+    # A callee that holds the value as droppable: `relaxed` loses its ?Drop relaxation in the replay.
+    nd = 'attrs 1 "$nondrop" str "U" def'
+    xfer = conditional(pos, absent=absent, edits=[(local_fn_meta(pos, 'relaxed'), nd, 'attrs 0 def')])
+    run('transfer to a droppable parameter', xfer, 'moves', ok=False, contains=('has no Drop for its type arguments and cannot be given to a parameter that may drop it',))
+    run('zero-field destructuring control', zero, 'moves', ok=True)
+    run('zero-field destructuring', conditional(zero, absent=absent + ('Z<Ticket>',)), 'moves', ok=False, refused={'zeroField'})
+    run('await holds an absent value', conditional(asy, absent=absent), 'spawns', ok=False, contains=('cannot be held across await',))
+    run('await control', asy, 'spawns', ok=True)
+    run('malformed metadata', conditional(pos, absent=absent), 'corrupt', ok=False, contains=('the conditional Drop metadata is malformed',))
+    run('undecidable evidence', conditional(pos, absent=absent, edits=[(local_line(pos, 'xfer', 's'), 'named "Shell" 1 type named "Ticket" 0', 'named "Shell" 1 type named "Unknown" 0')]),
+        'moves', ok=False, contains=('the conditional Drop evidence cannot be decided from type arguments in xfer',))
+    if control is not None:
+        run('control lib on conditional negative', conditional(neg, absent=absent), 'moves', ok=False, contains=('conditional Drop candidates are not move checked yet',), exe=control)
+
+
+def local_fn_meta(text, fn):
+    lines = text.split('\n')
+    i = next(i for i, l in enumerate(lines) if l.startswith(f'function "{fn}" '))
+    if not lines[i + 1].startswith('fnmeta '):
+        raise RuntimeError(f'no fnmeta for {fn}')
+    return lines[i + 1][:40]
+
+
 def main():
     compiler = str(Path(sys.argv[1] if len(sys.argv) > 1 else './tersus').resolve())
+    # Optional: another lib/mir to replay the move cases through (for example the verdict-only parent).
+    control_lib = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else None
     root = Path.cwd()
     failures = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -281,19 +444,18 @@ def main():
         binary = build_dispatch(compiler, root, root / 'lib/mir', tmp, 'head')
         _, vtext = producer_mir(compiler, root, VERDICTS, tmp, 'verdicts')
         check_verdicts(binary, vtext, failures)
-        gate = dispatch(binary, conditional(vtext), 'gate').splitlines()[:-1]
-        if gate != ['conditional Drop candidates are not move checked yet'] * 2:
-            failures.append(f'gate: {gate}')
         gate = dispatch(binary, conditional(vtext), 'corrupt').splitlines()[:-1]
         if gate != ['the conditional Drop metadata is malformed'] * 2:
             failures.append(f'corrupt gate: {gate}')
         if dispatch(binary, vtext, 'gate').splitlines()[:-1] != ['ok', 'ok']:
             failures.append('unconditional control is not accepted')
+        control = build_dispatch(compiler, root, control_lib, tmp, 'control') if control_lib else None
+        check_moves(compiler, root, binary, control, tmp, failures)
     if failures:
         for f in failures:
             print('FAIL:', f)
         sys.exit(1)
-    print(f'PASS: {len(EXPECTED)} verdicts, 4 undecidable shapes, both move entries refuse candidates')
+    print(f'PASS: {len(EXPECTED)} verdicts, 4 undecidable shapes, {len(NEGATIVES) + len(PAYLOAD_NEGATIVES) + 2} refused move shapes, transfer, await and metadata checks')
 
 
 if __name__ == '__main__':
