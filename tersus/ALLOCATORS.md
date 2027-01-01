@@ -40,7 +40,7 @@ The types that own memory take a region parameter, written `a: Alloc`. These are
 struct Box<T, a: Alloc> {
     addr: Addr<T>,
     ghost blk: Block<T, a>,
-} invariant [{ affirm base(blk) = addr; affirm whole(blk); affirm cap(blk) = 1; affirm filled(blk, 0); affirm allocator(origin(blk)) = a; }];
+} invariant [{ affirm base(blk) === addr; affirm whole(blk); affirm cap(blk) = 1; affirm filled(blk, 0); affirm allocator(origin(blk)) = a; }];
 ```
 
 The same holds for `Buffer<T, a>`, `StdList<T, a>` (a `Box<Array<T>, a>` and a count), `Vec<T, a>` and `String<a>`. The layout of each is what it is today. The region is not a field, and `blk` is a ghost, which takes no room (`POINTERS.md`, Ghost values: a ghost field is not in `slotsOf`, and a ghost part of a result is not in the call). A `Box` is one word and a list three.
@@ -137,19 +137,23 @@ An allocator gives out and takes back the blocks of `POINTERS.md`. A block's gho
 ```tersus
 trait Allocator {
     fn alloc<T>(self: &Self, n: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm n >= 0; }]
-        [{ affirm base(return.1) = return.0; affirm cap(return.1) = n; affirm whole(return.1); affirm fresh(origin(return.1));
+        [{ affirm base(return.1) === return.0; affirm cap(return.1) = n; affirm whole(return.1); affirm fresh(origin(return.1));
            affirm allocator(origin(return.1)) = self; affirm forall i in 0..n: !filled(return.1, i); }];
     fn resize<T>(self: &Self, p: Addr<T>, b: Block<T, Self>, n: Int) -> (Addr<T>, ghost Block<T, Self>)
-        [{ affirm base(b) = p; affirm whole(b); affirm allocator(origin(b)) = self; affirm n >= 0; affirm forall i in n..cap(b): !filled(b, i); }]
-        [{ affirm base(return.1) = return.0; affirm cap(return.1) = n; affirm whole(return.1); affirm allocator(origin(return.1)) = self;
+        [{ affirm base(b) === p; affirm whole(b); affirm allocator(origin(b)) = self; affirm n >= 0; affirm forall i in n..cap(b): !filled(b, i); }]
+        [{ affirm base(return.1) === return.0; affirm cap(return.1) = n; affirm whole(return.1); affirm allocator(origin(return.1)) = self;
            affirm forall i where i >= 0, i < n, i < cap(b): filled(return.1, i) = filled(b, i);
            affirm forall i where i >= 0, i < n, i < cap(b), filled(b, i): at(return.1, i) = at(b, i); }];
     fn free<T>(self: &Self, p: Addr<T>, b: Block<T, Self>)
-        [{ affirm base(b) = p; affirm whole(b); affirm allocator(origin(b)) = self; affirm forall i in 0..cap(b): !filled(b, i); }] [{ }];
+        [{ affirm base(b) === p; affirm whole(b); affirm allocator(origin(b)) = self; affirm forall i in 0..cap(b): !filled(b, i); }] [{ }];
 };
 ```
 
 These are the contracts of `Addr::alloc`, `Addr::resize` and `Addr::free` in `POINTERS.md`, with the allocator added. Those three stay as the primitives that `System` is written with. A container calls `a.alloc`, `a.resize` and `a.free` on its region, never the primitives, so the `Vec::push` of `POINTERS.md` calls `a.resize`.
+
+**A permission to slots is not at null.** An allocator makes its permissions with `Block::assumeRaw(p, n)` and `Block::assumeResized(b, p, n)`, which need `n > 0 => p != Addr::null()`. `System` has it from `Addr::alloc` and `Addr::resize`. The others test the memory they got (`allocated` in `lib/std/alloc/alloc.tersus`), and end the program with `Out of memory` when there is none. Slots of no bytes take at least one byte (`checkedSlotBytes`), so they have an address like any other. The contract of `alloc` itself does not promise it, so a generic caller that needs it tests `p`. A permission to no slots can be at null (`Block::empty()`): each allocator of the library frees one without counting it, and takes a resize of one as a first allocation.
+
+**Known gap: a method that only generic code calls is not proved.** Regions are erased before validation, so `a.alloc(n)` in a function with a region parameter `a: Alloc` is proved from the contract of the trait, and nothing asks for the proof of the allocator that `a` turns out to be. A method of an allocator is proved at the types for which the program calls it on the allocator itself (`t.alloc(1)`), and otherwise not at all: one that gives null, or that claims `0 = 1`, is accepted when only generic code calls it. Until that is closed, call each method of a custom allocator directly in a test, as `tests/corpus/allocators.tests` does for those of the library.
 
 An allocator is state that is shared and changes, and the language has no other such value. So an allocator's functions are not functions of their arguments: two calls of `alloc` give two blocks, as `fresh(origin(...))` says, and the validator treats them as it treats the readers of the input (`Mir.readersOfInput`, `fnReads`), never taking two calls to be the same value. An allocator's own code is where the memory model of the program meets one it manages itself. `System` is `extern fn` calls of the system's `malloc`, `realloc` and `free`, and an `Arena` hands out pieces of its chunks, which needs `Block::assumeRaw` until ghost collections of permissions exist (`POINTERS.md`, decision 3). So the allocators of the library are trusted code, few and short, and `tersus assumptions` lists them. A program that uses them proves everything else.
 

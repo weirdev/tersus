@@ -68,7 +68,7 @@ Today `lib/elaborate/traits.tersus` keys `st.impls`, `st.implArgs`, `st.implBoun
       len: Int,
       ghost blk: Block<T>,
   } invariant [{
-      affirm base(blk) = addr;
+      affirm base(blk) === addr;
       affirm whole(blk);
       affirm cap(blk) = len;
       affirm count(blk) = len;

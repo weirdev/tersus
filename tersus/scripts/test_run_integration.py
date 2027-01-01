@@ -156,8 +156,12 @@ class ManifestTest(unittest.TestCase):
             'env', 'TERSUS_THINLTO_JOBS=2', 'python3', 'tests/integration/native_build_options.py', './tersus',
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
-            ['worker_pack_origins:checked', 'raw-task-source',
-             'test_supervisor', 'differential_backends', 'differential_codec'],
+            [
+                'worker_pack_origins:checked', 'raw-task-source',
+                'test_supervisor', 'differential_backends', 'differential_codec',
+                'address_words:checked', 'imported_eq_trait',
+                'zero_sized_permissions:checked', 'zero_sized_permissions:fast',
+            ],
             ['cache_and_seed_refusal:checked', 'failure_stages', 'unit', 'test_reports', 'test_schedule:checked',
              'test_weights', 'test_integration_worker', 'test_ir_coverage', 'test_mutations',
              'mutation_baselines', 'layout_offsets_step1'],
@@ -271,7 +275,7 @@ class ManifestTest(unittest.TestCase):
         checked = {s.name.split(':')[0] for s in native if '--freestanding-checked' in s.argv}
         fast = {s.name.split(':')[0] for s in native if '--freestanding-checked' not in s.argv}
         self.assertEqual(checked & fast, {
-            'mt_alloc_cache', 'alloc_reclaim_freestanding', 'inproc_workers', 'os_linux_freestanding',
+            'mt_alloc_cache', 'alloc_reclaim_freestanding', 'zero_sized_permissions', 'inproc_workers', 'os_linux_freestanding',
             'process_freestanding', 'timers_freestanding', 'env_time_freestanding',
             'os_threads', 'io_pool_teardown_posix', 'native_threads',
         })

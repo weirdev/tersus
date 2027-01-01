@@ -24,7 +24,7 @@ import data::ast::ast {
 import data::codec::codec { Parsed, Token };
 import data::defs::defs { DefEntry, DefKind, defCanonicalName };
 import data::intrinsics::intrinsics { AstPrim };
-import data::reader::reader { nameValue, validDecimal };
+import data::reader::reader { isNameTypes, nameValue, tokenizeMirStr, validDecimal };
 
 import mir::full::full { FullBlock, FullFunction, FullRecord };
 import mir::full::records {
@@ -45,7 +45,17 @@ import mir::full::records {
     replaceEnv,
     statementAt
 };
-import mir::full::tokens { appendTokens, decimalText, integerAt, intToken, textAt, word, wordIs };
+import mir::full::tokens {
+    appendTokens,
+    decimalText,
+    integerAt,
+    intToken,
+    name,
+    pushTokenLine,
+    textAt,
+    word,
+    wordIs
+};
 import mir::pack::numbers { decimalAdd, decimalCmp, decimalInvariantError, decimalMul, decimalSub };
 
 struct PackPayload { pub arena: List<AstNode>, pub id: Int };
@@ -65,6 +75,47 @@ impl Clone for ProofContext { };
 enum PackTerm {
     Atom { n: Int }, Bound { n: Int }, Old { n: Int }, Constant { v: Int }, Call { f: Int, xs: Int },
     Quantifier { n: Int, gs: Int, b: Int }, Implies { lhs: Int, rhs: Int }, TupleIndex { target: Int, index: Int }, Other
+};
+// The type of a slot in the name that Addr::offset in a proof has for it (offsetValue in elaborate::out), or nothing when the
+// text is another name; and that name for a type.
+fn slotTypeOf(text: &String) -> List<Token> ~ {
+    if !text.startsWith("$slot ") || size(&text.bytes) < 6 { return []; };
+    return tokenizeMirStr(text.sub(6, size(&text.bytes))).out.unwrapOr([]);
+};
+// The types of the callee's parameters that a name in a proof has (calleeName in elaborate::out), as one type: a tuple of a type
+// named `$at` and the parameter for each, whose argument is what the parameter is. Or nothing, when text is not that part.
+fn nameTypesOf(text: &String) -> List<Token> ~ {
+    if !isNameTypes(text) || size(&text.bytes) < 7 { return []; };
+    return tokenizeMirStr(text.sub(7, size(&text.bytes))).out.unwrapOr([]);
+};
+// known, and what a parameter p is: its argument, as an argument of a type named `$at` and p. An env has these too, for what the
+// parameters of a contract are where it is read ($types, which slotAtCall in mir::encode::calls reads).
+fn knowing(known: List<Token>, p: String, arg: List<Token>) -> List<Token> ~ {
+    known.push(word(String::fromStr("named")));
+    known.push(name("$at ".thenString(p)));
+    known.push(intToken(1));
+    return appendTokens(known, arg);
+};
+fn nameTypesText(ty: &List<Token>) -> String ~ {
+    out = String::fromStr("$types ");
+    d0 = pushTokenLine(&mut out, ty);
+    return out;
+};
+// The part of a name that has the types, or -1
+fn nameTypesPart(arena: &List<AstNode>, id: Int) -> Int ~ {
+    while id >= 0 && id < size(arena) ~ {
+        node = &get(*arena, id);
+        if !((*node) is AstNode::Name) || !(((*node) as AstNode::Name).value is AstName::Part) { return 0 - 1; };
+        part = &(((*node) as AstNode::Name).value as AstName::Part);
+        if isNameTypes(&(*part).text) { return id; };
+        id = (*part).tail;
+    };
+    return 0 - 1;
+};
+fn slotNameOf(ty: &List<Token>) -> String ~ {
+    out = String::fromStr("$slot ");
+    d0 = pushTokenLine(&mut out, ty);
+    return out;
 };
 fn addPayload(arena: List<AstNode>, node: AstNode) -> PackPayload ~ {
     id = size(arena);
@@ -97,6 +148,12 @@ fn addName(arena: List<AstNode>, text: String) -> PackPayload ~ {
         tail = next;
     };
     return keepPayload(arena, tail);
+};
+// Another name for a term that the name old is of, with the types that old has
+fn addRenamed(arena: List<AstNode>, old: Int, text: String) -> PackPayload ~ {
+    types = nameTypesPart(&arena, old);
+    if types < 0 { return addName(arena, text); };
+    return addPayload(arena, AstNode::Name { value: AstName::Part { text: text, tail: types } });
 };
 fn keepPayload(arena: List<AstNode>, id: Int) -> PackPayload ~ { return PackPayload { arena: arena, id: id }; };
 fn addAtom(arena: List<AstNode>, text: String, inProof: Bool) -> PackPayload ~ {
@@ -360,7 +417,10 @@ fn rewriteVariables(arena: List<AstNode>, id: Int, inProof: Bool, names: &HashMa
             ni = names.lookupIndex(&old);
             if ni >= 0 {
                 nr = names.valueRefAt(ni);
-                if old != *nr { return addAtom(arena, clone(*nr), inProof); };
+                if old != *nr {
+                    r = addRenamed(arena, (t as PackTerm::Atom).n, clone(*nr));
+                    return addPayload(r.arena, if inProof { AstNode::Proof { value: AstProof::ATerm { n: r.id } } } else { AstNode::Expression { value: AstExpression::Var { n: r.id } } });
+                };
             };
         };
     };
@@ -665,8 +725,7 @@ fn termOutside(arena: List<AstNode>, k: String) -> PackTerms ~ {
 fn elementTerm(x: &ProofContext, arena: List<AstNode>, k: String, inProof: Bool) -> PackTerms ~ {
     if k.eqStr("") { return PackTerms { arena: arena, id: -1, outside: String::new(), error: notFixed(x) }; };
     if !inRange(x, &k) { return termOutside(arena, k); };
-    name = clone(x.packName).concatStr(" ").concat(&k);
-    r = addAtom(arena, name, inProof);
+    r = addAtom(arena, clone(x.packName).concatStr(" ").concat(&k), inProof);
     return termSuccess(r.arena, r.id);
 };
 fn rewriteTerm(x: &ProofContext, arena: List<AstNode>, id: Int, inProof: Bool) -> PackTerms ~ {

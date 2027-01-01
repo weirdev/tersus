@@ -1,0 +1,174 @@
+// Every request for memory gives an address that is not null, one for no bytes too. Proofs rest on that (for
+// slots, Addr::alloc and Addr::resize promise it), so the addresses themselves are looked at here:
+//   1. Addr::alloc and Addr::resize of no slots and of slots of no bytes, on the main thread and on a worker thread
+//      (which allocates from its own cache).
+//   2. Each allocator of std::alloc: the same, a resize and a free of a permission to no slots at null, and what it
+//      counts as live.
+// Run both ways: --freestanding-checked has its own allocation, resize and free.
+import std::alloc { Arena, LocalHeap, Pool, StatsAlloc, Checked, Fixed };
+import std::thread::thread { Thread };
+
+struct Empty { };
+
+// 1 when p is null, read as a number so that no proof can answer for it
+@noinline
+fn isNull<T>(p: Addr<T>) -> Int [{}] [{}] { return if Addr::toInt(p) = 0 { 1 } else { 0 }; };
+
+fn systemNulls() -> Int ~ {
+    (p, b) = Addr::alloc(0);
+    let ints: Addr<Int> = p;
+    (q, b) = Addr::resize(ints, 4, b);
+    (r, b) = Addr::resize(q, 0, b);
+    n = isNull(ints) +| isNull(q) +| isNull(r) +| Addr::free(r, b);
+    (e, c) = Addr::alloc(3);
+    let empties: Addr<Empty> = e;
+    c = Addr::write(empties, 2, Empty { }, c);
+    n = n +| (if intrinsic::refAddr(Addr::getRef(empties, 2, c)) = 0 { 1 } else { 0 });
+    c = Addr::dropValue(empties, 2, c);
+    n = n +| isNull(empties) +| Addr::free(empties, c);
+    boxed = Box::new(Empty { });
+    return n +| (if intrinsic::refAddr(&*boxed) = 0 { 1 } else { 0 });
+};
+
+// A permission to no slots at null can be freed, and a resize of one is a first allocation
+fn freeAtNull<a: Alloc>(z: Addr<Int>, ghost none: Block<Int, a>) -> Int
+    [{ affirm base(none) === z; affirm whole(none); affirm count(none) = 0; }]
+    [{}] ~ { return a.free(z, none); };
+fn growFromNull<a: Alloc>(z: Addr<Int>, ghost none: Block<Int, a>) -> Int
+    [{
+        affirm base(none) === z;
+        affirm whole(none);
+        affirm cap(none) = 0;
+        affirm count(none) = 0;
+    }]
+    [{}] ~ {
+    (p, b) = a.resize(z, 2, none);
+    affirm filled(b, 1) = false;
+    b = Addr::write(p, 1, 41, b);
+    (x, b) = Addr::take(p, 1, b);
+    d = a.free(p, b);
+    return isNull(p) +| (if x = 41 { 0 } else { 1 });
+};
+fn resizeEmpties<a: Alloc>(p: Addr<Empty>, ghost b: Block<Empty, a>) -> Int
+    [{
+        affirm base(b) === p;
+        affirm whole(b);
+        affirm count(b) = 0;
+        affirm forall j in 0..cap(b): filled(b, j) = false;
+    }]
+    [{}] ~ {
+    (q, b) = a.resize(p, 5, b);
+    affirm filled(b, 4) = false;
+    b = Addr::write(q, 4, Empty { }, b);
+    n = if intrinsic::refAddr(Addr::getRef(q, 4, b)) = 0 { 1 } else { 0 };
+    b = Addr::dropValue(q, 4, b);
+    d = a.free(q, b);
+    return n +| isNull(q);
+};
+fn noSlots<a: Alloc>(p: Addr<Empty>, ghost b: Block<Empty, a>) -> Int
+    [{
+        affirm base(b) === p;
+        affirm whole(b);
+        affirm count(b) = 0;
+        affirm forall j in 0..cap(b): filled(b, j) = false;
+    }]
+    [{}] ~ {
+    (q, b) = a.resize(p, 0, b);
+    d = a.free(q, b);
+    return isNull(q);
+};
+// A resize of a permission to no slots at null, to no slots, still gives an address
+fn keepNoSlots<a: Alloc>(z: Addr<Int>, ghost none: Block<Int, a>) -> Int
+    [{
+        affirm base(none) === z;
+        affirm whole(none);
+        affirm cap(none) = 0;
+        affirm count(none) = 0;
+    }]
+    [{}] ~ {
+    (p, b) = a.resize(z, 0, none);
+    d = a.free(p, b);
+    return isNull(p);
+};
+fn allocatorNulls<a: Alloc>(z: Addr<Int>, ghost none: Block<Int, a>) -> Int
+    [{
+        affirm base(none) === z;
+        affirm whole(none);
+        affirm cap(none) = 0;
+        affirm count(none) = 0;
+    }]
+    [{}] ~ {
+    n = growFromNull(z, none);
+    let e: (Addr<Empty>, ghost Block<Empty, a>) = a.alloc(3);
+    (ep, eb) = e;
+    n = n +| isNull(ep) +| resizeEmpties(ep, eb);
+    let i: (Addr<Empty>, ghost Block<Empty, a>) = a.alloc(0);
+    (ip, ib) = i;
+    return n +| isNull(ip) +| noSlots(ip, ib);
+};
+
+fn everyAllocator() -> Int ~ {
+    let z: Addr<Int> = Addr::null();
+    let b0: Block<Int> = Block::empty();
+    let f0: Block<Int> = Block::empty();
+    let k0: Block<Int> = Block::empty();
+    n = Addr::free(z, f0) +| allocatorNulls(z, b0) +| keepNoSlots(z, k0);
+    ar = Arena::new(4096);
+    with ar {
+        let b1: Block<Int, ar> = Block::empty();
+        let f1: Block<Int, ar> = Block::empty();
+        let k1: Block<Int, ar> = Block::empty();
+        n = n +| allocatorNulls(z, b1) +| freeAtNull(z, f1) +| keepNoSlots(z, k1);
+    };
+    un = Arena::unbounded();
+    with un {
+        let b2: Block<Int, un> = Block::empty();
+        let f2: Block<Int, un> = Block::empty();
+        let k2: Block<Int, un> = Block::empty();
+        n = n +| allocatorNulls(z, b2) +| freeAtNull(z, f2) +| keepNoSlots(z, k2);
+    };
+    lh = LocalHeap::new();
+    with lh {
+        let b3: Block<Int, lh> = Block::empty();
+        let f3: Block<Int, lh> = Block::empty();
+        let k3: Block<Int, lh> = Block::empty();
+        n = n +| allocatorNulls(z, b3) +| freeAtNull(z, f3) +| keepNoSlots(z, k3);
+    };
+    pl = Pool::new(16, 16);
+    with pl {
+        let b4: Block<Int, pl> = Block::empty();
+        let f4: Block<Int, pl> = Block::empty();
+        let k4: Block<Int, pl> = Block::empty();
+        n = n +| allocatorNulls(z, b4) +| freeAtNull(z, f4) +| keepNoSlots(z, k4);
+    };
+    sa = StatsAlloc::new();
+    with sa {
+        let b5: Block<Int, sa> = Block::empty();
+        let f5: Block<Int, sa> = Block::empty();
+        let k5: Block<Int, sa> = Block::empty();
+        n = n +| allocatorNulls(z, b5) +| freeAtNull(z, f5) +| keepNoSlots(z, k5);
+    };
+    ck = Checked::new();
+    with ck {
+        let b6: Block<Int, ck> = Block::empty();
+        let f6: Block<Int, ck> = Block::empty();
+        let k6: Block<Int, ck> = Block::empty();
+        n = n +| allocatorNulls(z, b6) +| freeAtNull(z, f6) +| keepNoSlots(z, k6);
+    };
+    fx = Fixed::fromArray(array(128, 0));
+    with fx {
+        let b7: Block<Int, fx> = Block::empty();
+        let f7: Block<Int, fx> = Block::empty();
+        let k7: Block<Int, fx> = Block::empty();
+        n = n +| allocatorNulls(z, b7) +| freeAtNull(z, f7) +| keepNoSlots(z, k7);
+    };
+    live = lh.liveCount() +| lh.liveBytes() +| pl.liveCount() +| sa.liveCount() +| sa.liveBytes() +| ck.liveCount() +| ck.liveBytes();
+    return n +| (if live = 0 { 0 } else { 1 });
+};
+
+fn testAll() -> Int ~ {
+    nulls = systemNulls() +| everyAllocator();
+    t = Thread::spawn(move fn(self) ~ => systemNulls() +| everyAllocator());
+    return nulls +| t.join();
+};
+return testAll();

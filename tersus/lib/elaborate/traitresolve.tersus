@@ -2,6 +2,7 @@ import std::core::types { Option };
 import std::map { findEntryMap };
 
 import data::ast::ast {
+    AstEntry,
     AstAssocConstraint,
     AstAssocConstraints,
     AstBody,
@@ -10,12 +11,15 @@ import data::ast::ast {
     AstNode,
     AstProof,
     AstRel,
+    AstTraitFn,
     AstValidation,
     AstValue,
     AstWherePred,
     AstWherePreds
 };
 import data::codec::codec {
+    isRegionParamName,
+    Type,
     ClosureMode,
     closureModeTag,
     catStrS,
@@ -35,6 +39,7 @@ import elaborate::asyncfn { isHiddenAsyncAssocName };
 import elaborate::builtins {
     substituteIn,
     builtinOfValue,
+    builtinPrimAt,
     builtinRelAt,
     substitute,
     primIndex,
@@ -65,6 +70,7 @@ import elaborate::dyn {
     isDynRefTy
 };
 import elaborate::expr {
+    addressEquality,
     coerceArguments,
     genericCall,
     implementsMarker,
@@ -73,12 +79,23 @@ import elaborate::expr {
     primitiveEq,
     typed,
     typesHeads,
-    wrapCallWithLtPreconditions
+    wrapCallWithLtPreconditions,
+    zonkNorm
 };
 import elaborate::implchecking { realSizeCount };
-import elaborate::out { emitCall, emitNames, emitProofs, emitVal, emitValidations, emitVar };
+import elaborate::out {
+    emitCall,
+    emitCallee,
+    emitNames,
+    emitProofs,
+    emitVal,
+    emitValidations,
+    emitVar
+};
 import elaborate::records {
     listIsEmpty,
+    nameStr,
+    sigData,
     exprOf,
     listItems,
     nameText,
@@ -204,6 +221,7 @@ import elaborate::templates {
 };
 import elaborate::traitimpls { freshenImplHeader, selfOf };
 import elaborate::traits {
+    namedFnRecord,
     activeBoundSuperArgsSpec,
     argListOf,
     boundTraitArguments,
@@ -223,6 +241,7 @@ import elaborate::traits {
     isFnTrait,
     substSelfAs,
     substTraitArgs,
+    traitFnName,
     traitFnNamed,
     traitFnOf,
     traitSpecOf,
@@ -1751,11 +1770,165 @@ fn eqTraitDeclaresIdentity(st: &St) -> Bool ~ {
     };
     return false;
 };
+// What a promise of the Eq trait is when its parameters names are addresses vals, for a comparison that compares words:
+// 0 or 1 for a Bool, 2 + v for the address v, whose word is v / 3, 100 + w for the word w, and -1 when that is not known. ret is
+// the result of eq.
+fn eqPromiseAt(st: &St, p: Int, names: &List<String>, vals: &List<Int>, ret: Int) -> Int ~ {
+    n = nodeIn(&st.nodes, p);
+    if !(n is AstNode::Proof) { return 0 - 1; };
+    pr = (n as AstNode::Proof).value;
+    match pr {
+        AstProof::ATerm { n: nm } => {
+            name = nameText(&st.nodes, nm);
+            if name.eqStr("return") { return ret; };
+            at = indexIn(names, &name);
+            return if at >= 0 && at < size(vals) { 2 +| get(vals, at) } else { 0 - 1 };
+        },
+        AstProof::CTerm { v: v } => {
+            vn = nodeIn(&st.nodes, v);
+            if vn is AstNode::Value && (vn as AstNode::Value).value is AstValue::VBool {
+                return if ((vn as AstNode::Value).value as AstValue::VBool).b { 1 } else { 0 };
+            };
+            return 0 - 1;
+        },
+        AstProof::Implies { lhs: l, rhs: r } => {
+            given = eqPromiseAt(st, l, names, vals, ret);
+            return if given = 0 { 1 } else if given = 1 { eqPromiseAt(st, r, names, vals, ret) } else { 0 - 1 };
+        },
+        AstProof::FApp { f: f, xs: xs } => {
+            fnode = nodeIn(&st.nodes, f);
+            if !(fnode is AstNode::Proof) || !((fnode as AstNode::Proof).value is AstProof::CTerm) { return 0 - 1; };
+            b = builtinOfValue(st, ((fnode as AstNode::Proof).value as AstProof::CTerm).v);
+            args = [];
+            for x in listItems(&st.nodes, xs) { args.push(eqPromiseAt(st, x, names, vals, ret)); };
+            op = builtinPrimAt(st, b);
+            if op is Option::Some && size(&args) = 1 {
+                arg = get(&args, 0);
+                if (op as Option::Some).value is AstPrim::DerefOf { return arg; };
+                if (op as Option::Some).value is AstPrim::AddrToInt && arg >= 2 && arg < 100 { return 100 +| (arg -| 2) / 3; };
+            };
+            rel = builtinRelAt(st, b);
+            if rel is Option::None || size(&args) != 2 { return 0 - 1; };
+            x = get(&args, 0);
+            y = get(&args, 1);
+            if x < 0 || y < 0 || (x < 2) != (y < 2) || (x < 100) != (y < 100) { return 0 - 1; };
+            same = if x = y { 1 } else { 0 };
+            words = if x < 2 || x >= 100 { same } else if (x -| 2) / 3 = (y -| 2) / 3 { 1 } else { 0 };
+            match (rel as Option::Some).value {
+                AstRel::Identity => { return same; },
+                AstRel::NotIdentity => { return 1 -| same; },
+                AstRel::Eq => { return words; },
+                AstRel::NotEq => { return 1 -| words; },
+                _ => { return 0 - 1; },
+            };
+        },
+        _ => { return 0 - 1; },
+    };
+};
+// All of the clauses there: 1, 0 when one is false, or -1 when that is not known
+fn eqClausesAt(st: &St, clauses: Int, names: &List<String>, vals: &List<Int>, ret: Int) -> Int ~ {
+    all = 1;
+    if clauses < 0 { return all; };
+    for vid in listItems(&st.nodes, clauses) {
+        vn = nodeIn(&st.nodes, vid);
+        known = 0 - 1;
+        if vn is AstNode::Validation && (vn as AstNode::Validation).value is AstValidation::ProofAssert {
+            known = eqPromiseAt(st, ((vn as AstNode::Validation).value as AstValidation::ProofAssert).p, names, vals, ret);
+        };
+        if known = 0 { return 0; };
+        if known != 1 { all = 0 - 1; };
+    };
+    return all;
+};
+fn eqPromisesHold(st: &St, tf: &AstTraitFn, names: &List<String>, vals: &List<Int>, isEq: Bool) -> Bool ~ {
+    ret = 0 - 1;
+    if isEq && size(vals) >= 2 { ret = if get(vals, 0) / 3 = get(vals, 1) / 3 { 1 } else { 0 }; };
+    return eqClausesAt(st, tf.ins, names, vals, ret) = 0 || eqClausesAt(st, tf.outs, names, vals, ret) = 1;
+};
+// Whether a type in the Eq trait is Self or &Self
+fn isSelfOrRef(t: &Type) -> Bool ~ {
+    if *t is Type::TRef { return isSelfOrRef(&*((*t) as Type::TRef).inner); };
+    return (*t is Type::TNamed && ((*t) as Type::TNamed).base.eqStr("Self")) || (*t is Type::TParam && ((*t) as Type::TParam).name.eqStr("Self"));
+};
+struct FnPromises { pub found: Bool, pub names: List<String>, pub ins: Int };
+// The input contract of a function of an interface, or of this module
+fn promisesOf(st: &St, name: &String) -> FnPromises ~ {
+    for node in &st.nodes {
+        if node is AstNode::Entry && (node as AstNode::Entry).value is AstEntry::FunctionEntry {
+            e = (node as AstNode::Entry).value as AstEntry::FunctionEntry;
+            if nameStr(&st.nodes, e.n).asStr().sameString(name) { return FnPromises { found: true, names: namesText(&st.nodes, e.ps), ins: e.ins }; };
+        };
+    };
+    rec = namedFnRecord(st, name);
+    return FnPromises { found: rec.ok, names: namesText(&st.nodes, rec.ps), ins: rec.ins };
+};
+// Whether the function law of the module of the Eq trait can stand for the trait's function tf on addresses, as copies have it do:
+// what is proved of tf is not proved again of law. So both are erased, law is tf with an Addr<T> for Self, and what law needs
+// is true whenever what tf needs is. (That what tf says is true of words is checked by wordsMeetEqTrait.)
+fn isAddrLaw(st: &St, tf: &AstTraitFn, names: &List<String>, law: Str<'static>) -> Bool ~ {
+    eqTrait = protocolStr(st, "Eq").toString();
+    lawName = sameModuleFn(&eqTrait, law.toString());
+    at = st.fns.lookupIndex(&lawName);
+    if at < 0 || !tf.isGhost || !st.ghostFns.contains(&lawName) { return false; };
+    generic = tyAt(st, resolve(st, *st.fns.valueRefAt(at)));
+    if generic.kind != TyKind::Forall || size(&generic.types) != 1 { return false; };
+    for s in &generic.sizes { if !isRegionParamName(&s) && !isLifetimeParamName(&s) { return false; }; };
+    f = tyAt(st, resolve(st, nth(&generic.args, 0)));
+    if f.kind != TyKind::Fn || size(&f.args) != size(names) +| 1 { return false; };
+    sig = sigData(&st.nodes, tf.sig);
+    if !(sig.ret is Type::TInt) || kindOf(st, resolve(st, nth(&f.args, size(names)))) != TyKind::Int || size(&sig.ts) != size(names) { return false; };
+    for i in 0..size(&sig.ts) {
+        want = clone(get(&sig.ts, i));
+        p = tyAt(st, resolve(st, nth(&f.args, i)));
+        if !isSelfOrRef(&want) || (want is Type::TRef) != (p.kind = TyKind::Ref) { return false; };
+        if p.kind = TyKind::Ref { p = tyAt(st, resolve(st, nth(&p.args, 0))); };
+        if p.kind != TyKind::Addr { return false; };
+        slot = tyAt(st, resolve(st, nth(&p.args, 0)));
+        if slot.kind != TyKind::Param || slot.name != get(&generic.types, 0) { return false; };
+    };
+    needs = promisesOf(st, &lawName);
+    if !needs.found || size(&needs.names) != size(names) { return false; };
+    for v in 0..(if size(names) = 2 { 9 } else { 81 }) {
+        vals = [0, v % 9, v / 9];
+        if eqClausesAt(st, tf.ins, names, &vals, 0 - 1) != 0 && eqClausesAt(st, needs.ins, &needs.names, &vals, 0 - 1) != 1 { return false; };
+    };
+    return true;
+};
+// Whether an Addr, whose Eq compares words, meets the Eq trait. Nothing else checks a type with no impl against it. Each
+// promise is evaluated for every way two or three addresses can be the same, differ with one word, or differ in their words,
+// and has to be true in all of them. One that is not known (it calls a function, or has other parameters) is not met.
+fn wordsMeetEqTrait(st: &St) -> Bool ~ {
+    tfIdx = st.traitFns.lookupIndex(protocolStr(st, "Eq"));
+    if tfIdx < 0 { return true; };
+    for fid in clone(*st.traitFns.valueRefAt(tfIdx)) {
+        tf = traitFnOf(st, fid);
+        names = namesText(&st.nodes, tf.ps);
+        fname = traitFnName(st, fid);
+        // (copies compare addresses for a call of eq, and call a function of the trait's module for one of its laws)
+        if fname.eqStr("eq") {
+            sig = sigData(&st.nodes, tf.sig);
+            if size(&names) != 2 || size(&sig.ts) != 2 || !(sig.ret is Type::TBool) { return false; };
+            for t in &sig.ts { if !isSelfOrRef(&t) { return false; }; };
+        } else if fname.eqStr("eqSym") {
+            if size(&names) != 2 || !isAddrLaw(st, &tf, &names, "addrEqSym") { return false; };
+        } else if fname.eqStr("eqTrans") {
+            if size(&names) != 3 || !isAddrLaw(st, &tf, &names, "addrEqTrans") { return false; };
+        } else if !tf.hasDefault { return false; };
+        if tf.outs >= 0 && size(listItems(&st.nodes, tf.outs)) > 0 {
+            if size(&names) != 2 && size(&names) != 3 { return false; };
+            isEq = fname.eqStr("eq");
+            for v in 0..(if size(&names) = 2 { 9 } else { 81 }) {
+                if !eqPromisesHold(st, &tf, &names, [0, v % 9, v / 9], isEq) { return false; };
+            };
+        };
+    };
+    return true;
+};
 fn satisfiesExactEq(st: St, t0: Int) -> St ~ {
     dP4v155 = zonk(&mut st, t0);
     t = unrefOf(st, st.ty);
     txExact = tyAt(&st, t);
-    if primitiveEqRaw(&txExact) { st.ok = true; return st; };
+    if exactEqRaw(&txExact) { st.ok = true; return st; };
     exactProtoV = protocolStr(&st, "ExactEq");
     if !exactProtoV.isEmpty() && st.traits.contains(&exactProtoV) {
         exactProto = exactProtoV.toString();
@@ -1801,7 +1974,12 @@ fn callResolved(st: St, name: String, inferred: &List<TE>) -> St ~ {
     return st;
 };
 fn finishResolvedCall(st: St, name: &String, resultTy: Int, args: &List<TE>, xSizes: &List<String>, szVarsIn: &List<Int>, xTypes: &List<String>, tyVarsIn: &List<Int>, isForall: Bool) -> St ~ {
-    dP4v159 = emitVar(&mut st, clone(*name));
+    let calleeVars: List<Int> = [];
+    if isForall {
+        for v in szVarsIn { calleeVars.push(v); };
+        for v in tyVarsIn { calleeVars.push(v); };
+    };
+    dP4v159 = emitCallee(&mut st, name, xSizes, xTypes, &calleeVars);
     functNode = st.nid;
     argNodes = nodesOf(args);
     dP4v160 = emitCall(&mut st, functNode, &argNodes);
@@ -3636,6 +3814,7 @@ fn primitiveEqTrait(st: &St, t: Int) -> Bool ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
     if x.kind = TyKind::Float { return !x.flag; };
+    if x.kind = TyKind::Addr { return wordsMeetEqTrait(st); };
     return primitiveEq(st, r);
 };
 
@@ -3643,13 +3822,16 @@ fn primitiveEqSymTransCall(st: St, tname: &String, fns: &List<Int>, function: &S
     if size(inferred) < 2 { st.ok = false; return st; };
     f = traitFnNamed(st, fns, function.asStr());
     if f < 0 { st.ok = false; return st; };
-    dP4v166 = zonk(&mut st, teHeadAt(inferred, 0));
+    st = zonkNorm(st, teHeadAt(inferred, 0));
+    if st.status != 0 { return st; };
     at = unrefOf(st, st.ty);
-    dP4v167 = zonk(&mut st, teHeadAt(inferred, 1));
+    st = zonkNorm(st, teHeadAt(inferred, 1));
+    if st.status != 0 { return st; };
     bt = unrefOf(st, st.ty);
     if !(primitiveEqTrait(&st, at) && primitiveEqTrait(&st, bt)) { st.ok = false; return st; };
     if size(inferred) = 3 {
-        dP4v168 = zonk(&mut st, teHeadAt(inferred, 2));
+        st = zonkNorm(st, teHeadAt(inferred, 2));
+        if st.status != 0 { return st; };
         ct = unrefOf(st, st.ty);
         if !primitiveEqTrait(&st, ct) { st.ok = false; return st; };
         st = expectStr(st, "argument 2 of Eq::eqTrans", at, bt);
@@ -3670,7 +3852,7 @@ fn primitiveEqSymTransCall(st: St, tname: &String, fns: &List<Int>, function: &S
         if !HashMap::contains(&st.fns, &fHelper) { st.ok = false; return st; };
         return callResolved(st, fHelper, inferred);
     };
-    helperBase = if function.eqStr("eqSym") { String::fromStr("primitiveEqSym") } else { String::fromStr("primitiveEqTrans") };
+    helperBase = String::fromStr(if ax.kind = TyKind::Addr { "addr" } else { "primitive" }).concatStr(if function.eqStr("eqSym") { "EqSym" } else { "EqTrans" });
     helperName = sameModuleFn(tname, &helperBase);
     if !HashMap::contains(&st.fns, &helperName) { st.ok = false; return st; };
     st = lookupVar(st, &helperName);
@@ -3682,7 +3864,8 @@ fn primitiveEqSymTransCall(st: St, tname: &String, fns: &List<Int>, function: &S
     if st.status != 0 { return st; };
     resultTy = st.ty;
     args = takeTes(&mut st);
-    dP4v171 = emitVar(&mut st, clone(helperName));
+    vars = takeTeTypes(&mut st);
+    dP4v171 = emitCallee(&mut st, &helperName, &hx.sizes, &hx.types, &vars);
     functNode = st.nid;
     argNodes = nodesOf(&args);
     dP4v172 = emitCall(&mut st, functNode, &argNodes);
@@ -3702,22 +3885,28 @@ fn primitiveTraitCall(st: St, tname: &String, fns: &List<Int>, function: &String
     if f < 0 { st.ok = false; return st; };
     a = clone(get(inferred, 0));
     b = clone(get(inferred, 1));
-    dP4v173 = zonk(&mut st, teHead(&a));
+    st = zonkNorm(st, teHead(&a));
+    if st.status != 0 { return st; };
     at = unrefOf(st, st.ty);
-    dP4v174 = zonk(&mut st, teHead(&b));
+    st = zonkNorm(st, teHead(&b));
+    if st.status != 0 { return st; };
     bt = unrefOf(st, st.ty);
     if !(primitiveEqTrait(&st, at) && primitiveEqTrait(&st, bt)) { st.ok = false; return st; };
     tf = traitFnOf(st, f);
     fsEq = fnSigOf(&mut st, tf.ps, tf.sig);
     rty = fsEq.rty;
-    st = expectStr(st, "argument 1 of Eq::eq", at, unrefOf(st, teHead(&a)));
-    st = expectStr(st, "argument 2 of Eq::eq", bt, unrefOf(st, teHead(&b)));
+    st = expectStr(st, "argument 2 of Eq::eq", at, bt);
     if st.status != 0 { return st; };
+    parts = [a, b];
+    if kindOf(&st, at) = TyKind::Addr {
+        st = addressEquality(st, false, &parts);
+        st.ok = true;
+        return st;
+    };
     st = bareRelValueOf(st, AstRel::Eq);
     if st.status != 0 { return st; };
     pr4a175 = st.nid; dP4v176 = emitVal(&mut st, pr4a175);
     functNode = st.nid;
-    parts = [a, b];
     argNodes = nodesOf(&parts);
     dP4v177 = emitCall(&mut st, functNode, &argNodes);
     st = typed(st, st.nid, rty, &parts);
@@ -4439,7 +4628,8 @@ fn traitArgumentsOfSpecs(st: St, tname: String, base: &String, args: &List<Int>,
 };
 fn traitArgumentsOf(st: St, tname: String, t: Int, wantedArgs: &List<Int>) -> St ~ {
     x = tyAt(st, t);
-    if (protocolIs(&st, "Eq", &tname) || protocolIs(&st, "ExactEq", &tname) || protocolIs(&st, "Clone", &tname)) && primitiveEqRaw(&x) { return gives(st, true, []); };
+    if (protocolIs(&st, "Eq", &tname) || protocolIs(&st, "ExactEq", &tname) || protocolIs(&st, "Clone", &tname)) && exactEqRaw(&x) { return gives(st, true, []); };
+    if protocolIs(&st, "Eq", &tname) && x.kind = TyKind::Addr { return gives(st, wordsMeetEqTrait(&st), []); };
     if protocolIs(&st, "Eq", &tname) && x.kind = TyKind::Float && !x.flag { return gives(st, true, []); };
     if (protocolIs(&st, "Copy", &tname) || protocolIs(&st, "Clone", &tname)) && x.kind = TyKind::Ref { return gives(st, true, []); };
     if protocolIs(&st, "Clone", &tname) && x.kind = TyKind::Param && st.defChecking { return gives(st, parametersClone(&st, t), []); };
@@ -4584,9 +4774,10 @@ struct OwnImplOut { pub st: St, pub ok: Bool, pub found: List<Int>, pub typeName
 fn noOwnImpl(st: St) -> OwnImplOut ~ {
     return OwnImplOut { st: st, ok: false, found: [], typeNames: [], typeVals: [], sizeNames: [], sizeVals: [] };
 };
-fn primitiveEqRaw(x: &Ty) -> Bool ~ {
+// (not an Addr, whose word is less than its value: see addressEquality)
+fn exactEqRaw(x: &Ty) -> Bool ~ {
     match x.kind {
-        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Addr => { return true; },
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word => { return true; },
         _ => { return false; },
     };
 };

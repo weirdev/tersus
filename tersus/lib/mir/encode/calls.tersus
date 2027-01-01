@@ -24,9 +24,15 @@ import data::codec::codec {
     intKindMaxDecimal,
     parseInt
 };
+import data::codec::codec {
+    isLifetimeParamName,
+    isRegionParamName,
+    stripImplicitRegionArgsStringCow
+};
 import data::defs::defs { parseRegionAllocCall };
 import data::intrinsics::intrinsics { AstPrim, astPrimProofName };
 import data::meta::meta { LocalKind, FnKind, defaultFnMeta, mirModelAttr };
+import data::reader::reader { tokenizeMirStr };
 import data::validator::validator {
     ExecutionStep,
     ValidatorBuiltin,
@@ -55,9 +61,11 @@ import mir::analysis::fninfo {
     isStubInTable,
     ownSeenBefore,
     ownSplitEnv,
+    packLocal,
+    withPack,
     sourceSuffix
 };
-import mir::analysis::rows { operandLocalAt, rvalueOperands,  operandLocalTok };
+import mir::analysis::rows { parseCallTerm, operandLocalAt, rvalueOperands,  operandLocalTok };
 import mir::analysis::types {
     TypeDeclInfo,
     TypeTable,
@@ -78,7 +86,9 @@ import mir::analysis::types {
     unref,
     variantFamily
 };
+import mir::copies::finishPack { packSliceName };
 import mir::copies::keys { copyFind, sameTokens };
+import mir::copies::keys { CopyKey, copyName };
 import mir::encode::analysis {
     isSeqPushModelTag,
     isTrapStmt,
@@ -91,10 +101,16 @@ import mir::encode::analysis {
 import mir::encode::checks {
     FnConversion,
     callNamesOf,
+    dynProgramCheckInit,
+    fnConversions,
+    fnIsInCallCycle,
     localTypeOf,
     reachesNameGraph,
     resolveProofCalleeNameInTable,
-    uniqueSuffixFnInTable
+    uniqueSuffixFnInTable,
+    reachesCanonical,
+    reachesInGraph,
+    traitStubDefaultName
 };
 import mir::encode::composites {
     TypedSteps,
@@ -169,6 +185,7 @@ import mir::encode::variants {
     requireNarrowedProofArgs
 };
 import mir::encode::wire {
+    splitNameTypes,
     stripEncSteps,
     ArenaStepsResult,
     BuildState,
@@ -186,10 +203,14 @@ import mir::encode::wire {
     checkStep,
     encStep,
     fresh,
+    currentFnTerm,
     freshLocal,
     freshLocalIn,
+    getTermCheckState,
     havocStep,
     internSymbol,
+    isEvalShrinks,
+    setEvalShrinks,
     literalBigInt,
     literalInt,
     localRef,
@@ -203,7 +224,7 @@ import mir::encode::wire {
     termRef,
     validatorSymbol
 };
-import mir::full::full { FullBlock, FullFunction };
+import mir::full::full { FullBlock, FullFunction, FullProgram, normalizeProjTypeWithSys };
 import mir::full::records { splitNodeRef, EnvEntry, beforeText, entryAt };
 import mir::full::tokens {
     appendTokens,
@@ -213,23 +234,31 @@ import mir::full::tokens {
     isRefAt,
     isSharedRefAt,
     isUnaryTypeTag,
+    lentArgument,
     name,
     normalizeType,
     numberAt,
     operandEnd,
     paramEnd,
     quotedAt,
+    refInnerAt,
     refPrefixLen,
     sliceTokens,
+    spanAll,
+    spanLen,
     textAt,
     textStrAt,
+    tokenLine,
     typeEnd,
     unwrapRefTokens,
     word,
     wordIs
 };
 import mir::instances::names { instanceNameAt, renderCopyType };
-import mir::pack::proofs { PackTerm };
+import mir::mono::functions { MonoKey };
+import mir::pack::proofs { PackTerm, knowing };
+import mir::validationmono::mono { eraseRegionTokens, valStripImplicitRegionTokensOwned };
+import mir::validationmono::types { instanceLabel };
 
 fn indexInstances(penv: &ProgramEnv, extra: List<AstNode>, kToks: &List<Token>, state: BuildState) -> ArenaStepsResult ~ {
     if size(&state.lambdas) = 0 { return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state }; };
@@ -1213,78 +1242,260 @@ ghost fn proofPurityLegalControl(penv: &ProgramEnv, callee: &String, fnInfo: &Fn
 {
     return proofFnInfoPure(penv, callee, fnInfo);
 };
-fn proofCallVariantSteps(
+struct ProofTermResult {
+    pub ok: Bool,
+    pub skipPost: Bool,
+    pub extra: List<AstNode>,
+    pub steps: List<EncStep>,
+    pub state: BuildState
+};
+fn isUnvalidatedCyclicTraitStub(penv: &ProgramEnv, eff: &FnInfo) -> Bool ~ {
+    // Non-stub functions are validated directly, and a TraitStub with a default method
+    // `<Tr>::$default::<m>` is validated through that default method (which checks both body and
+    // ensures against the stub->default cycle). An abstract TraitStub in a cycle is never validated
+    // on its own, so refuse it unconditionally even if it declares `shrinks`.
+    if (*eff).meta.kind != FnKind::TraitStub { return false; };
+    if !fnIsInCallCycle(&penv.callGraph, &penv.checkToImpl, eff) { return false; };
+    defOpt = traitStubDefaultName(&(*eff).name);
+    if defOpt is Option::Some {
+        defName = (defOpt as Option::Some).value;
+        if fnTableContains(&penv.functions, &defName) { return false; };
+    };
+    return true;
+};
+fn proofCallIsUnvalidatedCyclicStub(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo) -> Bool ~ {
+    if !fnInfo.hasTerm {
+        canon = validatorSymbol(&penv.checkToImpl, callee);
+        if canon != *callee {
+            effIdx = fnTableIndex(&penv.functions, &canon);
+            if effIdx >= 0 && effIdx < size(&penv.functions.items) {
+                return isUnvalidatedCyclicTraitStub(penv, &get(penv.functions.items, effIdx));
+            };
+        };
+    };
+    return isUnvalidatedCyclicTraitStub(penv, fnInfo);
+};
+fn proofCallNeedsTermCheck(penv: &ProgramEnv, callee: &String, state: &BuildState) -> Bool ~ {
+    if state.inCalleeEnsures { return false; };
+    curFn = currentFnTerm(state);
+    if size(&curFn.bytes) = 0 { return false; };
+    canonCallee = validatorSymbol(&penv.checkToImpl, callee);
+    return reachesInGraph(&penv.callGraph, &canonCallee, &curFn);
+};
+fn failProofShrinksCheck(note: String, extra: List<AstNode>, state: BuildState) -> ProofTermResult ~ {
+    zero = literalInt(0, state);
+    if !zero.ok {
+        stF = zero.state;
+        stF.hardRefusal = true;
+        return ProofTermResult { ok: false, skipPost: true, extra: extra, steps: [], state: stF };
+    };
+    stZ = zero.state;
+    stZ.hasProofCallPre = true;
+    stZ.hasSelectedCallPre = true;
+    return ProofTermResult {
+        ok: true,
+        skipPost: true,
+        extra: extra,
+        steps: [maybeWithNote(stZ.keepNotes, note, checkStep(2, termRef(zero.id), termRef(zero.id)))],
+        state: stZ
+    };
+};
+fn proofCallVariantStepsFor(
     penv: &ProgramEnv,
-    callee: &FnInfo,
+    eff: &FnInfo,
+    known: &List<Token>,
+    useImpl: Bool,
+    argOps: &List<List<Token>>,
     env: &SplitEnv,
+    resultLocal: Int,
+    savedDepth: Int,
     extra: List<AstNode>,
     state: BuildState
-) -> ArenaStepsResult ~ {
-    ct = state.proofDiag.callerTerm;
-    if ct.callerFnIdx < 0 || ct.callerFnIdx >= size(&penv.functions.items) {
-        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+) -> ProofTermResult ~ {
+    if isEvalShrinks(&state) {
+        stRec = state;
+        stRec.hardRefusal = true;
+        return ProofTermResult { ok: false, skipPost: true, extra: extra, steps: [], state: stRec };
     };
-    callerFn = &get(penv.functions.items, ct.callerFnIdx);
-    rec = callee.name = (*callerFn).name;
-    if !rec && ct.callerRecursive != 0 {
-        rec = reachesNameGraph(&penv.callGraph, callerFn, &callee.name, &(*callerFn).name);
+    tc = getTermCheckState(&state);
+    termOpt = if (*eff).hasTerm { terminationAt(&penv.baseArena, &extra, (*eff).termNode) } else { Option::None };
+    if !(*eff).hasTerm || termOpt is Option::None {
+        shrinksNote2 = "a shrinks clause of ".concatString(&(*eff).name).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
+        return failProofShrinksCheck(shrinksNote2, extra, state);
     };
-    if !rec {
-        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    ctVal = (termOpt as Option::Some).value;
+    if ctVal is AstTermination::MayDiverge {
+        stD = state;
+        stD.hardRefusal = true;
+        return ProofTermResult { ok: false, skipPost: true, extra: extra, steps: [], state: stD };
     };
-    ti = TermInfo { hasTerm: ct.hasTerm, isParts: ct.isParts, callerRef: ct.callerRef };
-    if !ti.hasTerm && (*callerFn).hasTerm && !mayDivergeFn(&penv.baseArena, &extra, callerFn) {
-        return failHardProofCall(extra, state);
+    calleeIsParts = ctVal is AstTermination::Parts;
+    if tc.isParts != calleeIsParts {
+        kindNote = "a shrinks clause of ".concatString(&(*eff).name).concatStr(" matching ").concat(&tc.currentFn);
+        return failProofShrinksCheck(kindNote, extra, state);
     };
-    varStep = directCallVariantSteps(penv, callerFn, callee, env, &ti, true, extra, state);
-    if !varStep.ok {
-        return failHardProofCall(varStep.extra, varStep.state);
+    expr = 0 - 1;
+    if ctVal is AstTermination::Counting {
+        expr = (ctVal as AstTermination::Counting).e;
+    } else if ctVal is AstTermination::Parts {
+        expr = (ctVal as AstTermination::Parts).e;
+    } else {
+        stU = state;
+        stU.hardRefusal = true;
+        return ProofTermResult { ok: false, skipPost: true, extra: extra, steps: [], state: stU };
     };
-    return varStep;
+    evalEnv = if useImpl {
+        let implBindings: HashMap<Int, List<Token>> = HashMap::new();
+        for i in 0..size(&(*eff).params) {
+            if i < size(argOps) {
+                implBindings.insert(get(&(*eff).params, i), clone(get(argOps, i)));
+            };
+        };
+        withCallTypes(remapProofCallEnv(penv, &(*eff).env, &implBindings, resultLocal), eff, known)
+    } else {
+        clone(*env)
+    };
+    // Evaluate callee shrinks at `savedDepth` so pure non-recursive helper functions inside `shrinks`
+    // keep their postconditions, while `setEvalShrinks(true)` prevents re-entering cyclic shrinks.
+    evalSt = withInlineDepthState(setEvalShrinks(state, true), savedDepth);
+    ev = exprOperand(penv, &evalEnv, expr, extra, evalSt);
+    if !ev.ok {
+        stE = withInlineDepthState(setEvalShrinks(ev.state, false), savedDepth +| 1);
+        stE.hardRefusal = true;
+        return ProofTermResult { ok: false, skipPost: true, extra: ev.extra, steps: [], state: stE };
+    };
+    stEv = withInlineDepthState(setEvalShrinks(ev.state, false), savedDepth +| 1);
+    stEv.hasProofCallPre = true;
+    stEv.hasSelectedCallPre = true;
+    measureNote = "the measure of ".concatString(&(*eff).name).concatStr(" (its shrinks) is smaller at this call");
+    callerRef = clone(tc.callerRef);
+    chk = if tc.isParts {
+        maybeWithNote(stEv.keepNotes, measureNote, encStep(ExecutionStep::CheckWithin { inner: ev.value, outer: callerRef }))
+    } else {
+        maybeWithNote(stEv.keepNotes, measureNote, checkStep(2, ev.value, callerRef))
+    };
+    ev.steps.push(chk);
+    p4tTerm = mem::replace(&mut ev.steps, []);
+    return ProofTermResult { ok: true, skipPost: false, extra: ev.extra, steps: p4tTerm, state: stEv };
 };
-fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
+fn proofCallEarlyTermCheck(penv: &ProgramEnv, callee: &String, fnInfo: &FnInfo, extra: List<AstNode>, state: BuildState) -> ProofTermResult ~ {
+    if proofCallIsUnvalidatedCyclicStub(penv, callee, fnInfo) {
+        shrinksNoteC = "a shrinks clause of ".concatString(&fnInfo.name).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
+        return failProofShrinksCheck(shrinksNoteC, extra, state);
+    };
+    if !proofCallNeedsTermCheck(penv, callee, &state) {
+        return ProofTermResult { ok: true, skipPost: false, extra: extra, steps: [], state: state };
+    };
+    tc = getTermCheckState(&state);
+    if !tc.ready {
+        shrinksNoteR = "a shrinks clause of ".concatString(&tc.currentFn).concatStr(" is not yet established in requires or shrinks");
+        return failProofShrinksCheck(shrinksNoteR, extra, state);
+    };
+    return ProofTermResult { ok: true, skipPost: false, extra: extra, steps: [], state: state };
+};
+fn proofCallVariantSteps(
+    penv: &ProgramEnv,
+    callee: &String,
+    fnInfo: &FnInfo,
+    known: &List<Token>,
+    argOps: &List<List<Token>>,
+    env: &SplitEnv,
+    resultLocal: Int,
+    savedDepth: Int,
+    extra: List<AstNode>,
+    state: BuildState
+) -> ProofTermResult ~ {
+    if proofCallIsUnvalidatedCyclicStub(penv, callee, fnInfo) {
+        shrinksNoteC = "a shrinks clause of ".concatString(&fnInfo.name).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
+        return failProofShrinksCheck(shrinksNoteC, extra, state);
+    };
+    if !proofCallNeedsTermCheck(penv, callee, &state) {
+        return ProofTermResult { ok: true, skipPost: false, extra: extra, steps: [], state: state };
+    };
+    tc = getTermCheckState(&state);
+    if !tc.ready {
+        shrinksNoteR = "a shrinks clause of ".concatString(&tc.currentFn).concatStr(" is not yet established in requires or shrinks");
+        return failProofShrinksCheck(shrinksNoteR, extra, state);
+    };
+    if !tc.hasTerm {
+        shrinksNote = "a shrinks clause of ".concatString(&tc.currentFn).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
+        return failProofShrinksCheck(shrinksNote, extra, state);
+    };
+    if !fnInfo.hasTerm {
+        canon = validatorSymbol(&penv.checkToImpl, callee);
+        if canon != *callee {
+            effIdx = fnTableIndex(&penv.functions, &canon);
+            if effIdx >= 0 && effIdx < size(&penv.functions.items) {
+                return proofCallVariantStepsFor(penv, &get(penv.functions.items, effIdx), known, true, argOps, env, resultLocal, savedDepth, extra, state);
+            };
+        };
+    };
+    return proofCallVariantStepsFor(penv, fnInfo, known, false, argOps, env, resultLocal, savedDepth, extra, state);
+};
+fn failProofCallMode(isExpr: Bool, extra: List<AstNode>, state: BuildState) -> ArenaStepsResult ~ {
+    if isExpr { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: state }; };
+    return failHardProofCall(extra, state);
+};
+fn proofCallFactsForAdmittedMode(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, known: &List<Token>, refs: &List<ValueRef>, resultLocal: Int, state: BuildState, isExpr: Bool) -> ArenaStepsResult ~ {
     if fnInfo.hasTerm {
         term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
         if term is Option::Some && (term as Option::Some).value is AstTermination::MayDiverge {
-            return failHardProofCall(extra, state);
+            return failProofCallMode(isExpr, extra, state);
         };
     };
+    earlyTerm = proofCallEarlyTermCheck(penv, callee, fnInfo, extra, state);
+    if !earlyTerm.ok {
+        return failProofCallMode(isExpr, earlyTerm.extra, earlyTerm.state);
+    };
+    if earlyTerm.skipPost {
+        return ArenaStepsResult { ok: true, extra: earlyTerm.extra, steps: earlyTerm.steps, state: earlyTerm.state };
+    };
+    extra = earlyTerm.extra;
+    state = earlyTerm.state;
+    needsTerm = proofCallNeedsTermCheck(penv, callee, &state);
     tags = requireNarrowedProofArgs(fnInfo, refs, state);
     tagSteps = tags.steps;
     state = tags.state;
     if !tags.ok {
+        if isExpr { return ArenaStepsResult { ok: false, extra: extra, steps: tagSteps, state: state }; };
         return failHardProofCall(extra, state);
     };
     paramCount = size(&fnInfo.params) -| realSizeParamCount(&fnInfo.sizeParams);
     bindCount = if size(refs) = size(&fnInfo.params) { size(&fnInfo.params) } else { paramCount };
     if (paramCount != size(refs) && size(&fnInfo.params) != size(refs)) || paramCount < 0 || bindCount < 0 {
-        return failHardProofCall(extra, state);
+        return failProofCallMode(isExpr, extra, state);
     };
     reqClauses = contractClauses(&penv.baseArena, &extra, fnInfo.requiresNode);
     if !reqClauses.ok {
-        return failHardProofCall(extra, state);
+        return failProofCallMode(isExpr, extra, state);
     };
-    hasMandatoryPre = size(&reqClauses.items) > 0;
+    hasMandatoryPre = size(&reqClauses.items) > 0 || needsTerm;
     argOps = [];
     for r in refs {
         tok = refOperandTokens(&state, r);
         if !tok.found {
-            if hasMandatoryPre && !(state.inCalleeEnsures && !fnInfo.isSelected) { return failHardProofCall(extra, state); };
+            if hasMandatoryPre && (isExpr || !(state.inCalleeEnsures && !fnInfo.isSelected)) {
+                return failProofCallMode(isExpr, extra, state);
+            };
             return ArenaStepsResult { ok: true, extra: extra, steps: tagSteps, state: state };
         };
         argOps.push(tok.tokens);
     };
-    implName0 = validatorSymbol(&penv.checkToImpl, callee);
-    maxDepth = if implName0 != callee { 2 } else { 1 };
-    if maxDepth = 1 && !state.inTemplate && state.inlineDepth = 1 && fnInfo.isSelected && !ensuresHasUserCall(penv, &extra, &fnInfo.env, fnInfo.ensuresNode) {
-        maxDepth = 2;
+    omitPost = if isExpr {
+        state.inlineDepth > 0
+    } else {
+        implName0 = validatorSymbol(&penv.checkToImpl, callee);
+        maxDepth = if implName0 != callee { 2 } else { 1 };
+        if maxDepth = 1 && !state.inTemplate && state.inlineDepth = 1 && fnInfo.isSelected && !ensuresHasUserCall(penv, &extra, &fnInfo.env, fnInfo.ensuresNode) {
+            maxDepth = 2;
+        };
+        state.inTemplate || state.inlineDepth >= maxDepth
     };
-    omitPost = state.inTemplate || state.inlineDepth >= maxDepth;
     if omitPost && (!hasMandatoryPre || (state.inCalleeEnsures && !fnInfo.isSelected)) {
         return ArenaStepsResult { ok: true, extra: extra, steps: tagSteps, state: state };
     };
     if state.inlineDepth >= 8 {
-        return failHardProofCall(extra, state);
+        return failProofCallMode(isExpr, extra, state);
     };
     let bindings: HashMap<Int, List<Token>> = HashMap::new();
     for i in 0..bindCount {
@@ -1292,11 +1503,11 @@ fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &S
             bindings.insert(get(&fnInfo.params, i), clone(get(&argOps, i)));
         };
     };
-    env = remapProofCallEnv(penv, &fnInfo.env, &bindings, resultLocal);
+    env = withCallTypes(remapProofCallEnv(penv, &fnInfo.env, &bindings, resultLocal), fnInfo, known);
     savedDepth = state.inlineDepth;
     deeper = withInlineDepthState(state, savedDepth +| 1);
     let rangeSteps: List<EncStep> = tagSteps;
-    if !deeper.symbols.skipIntRangeChecks {
+    if isExpr || !deeper.symbols.skipIntRangeChecks {
         for i in 0..bindCount {
             if i < size(refs) && i < size(&fnInfo.params) {
                 lt = localTypeOf(fnInfo, get(&fnInfo.params, i));
@@ -1313,53 +1524,75 @@ fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &S
     required = functionContractWithDefs(penv, fnInfo.requiresNode, false, RuleState { ok: true, extra: extra, steps: rangeSteps, state: deeper, env: clone(env), nextLocal: 0 });
     reqRs = required.ruleState;
     if !reqRs.ok {
+        if isExpr { return ArenaStepsResult { ok: false, extra: reqRs.extra, steps: reqRs.steps, state: withInlineDepthState(reqRs.state, savedDepth) }; };
         return failHardProofCall(reqRs.extra, withInlineDepthState(reqRs.state, savedDepth));
     };
     if hasMandatoryPre && size(&reqRs.steps) > 0 {
         reqRs.state.hasProofCallPre = true;
         if fnInfo.isSelected { reqRs.state.hasSelectedCallPre = true; };
     };
-    if omitPost {
-        return ArenaStepsResult { ok: true, extra: reqRs.extra, steps: reqRs.steps, state: withInlineDepthState(reqRs.state, savedDepth) };
+    termRes = proofCallVariantSteps(penv, callee, fnInfo, known, &argOps, &env, resultLocal, savedDepth, reqRs.extra, reqRs.state);
+    if !termRes.ok {
+        return failProofCallMode(isExpr, termRes.extra, withInlineDepthState(termRes.state, savedDepth));
     };
-    varStep = proofCallVariantSteps(penv, fnInfo, &env, reqRs.extra, reqRs.state);
-    if !varStep.ok {
-        return ArenaStepsResult { ok: false, extra: varStep.extra, steps: [], state: withInlineDepthState(varStep.state, savedDepth) };
+    preExtra = termRes.extra;
+    preSteps = appendSteps(reqRs.steps, &termRes.steps);
+    preState = termRes.state;
+    if omitPost || termRes.skipPost {
+        return ArenaStepsResult { ok: true, extra: preExtra, steps: preSteps, state: withInlineDepthState(preState, savedDepth) };
     };
-    vExtra = varStep.extra;
-    vSteps = if size(&varStep.steps) > 0 { appendSteps(reqRs.steps, &varStep.steps) } else { reqRs.steps };
-    vState = varStep.state;
-    withRet = if vState.symbols.skipIntRangeChecks {
-        StepsResult { ok: true, steps: vSteps, state: vState }
+    withRet = if preState.symbols.skipIntRangeChecks {
+        StepsResult { ok: true, steps: preSteps, state: preState }
     } else {
-        assumeReturnIntBounds(penv, fnInfo, resultLocal, vSteps, markProofCallReturn(&penv.storage, fnInfo, refs, resultLocal, vState))
+        assumeReturnIntBounds(penv, fnInfo, resultLocal, preSteps, markProofCallReturn(&penv.storage, fnInfo, refs, resultLocal, preState))
     };
     if !withRet.ok {
-        return ArenaStepsResult { ok: false, extra: vExtra, steps: [], state: withInlineDepthState(withRet.state, savedDepth) };
+        return ArenaStepsResult { ok: false, extra: preExtra, steps: [], state: withInlineDepthState(withRet.state, savedDepth) };
     };
     savedEns = mem::replace(&mut withRet.state.inCalleeEnsures, true);
     savedSkip = mem::replace(&mut withRet.state.symbols.skipIntRangeChecks, true);
-    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: vExtra, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
+    promised = calleeEnsuresContractWithDefs(penv, &required.defs, fnInfo.ensuresNode, RuleState { ok: true, extra: preExtra, steps: withRet.steps, state: withRet.state, env: env, nextLocal: 0 });
     promRs = promised.ruleState;
     dSkip = mem::replace(&mut promRs.state.symbols.skipIntRangeChecks, savedSkip);
     dEns = mem::replace(&mut promRs.state.inCalleeEnsures, savedEns);
     if !promRs.ok {
-        return ArenaStepsResult { ok: false, extra: promRs.extra, steps: [], state: withInlineDepthState(promRs.state, savedDepth) };
+        return ArenaStepsResult { ok: false, extra: promRs.extra, steps: if isExpr { promRs.steps } else { [] }, state: withInlineDepthState(promRs.state, savedDepth) };
     };
     pExtra = promRs.extra;
     pSteps = promRs.steps;
     pState = promRs.state;
     implName = validatorSymbol(&penv.checkToImpl, callee);
     if implName != callee && !pState.isCopy && fnTableContains(&penv.functions, &implName) {
-        implFacts = proofCallFacts(penv, pExtra, &implName, refs, resultLocal, withInlineDepthState(pState, 0));
+        nextDepth = if isExpr { savedDepth } else { 0 };
+        implFacts = proofCallFactsMode(penv, pExtra, &implName, known, refs, resultLocal, withInlineDepthState(pState, nextDepth), isExpr);
         if !implFacts.ok {
-            return ArenaStepsResult { ok: false, extra: implFacts.extra, steps: [], state: withInlineDepthState(implFacts.state, savedDepth) };
+            return ArenaStepsResult { ok: false, extra: implFacts.extra, steps: if isExpr { implFacts.steps } else { [] }, state: withInlineDepthState(implFacts.state, savedDepth) };
         };
         return ArenaStepsResult { ok: true, extra: implFacts.extra, steps: appendSteps(pSteps, &implFacts.steps), state: withInlineDepthState(implFacts.state, savedDepth) };
     };
     return ArenaStepsResult { ok: true, extra: pExtra, steps: pSteps, state: withInlineDepthState(pState, savedDepth) };
 };
-fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult
+fn proofCallFactsMode(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, known: &List<Token>, refs: &List<ValueRef>, resultLocal: Int, state: BuildState, isExpr: Bool) -> ArenaStepsResult ~ {
+    if !isExpr {
+        return proofCallFacts(penv, extra, callee, known, refs, resultLocal, state);
+    };
+    if !proofCalleeAdmitted(penv, callee) {
+        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    };
+    fi = fnTableIndex(&penv.functions, callee);
+    if fi < 0 || fi >= size(&penv.functions.items) {
+        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    };
+    fnInfo = &get(penv.functions.items, fi);
+    if !proofCallFnAdmitted(penv, callee, fnInfo) {
+        return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+    };
+    return proofCallFactsForAdmittedMode(penv, extra, callee, fnInfo, known, refs, resultLocal, state, true);
+};
+fn proofCallFactsForAdmitted(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, known: &List<Token>, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult ~ {
+    return proofCallFactsForAdmittedMode(penv, extra, callee, fnInfo, known, refs, resultLocal, state, false);
+};
+fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, fnInfo: &FnInfo, known: &List<Token>, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult
     [{}]
     [{
         affirm return.ok === true => proofFnInfoPure(penv, callee, fnInfo) === true;
@@ -1376,9 +1609,9 @@ fn proofCallFactsFor(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, f
         if !state.inCalleeEnsures || fnInfo.isSelected { return failHardProofCall(extra, state); };
         return ArenaStepsResult { ok: false, extra: extra, steps: [], state: state };
     };
-    return proofCallFactsForAdmitted(penv, extra, callee, fnInfo, refs, resultLocal, state);
+    return proofCallFactsForAdmitted(penv, extra, callee, fnInfo, known, refs, resultLocal, state);
 };
-fn proofCallFacts(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult
+fn proofCallFacts(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, known: &List<Token>, refs: &List<ValueRef>, resultLocal: Int, state: BuildState) -> ArenaStepsResult
     [{}]
     [{
         affirm return.ok === true => proofCalleeAdmitted(penv, callee) === true;
@@ -1396,14 +1629,14 @@ fn proofCallFacts(penv: &ProgramEnv, extra: List<AstNode>, callee: &String, refs
     };
     fiDirect = fnTableIndex(&penv.functions, callee);
     if fiDirect >= 0 && fiDirect < size(&penv.functions.items) {
-        return proofCallFactsFor(penv, extra, callee, &get(penv.functions.items, fiDirect), refs, resultLocal, state);
+        return proofCallFactsFor(penv, extra, callee, &get(penv.functions.items, fiDirect), known, refs, resultLocal, state);
     };
     implSym = validatorSymbol(&penv.checkToImpl, callee);
     fi = fnTableIndex(&penv.functions, &implSym);
     if fi < 0 || fi >= size(&penv.functions.items) {
         return failHardProofCall(extra, state);
     };
-    return proofCallFactsFor(penv, extra, &implSym, &get(penv.functions.items, fi), refs, resultLocal, state);
+    return proofCallFactsFor(penv, extra, &implSym, &get(penv.functions.items, fi), known, refs, resultLocal, state);
 };
 
 // ---- Builtin & indirect calls (SelfHostedMir.hs:1073-1181, 1810-1844) ----
@@ -2721,45 +2954,69 @@ fn entryVariantSteps(
     extra: List<AstNode>,
     state: BuildState
 ) -> EntryVariantResult ~ {
-    if !fnInfo.hasTerm {
-        return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), callerRecursive: 0 - 1, state: state };
+    recursive = fnIsInCallCycle(&penv.callGraph, &penv.checkToImpl, fnInfo);
+    hasTerm = fnInfo.hasTerm;
+    termNode = fnInfo.termNode;
+    evalEnv = clone(*specEnv);
+    if !hasTerm && fnInfo.meta.kind = FnKind::TraitCheck && recursive {
+        implName = validatorSymbol(&penv.checkToImpl, &fnInfo.name);
+        if implName != fnInfo.name {
+            ifi = fnTableIndex(&penv.functions, &implName);
+            if ifi >= 0 && ifi < size(&penv.functions.items) {
+                implFn = &get(penv.functions.items, ifi);
+                if (*implFn).hasTerm && size(&(*implFn).params) = size(&fnInfo.params) {
+                    hasTerm = true;
+                    termNode = (*implFn).termNode;
+                    evalEnv = remapCalleeEnv(penv, implFn, &fnInfo.params);
+                };
+            };
+        };
     };
-    term = terminationAt(&penv.baseArena, &extra, fnInfo.termNode);
+    if !hasTerm {
+        return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), callerRecursive: if recursive { 1 } else { 0 }, state: state };
+    };
+    term = terminationAt(&penv.baseArena, &extra, termNode);
     if term is Option::None {
         return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), callerRecursive: 0 - 1, state: state };
     };
     termVal = (term as Option::Some).value;
-    recursive = false;
-    cgIdx = penv.callGraph.lookupIndex(&fnInfo.name);
-    if cgIdx >= 0 {
-        cgRef = penv.callGraph.valueRefAt(cgIdx);
-        for ci in 0..size(cgRef) {
-            if ci < size(cgRef) && !recursive && reachesNameGraph(&penv.callGraph, fnInfo, &get(*cgRef, ci), &fnInfo.name) { recursive = true; };
-        };
-    } else {
-        cnames = callNamesOf(fnInfo);
-        for c in &cnames {
-            if !recursive && reachesNameGraph(&penv.callGraph, fnInfo, c, &fnInfo.name) { recursive = true; };
-        };
-    };
     recFlag = if recursive { 1 } else { 0 };
     if termVal is AstTermination::Counting {
         expr = (termVal as AstTermination::Counting).e;
-        ev = exprOperand(penv, specEnv, expr, extra, state);
+        ev = exprOperand(penv, &evalEnv, expr, extra, state);
         if !ev.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), callerRecursive: recFlag, state: ev.state }; };
         zero = literalInt(0, ev.state);
         if !zero.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), callerRecursive: recFlag, state: zero.state }; };
-        ev.steps.push(checkStep(3, termRef(zero.id), clone(ev.value))); p4t6 = mem::replace(&mut ev.steps, []); steps = p4t6;
+        ev.steps.push(checkStep(3, termRef(zero.id), clone(ev.value)));
+        callerVal = ev.value;
+        stFinal = zero.state;
+        // Snapshot mutable entry locals so parameter reassignment cannot inflate the baseline measure.
+        if recursive && callerVal is ValueRef::Local {
+            snap = freshLocal(stFinal);
+            ev.steps.push(assignStep(snap.id, clone(callerVal)));
+            callerVal = localRef(snap.id);
+            stFinal = snap.state;
+        };
+        p4t6 = mem::replace(&mut ev.steps, []); steps = p4t6;
         ti = noTermInfo();
-        if recursive { ti = TermInfo { hasTerm: true, isParts: false, callerRef: ev.value }; };
-        return EntryVariantResult { ok: true, extra: ev.extra, steps: steps, termInfo: ti, callerRecursive: recFlag, state: zero.state };
+        if recursive { ti = TermInfo { hasTerm: true, isParts: false, callerRef: callerVal }; };
+        return EntryVariantResult { ok: true, extra: ev.extra, steps: steps, termInfo: ti, callerRecursive: recFlag, state: stFinal };
     };
     if termVal is AstTermination::Parts && recursive {
         expr = (termVal as AstTermination::Parts).e;
-        ev = exprOperand(penv, specEnv, expr, extra, state);
+        ev = exprOperand(penv, &evalEnv, expr, extra, state);
         if !ev.ok { return EntryVariantResult { ok: false, extra: ev.extra, steps: [], termInfo: noTermInfo(), callerRecursive: recFlag, state: ev.state }; };
-        ti = TermInfo { hasTerm: true, isParts: true, callerRef: ev.value };
-        return EntryVariantResult { ok: true, extra: ev.extra, steps: ev.steps, termInfo: ti, callerRecursive: recFlag, state: ev.state };
+        callerValP = ev.value;
+        stFinalP = ev.state;
+        if callerValP is ValueRef::Local {
+            snapP = freshLocal(stFinalP);
+            ev.steps.push(assignStep(snapP.id, clone(callerValP)));
+            callerValP = localRef(snapP.id);
+            stFinalP = snapP.state;
+        };
+        p4t6p = mem::replace(&mut ev.steps, []);
+        ti = TermInfo { hasTerm: true, isParts: true, callerRef: callerValP };
+        return EntryVariantResult { ok: true, extra: ev.extra, steps: p4t6p, termInfo: ti, callerRecursive: recFlag, state: stFinalP };
     };
     return EntryVariantResult { ok: true, extra: extra, steps: [], termInfo: noTermInfo(), callerRecursive: recFlag, state: state };
 };
@@ -2843,6 +3100,30 @@ fn remapCalleeSharedEnv(sd: &SharedEnvData, callee: &FnInfo, saved: &List<Int>, 
     };
     return SplitEnv { own: own, oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false };
 };
+fn projHasEmptyTrait(ts: &List<Token>, at: Int, end: Int) -> Bool ~ {
+    if at < 0 || end > size(ts) || end -| at <= 2 || !wordIs(ts, at, "proj") { return false; };
+    next = at +| 1;
+    trAt = typeEnd(ts, next);
+    if trAt <= next || trAt >= end || !quotedAt(ts, trAt) { return false; };
+    tr = textAt(ts, trAt);
+    return size(&tr.bytes) = 0;
+};
+fn projectionKey(ty: &List<Token>, at: Int, end: Int) -> String ~ { return tokenLine(sliceTokens(ty, at, end)); };
+// A size of a type, or the argument of a type that is one, against what it is in a call
+fn matchSize(pat: &List<Token>, pAt: Int, pEnd: Int, actual: &List<Token>, aAt: Int, aEnd: Int, patVars: &List<String>, binds: &mut HashMap<String, List<Token>>) -> Bool ~ {
+    pSize = sliceTokens(pat, pAt, pEnd);
+    aSize = sliceTokens(actual, aAt, aEnd);
+    at = if wordIs(&pSize, 0, "size") { 1 } else { 0 };
+    if size(&pSize) = at +| 2 && wordIs(&pSize, at, "p") && listHasString(patVars, textAt(&pSize, at +| 1)) && (at = 0 || wordIs(&aSize, 0, "size")) {
+        v = textAt(&pSize, at +| 1);
+        value = sliceTokens(&aSize, at, size(&aSize));
+        bi = (*binds).lookupIndex(&v);
+        if bi >= 0 { return sameTokens((*binds).valueRefAt(bi), &value); };
+        (*binds).insert(v, value);
+        return true;
+    };
+    return sameTokens(&pSize, &aSize);
+};
 fn matchTypePattern(
     pat: &List<Token>,
     pAt: Int,
@@ -2856,6 +3137,16 @@ fn matchTypePattern(
 ) -> Bool ~ {
     if depth > 24 || pAt < 0 || pEnd > size(pat) || pAt >= pEnd || aAt < 0 || aEnd > size(actual) || aAt >= aEnd {
         return false;
+    };
+    // (only for a call: patVars has $proj)
+    if wordIs(pat, pAt, "proj") && listHasString(patVars, String::fromStr("$proj")) {
+        if projHasEmptyTrait(actual, aAt, aEnd) && !projHasEmptyTrait(pat, pAt, pEnd) { return true; };
+        key = projectionKey(pat, pAt, pEnd);
+        actSlice = sliceTokens(actual, aAt, aEnd);
+        bi = (*binds).lookupIndex(&key);
+        if bi >= 0 { return sameTokens((*binds).valueRefAt(bi), &actSlice); };
+        (*binds).insert(key, actSlice);
+        return true;
     };
     if wordIs(pat, pAt, "param") && pAt + 1 < pEnd {
         pe = paramEnd(pat, pAt);
@@ -2900,23 +3191,22 @@ fn matchTypePattern(
             } else if wordIs(pat, pCur, "region") && wordIs(actual, aCur, "region") {
                 // Regions are erased for validation dispatch.
             } else {
-                pArgToks = sliceTokens(pat, pCur, pNext);
-                aArgToks = sliceTokens(actual, aCur, aNext);
-                if !sameTokens(&pArgToks, &aArgToks) { return false; };
+                if !matchSize(pat, pCur, pNext, actual, aCur, aNext, patVars, binds) { return false; };
             };
             pCur = pNext;
             aCur = aNext;
         };
         return pCur = pEnd && aCur = aEnd;
     };
+    if isUnaryTypeTag(textStrAt(pat, pAt)) && wordIs(actual, aAt, textStrAt(pat, pAt)) {
+        return matchTypePattern(pat, pAt +| 1, pEnd, actual, aAt +| 1, aEnd, patVars, binds, depth +| 1);
+    };
     if wordIs(pat, pAt, "tuple") && wordIs(actual, aAt, "tuple") {
-        if pAt + 2 > pEnd || aAt + 2 > aEnd { return false; };
         nP = numberAt(pat, pAt + 1);
-        nA = numberAt(actual, aAt + 1);
-        if nP < 0 || nP != nA { return false; };
+        if nP < 0 || nP != numberAt(actual, aAt +| 1) { return false; };
         pCur = pAt + 2;
         aCur = aAt + 2;
-        for ti in 0..nP {
+        for ei in 0..nP {
             pNext = typeEnd(pat, pCur);
             aNext = typeEnd(actual, aCur);
             if pNext <= pCur || pNext > pEnd || aNext <= aCur || aNext > aEnd { return false; };
@@ -2931,9 +3221,7 @@ fn matchTypePattern(
         aElEnd = typeEnd(actual, aAt + 1);
         if pElEnd <= pAt + 1 || pElEnd > pEnd || aElEnd <= aAt + 1 || aElEnd > aEnd { return false; };
         if !matchTypePattern(pat, pAt + 1, pElEnd, actual, aAt + 1, aElEnd, patVars, binds, depth +| 1) { return false; };
-        pSz = sliceTokens(pat, pElEnd, pEnd);
-        aSz = sliceTokens(actual, aElEnd, aEnd);
-        return sameTokens(&pSz, &aSz);
+        return matchSize(pat, pElEnd, pEnd, actual, aElEnd, aEnd, patVars, binds);
     };
     pSlice = sliceTokens(pat, pAt, pEnd);
     aSlice = sliceTokens(actual, aAt, aEnd);
@@ -2997,19 +3285,22 @@ fn fieldTypeOfStructTokens(penv: &ProgramEnv, objTy: &List<Token>, fld: &String)
     for ai in 0..nArgs {
         nxt = argEnd(&uTy, cur);
         if nxt <= cur || nxt > size(&uTy) { return Option::None; };
-        if wordIs(&uTy, cur, "type") {
-            typeArgs.push(sliceTokens(&uTy, cur + 1, nxt));
-        };
+        // (the sizes are for the parameters that gParams has as `#` and their name)
+        if wordIs(&uTy, cur, "type") || wordIs(&uTy, cur, "size") { typeArgs.push(sliceTokens(&uTy, cur + 1, nxt)); };
         cur = nxt;
     };
     if size(&typeArgs) != size(gParams) { return Option::None; };
     let gSubst: HashMap<String, List<Token>> = HashMap::new();
+    let vars: List<String> = [];
     for gi in 0..size(gParams) {
         if gi < size(gParams) && gi < size(&typeArgs) {
-            gSubst.insert(clone(get(*gParams, gi)), clone(get(&typeArgs, gi)));
+            p = clone(get(*gParams, gi));
+            if p.startsWith("#") && size(&p.bytes) > 0 { p = p.slice(1, size(&p.bytes)); };
+            gSubst.insert(clone(p), clone(get(&typeArgs, gi)));
+            vars.push(p);
         };
     };
-    return substTypeTokens(&ft, &gSubst, gParams);
+    return substTypeTokens(&ft, &gSubst, &vars);
 };
 
 fn inferCalleeProofTermType(penv: &ProgramEnv, callee: &FnInfo, id: Int, depth: Int) -> Option<List<Token>> ~ {
@@ -3217,19 +3508,15 @@ fn callerOperandType(caller: &FnInfo, argTok: &List<Token>) -> Option<List<Token
     return Option::None;
 };
 
-fn applyCallSiteBlanketStubs(
-    penv: &ProgramEnv,
-    caller: &FnInfo,
-    callee: &FnInfo,
-    args: &List<List<Token>>,
-    dest: Int,
-    env: SplitEnv
-) -> SplitEnv ~ {
-    if size(&caller.typeParams) = 0 || size(&callee.typeParams) = 0 || penv.aux.stubBlankets.size() = 0 {
-        return env;
-    };
-    if size(args) != size(&callee.params) { return env; };
+// The types and sizes that a call gives the parameters of its callee, as its operands say, with what a projection of one is: ok is
+// whether all of them match, and types has none when they do not
+struct CallTypes { pub ok: Bool, pub types: HashMap<String, List<Token>> };
+fn callTypesOf(caller: &FnInfo, callee: &FnInfo, args: &List<List<Token>>, dest: Int) -> CallTypes ~ {
     let callSubst: HashMap<String, List<Token>> = HashMap::new();
+    if !isGenericFn(callee) || size(args) != size(&callee.params) { return CallTypes { ok: false, types: HashMap::new() }; };
+    vars = clone(callee.typeParams);
+    for s in &callee.sizeParams { vars.push(clone(s)); };
+    vars.push(String::fromStr("$proj"));
     for i in 0..size(&callee.params) {
         if i < size(&callee.params) && i < size(args) {
             pLoc = get(&callee.params, i);
@@ -3244,12 +3531,13 @@ fn applyCallSiteBlanketStubs(
                 pOff = 0;
                 aOff = 0;
                 if pBorrowed && !aBorrowed {
-                    aOff = refPrefixLen(&aTy, 0);
+                    typeRef = aLocOpt is Option::Some && intListHas(&caller.meta.typeRefLocals, (aLocOpt as Option::Some).value);
+                    aOff = size(&aTy) -| spanLen(lentArgument(spanAll(&aTy), typeRef));
                 } else if !pBorrowed && aBorrowed {
                     pOff = refPrefixLen(&pTy, 0);
                 };
-                if !matchTypePattern(&pTy, pOff, size(&pTy), &aTy, aOff, size(&aTy), &callee.typeParams, &mut callSubst, 0) {
-                    return env;
+                if !matchTypePattern(&pTy, pOff, size(&pTy), &aTy, aOff, size(&aTy), &vars, &mut callSubst, 0) {
+                    return CallTypes { ok: false, types: HashMap::new() };
                 };
             };
         };
@@ -3258,11 +3546,375 @@ fn applyCallSiteBlanketStubs(
         dTyOpt = localTypeOf(caller, dest);
         if dTyOpt is Option::Some {
             dTy = (dTyOpt as Option::Some).value;
-            if !matchTypePattern(&callee.retType, 0, size(&callee.retType), &dTy, 0, size(&dTy), &callee.typeParams, &mut callSubst, 0) {
-                return env;
+            if !matchTypePattern(&callee.retType, 0, size(&callee.retType), &dTy, 0, size(&dTy), &vars, &mut callSubst, 0) {
+                return CallTypes { ok: false, types: HashMap::new() };
             };
         };
     };
+    return CallTypes { ok: true, types: callSubst };
+};
+fn isGenericFn(f: &FnInfo) -> Bool ~ { return size(&f.typeParams) > 0 || realSizeParamCount(&f.sizeParams) > 0; };
+// The types of a call as the $types of an env (knowing in mir::pack::proofs)
+fn knownOf(callee: &FnInfo, types: &HashMap<String, List<Token>>) -> List<Token> ~ {
+    known = [];
+    for k in types.keys() {
+        at = types.lookupIndex(&k);
+        if at >= 0 {
+            kind = if listHasString(&callee.sizeParams, &k) { "size" } else { "type" };
+            known = knowing(known, clone(k), appendTokens([word(String::fromStr(kind))], types.valueRefAt(at)));
+        };
+    };
+    return known;
+};
+// What known has for a parameter, or none
+fn knownAt(known: &List<Token>, p: &String) -> List<Token> ~ {
+    key = "$at ".concatString(p);
+    at = if wordIs(known, 0, "tuple") { 2 } else { 0 };
+    while at >= 0 && at < size(known) ~ {
+        end = argEnd(known, at +| 3);
+        if end < 0 { return []; };
+        if textAt(known, at +| 1) = key { return sliceTokens(known, at +| 4, end); };
+        at = end;
+    };
+    return [];
+};
+// The symbol for a call: a function, and what its parameters are in the call, as two calls that differ only in those can give two
+// results. Every call has it, in code (directCall) and in proofs, or they would not be one term. The name is empty when a parameter
+// is not known: then the call is not a symbol. (Nothing says the Self of a function of a bound that has no self.)
+// The name is that of a copy for the types (copyName in mir::copies::keys), and a call of a copy has the same.
+// A proof can say something of each element of a pack, and code calls one. So an element's type is named by the pack, and which
+// element it is, or where a part of the pack starts, is one more argument (places): the value of an element does not say its type.
+struct CallSymbol { pub name: String, pub places: List<List<Token>> };
+fn callSymbol(penv: &ProgramEnv, callee: &FnInfo, known: &List<Token>) -> CallSymbol ~ {
+    none = CallSymbol { name: String::new(), places: [] };
+    if !isGenericFn(callee) { return CallSymbol { name: calledFn(penv, &callee.name), places: [] }; };
+    types = [];
+    places = [];
+    for t in &callee.typeParams {
+        ty = knownAt(known, t);
+        if size(&ty) = 0 { return none; };
+        place = packPlaceOf(&ty);
+        if !place.eqStr("") {
+            at = if wordIs(&ty, 2, "packidx") { constInt(textAt(&ty, 3)) } else { placeAt(known, &place) };
+            if size(&at) = 0 { return none; };
+            places.push(at);
+            ty = [
+                word(String::fromStr("param")),
+                name(packOf(textAt(&ty, 1))),
+                word(String::fromStr("pack")),
+            ];
+        } else if ofPack(&ty) { return none; };
+        types.push(valStripImplicitRegionTokensOwned(eraseRegionTokens(&ty)));
+    };
+    sizes = [];
+    for s in &callee.sizeParams {
+        if !isRegionParamName(s) && !isLifetimeParamName(s) {
+            n = knownAt(known, s);
+            if size(&n) = 0 { return none; };
+            sizes.push(sizeArgText(&n));
+        };
+    };
+    args = copyName(CopyKey { defId: 0 - 1, function: String::new(), types: types, sizes: sizes });
+    return CallSymbol { name: withCopyArgs(calledFn(penv, &callee.name), &args), places: places };
+};
+fn sizeArgText(n: &List<Token>) -> String ~ { return if wordIs(n, 0, "c") { textAt(n, 1) } else { tokenLine(n) }; };
+// The function that a name is of, with the types that it has when it is the name of a copy: of an impl's function when name is its
+// check, which can be a copy when that function is not (`Tr for W::f[Int]`), or of a copy that validation made (`f<Int>`)
+fn calledFn(penv: &ProgramEnv, called: &String) -> String ~ {
+    symbol = validatorSymbol(&penv.checkToImpl, called);
+    at = copyArgsAt(called);
+    n = size(&called.bytes);
+    if symbol != called && copyArgsAt(&symbol) > 0 { return calledFn(penv, &symbol); };
+    if at <= 0 || at >= n { return stripImplicitRegionArgsStringCow(&symbol, true, true).intoOwned(); };
+    if symbol = called { symbol = calledFn(penv, called.slice(0, at)); };
+    args = stripImplicitRegionArgsStringCow(called.slice(at, n), true, true).intoOwned();
+    return withCopyArgs(symbol, &args);
+};
+// The name of a copy of f, which can be one, for more types and sizes: args is `[Int, 2]` or `<Int, 2>`
+fn withCopyArgs(f: String, args: &String) -> String ~ {
+    n = size(&args.bytes);
+    end = size(&f.bytes);
+    if n < 2 { return f; };
+    inner = args.sub(1, n - 1);
+    if copyArgsAt(&f) > 0 && end > 1 { return f.slice(0, end - 1).concatStr(", ").concatStr(inner).concatStr("]"); };
+    return f.concatStr("[").concatStr(inner).concatStr("]");
+};
+// Whether a type has a part that is of a pack and not one type: all of its elements, or one that nothing says the number of
+fn ofPack(ty: &List<Token>) -> Bool ~ {
+    for i in 0..size(ty) { if !quotedAt(ty, i) && (wordIs(ty, i, "packdyn") || wordIs(ty, i, "pack")) { return true; }; };
+    return false;
+};
+// What says the place in a pack of a type that is an element of one (`#0` of `..T#0`, `@1` of `..T@1`) or the pack itself
+// (`from`: where it starts in the pack of the function that is checked), or nothing for another type
+fn packPlaceOf(ty: &List<Token>) -> String ~ {
+    if !wordIs(ty, 0, "param") || paramEnd(ty, 0) != size(ty) { return String::new(); };
+    if wordIs(ty, 2, "pack") { return String::fromStr("from"); };
+    if !wordIs(ty, 2, "packidx") && !wordIs(ty, 2, "packdyn") { return String::new(); };
+    p = textAt(ty, 1);
+    n = size(packOf(&p).bytes);
+    return if n < size(&p.bytes) { p.slice(n, size(&p.bytes)) } else { String::new() };
+};
+fn packOf(p: &String) -> String ~ {
+    for i in 0..size(&p.bytes) { if get(&p.bytes, i) = toByte(35) || get(&p.bytes, i) = toByte(64) { return p.slice(0, i); }; };
+    return clone(*p);
+};
+fn constInt(n: String) -> List<Token> ~ { return [word(String::fromStr("const")), word(String::fromStr("int")), word(n)]; };
+// known, and that the place in the pack is the operand at. It is there as a size named `$place` and place.
+fn knowingPlace(known: List<Token>, place: &String, at: &List<Token>) -> List<Token> ~ {
+    return knowing(known, "$place ".concatString(place), [word(String::fromStr("size")), word(String::fromStr("p")), name(tokenLine(at))]);
+};
+fn placeAt(known: &List<Token>, place: &String) -> List<Token> ~ {
+    at = knownAt(known, "$place ".concatString(place));
+    if size(&at) < 2 { return at; };
+    return tokenizeMirStr(textAt(&at, 1).asStr()).out.unwrapOr([]);
+};
+// The operand that a function reads its pack at for the local, or none
+fn packReadAt(f: &FnInfo, local: Int) -> List<Token> ~ {
+    pack = packLocal(f);
+    at = [];
+    for block in &f.blocks {
+        for row in &block.lines {
+            if wordIs(&row, 0, "assign") && integerAt(&row, 1).unwrapOr(-1) = local {
+                if size(&at) > 0 { return []; };
+                if wordIs(&row, 2, "listop") && wordIs(&row, 3, "get") && numberAt(&row, 4) = 2 && operandLocalAt(&row, 5).unwrapOr(-1) = pack { at = sliceTokens(&row, 7, operandEnd(&row, 7)); };
+                if wordIs(&row, 2, "borrow") && integerAt(&row, 3).unwrapOr(-1) = pack && numberAt(&row, 4) = 1 && wordIs(&row, 5, "index") { at = sliceTokens(&row, 6, operandEnd(&row, 6)); };
+                if size(&at) = 0 { return []; };
+            };
+        };
+    };
+    return at;
+};
+// The same for a type that is an element of the pack, when every read that gives one is at one operand
+fn packTypeAt(f: &FnInfo, ty: &List<Token>) -> List<Token> ~ {
+    out = [];
+    for local in &f.localIds {
+        lt = unwrapRefTokens(localTypeOf(f, local).unwrapOr([]));
+        if sameTokens(&lt, ty) {
+            at = packReadAt(f, local);
+            if size(&at) > 0 {
+                if size(&out) > 0 && !sameTokens(&out, &at) { return []; };
+                out = at;
+            };
+        };
+    };
+    return out;
+};
+// The env of a proof in the body of f: its pack, and where the elements are that have a name there
+fn packEnvOf(f: &FnInfo, env: SplitEnv) -> SplitEnv ~ {
+    if packLocal(f) < 0 { return env; };
+    let places: List<EnvEntry> = [];
+    for e in &env.own {
+        if wordIs(&e.value, 0, "copy") {
+            local = integerAt(&e.value, 1).unwrapOr(-1);
+            place = packPlaceOf(unwrapRefTokens(localTypeOf(f, local).unwrapOr([])));
+            if place.startsWith("@") {
+                at = packReadAt(f, local);
+                if size(&at) > 0 { places.push(EnvEntry { name: "$place ".concatString(&place), value: at }); };
+            };
+        };
+    };
+    for p in &places { env = bindSplitEnv(env, clone(p.name), clone(p.value)); };
+    return withPack(f, env);
+};
+// What a call in code says of the places that its types have in the pack of the caller. Each is copied, as a loop changes its index.
+struct CallPlaces { pub known: List<Token>, pub snap: CallSnapshots };
+fn callPlaces(penv: &ProgramEnv, caller: &FnInfo, callee: &FnInfo, args: &List<List<Token>>, known: List<Token>, snap: CallSnapshots) -> CallPlaces ~ {
+    pack = packLocal(caller);
+    if pack < 0 { return CallPlaces { known: known, snap: snap }; };
+    let noExpTy: List<Token> = [];
+    for t in &callee.typeParams {
+        ty = knownAt(&known, t);
+        place = packPlaceOf(&ty);
+        if !place.eqStr("") && !wordIs(&ty, 2, "packidx") && size(placeAt(&known, &place)) = 0 {
+            at = [];
+            for j in 0..size(args) {
+                pTy = if j < size(&callee.params) { unwrapRefTokens(localTypeOf(callee, get(&callee.params, j)).unwrapOr([])) } else { [] };
+                local = operandLocalAt(get(args, j), 0).unwrapOr(-1);
+                if place.eqStr("from") {
+                    if j < size(&callee.params) && get(&callee.params, j) = packLocal(callee) { at = if local = pack { constInt(String::fromStr("0")) } else { packPartAt(caller, pack, local) }; };
+                } else if size(&at) = 0 && wordIs(&pTy, 0, "param") && textAt(&pTy, 1) = t && paramEnd(&pTy, 0) = size(&pTy) { at = packReadAt(caller, local); };
+            };
+            if size(&at) = 0 && !place.eqStr("from") { at = packTypeAt(caller, &ty); };
+            if wordIs(&at, 0, "const") { known = knowingPlace(known, &place, &at); } else if size(&at) > 0 {
+                snap = snapshotOperand(penv, &at, Option::None, &noExpTy, snap);
+                n = size(&snap.locals);
+                if n > 0 { known = knowingPlace(known, &place, [word(String::fromStr("copy")), intToken(get(&snap.locals, n - 1))]); };
+            };
+        };
+    };
+    return CallPlaces { known: known, snap: snap };
+};
+// Where the part of the pack starts that a slice gives the local, or none
+fn packPartAt(f: &FnInfo, pack: Int, local: Int) -> List<Token> ~ {
+    out = [];
+    for block in &f.blocks {
+        n = size(&block.lines);
+        if n > 0 {
+            call = parseCallTerm(get(&block.lines, n - 1));
+            if call.isCall && call.dest = local {
+                if size(&out) > 0 || !call.isDirectFn || !call.calleeName.asStr().same(packSliceName()) || size(&call.args) != 3 { return []; };
+                if operandLocalAt(get(&call.args, 0), 0).unwrapOr(-1) != pack { return []; };
+                out = clone(get(&call.args, 1));
+            };
+        };
+    };
+    return out;
+};
+// Where the types that the name of a copy ends with start, or -1
+fn copyArgsAt(copied: &String) -> Int ~ {
+    n = size(&copied.bytes);
+    depth = 0;
+    i = n - 1;
+    while i >= 0 [{ affirm i < n; affirm n = size(copied.bytes); }] shrinks i + 1 {
+        b = toInt(get(&copied.bytes, i));
+        // (] and >, but not ->)
+        if b = 93 || (b = 62 && (i = 0 || get(&copied.bytes, i - 1) != toByte(45))) { depth = depth +| 1; };
+        if b = 91 || b = 60 { depth = depth -| 1; };
+        if depth <= 0 { return if i < n - 1 { i } else { 0 - 1 }; };
+        i = i - 1;
+    };
+    return 0 - 1;
+};
+// The env of a callee's contract, with what its parameters are in the caller (slotAtCall reads it). A name that is a parameter of
+// both is not one type, so a parameter that known has nothing for is not known.
+fn withCallTypes(env: SplitEnv, callee: &FnInfo, known: &List<Token>) -> SplitEnv ~ {
+    if !isGenericFn(callee) && !(callee.meta.kind = FnKind::TraitCheck) { return env; };
+    own = env.own;
+    own.push(EnvEntry { name: String::fromStr("$types"), value: clone(*known) });
+    return SplitEnv { own: own, oldOwn: env.oldOwn, sharedIdx: env.sharedIdx, onlyFnShared: env.onlyFnShared };
+};
+// A type in a contract that is read at a call, with what the parameters are there, or none if one is not known
+fn slotAtCall(penv: &ProgramEnv, slot: &List<Token>, known: &List<Token>) -> List<Token> ~ {
+    out = [];
+    at = 0;
+    while at < size(slot) [{ affirm at >= 0; }] ~ {
+        end = 0 - 1;
+        if !quotedAt(slot, at) {
+            if wordIs(slot, at, "param") { end = paramEnd(slot, at); };
+            if wordIs(slot, at, "p") && quotedAt(slot, at + 1) { end = at + 2; };
+            if wordIs(slot, at, "proj") {
+                end = typeEnd(slot, at);
+                if end > at && size(knownAt(known, projectionKey(slot, at, end))) = 0 { end = 0 - 1; };
+            };
+        };
+        if end > at {
+            p = textAt(slot, at + 1);
+            ty = knownAt(known, if wordIs(slot, at, "proj") { projectionKey(slot, at, end) } else { clone(p) });
+            // (an element of the callee's pack is one of the caller's, when that is the pack it is given: `..T@'1` for `..T@1`,
+            // as the caller can have a `..T@1` too)
+            if size(&ty) = 0 && (wordIs(slot, at + 2, "packdyn") || wordIs(slot, at + 2, "packidx")) {
+                pack = packOf(&p);
+                n = size(&pack.bytes) + 1;
+                ty = knownAt(known, &pack);
+                if !wordIs(&ty, 0, "param") || !wordIs(&ty, 2, "pack") || n > size(&p.bytes) { return []; };
+                ty = [
+                    word(String::fromStr("param")),
+                    name(packOf(textAt(&ty, 1)).concatStr("@'").concat(p.slice(n, size(&p.bytes)))),
+                    word(String::fromStr("packdyn")),
+                    intToken(0),
+                ];
+            };
+            if size(&ty) = 0 { return []; };
+            out = appendTokens(out, &ty);
+            at = end;
+        } else {
+            out.push(clone(get(slot, at)));
+            at = at + 1;
+        };
+    };
+    return normalizeProjTypeWithSys(&out, &penv.table.assocs.rows, &penv.table.assocs.sysAlloc, 64);
+};
+// The types that the name id of a callee in a proof has, where the env is
+fn typesAtCall(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: Int) -> List<Token> ~ {
+    own = splitNameTypes(&penv.baseArena, extra, id);
+    if size(&own) = 0 { return own; };
+    called = entryAt(&env.own, String::fromStr("$types"));
+    return if called >= 0 && called < size(&env.own) { slotAtCall(penv, &own, &get(env.own, called).value) } else { own };
+};
+// The same for the function that a call of a bound's function is of where its contract is read, when a blanket impl gives the
+// bound (applyCallSiteBlanketStubs): known has the parameters of the bound's function, and the impl's are what they match.
+fn typesOfBlanket(penv: &ProgramEnv, stub: &String, target: &String, known: List<Token>) -> List<Token> ~ {
+    si = fnTableIndex(&penv.functions, stub);
+    ti = fnTableIndex(&penv.functions, target);
+    if stub = target || !target.contains(" for $blanket::") || si < 0 || ti < 0 || si >= size(&penv.functions.items) || ti >= size(&penv.functions.items) { return known; };
+    s = &get(penv.functions.items, si);
+    t = &get(penv.functions.items, ti);
+    vars = clone((*t).typeParams);
+    for n in &(*t).sizeParams { vars.push(clone(n)); };
+    let binds: HashMap<String, List<Token>> = HashMap::new();
+    if size(&(*s).params) != size(&(*t).params) { return []; };
+    for j in 0..size(&(*s).params) {
+        if j < size(&(*s).params) && j < size(&(*t).params) {
+            actual = slotAtCall(penv, unwrapRefTokens(localTypeOf(s, get(&(*s).params, j)).unwrapOr([])), &known);
+            pat = unwrapRefTokens(localTypeOf(t, get(&(*t).params, j)).unwrapOr([]));
+            if size(&actual) = 0 || !matchTypePattern(&pat, 0, size(&pat), &actual, 0, size(&actual), &vars, &mut binds, 0) { return []; };
+        };
+    };
+    return knownOf(t, &binds);
+};
+// The arguments of a call in a proof: a copy that validation made for sizes does not have them as parameters
+fn argsForCopy(named: &String, callee: &String, known: &List<Token>, ids: &List<Int>) -> List<Int> ~ {
+    keep = size(ids);
+    at = 2;
+    while named != callee && at >= 2 && at < size(known) ~ {
+        if wordIs(known, at +| 3, "size") { keep = keep -| 1; };
+        at = argEnd(known, at +| 3);
+    };
+    out = [];
+    for i in 0..size(ids) { if i < keep { out.push(get(*ids, i)); }; };
+    return out;
+};
+// The function that a proof calls by the name named, which resolved to callee. Code calls the copy of a generic function for the
+// types of the call when validation has one (redirectCall in mir::validationmono::mono), and a copy for other types is not it.
+fn calleeForTypes(penv: &ProgramEnv, isGeneric: Bool, named: &String, callee: String, known: &List<Token>) -> String ~ {
+    if isGeneric || size(known) < 3 { return callee; };
+    types = [];
+    sizes = [];
+    at = 2;
+    while at >= 2 && at < size(known) ~ {
+        end = argEnd(known, at +| 3);
+        if end < 0 { return clone(*named); };
+        if wordIs(known, at +| 3, "size") { sizes.push(sizeArgText(sliceTokens(known, at +| 4, end))); } else { types.push(eraseRegionTokens(sliceTokens(known, at +| 4, end))); };
+        at = end;
+    };
+    label = instanceLabel(MonoKey { name: clone(*named), types: types, sizes: sizes });
+    return if fnTableContains(&penv.functions, &label) { label } else { clone(*named) };
+};
+// The step of a call in a proof: its symbol (callSymbol), or any value when its types are not known
+struct ProofCallStep { pub id: Int, pub step: EncStep, pub state: BuildState };
+fn proofCallStep(penv: &ProgramEnv, callee: &String, known: &List<Token>, values: &List<ValueRef>, state: BuildState) -> ProofCallStep ~ {
+    fi = resolveProofFnIndex(penv, callee);
+    symbol = if fi >= 0 && fi < size(&penv.functions.items) {
+        callSymbol(penv, &get(penv.functions.items, fi), known)
+    } else {
+        CallSymbol { name: validatorSymbol(&penv.checkToImpl, callee), places: [] }
+    };
+    named = clone(symbol.name);
+    args = clone(*values);
+    for place in &symbol.places {
+        at = operandAt(&place, 0, size(&place), state);
+        state = at.state;
+        if at.ok { args.push(at.refVal); } else { named = String::new(); };
+    };
+    if size(&named.bytes) = 0 {
+        some = freshLocal(state);
+        return ProofCallStep { id: some.id, step: havocStep(some.id), state: some.state };
+    };
+    calledId = internSymbol(ValidatorSymbol::Call { name: named.asStr() }, &mut state);
+    local = freshLocal(state);
+    return ProofCallStep { id: local.id, step: applySymStep(local.id, calledId, args), state: local.state };
+};
+fn applyCallSiteBlanketStubs(
+    penv: &ProgramEnv,
+    caller: &FnInfo,
+    callee: &FnInfo,
+    called: &CallTypes,
+    env: SplitEnv
+) -> SplitEnv ~ {
+    if size(&caller.typeParams) = 0 || size(&callee.typeParams) = 0 || penv.aux.stubBlankets.size() = 0 || !called.ok {
+        return env;
+    };
+    callSubst = clone(called.types);
     if callSubst.size() = 0 { return env; };
     let seenStubs: HashSet<String> = HashSet::new();
     let failedStubs: HashSet<String> = HashSet::new();
@@ -3395,31 +4047,48 @@ fn maybeTagReaderCall(penv: &ProgramEnv, calleeName: &String, argRefs: List<Valu
     p4t10 = argRefs; p4t10.push(termRef(tagLit.id));
     return ReaderTagStep { ok: true, argRefs: p4t10, state: tagLit.state };
 };
-fn directCallVariantSteps(
+fn directCallVariantStepsFor(
     penv: &ProgramEnv,
     caller: &FnInfo,
-    callee: &FnInfo,
+    eff: &FnInfo,
+    useImpl: Bool,
+    snapLocals: &List<Int>,
     env: &SplitEnv,
     termInfo: &TermInfo,
     recursiveCall: Bool,
     extra: List<AstNode>,
     state: BuildState
 ) -> ArenaStepsResult ~ {
-    calleeHasTerm = callee.hasTerm;
-    calleeTerm = terminationAt(&penv.baseArena, &extra, callee.termNode);
+    calleeHasTerm = (*eff).hasTerm;
+    calleeTerm = if calleeHasTerm { terminationAt(&penv.baseArena, &extra, (*eff).termNode) } else { Option::None };
+    if isUnvalidatedCyclicTraitStub(penv, eff) {
+        zeroS = literalInt(0, state);
+        if !zeroS.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: zeroS.state }; };
+        stubNote = "a shrinks clause of ".concatString(&(*eff).name).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
+        return ArenaStepsResult { ok: true, extra: extra, steps: [maybeWithNote(zeroS.state.keepNotes, stubNote, checkStep(2, termRef(zeroS.id), termRef(zeroS.id)))], state: zeroS.state };
+    };
     if termInfo.hasTerm && recursiveCall && calleeHasTerm && calleeTerm is Option::Some {
         ctVal = (calleeTerm as Option::Some).value;
         expr = 0 - 1;
+        calleeIsParts = false;
         if ctVal is AstTermination::Counting {
             expr = (ctVal as AstTermination::Counting).e;
         } else if ctVal is AstTermination::Parts {
             expr = (ctVal as AstTermination::Parts).e;
+            calleeIsParts = true;
         } else {
             return ArenaStepsResult { ok: false, extra: extra, steps: [], state: state };
         };
-        ev = exprOperand(penv, env, expr, extra, state);
+        if termInfo.isParts != calleeIsParts {
+            zeroK = literalInt(0, state);
+            if !zeroK.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: zeroK.state }; };
+            kindNote = "a shrinks clause of ".concatString(&(*eff).name).concatStr(" matching ").concat(&caller.name);
+            return ArenaStepsResult { ok: true, extra: extra, steps: [maybeWithNote(zeroK.state.keepNotes, kindNote, checkStep(2, termRef(zeroK.id), termRef(zeroK.id)))], state: zeroK.state };
+        };
+        evalEnv = if useImpl { remapCalleeEnv(penv, eff, snapLocals) } else { clone(*env) };
+        ev = exprOperand(penv, &evalEnv, expr, extra, state);
         if !ev.ok { return ArenaStepsResult { ok: false, extra: ev.extra, steps: [], state: ev.state }; };
-        measureNote = "the measure of ".concatString(&callee.name).concatStr(" (its shrinks) is smaller at this call");
+        measureNote = "the measure of ".concatString(&(*eff).name).concatStr(" (its shrinks) is smaller at this call");
         chk = checkStep(2, ev.value, termInfo.callerRef);
         if termInfo.isParts {
             chk = maybeWithNote(ev.state.keepNotes, measureNote, encStep(ExecutionStep::CheckWithin { inner: ev.value, outer: termInfo.callerRef }));
@@ -3432,16 +4101,44 @@ fn directCallVariantSteps(
     if recursiveCall && (!calleeHasTerm || calleeTerm is Option::None) {
         zero = literalInt(0, state);
         if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: zero.state }; };
-        shrinksNote = "a shrinks clause of ".concatString(&callee.name).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
+        shrinksNote = "a shrinks clause of ".concatString(&(*eff).name).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
         return ArenaStepsResult { ok: true, extra: extra, steps: [maybeWithNote(zero.state.keepNotes, shrinksNote, checkStep(2, termRef(zero.id), termRef(zero.id)))], state: zero.state };
     };
     if calleeHasTerm && calleeTerm is Option::Some && (calleeTerm as Option::Some).value is AstTermination::MayDiverge && !mayDivergeFn(&penv.baseArena, &extra, caller) {
         zero = literalInt(0, state);
         if !zero.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: zero.state }; };
-        divNote = "that ".concatString(&callee.name).concatStr(" ends: it may diverge, and ").concat(&caller.name).concatStr(" may not");
+        divNote = "that ".concatString(&(*eff).name).concatStr(" ends: it may diverge, and ").concat(&caller.name).concatStr(" may not");
         return ArenaStepsResult { ok: true, extra: extra, steps: [maybeWithNote(zero.state.keepNotes, divNote, checkStep(2, termRef(zero.id), termRef(zero.id)))], state: zero.state };
     };
+    if recursiveCall && !termInfo.hasTerm && !mayDivergeFn(&penv.baseArena, &extra, caller) {
+        zeroC = literalInt(0, state);
+        if !zeroC.ok { return ArenaStepsResult { ok: false, extra: extra, steps: [], state: zeroC.state }; };
+        shrinksNoteC = "a shrinks clause of ".concatString(&caller.name).concatStr(", which calls itself (directly or through another function) and says nothing shrinks");
+        return ArenaStepsResult { ok: true, extra: extra, steps: [maybeWithNote(zeroC.state.keepNotes, shrinksNoteC, checkStep(2, termRef(zeroC.id), termRef(zeroC.id)))], state: zeroC.state };
+    };
     return ArenaStepsResult { ok: true, extra: extra, steps: [], state: state };
+};
+fn directCallVariantSteps(
+    penv: &ProgramEnv,
+    caller: &FnInfo,
+    callee: &FnInfo,
+    snapLocals: &List<Int>,
+    env: &SplitEnv,
+    termInfo: &TermInfo,
+    recursiveCall: Bool,
+    extra: List<AstNode>,
+    state: BuildState
+) -> ArenaStepsResult ~ {
+    if !callee.hasTerm {
+        canon = validatorSymbol(&penv.checkToImpl, &callee.name);
+        if canon != callee.name {
+            effIdx = fnTableIndex(&penv.functions, &canon);
+            if effIdx >= 0 && effIdx < size(&penv.functions.items) {
+                return directCallVariantStepsFor(penv, caller, &get(penv.functions.items, effIdx), true, snapLocals, env, termInfo, recursiveCall, extra, state);
+            };
+        };
+    };
+    return directCallVariantStepsFor(penv, caller, callee, false, snapLocals, env, termInfo, recursiveCall, extra, state);
 };
 fn localIsExactEq(caller: &FnInfo, local: Int) -> Bool ~ {
     for l in &caller.meta.exactEqLocals {
@@ -3531,8 +4228,13 @@ fn directCall(
     };
     if !snap.ok { return badCallProof(extra, snap.state); };
     snapState = snap.state;
-    snapSteps = snap.steps;
     snapLocals = snap.locals;
+    called = callTypesOf(caller, callee, args, dest);
+    placed = callPlaces(penv, caller, callee, args, knownOf(callee, &called.types), CallSnapshots { ok: true, state: snapState, steps: snap.steps, locals: [], refs: [] });
+    CallPlaces { known: known, snap: placeSnap } = placed;
+    CallSnapshots { ok: placedOk, state: placedState, steps: snapSteps, locals: placeLocals, refs: placeRefs } = placeSnap;
+    snapState = placedState;
+    if !placedOk { return badCallProof(extra, snapState); };
     for sl in &snapLocals { snapState = markStored(snapState, sl); };
     snapRefs = snap.refs;
 
@@ -3558,7 +4260,7 @@ fn directCall(
     if !heldOk { return badCallProof(heldExtra, heldState); };
 
     // 4. Size parameter checks & requires contract (captures entry definitions on argument snapshots).
-    env = applyCallSiteBlanketStubs(penv, caller, callee, args, dest, remapCalleeEnv(penv, callee, &snapLocals));
+    env = applyCallSiteBlanketStubs(penv, caller, callee, &called, withCallTypes(remapCalleeEnv(penv, callee, &snapLocals), callee, &known));
     preSizedState = heldState;
     for i in 0..size(&snapLocals) {
         if i < size(&callee.params) {
@@ -3595,7 +4297,7 @@ fn directCall(
     reqState = reqRs.state;
 
     // 5. Termination variant checks (SelfHostedMir.hs:1936-1947).
-    varStep = directCallVariantSteps(penv, caller, callee, &env, termInfo, recursiveCall, reqExtra, reqState);
+    varStep = directCallVariantSteps(penv, caller, callee, &snapLocals, &env, termInfo, recursiveCall, reqExtra, reqState);
     if !varStep.ok { return badCallProof(varStep.extra, varStep.state); };
     variantSteps = varStep.steps;
     vExtra2 = varStep.extra;
@@ -3654,11 +4356,26 @@ fn directCall(
     exactEqRes = maybeExactEqSteps(caller, dest, &snapRefs, expState);
     stCall = exactEqRes.state;
     vSym = validatorSymbol(&penv.checkToImpl, &callee.name);
+    symbol = callSymbol(penv, callee, &known);
+    named = symbol.name;
+    // (a call with a type that is not known is its own function: nothing makes its result that of another call)
+    if size(&named.bytes) = 0 {
+        alone = freshLocal(stCall);
+        stCall = alone.state;
+        named = vSym.concatStr(" #").concat(String::fromInt(alone.id));
+    };
+    vSym = named;
     namedId = internSymbol(ValidatorSymbol::Call { name: vSym.asStr() }, &mut stCall);
     tagged = maybeTagReaderCall(penv, &callee.name, snapRefs, stCall);
     if !tagged.ok { return badCallProof(expExtra, tagged.state); };
     argRefs = tagged.argRefs;
     afterCall = tagged.state;
+    for place in &symbol.places {
+        at = operandAt(&place, 0, size(&place), afterCall);
+        afterCall = at.state;
+        if !at.ok { return badCallProof(expExtra, afterCall); };
+        argRefs.push(at.refVal);
+    };
     resultStep = applySymStep(dest, namedId, argRefs);
     if size(&callee.specFrom) = 1 {
         fromName = get(&callee.specFrom, 0);
@@ -4082,7 +4799,7 @@ fn modelCallProof(
             intToken(n),
         ];
         for a in args { synRow = appendTokens(synRow, a); };
-        ps = pointerStatement(penv, &opName, dest, &synRow, 5, n, extra, stExt);
+        ps = pointerStatement(penv, &opName, dest, &synRow, 5, n, String::new(), extra, stExt);
         if !ps.ok { return badCallProof(ps.extra, ps.state); };
         allExtSteps = if size(&capSteps) > 0 { appendSteps(capSteps, &ps.steps) } else { ps.steps };
         return CallProofResult {
@@ -4139,7 +4856,10 @@ fn callProof(
                     return modelCallProof(penv, erasedLocals, caller, calleeFn, &mtag, &args, (dest as Option::Some).value, (target as Option::Some).value, extra, state);
                 };
             };
-            rec = reachesNameGraph(&penv.callGraph, caller, &cname, &caller.name);
+            canonCaller = validatorSymbol(&penv.checkToImpl, &caller.name);
+            canonCallee = validatorSymbol(&penv.checkToImpl, &cname);
+            isTraitCheckDelegation = caller.meta.kind = FnKind::TraitCheck && canonCallee = canonCaller;
+            rec = !isTraitCheckDelegation && reachesCanonical(&penv.callGraph, &penv.checkToImpl, &canonCallee, &canonCaller);
             return directCall(penv, erasedLocals, caller, calleeFn, &args, (dest as Option::Some).value, (target as Option::Some).value, termInfo, rec, extra, state);
         };
         // Generic region allocator call `<@r as <allocTrait>>::alloc|resize|free`: encode with Allocator's trait contract via System's impl

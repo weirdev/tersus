@@ -176,6 +176,9 @@ def manifest(compiler):
                 python('test_supervisor'),
                 Suite('differential_backends', ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'backends']),
                 Suite('differential_codec', ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'codec']),
+                native('address_words', expect_marker='ADDRESS_WORDS_OK'),
+                python('imported_eq_trait'),
+                *both('zero_sized_permissions'),
             ]),
             Lane(2, [
                 native('cache_and_seed_refusal', ('compiler',), entry_finish=True),

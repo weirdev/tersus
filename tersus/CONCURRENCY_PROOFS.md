@@ -267,7 +267,7 @@ atomic_invariant HandoffInv(state: Int, p: Addr<Int>, ghost slot: Option<Block<I
     invariant [{
         affirm state >= 0; affirm state <= 2;
         affirm state = 1 => slot is Option::Some;
-        affirm state = 1 => base((slot as Option::Some).v) = p;
+        affirm state = 1 => base((slot as Option::Some).v) === p;
         affirm state = 1 => filled((slot as Option::Some).v, 0) = true;
     }];
     step [{ affirm handoffStep(old, new); }];
@@ -275,7 +275,7 @@ atomic_invariant HandoffInv(state: Int, p: Addr<Int>, ghost slot: Option<Block<I
 
 // Producer writes privately, then atomically publishes value + ghost Block<Int>
 fn publish(flag: &Atomic<Int, HandoffInv>, p: Addr<Int>, val: Int, ghost blk: Block<Int>) -> Int
-    [{ affirm base(blk) = p; affirm cap(blk) = 1; affirm frac(blk) = full(blk); }]
+    [{ affirm base(blk) === p; affirm cap(blk) = 1; affirm frac(blk) = full(blk); }]
     [{ }]
 {
     ghost blk = Addr::write(p, 0, val, blk); // exclusive write: no race possible

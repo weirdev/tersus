@@ -86,14 +86,15 @@ import mir::encode::calls {
 };
 import mir::encode::checks {
     FnConversion,
-    buildCallGraphWith,
     buildCloneByOwner,
     buildDropByOwner,
+    buildFullCallGraph,
     checkProgramDynSlotCalls,
+    computeSccIds,
+    copyIntroducesCycle,
     dynProgramCheckInit,
     fnConversions,
-    indirectCycleWithMain,
-    indirectCycleWithMainClonesWith,
+    indirectCycleWithMainFull,
     localTypeOf
 };
 import mir::encode::composites { buildInvariantsMap, buildInvariantsMapFiltered };
@@ -485,10 +486,13 @@ fn narrowedCopyBoundary(penv: &ProgramEnv, narrowed: &NarrowedCallees, fnInfo: &
     };
     return false;
 };
-fn isValidatedFunction(penv: &ProgramEnv, narrowed: &NarrowedCallees, modelClosure: &HashSet<String>, physical: Bool, fnInfo: &FnInfo) -> Bool ~ {
+fn isValidatedFunction(penv: &ProgramEnv, narrowed: &NarrowedCallees, sccIds: &HashMap<String, Int>, modelClosure: &HashSet<String>, physical: Bool, fnInfo: &FnInfo) -> Bool ~ {
     if fnInfo.meta.kind = FnKind::TraitStub { return false; };
-    // The generic proof may not see a tag precondition exposed at a concrete call.
-    if fnInfo.meta.isCovered { return narrowedCopyBoundary(penv, narrowed, fnInfo); };
+    // The generic proof may not see a tag precondition or a concrete trait-mediated cycle.
+    if fnInfo.meta.isCovered {
+        return narrowedCopyBoundary(penv, narrowed, fnInfo)
+            || copyIntroducesCycle(&penv.functions, &penv.callGraph, sccIds, &penv.checkToImpl, fnInfo);
+    };
     if modelClosure.contains(&fnInfo.name) || hasMirModelAttr(&fnInfo.meta.attrs) { return true; };
     return physical || size(&fnInfo.typeParams) = 0 || fnInfo.meta.kind = FnKind::TraitCheck || fnInfo.meta.isGeneric;
 };
@@ -2557,6 +2561,7 @@ fn buildWorkPartition(
     [{ affirm return.normWork.fnCount = size(penv.functions.items); }]
 ~ {
     fnCount = size(&penv.functions.items);
+    sccIds = computeSccIds(&penv.callGraph);
     wp = emptyWorkPartition(fnCount);
     nFnNames = size(&penv.functionNames);
     fni = 0;
@@ -2575,7 +2580,7 @@ fn buildWorkPartition(
         fi = fnTableIndex(&penv.functions, name);
         if fi >= 0 && fi < fnCount {
             fnInfo = &get(penv.functions.items, fi);
-            if (*fnInfo).meta.kind != FnKind::ExternFn && (*fnInfo).meta.kind != FnKind::BuiltinWrapper && isValidatedFunction(penv, narrowed, modelClosure, physical, fnInfo) {
+            if (*fnInfo).meta.kind != FnKind::ExternFn && (*fnInfo).meta.kind != FnKind::BuiltinWrapper && isValidatedFunction(penv, narrowed, &sccIds, modelClosure, physical, fnInfo) {
                 if !physical && fnIsPhysical(&penv.storage, modelClosure, false, fnInfo) {
                     wp = workPartitionPushPhys(wp, fi);
                 } else {
@@ -2957,6 +2962,11 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         conversions = next;
     };
 
+    sharedData = buildSharedEnvData(&prog.shared);
+    instTargets = buildInstanceTargets(prog);
+    monoByBase = buildMonoByBase(&allFns, &table, &sortedFnNames);
+    checkToImpl = refineCheckToImplMono(&allFns, &table, &monoByBase, checkToImpl);
+    callGraph = buildFullCallGraph(prog, &table, &allFns, &sortedFnNames, &sharedData, &instTargets, &checkToImpl);
     sortedAllNames = clone(sortedFnNames);
     if !fnTableContains(&allFns, &mainInfo.name) {
         sortedAllNames.push(clone(mainInfo.name));
@@ -2964,11 +2974,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
     dSan = sortStringsInPlace(&mut sortedAllNames);
     cloneByOwner = buildCloneByOwner(prog);
     dropByOwner = buildDropByOwner(prog);
-    sharedData = buildSharedEnvData(&prog.shared);
-    instTargets = buildInstanceTargets(prog);
-    monoByBase = buildMonoByBase(&allFns, &table, &sortedFnNames);
-    checkToImpl = refineCheckToImplMono(&allFns, &table, &monoByBase, checkToImpl);
-    cyc = indirectCycleWithMainClonesWith(prog, &storage, &table, &cloneByOwner, &dropByOwner, &sharedData, &instTargets, &checkToImpl, &allFns, true, &mainInfo, &sortedAllNames, &conversions);
+    cyc = indirectCycleWithMainFull(&storage, &table, &cloneByOwner, &dropByOwner, &callGraph, &checkToImpl, &allFns, true, &mainInfo, &sortedAllNames, &conversions);
     if size(cyc.bytes) > 0 {
         return coreError("potential recursion through a function value in ".concatString(&cyc));
     };
@@ -3001,7 +3007,6 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
     };
     worldReaders = worldReadersByMapWithSelected(&prog.defs, &sharedData, &allFns, &sortedFnNames, &prog.selected, &ghostFnSet, true);
     inputReaders = worldReadersByMapWithSelected(&prog.defs, &sharedData, &allFns, &sortedFnNames, &prog.selected, &ghostFnSet, false);
-    callGraph = buildCallGraphWith(prog, &storage, &cloneByOwner, &sharedData, &instTargets, &checkToImpl, &allFns, &sortedFnNames);
 
     baseArena = clone(prog.arena);
     for node in &witnessExtra { baseArena.push(clone(node)); };

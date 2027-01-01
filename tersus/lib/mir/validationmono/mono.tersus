@@ -23,7 +23,7 @@ import data::defs::defs {
     ModelKind
 };
 import data::meta::meta { FnMeta, hasMirModelAttr };
-import data::reader::reader { nameValue, nodeRefs };
+import data::reader::reader { isNameTypes, nameValue, nodeRefs };
 
 import mir::full::environments { baseIndex, replaceEnvBase };
 import mir::full::full {
@@ -46,6 +46,10 @@ import mir::full::records {
     payloadSlots
 };
 import mir::full::tokens {
+    spanToList,
+    spanAll,
+    lentArgument,
+    hasLocalAt,
     appendTokens,
     argEnd,
     decimalText,
@@ -80,6 +84,8 @@ import mir::instances::complete {
 };
 import mir::instances::names { instanceNameAt };
 import mir::mono::functions {
+    typeRefLocalsOf,
+    monoIsTypeRef,
     MonoKey,
     MonoCall,
     MonoRedirect,
@@ -106,7 +112,15 @@ import mir::mono::tokens {
     stripLifetimeFromName
 };
 import mir::mono::types { monoFields };
-import mir::pack::proofs { addName };
+import mir::pack::proofs {
+    PackPayload,
+    addName,
+    addPayload,
+    nameTypesOf,
+    nameTypesText,
+    slotNameOf,
+    slotTypeOf
+};
 import mir::validationmono::types { instanceLabel, matchSizes, namedTypes, symbolic, typeMatch };
 
 struct ValidationInstance { pub key: MonoKey, pub function: FullFunction };
@@ -184,6 +198,7 @@ fn headerHasParamIn<'a, 'b>(header: &List<Token>, sec: Str<'a>, pid: Str<'b>) ->
 };
 fn callTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<Token>>, dest: &String, parameters: &List<String>) -> List<List<Token>> ~ {
     found = []; params = monoSection(&target.header, "params");
+    typeRefs = typeRefLocalsOf(caller);
     for i in 0..size(params) {
         if i < size(args) {
             pid = get(&params, i);
@@ -198,9 +213,9 @@ fn callTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<Toke
                 aIsMut = headerHasParamIn(&caller.header, "mutborrowed", aView);
                 aIsBorr = aIsMut || headerHasParamIn(&caller.header, "borrowed", aView);
             };
-            if pBorr && !aIsBorr && isRefAt(&aTy, 0) {
-                aTy = unwrapRefTokens(&aTy);
-            } else if !pBorr && aIsBorr {
+            if pBorr {
+                aTy = spanToList(lentArgument(spanAll(&aTy), hasLocalAt(&typeRefs, arg, 1)));
+            } else if aIsBorr {
                 tag = if aIsMut { String::fromStr("mutref") } else { String::fromStr("ref") };
                 aTy = appendTokens([word(tag)], &aTy);
             };
@@ -408,12 +423,31 @@ fn builtinRenamed(arena: &List<AstNode>, b: &AstBuiltin, names: &List<MonoBindin
     if renamed = old { return String::new(); };
     return renamed;
 };
+// What a copy of a generic function puts for its parameters in a proof: the names of types, and the slots of Addr::offset
+struct CopyNames { pub names: List<MonoBinding>, pub sizes: List<MonoBinding>, pub types: List<MonoBinding> };
+fn renamedNode(arena: &List<AstNode>, id: Int, node: &AstNode, to: &CopyNames) -> String ~ {
+    if (*node) is AstNode::Builtin { return builtinRenamed(arena, &((*node) as AstNode::Builtin).value, &to.names); };
+    if !((*node) is AstNode::Name) || !(((*node) as AstNode::Name).value is AstName::Part) { return String::new(); };
+    part = &(((*node) as AstNode::Name).value as AstName::Part).text;
+    if isNameTypes(part) {
+        ty = nameTypesText(monoRenameVariantTokens(monoSubstitute(nameTypesOf(part), &to.sizes, &to.types), &to.names));
+        return if ty = part { String::new() } else { ty };
+    };
+    if !part.startsWith("$slot ") { return String::new(); };
+    old = nameValue(arena, id);
+    renamed = slotNameOf(monoRenameVariantTokens(monoSubstitute(slotTypeOf(&old), &to.sizes, &to.types), &to.names));
+    return if renamed = old { String::new() } else { renamed };
+};
 fn sortIntsAsc(xs: List<Int>) -> List<Int> ~ {
     d = sortIntsInPlace(&mut xs);
     return xs;
 };
-fn renamePayloadRoot(arena: List<AstNode>, root: Int, names: &List<MonoBinding>) -> RenamedPayload ~ {
-    if size(names) = 0 || root < 0 || root >= size(arena) { return RenamedPayload { arena: arena, root: root }; };
+fn renamedTypes(arena: List<AstNode>, text: String) -> PackPayload ~ {
+    end = addPayload(arena, AstNode::Name { value: AstName::End });
+    return addPayload(end.arena, AstNode::Name { value: AstName::Part { text: text, tail: end.id } });
+};
+fn renamePayloadRoot(arena: List<AstNode>, root: Int, to: &CopyNames) -> RenamedPayload ~ {
+    if root < 0 || root >= size(arena) { return RenamedPayload { arena: arena, root: root }; };
     seen = HashSet::new();
     stack = [root];
     order = [];
@@ -426,10 +460,7 @@ fn renamePayloadRoot(arena: List<AstNode>, root: Int, names: &List<MonoBinding>)
             seen.insert(id);
             order.push(id);
             node = clone(get(&arena, id));
-            if node is AstNode::Builtin {
-                bval = (node as AstNode::Builtin).value;
-                if size(builtinRenamed(&arena, &bval, names).bytes) > 0 { anyChanged = true; };
-            };
+            if size(renamedNode(&arena, id, &node, to).bytes) > 0 { anyChanged = true; };
             for c in nodeRefs(&node) { if !seen.contains(&c) { stack.push(c); }; };
         };
     };
@@ -441,13 +472,13 @@ fn renamePayloadRoot(arena: List<AstNode>, root: Int, names: &List<MonoBinding>)
         if id >= 0 && id < size(arena) && id < size(mapping) {
             node = clone(get(&arena, id));
             handled = false;
-            if node is AstNode::Builtin {
-                b = (node as AstNode::Builtin).value;
-                renamed = builtinRenamed(&arena, &b, names);
+            if node is AstNode::Builtin || node is AstNode::Name {
+                renamed = renamedNode(&arena, id, &node, to);
                 if size(renamed.bytes) > 0 {
-                    added = addName(arena, renamed);
+                    added = if isNameTypes(&renamed) { renamedTypes(arena, renamed) } else { addName(arena, renamed) };
                     arena = added.arena;
                     nameId = added.id;
+                    if node is AstNode::Name { if id >= 0 && id < size(mapping) { mapping.set(id, nameId); }; handled = true; };
                     remapped = remapNode(clone(node), &mapping);
                     if remapped is AstNode::Builtin {
                         rb = (remapped as AstNode::Builtin).value;
@@ -478,12 +509,12 @@ fn renamePayloadRoot(arena: List<AstNode>, root: Int, names: &List<MonoBinding>)
     if root >= 0 && root < size(mapping) { newRoot = get(&mapping, root); };
     return RenamedPayload { arena: arena, root: newRoot };
 };
-fn renameRowPayloads(arena: List<AstNode>, row: List<Token>, names: &List<MonoBinding>) -> RenamedRow ~ {
-    if size(names) = 0 { return RenamedRow { arena: arena, row: row }; };
+fn renameRowPayloads(arena: List<AstNode>, row: List<Token>, to: &CopyNames) -> RenamedRow ~ {
+    if size(&to.names) = 0 && size(&to.types) = 0 && size(&to.sizes) = 0 { return RenamedRow { arena: arena, row: row }; };
     for at in payloadSlots(&row) {
         id = integerAt(&row, at);
         if id is Option::Some && at >= 0 && at < size(row) {
-            r = renamePayloadRoot(arena, (id as Option::Some).value, names);
+            r = renamePayloadRoot(arena, (id as Option::Some).value, to);
             arena = r.arena;
             if r.root != (id as Option::Some).value { row.set(at, intToken(r.root)); };
         };
@@ -527,13 +558,16 @@ fn instantiate(f: FullFunction, key: &MonoKey, shared: &List<List<EnvEntry>>, ar
     while i > 0 [{ affirm i <= size(renames); }] ~ { i = i - 1; b = get(&renames, i); names = monoBind(names, clone(b.name), clone(b.tokens)); };
     i = size(values); operands = [];
     while i > 0 [{ affirm i <= size(values); }] ~ { i = i - 1; b = get(&values, i); operands = monoBind(operands, clone(b.name), clone(b.tokens)); };
+    typeRefs = clone(f.meta.typeRefLocals);
     locals = [];
     for row in &f.locals {
+        if monoIsTypeRef(&row.tokens, &sizes, &types) { typeRefs.push(integerAt(&row.tokens, 1).unwrapOr(0)); };
         if size(monoKept([clone(row.name)], &removed)) > 0 { locals.push(FullRecord { tokens: monoRenameVariantTokens(monoSubstitute(&row.tokens, &sizes, &types), &names), ..clone(row) }); };
     };
+    to = CopyNames { names: clone(names), sizes: clone(sizes), types: clone(types) };
     loops = [];
     for row in &f.loops {
-        rr = renameRowPayloads(arena, renameEnv(&row.tokens, &operands, &names, shared), &names);
+        rr = renameRowPayloads(arena, renameEnv(&row.tokens, &operands, &names, shared), &to);
         arena = rr.arena;
         loops.push(FullRecord { tokens: rr.row, ..clone(row) });
     };
@@ -542,17 +576,17 @@ fn instantiate(f: FullFunction, key: &MonoKey, shared: &List<List<EnvEntry>>, ar
         rows = [];
         for row in &b.lines {
             if wordIs(row, 0, "ghost") {
-                rr = renameRowPayloads(arena, renameEnv(row, &operands, &names, shared), &names);
+                rr = renameRowPayloads(arena, renameEnv(row, &operands, &names, shared), &to);
                 arena = rr.arena;
                 rows.push(rr.row);
             } else { rows.push(monoRenameLine(row, &operands, &names)); };
         };
         blocks.push(FullBlock { lines: rows, ..clone(b) });
     };
-    specRes = renameRowPayloads(arena, clone(f.spec), &names);
+    specRes = renameRowPayloads(arena, clone(f.spec), &to);
     arena = specRes.arena;
     header = monoRenameVariantTokens(specializedHeader(&f, instanceLabel(key), &kept, &removed, &sizes, &types), &names);
-    instMeta = FnMeta { defId: 0 - 1, isMono: true, ..clone(f.meta) };
+    instMeta = FnMeta { defId: 0 - 1, isMono: true, typeRefLocals: typeRefs, ..clone(f.meta) };
     return InstResult { function: FullFunction { defId: 0 - 1, header: header, meta: instMeta, locals: locals, blocks: blocks, spec: specRes.row, env: renameEnv(&f.env, &operands, &names, shared), loops: loops }, arena: arena };
 };
 fn identity(key: &MonoKey) -> String ~ {
@@ -949,6 +983,17 @@ fn eraseRegionCallsInFn(allocTrait: &String, f: FullFunction, err: &mut String) 
     };
     return FullFunction { header: header, locals: locals, blocks: blocks, ..f };
 };
+// A name in a proof that has the regions that validation knows nothing of. One of types (nameTypesOf, slotTypeOf) is their tokens.
+fn nameWithRegions(text: &String) -> Bool ~ {
+    view = text.asStr();
+    if !hasImplicitRegionNameStr(view, false, false) { return false; };
+    return isNameTypes(text) || text.startsWith("$slot ") || (!text.contains(" as ") && !text.contains("["));
+};
+fn nameWithoutRegions(text: &String) -> String ~ {
+    if isNameTypes(text) { return nameTypesText(valStripImplicitRegionTokensOwned(eraseRegionTokens(nameTypesOf(text)))); };
+    if text.startsWith("$slot ") { return slotNameOf(valStripImplicitRegionTokensOwned(eraseRegionTokens(slotTypeOf(text)))); };
+    return stripImplicitRegionArgs(text);
+};
 fn eraseRegionsForValidation(p: FullProgram) -> ValidationMonoOut ~ {
     allocTrait = defNameByLangItem(&p.defs, LangItem::Allocator);
     any = fnHasRegionOrAllocCall(&allocTrait, &p.entry);
@@ -1038,10 +1083,7 @@ fn eraseRegionsForValidation(p: FullProgram) -> ValidationMonoOut ~ {
             nv = &((*nd) as AstNode::Name).value;
             if (*nv) is AstName::Part {
                 np = &((*nv) as AstName::Part).text;
-                npv = (*np).asStr();
-                if !(*np).contains(" as ") && !(*np).contains("[") && hasImplicitRegionNameStr(npv, false, false) {
-                    arenaNeedsRewrite = true;
-                };
+                if nameWithRegions(np) { arenaNeedsRewrite = true; };
             };
         };
     };
@@ -1055,9 +1097,8 @@ fn eraseRegionsForValidation(p: FullProgram) -> ValidationMonoOut ~ {
                 nv = ((*nd) as AstNode::Name).value;
                 if nv is AstName::Part {
                     np = nv as AstName::Part;
-                    npv2 = np.text.asStr();
-                    if !np.text.contains(" as ") && !np.text.contains("[") && hasImplicitRegionNameStr(npv2, false, false) {
-                        ao.push(AstNode::Name { value: AstName::Part { text: stripImplicitRegionArgs(&np.text), tail: np.tail } });
+                    if nameWithRegions(&np.text) {
+                        ao.push(AstNode::Name { value: AstName::Part { text: nameWithoutRegions(&np.text), tail: np.tail } });
                     } else {
                         ao.push(clone(*nd));
                     };
