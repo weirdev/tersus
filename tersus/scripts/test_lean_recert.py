@@ -315,5 +315,67 @@ class EndToEndDriverTest(unittest.TestCase):
             self.assertIn("changed_integration", labels)
 
 
+class BuildShBootObjCacheTest(unittest.TestCase):
+    def test_boot_obj_cache_hit_tamper_rejection_and_wrapper_invalidation(self):
+        import os as _os
+        build_sh = Path(__file__).resolve().parent.parent / "bootstrap" / "build.sh"
+        lines = build_sh.read_text(encoding="utf-8").splitlines()
+        start = next(i for i, l in enumerate(lines) if l == 'BOOT_OBJ_CACHE=""')
+        fn_start = next(i for i in range(start, len(lines)) if lines[i] == "compile_cached_obj() {")
+        end = next(i for i in range(fn_start, len(lines)) if lines[i] == "}") + 1
+        snippet = "\n".join(lines[start:end]) + "\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fn_sh = root / "fn.sh"
+            fn_sh.write_text(snippet, encoding="utf-8")
+            src = root / "runtime.ll"
+            src.write_text("; dummy ir\n", encoding="utf-8")
+            calls = root / "calls"
+            clang = root / "fake-clang"
+
+            def write_clang(tag: str):
+                clang.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "$1" = --version ]; then echo "clang version 21.1.7"; echo "Target: x86_64-linux"; exit 0; fi\n'
+                    'out=""\n'
+                    'while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done\n'
+                    f'echo "obj-{tag}" > "$out"\n'
+                    f'echo "{tag}" >> "{calls}"\n',
+                    encoding="utf-8",
+                )
+                clang.chmod(0o755)
+
+            def run_once(out_name: str) -> str:
+                env = {
+                    "PATH": _os.environ.get("PATH", "/usr/bin:/bin"),
+                    "TERSUS_CACHE_DIR": str(root / "cache dir"),
+                    "CLANG": str(clang),
+                    "PROFILE_BUILD": "0",
+                    "PROFILE_CFLAGS": "",
+                }
+                subprocess.run(
+                    ["sh", "-euc", f'. "{fn_sh}"; compile_cached_obj "{src}" "{root / out_name}" runtime'],
+                    env=env,
+                    check=True,
+                )
+                return (root / out_name).read_text(encoding="utf-8").strip()
+
+            write_clang("v1")
+            self.assertEqual(run_once("o1.o"), "obj-v1")
+            self.assertEqual(run_once("o2.o"), "obj-v1")
+            self.assertEqual(calls.read_text(encoding="utf-8").splitlines(), ["v1"])
+
+            cached_objs = list((root / "cache dir" / "boot-obj").glob("runtime-*.o"))
+            self.assertEqual(len(cached_objs), 1)
+            cached_objs[0].write_text("CORRUPT_BYTES\n", encoding="utf-8")
+            self.assertEqual(run_once("o3.o"), "obj-v1")
+            self.assertEqual(calls.read_text(encoding="utf-8").splitlines(), ["v1", "v1"])
+
+            write_clang("v2")
+            self.assertEqual(run_once("o4.o"), "obj-v2")
+            self.assertEqual(calls.read_text(encoding="utf-8").splitlines(), ["v1", "v1", "v2"])
+
+
 if __name__ == "__main__":
     unittest.main()

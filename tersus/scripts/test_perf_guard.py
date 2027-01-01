@@ -2,6 +2,7 @@
 
 import argparse
 import io
+import os
 import subprocess
 import tempfile
 import unittest
@@ -164,7 +165,11 @@ class ModelTagDispatchListTest(unittest.TestCase):
         defs = (Path(__file__).resolve().parents[1] / "lib/data/defs/defs.tersus").read_text(encoding="utf-8")
         body = defs[defs.index("fn modelKindFromWord"):]
         body = body[:body.index("\n};")]
-        canonical = set(_re.findall(r'eqStr\("(\w+)"\)', body))
+        m = _re.search(r'table\s*=\s*"([^"]+)"', body)
+        if m:
+            canonical = {t for t in m.group(1).split(";") if t}
+        else:
+            canonical = set(_re.findall(r'eqStr\("(\w+)"\)', body))
         self.assertEqual(guard.MODEL_KIND_TAGS, canonical)
 
     def test_flags_duplicate_model_tag_lists(self):
@@ -262,6 +267,61 @@ class SilentDepthFuelCutoffTest(unittest.TestCase):
         ]:
             with self.subTest(line=line):
                 self.assertEqual(lint(LIB, line), [])
+
+
+class UnitMarkersInvariantTest(unittest.TestCase):
+    def test_valid_and_broken_unit_markers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ok = Path(tmp) / "ok.ll"
+            ok.write_text(
+                "; @tersus-unit-begin compiler\n; c\n; @tersus-unit-end compiler\n"
+                "; @tersus-unit-begin frontend\n; f\n; @tersus-unit-end frontend\n"
+                "; @tersus-unit-begin emitter\n; e\n; @tersus-unit-end emitter\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(guard.missing_unit_markers(ok), [])
+
+            for label, body in [
+                ("missing", "; @tersus-unit-begin compiler\n; @tersus-unit-end compiler\n"),
+                ("swapped", "; @tersus-unit-end compiler\n; @tersus-unit-begin compiler\n"
+                            "; @tersus-unit-begin frontend\n; @tersus-unit-end frontend\n"
+                            "; @tersus-unit-begin emitter\n; @tersus-unit-end emitter\n"),
+                ("duplicate", "; @tersus-unit-begin compiler\n; @tersus-unit-end compiler\n"
+                              "; @tersus-unit-begin compiler\n; @tersus-unit-end compiler\n"
+                              "; @tersus-unit-begin frontend\n; @tersus-unit-end frontend\n"
+                              "; @tersus-unit-begin emitter\n; @tersus-unit-end emitter\n"),
+                ("overlapping", "; @tersus-unit-begin compiler\n; @tersus-unit-begin frontend\n"
+                                "; @tersus-unit-end compiler\n; @tersus-unit-end frontend\n"
+                                "; @tersus-unit-begin emitter\n; @tersus-unit-end emitter\n"),
+                ("crlf", "; @tersus-unit-begin compiler\r\n; @tersus-unit-end compiler\r\n"
+                         "; @tersus-unit-begin frontend\r\n; @tersus-unit-end frontend\r\n"
+                         "; @tersus-unit-begin emitter\r\n; @tersus-unit-end emitter\r\n"),
+            ]:
+                with self.subTest(label=label):
+                    p = Path(tmp) / f"{label}.ll"
+                    p.write_bytes(body.encode("utf-8"))
+                    self.assertTrue(guard.missing_unit_markers(p))
+
+            # End-to-end cmd_check_ir must fail AND mark the tersus row FAIL when markers are missing.
+            u_ll = Path(tmp) / "unit.ll"
+            u_ll.write_text("; empty unit\n", encoding="utf-8")
+            bad_t = Path(tmp) / "bad-tersus.ll"
+            bad_t.write_text("; no markers\n", encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            budgets_path = Path(__file__).resolve().parents[1] / "bootstrap" / "perf_budgets.json"
+            clean_env = {k: v for k, v in os.environ.items() if k != "GITHUB_STEP_SUMMARY"}
+            with patch.dict(os.environ, clean_env, clear=True), redirect_stdout(out), redirect_stderr(err):
+                rc = guard.cmd_check_ir(argparse.Namespace(
+                    budgets=str(budgets_path),
+                    compiler_ll=str(u_ll),
+                    frontend_ll=str(u_ll),
+                    emitter_ll=str(u_ll),
+                    tersus_ll=str(bad_t),
+                ))
+            self.assertEqual(rc, 1)
+            self.assertIn("| `tersus` |", out.getvalue())
+            self.assertIn("| FAIL |", out.getvalue())
+            self.assertIn("unit-marker invariant failed", err.getvalue())
 
 
 if __name__ == "__main__":

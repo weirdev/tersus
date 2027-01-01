@@ -356,6 +356,10 @@ def main(argv: list[str] | None = None) -> int:
             if "tersus/scripts/run_integration.py" in changed_files or "tersus/scripts/test_run_integration.py" in changed_files:
                 timings.append(("test_run_integration", run_cmd([sys.executable, "-B", "scripts/test_run_integration.py"], tersus_dir, t0_env, "test_run_integration")))
                 timings.append(("test_integration_worker", run_cmd([sys.executable, "-B", "scripts/test_integration_worker.py"], tersus_dir, t0_env, "test_integration_worker")))
+            if "tersus/scripts/perf_guard.py" in changed_files or "tersus/scripts/test_perf_guard.py" in changed_files:
+                timings.append(("test_perf_guard", run_cmd([sys.executable, "-B", "scripts/test_perf_guard.py"], tersus_dir, t0_env, "test_perf_guard")))
+            if "tersus/scripts/lean_recert.py" in changed_files or "tersus/scripts/test_lean_recert.py" in changed_files:
+                timings.append(("test_lean_recert", run_cmd([sys.executable, "-B", "scripts/test_lean_recert.py"], tersus_dir, t0_env, "test_lean_recert")))
             if needs_check_alloc:
                 timings.append(("check_alloc", run_cmd([sys.executable, "-B", "scripts/perf_guard.py", "check-alloc", str(base_bin)], tersus_dir, t0_env, "check_alloc")))
             if not run_changed_tests(base_bin, changed_files, tersus_dir, t0_env, args.workers, timings, allow_unmapped=args.allow_unmapped_tests):
@@ -493,6 +497,10 @@ def main(argv: list[str] | None = None) -> int:
         if "tersus/scripts/run_integration.py" in changed_files or "tersus/scripts/test_run_integration.py" in changed_files:
             gate_cmds.append(("test_run_integration", [sys.executable, "-B", "scripts/test_run_integration.py"]))
             gate_cmds.append(("test_integration_worker", [sys.executable, "-B", "scripts/test_integration_worker.py"]))
+        if "tersus/scripts/perf_guard.py" in changed_files or "tersus/scripts/test_perf_guard.py" in changed_files:
+            gate_cmds.append(("test_perf_guard", [sys.executable, "-B", "scripts/test_perf_guard.py"]))
+        if "tersus/scripts/lean_recert.py" in changed_files or "tersus/scripts/test_lean_recert.py" in changed_files:
+            gate_cmds.append(("test_lean_recert", [sys.executable, "-B", "scripts/test_lean_recert.py"]))
         with ThreadPoolExecutor(max_workers=len(gate_cmds)) as ex:
             futs = [ex.submit(run_cmd, cmd, tersus_dir, active_env, lbl) for lbl, cmd in gate_cmds]
             for f in futs:

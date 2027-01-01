@@ -131,6 +131,32 @@ def count_structural_clone_defs(ll_path: Path) -> int:
     return count
 
 
+EXPECTED_UNIT_MARKERS = (
+    "; @tersus-unit-begin compiler\n",
+    "; @tersus-unit-end compiler\n",
+    "; @tersus-unit-begin frontend\n",
+    "; @tersus-unit-end frontend\n",
+    "; @tersus-unit-begin emitter\n",
+    "; @tersus-unit-end emitter\n",
+)
+
+
+def missing_unit_markers(path: Path) -> list[str]:
+    """Verify combined tersus.ll contains exactly the 6 `; @tersus-unit-begin/end` markers in canonical order."""
+    found: list[str] = []
+    with path.open("r", encoding="utf-8", errors="ignore", newline="") as f:
+        for line in f:
+            if not line.startswith("; @tersus-unit-"):
+                continue
+            found.append(line)
+    if tuple(found) == EXPECTED_UNIT_MARKERS:
+        return []
+    return [
+        f"expected exact markers {[repr(m) for m in EXPECTED_UNIT_MARKERS]}, "
+        f"found {[repr(m) for m in found]}"
+    ]
+
+
 def cmd_check_ir(args: argparse.Namespace) -> int:
     budgets = load_budgets(Path(args.budgets))
     ir_budgets = budgets["ir_units"]
@@ -161,13 +187,16 @@ def cmd_check_ir(args: argparse.Namespace) -> int:
         ok_sz = sz <= b["max_bytes"]
         ok_mc = mc <= b["max_memcpy"]
         ok_cl = cl == 0
-        status = "OK" if (ok_sz and ok_mc and ok_cl) else "FAIL"
+        marker_issues = missing_unit_markers(path) if unit == "tersus" else []
+        status = "OK" if (ok_sz and ok_mc and ok_cl and not marker_issues) else "FAIL"
         if not ok_sz:
             budget_failures.append(f"{unit}.ll size {sz:,} bytes ({fmt_mb(sz)}) > budget {b['max_bytes']:,} ({fmt_mb(b['max_bytes'])})")
         if not ok_mc:
             budget_failures.append(f"{unit}.ll llvm.memcpy count {mc:,} > budget {b['max_memcpy']:,}")
         if not ok_cl:
             invariant_failures.append(f"{unit}.ll defines {cl} retired structural clone.* helper(s); expected 0 (no-implicit-clones invariant)")
+        for mi in marker_issues:
+            invariant_failures.append(f"tersus.ll unit-marker invariant failed: {mi}")
         if b["baseline_bytes"] > 0 and sz < b["baseline_bytes"] * 0.85:
             ratchet_notices.append(f"{unit}.ll size {fmt_mb(sz)} ({fmt_pct(sz, b['baseline_bytes'])})")
         if b["baseline_memcpy"] > 0 and mc < b["baseline_memcpy"] * 0.85:
