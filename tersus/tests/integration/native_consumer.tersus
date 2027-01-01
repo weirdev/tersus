@@ -1,0 +1,1124 @@
+// Phase 1 D4a integration suite: first source-free scalar consumer via `--native-package pkg=key`.
+// Exercises:
+//  1. Source-free provider deletion (physical rm -rf of provider source + MIR check) -> fresh consumer
+//     check / build (+ ET_EXEC audit & direct execution) / run / assumptions across owned scalars,
+//     &Int shared borrow, &mut Int update with writes/old, &Int from x borrow return, ~ divergence,
+//     pub import re-exports, precondition violation refusal, unexported fn/module refusal, and
+//     first-class callable refusal.
+//  2. Collapsed module -> warm replacement adding an unexported second file (short collapsed spelling
+//     must fail; full file-qualified spelling must pass).
+//  3. Competing root ambiguity (--package-root + --native-package, duplicate --native-package,
+//     package name mismatch, --native-package std, competing sibling source directory).
+//  4. Duplicate @lang("eq") rejected across provider + consumer AND across provider A + provider B.
+//  5. Two providers sharing identical vs conflicting private dependency implementations.
+//  6. Invalid same-interface replacement with warm consumer cache (corrupted object.o & forged key)
+//     + clean recovery after restoring valid artifact.
+//  7. Changed assumptions (provider v1 clean -> provider v2 with assume + axiom on warm consumer).
+import std::core::types { Option, Result };
+import std::fs::fs { removeFile };
+import std::io::io { SeekFrom, readAll };
+import std::os::linux { Memfd };
+import std::process { Command, Stdio, id };
+import std::sys::exit { rtEntryFinish };
+
+import compiler::elf { auditElfPath };
+import compiler::handoff { ElaboratedUnit, ResolverInventory };
+import compiler::nativeabi::consumer { checkGlobalCoherence };
+import compiler::nativeabi::obligations { GlobalContributions, ObligationSummary };
+import compiler::nativeabi::store { LoadedNativePackage };
+import compiler::os {
+    ExecOut, ensureDir, execOutFromStatus, getEnvStr, isDir, isFile, joinPath, joinPathStr,
+    readFileAll, removeTree, sha256String, writeFileMode
+};
+import mir::full::read { noFull };
+
+fn fail(msg: &Str<'static>) -> Int ~ {
+    d0 = "FAIL native_consumer: ".printError();
+    d1 = msg.printError();
+    d2 = "\n".printError();
+    return 1;
+};
+
+fn failDetail(msg: &Str<'static>, out: &ExecOut) -> Int ~ {
+    d0 = fail(msg);
+    d1 = "--- stdout ---\n".printError();
+    d2 = out.stdout.printError();
+    d3 = "--- stderr ---\n".printError();
+    d4 = out.stderr.printError();
+    return 1;
+};
+
+fn writeStr<'a>(path: &String, text: &Str<'a>) -> Bool ~ {
+    return writeFileMode(path, text.toString(), 420);
+};
+
+fn runCmd(exe: &String, args: &List<String>) -> ExecOut ~ {
+    bad = ExecOut { ok: false, exitedZero: false, code: 0 - 1, signaled: false, stdout: String::new(), stderr: String::new() };
+    outR = Memfd::create("nc-out", false);
+    if outR is Result::Err { return bad; };
+    outM = outR.unwrap();
+    errR = Memfd::create("nc-err", false);
+    if errR is Result::Err { return bad; };
+    errM = errR.unwrap();
+    cmd = Command::new(exe.asStr())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::fromRawFd(outM.asRawFd()))
+        .stderr(Stdio::fromRawFd(errM.asRawFd()));
+    sr = cmd.status();
+    if sr is Result::Err { return bad; };
+    st = (sr as Result::Ok).value;
+    if (outM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) || (errM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) {
+        return bad;
+    };
+    outRead = readAll(&mut outM, 67108864);
+    errRead = readAll(&mut errM, 16777216);
+    if (outRead is Result::Err) || (errRead is Result::Err) { return bad; };
+    return execOutFromStatus(st, String::fromBytes((outRead as Result::Ok).value), String::fromBytes((errRead as Result::Ok).value));
+};
+
+fn lineValue<'a>(text: &String, prefix: &Str<'a>) -> String ~ {
+    n = size(&text.bytes);
+    pos = 0;
+    while pos < n [{ affirm pos >= 0; affirm pos <= n; }] ~ {
+        nl = text.find(toByte(10), pos);
+        line = text.sub(pos, nl);
+        rest = line.stripPrefix(prefix);
+        if rest is Option::Some {
+            return (rest as Option::Some).value.toString();
+        };
+        pos = if nl < n { nl + 1 } else { n };
+    };
+    return String::new();
+};
+
+fn libBuildArgs(repoRoot: &String, cacheDir: &String, extraGlobal: &List<String>, pkgDir: &String, pkgName: &String, exports: &List<String>) -> List<String> ~ {
+    let args: List<String> = [
+        String::fromStr("--repo-root"), clone(*repoRoot),
+        String::fromStr("--cache-dir"), clone(*cacheDir)
+    ];
+    for g in extraGlobal { args.push(clone(g)); };
+    args.push(String::fromStr("lib-build"));
+    args.push(clone(*pkgDir));
+    if size(&pkgName.bytes) > 0 {
+        args.push(String::fromStr("--package"));
+        args.push(clone(*pkgName));
+    };
+    for ex in exports {
+        args.push(String::fromStr("--export"));
+        args.push(clone(ex));
+    };
+    return args;
+};
+
+fn consumerArgs(repoRoot: &String, cacheDir: &String, globals: &List<String>, cmd: &Str<'static>, target: &String, extra: &List<String>) -> List<String> ~ {
+    let args: List<String> = [
+        String::fromStr("--repo-root"), clone(*repoRoot),
+        String::fromStr("--cache-dir"), clone(*cacheDir)
+    ];
+    for g in globals { args.push(clone(g)); };
+    args.push(cmd.toString());
+    args.push(clone(*target));
+    for e in extra { args.push(clone(e)); };
+    return args;
+};
+
+fn testAll() -> Int ~ {
+    binEnv = getEnvStr("TERSUS_BIN");
+    rootEnv = getEnvStr("TERSUS_ROOT");
+    if !binEnv.ok || size(&binEnv.value.bytes) = 0 {
+        return fail("TERSUS_BIN must be set");
+    };
+    tersusBin = binEnv.value;
+    repoRoot = if rootEnv.ok && size(&rootEnv.value.bytes) > 0 { rootEnv.value } else { String::fromStr(".") };
+
+    work = "/tmp/tersus-native-consumer-test-".concatString(String::fromInt(id()));
+    dClean = removeTree(&work, 8);
+    if !ensureDir(&work) { return fail("could not create work dir"); };
+    cacheDir = joinPathStr(&work, "cache");
+    if !ensureDir(&cacheDir) { return fail("could not create cache dir"); };
+    let noExtra: List<String> = [];
+
+    // =========================================================================
+    // Test 1: Build provider, physically DELETE provider source dir, then run
+    //         source-free check / build (+ ET_EXEC audit) / run / assumptions
+    //         and negative controls (precondition, unexported, ~, callable).
+    // =========================================================================
+    provSrc = joinPathStr(&work, "prov_math_src");
+    provPkg = joinPathStr(&provSrc, "mathpkg");
+    provApi = joinPathStr(&provPkg, "api");
+    provReexp = joinPathStr(&provPkg, "reexp");
+    provPriv = joinPathStr(&provPkg, "privmod");
+    if !ensureDir(&provApi) || !ensureDir(&provReexp) || !ensureDir(&provPriv) {
+        return fail("could not create mathpkg dirs");
+    };
+    if !writeStr(joinPathStr(&provPkg, "package.tersus"), "\n") { return fail("write mathpkg/package.tersus"); };
+    if !writeStr(joinPathStr(&provApi, "api.tersus"),
+        String::fromStr("fn secretHelper(n: Int) -> Int [{ affirm n >= 0; affirm n <= 1000000; }] [{ affirm return = n + 100; }] { return n + 100; };\n")
+        .concatStr("fn absVal(x: Int) -> Int [{ affirm x >= -1000000; affirm x <= 1000000; }] [{ affirm return >= 0; affirm return <= 1000000; }] {\n")
+        .concatStr("    if x < 0 { return 0 - x; };\n")
+        .concatStr("    return x;\n")
+        .concatStr("};\n")
+        .concatStr("fn negVal(x: Int) -> Int [{ affirm x >= -1000000; affirm x <= 1000000; }] [{ affirm return = 0 - x; }] {\n")
+        .concatStr("    return 0 - x;\n")
+        .concatStr("};\n")
+        .concatStr("fn clampPos(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000000; }] [{ affirm return = x + 100; }] {\n")
+        .concatStr("    return secretHelper(x);\n")
+        .concatStr("};\n")
+        .concatStr("fn isEvenByte(b: Byte) -> Bool [{ }] [{ }] {\n")
+        .concatStr("    return toInt(b) % 2 = 0;\n")
+        .concatStr("};\n")
+        .concatStr("fn readDoubled(p: &Int) -> Int [{ affirm *p >= -1000000; affirm *p <= 1000000; }] [{ affirm return = *p + *p; }] {\n")
+        .concatStr("    return *p + *p;\n")
+        .concatStr("};\n")
+        .concatStr("fn bumpBy(p: &mut Int, d: Int) -> Int writes(p) [{ affirm d >= 0; affirm d <= 1000000; affirm *p >= -1000000; affirm *p <= 1000000; }] [{ affirm *p = old(*p) + d; affirm return = *p; }] {\n")
+        .concatStr("    *p = *p + d;\n")
+        .concatStr("    return *p;\n")
+        .concatStr("};\n")
+        .concatStr("fn pickRef(x: &Int) -> &Int from x [{ }] [{ affirm *return = *x; }] {\n")
+        .concatStr("    return x;\n")
+        .concatStr("};\n")
+        .concatStr("fn countTo(n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return = n; }] ~ {\n")
+        .concatStr("    i = 0;\n")
+        .concatStr("    while i < n [{ affirm i >= 0; affirm i <= n; }] ~ { i = i + 1; };\n")
+        .concatStr("    return i;\n")
+        .concatStr("};\n").asStr()
+    ) { return fail("write mathpkg/api/api.tersus"); };
+    if !writeStr(joinPathStr(&provReexp, "reexp.tersus"),
+        "pub import mathpkg::api { absVal, negVal };\n"
+    ) { return fail("write mathpkg/reexp/reexp.tersus"); };
+    if !writeStr(joinPathStr(&provPriv, "privmod.tersus"),
+        "fn hidden() -> Int [{ }] [{ affirm return = 777; }] { return 777; };\n"
+    ) { return fail("write mathpkg/privmod/privmod.tersus"); };
+
+    lb1 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &noExtra, &provPkg, String::fromStr("mathpkg"), [
+        String::fromStr("mathpkg::api::absVal"),
+        String::fromStr("mathpkg::api::negVal"),
+        String::fromStr("mathpkg::api::clampPos"),
+        String::fromStr("mathpkg::api::isEvenByte"),
+        String::fromStr("mathpkg::api::readDoubled"),
+        String::fromStr("mathpkg::api::bumpBy"),
+        String::fromStr("mathpkg::api::pickRef"),
+        String::fromStr("mathpkg::api::countTo")
+    ]));
+    if !lb1.ok || !lb1.exitedZero || !lb1.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1: mathpkg lib-build failed", &lb1);
+    };
+    mathKey = lineValue(&lb1.stdout, "ARTIFACT_KEY=");
+    if size(&mathKey.bytes) != 64 {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1: missing ARTIFACT_KEY", &lb1);
+    };
+
+    // Physically DELETE the entire provider source directory!
+    dDelMath = removeTree(&provSrc, 8);
+    if isDir(&provSrc) || isDir(&provPkg) {
+        dRm = removeTree(&work, 8);
+        return fail("Test 1: failed to delete provider source directory");
+    };
+    // Verify the artifact record contains ONLY manifest.rec and object.o (no source or MIR).
+    mathRecDir = joinPathStr(&cacheDir, "native-artifacts-v1/records").concatStr("/").concat(&mathKey);
+    if !isFile(joinPathStr(&mathRecDir, "manifest.rec")) || !isFile(joinPathStr(&mathRecDir, "object.o")) {
+        dRm = removeTree(&work, 8);
+        return fail("Test 1: published artifact missing manifest.rec or object.o");
+    };
+
+    consDir = joinPathStr(&work, "consumers");
+    if !ensureDir(&consDir) { return fail("create consumers dir"); };
+    cons1 = joinPathStr(&consDir, "cons1.tersus");
+    if !writeStr(&cons1,
+        String::fromStr("import mathpkg::api { clampPos, isEvenByte, readDoubled, bumpBy, pickRef, countTo };\n")
+        .concatStr("import mathpkg::reexp { absVal, negVal };\n")
+        .concatStr("fn runAll() -> Int [{ }] [{ affirm return >= 165; }] ~ {\n")
+        .concatStr("    a = negVal(0 - 7);\n")
+        .concatStr("    affirm a = 7;\n")
+        .concatStr("    a2 = absVal(0 - 7);\n")
+        .concatStr("    affirm a2 >= 0;\n")
+        .concatStr("    b = clampPos(a);\n")
+        .concatStr("    affirm b = 107;\n")
+        .concatStr("    ev = isEvenByte(toByte(4));\n")
+        .concatStr("    x = 12;\n")
+        .concatStr("    d = readDoubled(&x);\n")
+        .concatStr("    affirm d = 24;\n")
+        .concatStr("    r = pickRef(&x);\n")
+        .concatStr("    rv = *r;\n")
+        .concatStr("    affirm rv = 12;\n")
+        .concatStr("    v = 5;\n")
+        .concatStr("    nv = bumpBy(&mut v, 9);\n")
+        .concatStr("    affirm v = 14;\n")
+        .concatStr("    affirm nv = 14;\n")
+        .concatStr("    c = countTo(8);\n")
+        .concatStr("    affirm c = 8;\n")
+        .concatStr("    bonus = if ev { 0 } else { 1000 };\n")
+        .concatStr("    return b + d + rv + nv + c + a2 + bonus;\n")
+        .concatStr("};\n")
+        .concatStr("return runAll();\n").asStr()
+    ) { return fail("write cons1.tersus"); };
+
+    mathFlag = [String::fromStr("--native-package"), "mathpkg=".concatString(&mathKey)];
+
+    // 1a. Source-free check
+    outChk1 = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "check", &cons1, &noExtra));
+    if !outChk1.ok || !outChk1.exitedZero || !outChk1.stdout.contains("OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1a: source-free consumer check failed", &outChk1);
+    };
+
+    // 1b. Source-free assumptions
+    outAsm1 = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "assumptions", &cons1, &noExtra));
+    if !outAsm1.ok || !outAsm1.exitedZero || !outAsm1.stdout.contains("No assumptions") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1b: source-free consumer assumptions failed", &outAsm1);
+    };
+
+    // 1c. Source-free build + explicit ET_EXEC audit + direct execution
+    exe1 = joinPathStr(&work, "cons1_exe");
+    outBld1 = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "build", &cons1, [String::fromStr("-o"), clone(exe1)]));
+    if !outBld1.ok || !outBld1.exitedZero || !isFile(&exe1) {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1c: source-free consumer build failed", &outBld1);
+    };
+    elfAud1 = auditElfPath(&exe1);
+    if !elfAud1.ok {
+        dRm = removeTree(&work, 8);
+        return fail("Test 1c: final ET_EXEC audit failed on built consumer binary");
+    };
+    runExe1 = runCmd(&exe1, &noExtra);
+    if !runExe1.ok || !runExe1.exitedZero || !runExe1.stdout.eqStr("172\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1c: built consumer executable output mismatch (expected 172)", &runExe1);
+    };
+
+    // 1d. Source-free run (sealed memfd + ET_EXEC audit)
+    outRun1 = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "run", &cons1, &noExtra));
+    if !outRun1.ok || !outRun1.exitedZero || !outRun1.stdout.eqStr("172\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1d: source-free consumer run failed (expected 172)", &outRun1);
+    };
+
+    // 1e. Negative controls: violated precondition (in check AND assumptions!), unexported function,
+    //     unexported module, ~ in terminating fn, first-class fn value (all with diagnostic stderr checks).
+    consNegPre = joinPathStr(&consDir, "cons_neg_pre.tersus");
+    if !writeStr(&consNegPre, "import mathpkg::api { clampPos };\nreturn clampPos(0 - 1);\n") { return fail("write cons_neg_pre"); };
+    outNegPre = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "check", &consNegPre, &noExtra));
+    if outNegPre.exitedZero || !outNegPre.stderr.contains("Could not prove") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1e: consumer with violated precondition did not fail validation in check", &outNegPre);
+    };
+    // Native `assumptions` MUST also fail on a violated provider precondition!
+    outNegPreAsm = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "assumptions", &consNegPre, &noExtra));
+    if outNegPreAsm.exitedZero || !outNegPreAsm.stderr.contains("Could not prove") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1e: native assumptions unexpectedly succeeded on violated provider precondition", &outNegPreAsm);
+    };
+
+    consNegUnexp = joinPathStr(&consDir, "cons_neg_unexp.tersus");
+    if !writeStr(&consNegUnexp, "import mathpkg::api { secretHelper };\nreturn secretHelper(1);\n") { return fail("write cons_neg_unexp"); };
+    outNegUnexp = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "check", &consNegUnexp, &noExtra));
+    if outNegUnexp.exitedZero || !outNegUnexp.stderr.contains("secretHelper") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1e: importing unexported provider function did not fail with secretHelper diagnostic", &outNegUnexp);
+    };
+
+    consNegPrivMod = joinPathStr(&consDir, "cons_neg_privmod.tersus");
+    if !writeStr(&consNegPrivMod, "import mathpkg::privmod { hidden };\nreturn hidden();\n") { return fail("write cons_neg_privmod"); };
+    outNegPrivMod = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "check", &consNegPrivMod, &noExtra));
+    if outNegPrivMod.exitedZero || !outNegPrivMod.stderr.contains("hidden") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1e: importing unexported provider module function did not fail with hidden diagnostic", &outNegPrivMod);
+    };
+
+    consNegTerm = joinPathStr(&consDir, "cons_neg_term.tersus");
+    if !writeStr(&consNegTerm,
+        String::fromStr("import mathpkg::api { countTo };\n")
+        .concatStr("fn mustTerm(n: Int) -> Int [{ affirm n >= 0; }] [{ }] { return countTo(n); };\n")
+        .concatStr("return mustTerm(3);\n").asStr()
+    ) { return fail("write cons_neg_term"); };
+    outNegTerm = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "check", &consNegTerm, &noExtra));
+    if outNegTerm.exitedZero || !outNegTerm.stderr.contains("Could not prove") || !outNegTerm.stderr.contains("mustTerm") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1e: terminating consumer calling ~ native export did not fail validation in mustTerm", &outNegTerm);
+    };
+
+    consNegFnVal = joinPathStr(&consDir, "cons_neg_fnval.tersus");
+    if !writeStr(&consNegFnVal,
+        String::fromStr("import mathpkg::api { absVal };\n")
+        .concatStr("fn applyIt(f: fn(Int) -> Int, x: Int) -> Int [{ }] [{ }] { return f(x); };\n")
+        .concatStr("return applyIt(absVal, 0 - 4);\n").asStr()
+    ) { return fail("write cons_neg_fnval"); };
+    outNegFnVal = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "check", &consNegFnVal, &noExtra));
+    if outNegFnVal.exitedZero || !outNegFnVal.stderr.contains("function value") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1e: first-class function value of native import did not fail with expected diagnostic", &outNegFnVal);
+    };
+
+    // 1f. Consumer importing std::process { id } (reaching std::sys runtime exports) alongside
+    //     native package import MUST pass check, build (+ ET_EXEC audit + execute), and run!
+    consSys = joinPathStr(&consDir, "cons_std_sys.tersus");
+    if !writeStr(&consSys,
+        String::fromStr("import std::process { id };\n")
+        .concatStr("import mathpkg::api { absVal };\n")
+        .concatStr("p = id();\n")
+        .concatStr("return if p > 0 { absVal(0 - 17) } else { 0 };\n").asStr()
+    ) { return fail("write cons_std_sys"); };
+    outSysChk = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "check", &consSys, &noExtra));
+    if !outSysChk.ok || !outSysChk.exitedZero || !outSysChk.stdout.contains("OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1f: consumer importing std::process + native package failed check", &outSysChk);
+    };
+    exeSys = joinPathStr(&work, "cons_sys_exe");
+    outSysBld = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "build", &consSys, [String::fromStr("-o"), clone(exeSys)]));
+    if !outSysBld.ok || !outSysBld.exitedZero || !isFile(&exeSys) {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1f: consumer importing std::process + native package failed build", &outSysBld);
+    };
+    elfAudSys = auditElfPath(&exeSys);
+    if !elfAudSys.ok {
+        dRm = removeTree(&work, 8);
+        return fail("Test 1f: final ET_EXEC audit failed on std::process consumer binary");
+    };
+    runExeSys = runCmd(&exeSys, &noExtra);
+    if !runExeSys.ok || !runExeSys.exitedZero || !runExeSys.stdout.eqStr("17\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1f: built std::process consumer binary output mismatch (expected 17)", &runExeSys);
+    };
+    outSysRun = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "run", &consSys, &noExtra));
+    if !outSysRun.ok || !outSysRun.exitedZero || !outSysRun.stdout.eqStr("17\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1f: consumer importing std::process + native package failed run (expected 17)", &outSysRun);
+    };
+
+    // =========================================================================
+    // Test 2: Collapsed module -> warm replacement adding an unexported 2nd file
+    //         Short spelling MUST FAIL; full spelling MUST PASS!
+    // =========================================================================
+    colV1Src = joinPathStr(&work, "col_v1_src");
+    colV1Pkg = joinPathStr(&colV1Src, "colpkg");
+    colV1Mod = joinPathStr(&colV1Pkg, "mod");
+    if !ensureDir(&colV1Mod) { return fail("create col_v1_src"); };
+    if !writeStr(joinPathStr(&colV1Pkg, "package.tersus"), "\n") { return fail("write colpkg v1 marker"); };
+    if !writeStr(joinPathStr(&colV1Mod, "mod.tersus"),
+        "fn doubleIt(x: Int) -> Int [{ affirm x >= -1000000; affirm x <= 1000000; }] [{ affirm return = x + x; }] { return x + x; };\n"
+    ) { return fail("write colpkg v1 mod.tersus"); };
+
+    lbCol1 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &noExtra, &colV1Pkg, String::fromStr("colpkg"), [
+        String::fromStr("colpkg::mod::doubleIt")
+    ]));
+    if !lbCol1.ok || !lbCol1.exitedZero || !lbCol1.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 2: colpkg v1 lib-build failed", &lbCol1);
+    };
+    colKey1 = lineValue(&lbCol1.stdout, "ARTIFACT_KEY=");
+    dDelCol1 = removeTree(&colV1Src, 8);
+
+    consColShort = joinPathStr(&consDir, "cons_col_short.tersus");
+    if !writeStr(&consColShort, "import colpkg::mod::doubleIt;\nreturn doubleIt(21);\n") { return fail("write cons_col_short"); };
+    consColShortMod = joinPathStr(&consDir, "cons_col_short_mod.tersus");
+    if !writeStr(&consColShortMod, "import colpkg::mod;\nreturn mod::doubleIt(21);\n") { return fail("write cons_col_short_mod"); };
+    consColFull = joinPathStr(&consDir, "cons_col_full.tersus");
+    if !writeStr(&consColFull, "import colpkg::mod::mod::doubleIt;\nreturn doubleIt(21);\n") { return fail("write cons_col_full"); };
+
+    colFlag1 = [String::fromStr("--native-package"), "colpkg=".concatString(&colKey1)];
+    outColV1Run = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &colFlag1, "run", &consColShort, &noExtra));
+    if !outColV1Run.ok || !outColV1Run.exitedZero || !outColV1Run.stdout.eqStr("42\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 2: colpkg v1 collapsed short spelling run failed", &outColV1Run);
+    };
+    outColV1ModRun = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &colFlag1, "run", &consColShortMod, &noExtra));
+    if !outColV1ModRun.ok || !outColV1ModRun.exitedZero || !outColV1ModRun.stdout.eqStr("42\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 2: colpkg v1 collapsed mod::doubleIt run failed", &outColV1ModRun);
+    };
+
+    // Rebuild colpkg v2 adding an unexported second file mod/extra.tersus (disabling collapse!)
+    colV2Src = joinPathStr(&work, "col_v2_src");
+    colV2Pkg = joinPathStr(&colV2Src, "colpkg");
+    colV2Mod = joinPathStr(&colV2Pkg, "mod");
+    if !ensureDir(&colV2Mod) { return fail("create col_v2_src"); };
+    if !writeStr(joinPathStr(&colV2Pkg, "package.tersus"), "\n") { return fail("write colpkg v2 marker"); };
+    if !writeStr(joinPathStr(&colV2Mod, "mod.tersus"),
+        "fn doubleIt(x: Int) -> Int [{ affirm x >= -1000000; affirm x <= 1000000; }] [{ affirm return = x + x; }] { return x + x; };\n"
+    ) { return fail("write colpkg v2 mod.tersus"); };
+    if !writeStr(joinPathStr(&colV2Mod, "extra.tersus"),
+        "fn internalOnly() -> Int [{ }] [{ affirm return = 1; }] { return 1; };\n"
+    ) { return fail("write colpkg v2 extra.tersus"); };
+
+    lbCol2 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &noExtra, &colV2Pkg, String::fromStr("colpkg"), [
+        String::fromStr("colpkg::mod::mod::doubleIt")
+    ]));
+    if !lbCol2.ok || !lbCol2.exitedZero || !lbCol2.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 2: colpkg v2 lib-build failed", &lbCol2);
+    };
+    colKey2 = lineValue(&lbCol2.stdout, "ARTIFACT_KEY=");
+    dDelCol2 = removeTree(&colV2Src, 8);
+    if colKey1 = colKey2 {
+        dRm = removeTree(&work, 8);
+        return fail("Test 2: adding unexported second file did not change ARTIFACT_KEY");
+    };
+
+    colFlag2 = [String::fromStr("--native-package"), "colpkg=".concatString(&colKey2)];
+    outColV2Short = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &colFlag2, "check", &consColShort, &noExtra));
+    if outColV2Short.exitedZero || !outColV2Short.stderr.contains("single-file collapse no longer applies") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 2: warm consumer short spelling did not fail with collapse diagnostic", &outColV2Short);
+    };
+    outColV2ShortMod = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &colFlag2, "check", &consColShortMod, &noExtra));
+    if outColV2ShortMod.exitedZero || !outColV2ShortMod.stderr.contains("doubleIt") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 2: warm consumer mod::doubleIt did not fail with expected diagnostic", &outColV2ShortMod);
+    };
+    outColV2Full = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &colFlag2, "run", &consColFull, &noExtra));
+    if !outColV2Full.ok || !outColV2Full.exitedZero || !outColV2Full.stdout.eqStr("42\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 2: full file-qualified spelling failed on expanded colpkg v2", &outColV2Full);
+    };
+
+    // =========================================================================
+    // Test 3: Competing root ambiguity & package name mismatch
+    // =========================================================================
+    dummyRoot = joinPathStr(&work, "dummy_root");
+    if !ensureDir(&dummyRoot) { return fail("create dummy_root"); };
+    if !writeStr(joinPathStr(&dummyRoot, "package.tersus"), "\n") { return fail("write dummy_root marker"); };
+
+    compFlags1 = [
+        String::fromStr("--package-root"),
+        "mathpkg=".concatString(&dummyRoot),
+        String::fromStr("--native-package"),
+        "mathpkg=".concatString(&mathKey),
+    ];
+    outComp1 = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &compFlags1, "check", &cons1, &noExtra));
+    if outComp1.exitedZero || !outComp1.stderr.contains("conflicting roots") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3: --package-root + --native-package competing roots did not fail with conflicting roots", &outComp1);
+    };
+
+    compFlags2 = [
+        String::fromStr("--native-package"),
+        "mathpkg=".concatString(&mathKey),
+        String::fromStr("--native-package"),
+        "mathpkg=".concatString(&mathKey),
+    ];
+    outComp2 = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &compFlags2, "check", &cons1, &noExtra));
+    if outComp2.exitedZero || !outComp2.stderr.contains("duplicate --native-package") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3: duplicate --native-package did not fail with duplicate diagnostic", &outComp2);
+    };
+
+    compFlagsMismatch = [String::fromStr("--native-package"), "wrongpkg=".concatString(&mathKey)];
+    outCompMismatch = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &compFlagsMismatch, "check", &cons1, &noExtra));
+    if outCompMismatch.exitedZero || !outCompMismatch.stderr.contains("name mismatch") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3: --native-package name mismatch did not fail with name mismatch diagnostic", &outCompMismatch);
+    };
+
+    compFlagsStd = [String::fromStr("--native-package"), "std=".concatString(&mathKey)];
+    outCompStd = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &compFlagsStd, "check", &cons1, &noExtra));
+    if outCompStd.exitedZero || !outCompStd.stderr.contains("cannot override std") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3: --native-package std override did not fail with expected diagnostic", &outCompStd);
+    };
+
+    // Competing sibling directory next to consumer package
+    sibWork = joinPathStr(&work, "sib_conflict");
+    sibCons = joinPathStr(&sibWork, "app");
+    sibMath = joinPathStr(&sibWork, "mathpkg");
+    if !ensureDir(&sibCons) || !ensureDir(&sibMath) { return fail("create sib_conflict dirs"); };
+    if !writeStr(joinPathStr(&sibCons, "package.tersus"), "\n") { return fail("write sib app marker"); };
+    if !writeStr(joinPathStr(&sibMath, "package.tersus"), "\n") { return fail("write sib mathpkg marker"); };
+    sibEntry = joinPathStr(&sibCons, "main.tersus");
+    if !writeStr(&sibEntry, "import mathpkg::api { absVal };\nreturn absVal(0 - 3);\n") { return fail("write sib main"); };
+    outCompSib = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "check", &sibEntry, &noExtra));
+    if outCompSib.exitedZero || !outCompSib.stderr.contains("conflicting roots") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3: competing sibling source package root did not fail with conflicting roots", &outCompSib);
+    };
+
+    // Competing entry package root (entry lives in a package named `mathpkg` while `--native-package mathpkg=...` is passed)
+    entWork = joinPathStr(&work, "entry_conflict");
+    entPkg = joinPathStr(&entWork, "mathpkg");
+    if !ensureDir(&entPkg) { return fail("create entry_conflict/mathpkg"); };
+    if !writeStr(joinPathStr(&entPkg, "package.tersus"), "\n") { return fail("write entry_conflict marker"); };
+    entMain = joinPathStr(&entPkg, "main.tersus");
+    if !writeStr(&entMain, "return 1;\n") { return fail("write entry_conflict main"); };
+    outCompEnt = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "check", &entMain, &noExtra));
+    if outCompEnt.exitedZero || !outCompEnt.stderr.contains("--native-package and entry package") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3: competing entry package root did not fail with entry package conflict", &outCompEnt);
+    };
+
+    // =========================================================================
+    // Test 4: Duplicate @lang("eq") across provider+consumer AND providerA+providerB
+    // =========================================================================
+    langSrc = joinPathStr(&work, "lang_src");
+    langADir = joinPathStr(&langSrc, "langa");
+    langAApi = joinPathStr(&langADir, "api");
+    langBDir = joinPathStr(&langSrc, "langb");
+    langBApi = joinPathStr(&langBDir, "api");
+    if !ensureDir(&langAApi) || !ensureDir(&langBApi) { return fail("create lang dirs"); };
+    if !writeStr(joinPathStr(&langADir, "package.tersus"), "noPrelude = true;\n") { return fail("write langa marker"); };
+    if !writeStr(joinPathStr(&langAApi, "api.tersus"),
+        String::fromStr("@lang(\"eq\")\n")
+        .concatStr("trait EqA { fn eq(self: &Self, other: &Self) -> Bool [{ }] [{ }]; };\n")
+        .concatStr("fn fa(x: Int) -> Int [{ affirm x >= -1000000; affirm x <= 1000000; }] [{ affirm return = x + 1; }] { return x + 1; };\n").asStr()
+    ) { return fail("write langa/api/api.tersus"); };
+    if !writeStr(joinPathStr(&langBDir, "package.tersus"), "noPrelude = true;\n") { return fail("write langb marker"); };
+    if !writeStr(joinPathStr(&langBApi, "api.tersus"),
+        String::fromStr("@lang(\"eq\")\n")
+        .concatStr("trait EqB { fn eq(self: &Self, other: &Self) -> Bool [{ }] [{ }]; };\n")
+        .concatStr("fn fb(x: Int) -> Int [{ affirm x >= -1000000; affirm x <= 1000000; }] [{ affirm return = x + 2; }] { return x + 2; };\n").asStr()
+    ) { return fail("write langb/api/api.tersus"); };
+
+    lbLangA = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &noExtra, &langADir, String::fromStr("langa"), [
+        String::fromStr("langa::api::fa")
+    ]));
+    if !lbLangA.ok || !lbLangA.exitedZero || !lbLangA.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 4: langa lib-build failed", &lbLangA);
+    };
+    langAKey = lineValue(&lbLangA.stdout, "ARTIFACT_KEY=");
+
+    lbLangB = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &noExtra, &langBDir, String::fromStr("langb"), [
+        String::fromStr("langb::api::fb")
+    ]));
+    if !lbLangB.ok || !lbLangB.exitedZero || !lbLangB.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 4: langb lib-build failed", &lbLangB);
+    };
+    langBKey = lineValue(&lbLangB.stdout, "ARTIFACT_KEY=");
+    dDelLang = removeTree(&langSrc, 8);
+
+    // 4a. Provider + consumer duplicate @lang("eq") (consumer defines its own @lang("eq") under --no-prelude)
+    consLangPC = joinPathStr(&consDir, "cons_lang_pc.tersus");
+    if !writeStr(&consLangPC,
+        String::fromStr("import langa::api { fa };\n")
+        .concatStr("@lang(\"eq\")\n")
+        .concatStr("trait ConsEq { fn eq(self: &Self, other: &Self) -> Bool [{ }] [{ }]; };\n")
+        .concatStr("return fa(5);\n").asStr()
+    ) { return fail("write cons_lang_pc"); };
+    langPCFlags = [
+        String::fromStr("--no-prelude"),
+        String::fromStr("--native-package"),
+        "langa=".concatString(&langAKey),
+    ];
+    outLangPCChk = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &langPCFlags, "check", &consLangPC, &noExtra));
+    if outLangPCChk.exitedZero || !outLangPCChk.stderr.contains("duplicate @lang(\"eq\")") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 4a: duplicate @lang(\"eq\") across provider + consumer was not refused", &outLangPCChk);
+    };
+    outLangPCAsm = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &langPCFlags, "assumptions", &consLangPC, &noExtra));
+    if outLangPCAsm.exitedZero || !outLangPCAsm.stderr.contains("duplicate @lang(\"eq\")") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 4a: duplicate @lang(\"eq\") across provider + consumer was not refused in assumptions", &outLangPCAsm);
+    };
+
+    // 4b. Provider + consumer (with std prelude's @lang("eq")) duplicate @lang("eq")
+    consLangStd = joinPathStr(&consDir, "cons_lang_std.tersus");
+    if !writeStr(&consLangStd, "import langa::api { fa };\nreturn fa(5);\n") { return fail("write cons_lang_std"); };
+    langStdFlags = [String::fromStr("--native-package"), "langa=".concatString(&langAKey)];
+    outLangStd = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &langStdFlags, "check", &consLangStd, &noExtra));
+    if outLangStd.exitedZero || !outLangStd.stderr.contains("duplicate @lang(\"eq\")") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 4b: duplicate @lang(\"eq\") across provider + std prelude was not refused", &outLangStd);
+    };
+
+    // 4c. Provider A + Provider B duplicate @lang("eq") (with --no-prelude consumer declaring no @lang)
+    consLangPP = joinPathStr(&consDir, "cons_lang_pp.tersus");
+    if !writeStr(&consLangPP,
+        String::fromStr("import langa::api { fa };\n")
+        .concatStr("import langb::api { fb };\n")
+        .concatStr("return fa(1) + fb(2);\n").asStr()
+    ) { return fail("write cons_lang_pp"); };
+    langPPFlags = [
+        String::fromStr("--no-prelude"),
+        String::fromStr("--native-package"),
+        "langa=".concatString(&langAKey),
+        String::fromStr("--native-package"),
+        "langb=".concatString(&langBKey),
+    ];
+    outLangPP = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &langPPFlags, "check", &consLangPP, &noExtra));
+    if outLangPP.exitedZero || !outLangPP.stderr.contains("duplicate @lang(\"eq\")") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 4c: duplicate @lang(\"eq\") across provider A + provider B was not refused", &outLangPP);
+    };
+    outLangPPRun = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &langPPFlags, "run", &consLangPP, &noExtra));
+    if outLangPPRun.exitedZero || !outLangPPRun.stderr.contains("duplicate @lang(\"eq\")") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 4c: duplicate @lang(\"eq\") across provider A + provider B was not refused in run", &outLangPPRun);
+    };
+
+    // =========================================================================
+    // Test 5: Two providers sharing identical vs conflicting private dependency
+    // =========================================================================
+    depSrc = joinPathStr(&work, "shared_dep_src");
+    privV1 = joinPathStr(&depSrc, "priv_v1");
+    privV1Api = joinPathStr(&privV1, "api");
+    privV2 = joinPathStr(&depSrc, "priv_v2");
+    privV2Api = joinPathStr(&privV2, "api");
+    paDir = joinPathStr(&depSrc, "prova");
+    paApi = joinPathStr(&paDir, "api");
+    pbDir = joinPathStr(&depSrc, "provb");
+    pbApi = joinPathStr(&pbDir, "api");
+    if !ensureDir(&privV1Api) || !ensureDir(&privV2Api) || !ensureDir(&paApi) || !ensureDir(&pbApi) {
+        return fail("create shared dep dirs");
+    };
+    if !writeStr(joinPathStr(&privV1, "package.tersus"), "\n") { return fail("write priv_v1 marker"); };
+    if !writeStr(joinPathStr(&privV1Api, "api.tersus"),
+        "fn offset() -> Int [{ }] [{ affirm return = 10; }] { return 10; };\n"
+    ) { return fail("write priv_v1/api/api.tersus"); };
+    if !writeStr(joinPathStr(&privV2, "package.tersus"), "\n") { return fail("write priv_v2 marker"); };
+    if !writeStr(joinPathStr(&privV2Api, "api.tersus"),
+        "fn offset() -> Int [{ }] [{ affirm return = 99; }] { return 99; };\n"
+    ) { return fail("write priv_v2/api/api.tersus"); };
+    if !writeStr(joinPathStr(&paDir, "package.tersus"), "\n") { return fail("write prova marker"); };
+    if !writeStr(joinPathStr(&paApi, "api.tersus"),
+        String::fromStr("import priv::api { offset };\n")
+        .concatStr("fn addA(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000000; }] [{ affirm return = x + 10; }] { return x + offset(); };\n").asStr()
+    ) { return fail("write prova/api/api.tersus"); };
+    if !writeStr(joinPathStr(&pbDir, "package.tersus"), "\n") { return fail("write provb marker"); };
+    if !writeStr(joinPathStr(&pbApi, "api.tersus"),
+        String::fromStr("import priv::api { offset };\n")
+        .concatStr("fn addB(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000000; }] [{ affirm return >= x; affirm return <= x + 1000; }] { return x + offset(); };\n").asStr()
+    ) { return fail("write provb/api/api.tersus"); };
+
+    prPrivV1 = [String::fromStr("--package-root"), "priv=".concatString(&privV1)];
+    prPrivV2 = [String::fromStr("--package-root"), "priv=".concatString(&privV2)];
+
+    lbPA = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &prPrivV1, &paDir, String::fromStr("prova"), [
+        String::fromStr("prova::api::addA")
+    ]));
+    if !lbPA.ok || !lbPA.exitedZero || !lbPA.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5: prova lib-build failed", &lbPA);
+    };
+    keyPA = lineValue(&lbPA.stdout, "ARTIFACT_KEY=");
+
+    lbPBMatch = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &prPrivV1, &pbDir, String::fromStr("provb"), [
+        String::fromStr("provb::api::addB")
+    ]));
+    if !lbPBMatch.ok || !lbPBMatch.exitedZero || !lbPBMatch.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5: provb (matching priv v1) lib-build failed", &lbPBMatch);
+    };
+    keyPBMatch = lineValue(&lbPBMatch.stdout, "ARTIFACT_KEY=");
+
+    lbPBConflict = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &prPrivV2, &pbDir, String::fromStr("provb"), [
+        String::fromStr("provb::api::addB")
+    ]));
+    if !lbPBConflict.ok || !lbPBConflict.exitedZero || !lbPBConflict.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5: provb (conflicting priv v2) lib-build failed", &lbPBConflict);
+    };
+    keyPBConflict = lineValue(&lbPBConflict.stdout, "ARTIFACT_KEY=");
+    dDelDepSrc = removeTree(&depSrc, 8);
+
+    consTwoProv = joinPathStr(&consDir, "cons_two_prov.tersus");
+    if !writeStr(&consTwoProv,
+        String::fromStr("import prova::api { addA };\n")
+        .concatStr("import provb::api { addB };\n")
+        .concatStr("return addA(3) + addB(4);\n").asStr()
+    ) { return fail("write cons_two_prov"); };
+
+    // 5a. Identical private dependency generation -> MUST PASS and return (3+10)+(4+10) = 27!
+    flagsMatch = [
+        String::fromStr("--native-package"),
+        "prova=".concatString(&keyPA),
+        String::fromStr("--native-package"),
+        "provb=".concatString(&keyPBMatch),
+    ];
+    outTwoMatch = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &flagsMatch, "run", &consTwoProv, &noExtra));
+    if !outTwoMatch.ok || !outTwoMatch.exitedZero || !outTwoMatch.stdout.eqStr("27\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5a: two providers sharing identical private dep failed (expected 27)", &outTwoMatch);
+    };
+
+    // 5b. Conflicting private dependency generation -> MUST BE REFUSED across check / run / assumptions!
+    flagsConflict = [
+        String::fromStr("--native-package"),
+        "prova=".concatString(&keyPA),
+        String::fromStr("--native-package"),
+        "provb=".concatString(&keyPBConflict),
+    ];
+    outTwoConfChk = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &flagsConflict, "check", &consTwoProv, &noExtra));
+    if outTwoConfChk.exitedZero || !outTwoConfChk.stderr.contains("conflicting logical dependency generation") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5b: two providers with conflicting private dep were not refused in check", &outTwoConfChk);
+    };
+    outTwoConfRun = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &flagsConflict, "run", &consTwoProv, &noExtra));
+    if outTwoConfRun.exitedZero || !outTwoConfRun.stderr.contains("conflicting logical dependency generation") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5b: two providers with conflicting private dep were not refused in run", &outTwoConfRun);
+    };
+    outTwoConfAsm = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &flagsConflict, "assumptions", &consTwoProv, &noExtra));
+    if outTwoConfAsm.exitedZero || !outTwoConfAsm.stderr.contains("conflicting logical dependency generation") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5b: two providers with conflicting private dep were not refused in assumptions", &outTwoConfAsm);
+    };
+
+    // 5c. Direct provider-on-provider generation conflict: provX v2 + provY built against provX v1 -> REFUSED!
+    chainSrc = joinPathStr(&work, "chain_dep_src");
+    pxV1 = joinPathStr(&chainSrc, "provx_v1");
+    pxV1Api = joinPathStr(&pxV1, "api");
+    pxV2 = joinPathStr(&chainSrc, "provx_v2");
+    pxV2Api = joinPathStr(&pxV2, "api");
+    pyDir = joinPathStr(&chainSrc, "provy");
+    pyApi = joinPathStr(&pyDir, "api");
+    if !ensureDir(&pxV1Api) || !ensureDir(&pxV2Api) || !ensureDir(&pyApi) { return fail("create chain_dep_src"); };
+    if !writeStr(joinPathStr(&pxV1, "package.tersus"), "\n") { return fail("write pxV1 marker"); };
+    if !writeStr(joinPathStr(&pxV1Api, "api.tersus"),
+        "fn baseVal(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000000; }] [{ affirm return >= x; affirm return <= x + 10; }] { return x + 1; };\n"
+    ) { return fail("write pxV1 api"); };
+    if !writeStr(joinPathStr(&pxV2, "package.tersus"), "\n") { return fail("write pxV2 marker"); };
+    if !writeStr(joinPathStr(&pxV2Api, "api.tersus"),
+        "fn baseVal(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000000; }] [{ affirm return >= x; affirm return <= x + 10; }] { return x + 2; };\n"
+    ) { return fail("write pxV2 api"); };
+    if !writeStr(joinPathStr(&pyDir, "package.tersus"), "\n") { return fail("write provy marker"); };
+    if !writeStr(joinPathStr(&pyApi, "api.tersus"),
+        String::fromStr("import provx::api { baseVal };\n")
+        .concatStr("fn wrapVal(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000000; }] [{ affirm return >= x; affirm return <= x + 10; }] { return baseVal(x); };\n").asStr()
+    ) { return fail("write provy api"); };
+
+    lbPxV2 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &noExtra, &pxV2, String::fromStr("provx"), [
+        String::fromStr("provx::api::baseVal")
+    ]));
+    if !lbPxV2.ok || !lbPxV2.exitedZero || !lbPxV2.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5c: provx v2 lib-build failed", &lbPxV2);
+    };
+    keyPxV2 = lineValue(&lbPxV2.stdout, "ARTIFACT_KEY=");
+
+    prPxV1 = [String::fromStr("--package-root"), "provx=".concatString(&pxV1)];
+    lbPy = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &prPxV1, &pyDir, String::fromStr("provy"), [
+        String::fromStr("provy::api::wrapVal")
+    ]));
+    if !lbPy.ok || !lbPy.exitedZero || !lbPy.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5c: provy (against provx v1) lib-build failed", &lbPy);
+    };
+    keyPy = lineValue(&lbPy.stdout, "ARTIFACT_KEY=");
+    dDelChain = removeTree(&chainSrc, 8);
+
+    consChain = joinPathStr(&consDir, "cons_chain.tersus");
+    if !writeStr(&consChain,
+        String::fromStr("import provx::api { baseVal };\n")
+        .concatStr("import provy::api { wrapVal };\n")
+        .concatStr("return baseVal(1) + wrapVal(2);\n").asStr()
+    ) { return fail("write cons_chain"); };
+    flagsChainConf = [
+        String::fromStr("--native-package"),
+        "provx=".concatString(&keyPxV2),
+        String::fromStr("--native-package"),
+        "provy=".concatString(&keyPy),
+    ];
+    outChainConf = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &flagsChainConf, "check", &consChain, &noExtra));
+    if outChainConf.exitedZero || !outChainConf.stderr.contains("conflicting logical dependency generation") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5c: provx v2 + provy(provx v1) own-package generation conflict was not refused", &outChainConf);
+    };
+
+    // 5d. Nested-module (`a::b` vs `c::d`) end-to-end provider + overlapping trait impl & type coherence refusal!
+    nestSrc = joinPathStr(&work, "nest_impl_src");
+    npA = joinPathStr(&nestSrc, "npa");
+    npAMod = joinPathStr(&npA, "a/b");
+    if !ensureDir(&npAMod) { return fail("create nest_impl_src"); };
+    if !writeStr(joinPathStr(&npA, "package.tersus"), "\n") { return fail("write npa marker"); };
+    if !writeStr(joinPathStr(&npAMod, "b.tersus"),
+        String::fromStr("trait Tag { fn tag(self: &Self) -> Int [{ }] [{ }]; };\n")
+        .concatStr("impl Tag for Int { fn tag(self: &Self) -> Int [{ }] [{ affirm return = 11; }] { return 11; }; };\n")
+        .concatStr("fn runA(x: Int) -> Int [{ }] [{ affirm return = 11; }] { return Tag::tag(&x); };\n").asStr()
+    ) { return fail("write npa/a/b/b.tersus"); };
+
+    lbNpA = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &noExtra, &npA, String::fromStr("npa"), [
+        String::fromStr("npa::a::b::runA")
+    ]));
+    if !lbNpA.ok || !lbNpA.exitedZero || !lbNpA.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5d: npa nested-module lib-build failed", &lbNpA);
+    };
+    keyNpA = lineValue(&lbNpA.stdout, "ARTIFACT_KEY=");
+    dDelNest = removeTree(&nestSrc, 8);
+
+    consNest = joinPathStr(&consDir, "cons_nest.tersus");
+    if !writeStr(&consNest, "import npa::a::b { runA };\nreturn runA(0);\n") { return fail("write cons_nest"); };
+    flagsNest = [String::fromStr("--native-package"), "npa=".concatString(&keyNpA)];
+    outNestRun = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &flagsNest, "run", &consNest, &noExtra));
+    if !outNestRun.ok || !outNestRun.exitedZero || !outNestRun.stdout.eqStr("11\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5d: nested-module npa::a::b source-free run failed", &outNestRun);
+    };
+
+    // Direct discriminating check: two providers with nested modules `a::b` vs `c::d` declaring the
+    // same canonical impl/type MUST be refused (proves `|` separator does not corrupt `a::b` keys!).
+    emptyOb = ObligationSummary {
+        exportCount: 0, bodyCount: 0, coveredCount: 0, genericCount: 0,
+        ruleCount: 0, witnessCount: 0, bridgeCount: 0, checkedFrameCount: 0,
+        ledgerDigest: String::new()
+    };
+    pkgImplA = LoadedNativePackage {
+        packageName: String::fromStr("npa"), artifactKey: String::new(), objectPath: String::new(),
+        objectSha: String::new(), objectBytes: String::new(),
+        resolver: ResolverInventory { packages: [] },
+        contributions: GlobalContributions {
+            langItems: [], types: [],
+            impls: [String::fromStr("npa|a::b|<Int as shared$x$y$Tag>::tag")],
+            ownership: [], instances: [], conversions: [], specializations: [], depGenerations: [],
+            digest: String::new()
+        },
+        assumptions: [], obligations: clone(emptyOb), exports: []
+    };
+    pkgImplB = LoadedNativePackage {
+        packageName: String::fromStr("npb"), artifactKey: String::new(), objectPath: String::new(),
+        objectSha: String::new(), objectBytes: String::new(),
+        resolver: ResolverInventory { packages: [] },
+        contributions: GlobalContributions {
+            langItems: [], types: [],
+            impls: [String::fromStr("npb|c::d|<Int as shared$x$y$Tag>::tag")],
+            ownership: [], instances: [], conversions: [], specializations: [], depGenerations: [],
+            digest: String::new()
+        },
+        assumptions: [], obligations: clone(emptyOb), exports: []
+    };
+    let emptyConsUnits: List<ElaboratedUnit> = [];
+    emptyProg = noFull();
+    cohImplRes = checkGlobalCoherence([pkgImplA, pkgImplB], &emptyConsUnits, &emptyProg);
+    if cohImplRes is Result::Ok || !(cohImplRes as Result::Err).error.contains("global coherence: conflicting impl") {
+        dRm = removeTree(&work, 8);
+        return fail("Test 5d: nested-module a::b vs c::d overlapping impl was not refused by checkGlobalCoherence");
+    };
+    pkgTypeA = LoadedNativePackage {
+        packageName: String::fromStr("npa"), artifactKey: String::new(), objectPath: String::new(),
+        objectSha: String::new(), objectBytes: String::new(),
+        resolver: ResolverInventory { packages: [] },
+        contributions: GlobalContributions {
+            langItems: [],
+            types: [String::fromStr("npa|a::b|shared$x$y$Item")],
+            impls: [], ownership: [], instances: [], conversions: [], specializations: [], depGenerations: [],
+            digest: String::new()
+        },
+        assumptions: [], obligations: clone(emptyOb), exports: []
+    };
+    pkgTypeB = LoadedNativePackage {
+        packageName: String::fromStr("npb"), artifactKey: String::new(), objectPath: String::new(),
+        objectSha: String::new(), objectBytes: String::new(),
+        resolver: ResolverInventory { packages: [] },
+        contributions: GlobalContributions {
+            langItems: [],
+            types: [String::fromStr("npb|c::d|shared$x$y$Item")],
+            impls: [], ownership: [], instances: [], conversions: [], specializations: [], depGenerations: [],
+            digest: String::new()
+        },
+        assumptions: [], obligations: emptyOb, exports: []
+    };
+    cohTypeRes = checkGlobalCoherence([pkgTypeA, pkgTypeB], &emptyConsUnits, &emptyProg);
+    if cohTypeRes is Result::Ok || !(cohTypeRes as Result::Err).error.contains("global coherence: conflicting type declaration") {
+        dRm = removeTree(&work, 8);
+        return fail("Test 5d: nested-module a::b vs c::d conflicting type was not refused by checkGlobalCoherence");
+    };
+
+    // 5e. Modified custom --std-root on consumer vs provider (with default std caching enabled,
+    //     NOT TERSUS_NO_STD_CACHE=1) MUST be refused by checkDependencyGenerationOverlap!
+    modStdRoot = joinPathStr(&work, "mod_std");
+    cpOut = runCmd(String::fromStr("/bin/cp"), [String::fromStr("-R"), joinPathStr(&repoRoot, "lib/std"), clone(modStdRoot)]);
+    if !cpOut.ok || !cpOut.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5e: could not copy lib/std for modified --std-root test", &cpOut);
+    };
+    modEqPath = joinPathStr(&modStdRoot, "eq/eq.tersus");
+    modEqRd = readFileAll(&modEqPath);
+    if !modEqRd.ok {
+        dRm = removeTree(&work, 8);
+        return fail("Test 5e: could not read copied std/eq/eq.tersus");
+    };
+    modEqBody = modEqRd.value.concatStr("\nfn d4aStdGenMarker(n: Int) -> Int [{ affirm n >= 0; affirm n <= 1000000; }] [{ affirm return = n + 1; }] { return n + 1; };\n");
+    if !writeFileMode(&modEqPath, &modEqBody, 420) {
+        dRm = removeTree(&work, 8);
+        return fail("Test 5e: could not write modified std/eq/eq.tersus");
+    };
+    flagsModStd = [
+        String::fromStr("--std-root"),
+        clone(modStdRoot),
+        String::fromStr("--native-package"),
+        "mathpkg=".concatString(&mathKey),
+    ];
+    outModStd = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &flagsModStd, "check", &cons1, &noExtra));
+    if outModStd.exitedZero || !outModStd.stderr.contains("conflicting logical dependency generation") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5e: modified custom --std-root with default std cache enabled was not refused", &outModStd);
+    };
+
+    // =========================================================================
+    // Test 6: Invalid same-interface replacement with warm consumer + Recovery
+    // =========================================================================
+    mathObjPath = joinPathStr(&mathRecDir, "object.o");
+    origObjRd = readFileAll(&mathObjPath);
+    if !origObjRd.ok {
+        dRm = removeTree(&work, 8);
+        return fail("Test 6: could not read valid mathpkg object.o");
+    };
+    origObjBytes = origObjRd.value;
+
+    // 6a. Corrupt object.o in place under the SAME key with the warm cache -> MUST FAIL!
+    dRmObj = removeFile(mathObjPath.asStr());
+    if !writeStr(&mathObjPath, "CORRUPT_OBJECT_BYTES_FOR_D4A_TEST") {
+        dRm = removeTree(&work, 8);
+        return fail("Test 6a: could not write corrupted object.o");
+    };
+    outTamperChk = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "check", &cons1, &noExtra));
+    if outTamperChk.exitedZero || !outTamperChk.stderr.contains("SHA-256") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 6a: warm consumer check did not fail with SHA-256 mismatch on corrupted object.o", &outTamperChk);
+    };
+    outTamperRun = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "run", &cons1, &noExtra));
+    if outTamperRun.exitedZero || !outTamperRun.stderr.contains("SHA-256") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 6a: warm consumer run did not fail with SHA-256 mismatch on corrupted object.o", &outTamperRun);
+    };
+
+    // 6b. Forged same-interface artifact key (manifest with valid SHA key but duplicate singleton field) -> MUST FAIL!
+    origManRd = readFileAll(joinPathStr(&mathRecDir, "manifest.rec"));
+    if !origManRd.ok {
+        dRm = removeTree(&work, 8);
+        return fail("Test 6b: could not read mathpkg manifest.rec");
+    };
+    forgedMan = origManRd.value.concatStr("clang_path=/nonexistent/forged\n");
+    forgedKey = sha256String(&forgedMan);
+    forgedDir = joinPathStr(&cacheDir, "native-artifacts-v1/records").concatStr("/").concat(&forgedKey);
+    if !ensureDir(&forgedDir) { return fail("Test 6b: create forgedDir"); };
+    if !writeFileMode(joinPathStr(&forgedDir, "manifest.rec"), &forgedMan, 420)
+        || !writeFileMode(joinPathStr(&forgedDir, "object.o"), &origObjBytes, 420)
+    {
+        return fail("Test 6b: write forged record");
+    };
+    forgedFlag = [String::fromStr("--native-package"), "mathpkg=".concatString(&forgedKey)];
+    outForged = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &forgedFlag, "check", &cons1, &noExtra));
+    if outForged.exitedZero || !outForged.stderr.contains("duplicate singleton field") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 6b: forged duplicate-singleton same-interface artifact did not fail with expected diagnostic", &outForged);
+    };
+
+    // 6c. Recovery: restore exact valid object.o -> check / build / run MUST RECOVER cleanly!
+    dRmCorrupt = removeFile(mathObjPath.asStr());
+    if !writeFileMode(&mathObjPath, &origObjBytes, 292) {
+        dRm = removeTree(&work, 8);
+        return fail("Test 6c: could not restore valid object.o");
+    };
+    outRecovChk = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "check", &cons1, &noExtra));
+    if !outRecovChk.ok || !outRecovChk.exitedZero || !outRecovChk.stdout.contains("OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 6c: recovery check failed after restoring valid artifact", &outRecovChk);
+    };
+    outRecovRun = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &mathFlag, "run", &cons1, &noExtra));
+    if !outRecovRun.ok || !outRecovRun.exitedZero || !outRecovRun.stdout.eqStr("172\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 6c: recovery run failed after restoring valid artifact", &outRecovRun);
+    };
+
+    // =========================================================================
+    // Test 7: Changed assumptions (v1 clean -> v2 adds assume + axiom on warm consumer)
+    // =========================================================================
+    asmV1Src = joinPathStr(&work, "asm_v1_src");
+    asmV1Pkg = joinPathStr(&asmV1Src, "asmpkg");
+    asmV1Api = joinPathStr(&asmV1Pkg, "api");
+    if !ensureDir(&asmV1Api) { return fail("create asm_v1_src"); };
+    if !writeStr(joinPathStr(&asmV1Pkg, "package.tersus"), "\n") { return fail("write asmpkg v1 marker"); };
+    if !writeStr(joinPathStr(&asmV1Api, "api.tersus"),
+        "fn trustVal(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }] { return x; };\n"
+    ) { return fail("write asmpkg v1 api.tersus"); };
+
+    lbAsm1 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &noExtra, &asmV1Pkg, String::fromStr("asmpkg"), [
+        String::fromStr("asmpkg::api::trustVal")
+    ]));
+    if !lbAsm1.ok || !lbAsm1.exitedZero || !lbAsm1.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 7: asmpkg v1 lib-build failed", &lbAsm1);
+    };
+    asmKey1 = lineValue(&lbAsm1.stdout, "ARTIFACT_KEY=");
+    dDelAsm1 = removeTree(&asmV1Src, 8);
+
+    consAsm = joinPathStr(&consDir, "cons_asm.tersus");
+    if !writeStr(&consAsm, "import asmpkg::api { trustVal };\nreturn trustVal(19);\n") { return fail("write cons_asm"); };
+    asmFlag1 = [String::fromStr("--native-package"), "asmpkg=".concatString(&asmKey1)];
+    outAsmV1 = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &asmFlag1, "assumptions", &consAsm, &noExtra));
+    if !outAsmV1.ok || !outAsmV1.exitedZero || !outAsmV1.stdout.contains("No assumptions") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 7: asmpkg v1 assumptions expected No assumptions", &outAsmV1);
+    };
+    outAsmV1Run = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &asmFlag1, "run", &consAsm, &noExtra));
+    if !outAsmV1Run.ok || !outAsmV1Run.exitedZero || !outAsmV1Run.stdout.eqStr("19\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 7: asmpkg v1 run failed", &outAsmV1Run);
+    };
+
+    // Rebuild asmpkg v2 with SAME signature/interface, adding assume + axiom!
+    asmV2Src = joinPathStr(&work, "asm_v2_src");
+    asmV2Pkg = joinPathStr(&asmV2Src, "asmpkg");
+    asmV2Api = joinPathStr(&asmV2Pkg, "api");
+    if !ensureDir(&asmV2Api) { return fail("create asm_v2_src"); };
+    if !writeStr(joinPathStr(&asmV2Pkg, "package.tersus"), "\n") { return fail("write asmpkg v2 marker"); };
+    if !writeStr(joinPathStr(&asmV2Api, "api.tersus"),
+        String::fromStr("axiom nonNegRule(n) [{ affirm n >= 0; }] [{ affirm n + 0 >= 0; }];\n")
+        .concatStr("fn trustVal(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return >= 0; }] {\n")
+        .concatStr("    assume x >= 0;\n")
+        .concatStr("    return x;\n")
+        .concatStr("};\n").asStr()
+    ) { return fail("write asmpkg v2 api.tersus"); };
+
+    lbAsm2 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &noExtra, &asmV2Pkg, String::fromStr("asmpkg"), [
+        String::fromStr("asmpkg::api::trustVal")
+    ]));
+    if !lbAsm2.ok || !lbAsm2.exitedZero || !lbAsm2.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 7: asmpkg v2 lib-build failed", &lbAsm2);
+    };
+    asmKey2 = lineValue(&lbAsm2.stdout, "ARTIFACT_KEY=");
+    dDelAsm2 = removeTree(&asmV2Src, 8);
+
+    asmFlag2 = [String::fromStr("--native-package"), "asmpkg=".concatString(&asmKey2)];
+    outAsmV2 = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &asmFlag2, "assumptions", &consAsm, &noExtra));
+    if !outAsmV2.ok || !outAsmV2.exitedZero
+        || !outAsmV2.stdout.contains("provider asmpkg")
+        || !outAsmV2.stdout.contains("assume")
+        || !outAsmV2.stdout.contains("axiom")
+    {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 7: asmpkg v2 warm consumer assumptions missed attributed provider assume/axiom", &outAsmV2);
+    };
+    outAsmV2Run = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &asmFlag2, "run", &consAsm, &noExtra));
+    if !outAsmV2Run.ok || !outAsmV2Run.exitedZero || !outAsmV2Run.stdout.eqStr("19\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 7: asmpkg v2 run failed", &outAsmV2Run);
+    };
+
+    // 7b. Combined consumer body assume + consumer axiom + unpruned/trailer consumer assume + provider assume/axiom!
+    consAsmBoth = joinPathStr(&consDir, "cons_asm_both.tersus");
+    if !writeStr(&consAsmBoth,
+        String::fromStr("import asmpkg::api { trustVal };\n")
+        .concatStr("axiom consRule(k) [{ affirm k >= 0; }] [{ affirm k + 0 >= 0; }];\n")
+        .concatStr("fn extraAssumeHelper(z: Int) -> Int [{ }] [{ affirm return >= 0; }] { assume z >= 0; return z; };\n")
+        .concatStr("fn specAssumeFn(n: Int) -> Int [{ }] [{ affirm return >= 0; }] {\n")
+        .concatStr("    assume n >= 0;\n")
+        .concatStr("    return trustVal(n);\n")
+        .concatStr("};\n")
+        .concatStr("return specAssumeFn(19);\n").asStr()
+    ) { return fail("write cons_asm_both"); };
+    outAsmBoth = runCmd(&tersusBin, consumerArgs(&repoRoot, &cacheDir, &asmFlag2, "assumptions", &consAsmBoth, &noExtra));
+    if !outAsmBoth.ok || !outAsmBoth.exitedZero
+        || !outAsmBoth.stdout.contains("ghost axiom")
+        || !outAsmBoth.stdout.contains("specAssumeFn")
+        || !outAsmBoth.stdout.contains("extraAssumeHelper")
+        || !outAsmBoth.stdout.contains("consumer ( <module>")
+        || !outAsmBoth.stdout.contains("provider asmpkg")
+        || !outAsmBoth.stdout.contains("asmpkg$api$api$trustVal")
+        || !outAsmBoth.stdout.contains("): axiom ")
+    {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 7b: combined consumer body+axiom+helper assume and provider assume/axiom incomplete", &outAsmBoth);
+    };
+
+    dRmEnd = removeTree(&work, 8);
+    "NATIVE_CONSUMER_OK\n".print();
+    return 0;
+};
+
+rtEntryFinish(testAll());

@@ -925,3 +925,109 @@ fn materializeBuild(tc: &Toolchain, ir: String, outPath: String, hosted: Bool, c
     dClean = removeBuildObjects(&objPaths);
     return linked;
 };
+
+fn linkFreestandingObjectsNoLto(clangPath: String, objs: List<String>, outPath: String, tmpDir: String) -> StatusOut ~ {
+    parent = dirName(&outPath);
+    if !ensureDir(&parent) || !ensureDir(&tmpDir) { return statusErr(String::fromStr("could not create output dir")); };
+    tag = makeTag();
+    exeTmp = tmpSuffixed(&outPath, &tag);
+    let args: List<String> = [
+        String::fromStr("-fno-lto"),
+        String::fromStr("-nostdlib"),
+        String::fromStr("-static"),
+        String::fromStr("-Wl,--build-id=none"),
+        String::fromStr("-o"),
+        clone(exeTmp)
+    ];
+    args = appendStrings(args, &objs);
+    res = execMemfd(&clangPath, &args, String::new(), false);
+    if !res.ok || !res.exitedZero {
+        d0 = unlinkPath(&exeTmp);
+        return statusErr("clang link failed: ".concatString(&res.stderr));
+    };
+    aud = auditElfPath(&exeTmp);
+    if !aud.ok {
+        d1 = unlinkPath(&exeTmp);
+        return statusErr("freestanding ELF audit failed: ".concatString(&aud.error));
+    };
+    if !renamePath(&exeTmp, &outPath) {
+        d2 = unlinkPath(&exeTmp);
+        return statusErr("could not move linked executable to ".concatString(&outPath));
+    };
+    return statusOk(outPath);
+};
+
+// Materialize a freestanding static ELF executable linking consumer IR + exact verified provider
+// .o bytes with LTO explicitly OFF (-fno-lto), driver-controlled runtime/startup once, zero
+// archive/library search, and full final ET_EXEC audit.
+fn materializeExecutableWithNativeObjects(
+    tc: &Toolchain,
+    ir: String,
+    providerObjBytes: &List<String>,
+    outPath: String,
+    checked: Bool,
+    optLevel: String
+) -> StatusOut ~ {
+    tmpDir = joinPathStr(&tc.cacheDir, "tmp");
+    if !ensureDir(&tmpDir) { return statusErr(String::fromStr("could not create temp dir")); };
+    tag = makeTag();
+    stageName = "natlink-".concatString(&tag);
+    stageDir = joinPath(&tmpDir, &stageName);
+    if !createDirExclusive(&stageDir) {
+        return statusErr("could not create exclusive native link staging dir: ".concatString(&stageDir));
+    };
+
+    let objs: List<String> = [];
+    if size(&ir.bytes) > 2097152 && !optLevel.eqStr("-O0") {
+        chunks = splitIrIntoChunks(&ir, 8);
+        nCh = size(&chunks);
+        if nCh > 1 {
+            settings = CompileSettings {
+                args: [optLevel.clone(), String::fromStr("-fno-lto")],
+                targetAttrs: String::new(),
+                remarks: false
+            };
+            let chunkObjs: List<String> = [];
+            for ci in 0..nCh {
+                cName = "cons-".concatString(String::fromInt(ci)).concatStr(".o");
+                chunkObjs.push(joinPath(&stageDir, &cName));
+            };
+            parRes = compileChunksParallel(&tc.clangPath, chunks, &chunkObjs, &settings, &stageDir, &tag, false);
+            if !parRes.ok {
+                dRm = removeTree(&stageDir, 4);
+                return parRes;
+            };
+            objs = appendStrings(objs, &chunkObjs);
+        } else {
+            staged = compileIrToObjectInExclusiveDir(tc.clangPath.clone(), ir, optLevel, clone(stageDir), true, true);
+            if !staged.ok {
+                dRm = removeTree(&stageDir, 4);
+                return statusErr(staged.error);
+            };
+            objs.push(staged.objectPath);
+        };
+    } else {
+        staged = compileIrToObjectInExclusiveDir(tc.clangPath.clone(), ir, optLevel, clone(stageDir), true, true);
+        if !staged.ok {
+            dRm = removeTree(&stageDir, 4);
+            return statusErr(staged.error);
+        };
+        objs.push(staged.objectPath);
+    };
+
+    for pi in 0..size(providerObjBytes) {
+        pName = "prov-".concatString(String::fromInt(pi)).concatStr(".o");
+        pPath = joinPath(&stageDir, &pName);
+        if !writeFileExclusiveSync(&pPath, &get(*providerObjBytes, pi), 292) {
+            dRm = removeTree(&stageDir, 4);
+            return statusErr("could not stage verified provider object: ".concatString(&pPath));
+        };
+        objs.push(pPath);
+    };
+
+    objs.push(tc.runtimeObj.clone());
+    objs = appendEntryObjects(objs, tc, false, checked);
+    lRes = linkFreestandingObjectsNoLto(tc.clangPath.clone(), objs, outPath, tmpDir);
+    dRmDone = removeTree(&stageDir, 4);
+    return lRes;
+};
