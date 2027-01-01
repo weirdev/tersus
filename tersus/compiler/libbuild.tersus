@@ -9,6 +9,7 @@ import std::core::types { Option, Result };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 
+import data::arena::arena { remapNode };
 import data::defs::defs { DefEntry, DefKind };
 import data::meta::meta { FnKind };
 import mir::abi::selected { SelectedBinding, SelectedImport };
@@ -31,8 +32,16 @@ import compiler::handoff {
     parseLibraryReplyText
 };
 import compiler::nativeabi::interfaces {
-    NativeProjectionUnit, ProjectedInterface, computeUnitGraphReaders, makeNativeProjectionUnit,
-    projectNativeInterfaceWithoutEncode, toSelectedImport, trailerHas
+    ImportExpectation,
+    NativeInterface,
+    NativeProjectionUnit,
+    ProjectedHeaderOut,
+    ProjectedInterface,
+    computeUnitGraphReaders,
+    makeNativeProjectionUnit,
+    projectNativeInterfaceHeaderBoxed,
+    toSelectedBinding,
+    trailerHas
 };
 import compiler::nativeabi::obligations {
     AttributedAssumption, GlobalContributions, ObligationSummary, ParsedLibObligations, ReconciledFrames, VerifiedBridgeEntry,
@@ -40,7 +49,7 @@ import compiler::nativeabi::obligations {
     parseExpectedObligationsFromE0, reconcileAndFilterObligations
 };
 import compiler::nativeabi::store {
-    PublishInputs, nativeExportSymbol, publishLibraryArtifact, resolverDigest
+    PublishInputs, nativeExportSymbol, parseShapeSupportWire, publishLibraryArtifact, resolverDigest
 };
 import compiler::os {
     Worker, absPath, baseName, callF0Worker, joinPathStr, readFileAll, removeTree,
@@ -54,7 +63,8 @@ import compiler::pipeline {
 import compiler::proof { EncodedFrame, extractModelStorage, prepareProofView };
 import compiler::stdcache { emptyStdCache, emptyWorkerCache };
 import compiler::validate {
-    PreparedLibVal, ValInfo, encodeProgramFrames, prepareLibValidation, runValidatorFramesDetailed
+    PreparedLibVal, ValInfo, encodeProgramFrames, prepareLibValidation, runValidatorFramesDetailed,
+    verifyNativeExportsE0
 };
 
 struct LibBuildCfg {
@@ -311,6 +321,7 @@ struct LibBuildElabOut {
 
 fn libBuildElaborateAndProject(
     f0: Worker,
+    e0: &Worker,
     cfg: &LibBuildCfg,
     cli: &CliArgs,
     stdRoot: String,
@@ -369,9 +380,65 @@ fn libBuildElaborateAndProject(
             if !foundUnit && u.pkg = cfg.pkgName && trailerHas(&u.program, "declared", decl) && fnIndex(&u.program.functions, decl) >= 0 {
                 foundUnit = true;
                 nUnit = makeNativeProjectionUnit(clone(u), clone(worldReaders), clone(inputReaders));
-                projRes = projectNativeInterfaceWithoutEncode(&nUnit, decl, &sym, runtimeSha);
-                if projRes is Result::Err { return Result::Err { error: (projRes as Result::Err).error }; };
-                projected.push((projRes as Result::Ok).value);
+                hdrRes = projectNativeInterfaceHeaderBoxed(&nUnit, decl, &sym, runtimeSha);
+                if hdrRes is Result::Err { return Result::Err { error: (hdrRes as Result::Err).error }; };
+                ProjectedHeaderOut {
+                    checked: checked,
+                    srcArena: srcArena,
+                    srcParams: srcParams,
+                    srcInsNode: srcInsNode,
+                    srcOutsNode: srcOutsNode
+                } = Box::unbox((hdrRes as Result::Ok).value);
+                sb = toSelectedBinding(&checked);
+                arena = clone(checked.arena);
+                base = size(&arena);
+                nSrc = size(&srcArena);
+                let shift: List<Int> = List::withCapacity(nSrc);
+                for k in 0..nSrc { shift.push(base +| k); };
+                for k in 0..nSrc { arena.push(remapNode(clone(*(&get(srcArena, k))), &shift)); };
+                srcSb = SelectedBinding {
+                    declaration: clone(checked.declaration),
+                    lifetimeParams: [],
+                    outlives: [],
+                    structs: [],
+                    params: srcParams,
+                    result: clone(checked.result),
+                    from: [],
+                    writes: [],
+                    bindings: [],
+                    requiresNode: base +| srcInsNode,
+                    ensuresNode: base +| srcOutsNode,
+                    terminationNode: 0 - 1,
+                    readsWorld: false,
+                    readsInput: false
+                };
+                vProg = noFull();
+                vProg.arena = arena;
+                vProg.selected = [sb, srcSb];
+                e0Res = verifyNativeExportsE0(
+                    e0,
+                    [E0DirectUnit { pkg: String::new(), modu: String::new(), hasModule: false, program: vProg }],
+                    [clone(sym)],
+                    clone(*runtimeSha)
+                );
+                if e0Res is Result::Err { return Result::Err { error: (e0Res as Result::Err).error }; };
+                entries = (e0Res as Result::Ok).value;
+                if size(&entries) != 3 { return Result::Err { error: String::fromStr("native interface: malformed E0 export verification response") }; };
+                cFp = sha256String(&get(entries, 0).text);
+                nFp = sha256String(&get(entries, 1).text);
+                if size(&cFp.bytes) != 64 || size(&nFp.bytes) != 64 { return Result::Err { error: String::fromStr("native interface: could not hash interface") }; };
+                ssRes = parseShapeSupportWire(&get(entries, 2).text, decl);
+                if ssRes is Result::Err { return Result::Err { error: (ssRes as Result::Err).error }; };
+                ss = (ssRes as Result::Ok).value;
+                native = NativeInterface {
+                    declaration: clone(decl),
+                    symbol: clone(sym),
+                    runtime: clone(*runtimeSha),
+                    shape: ss.shape,
+                    support: ss.support
+                };
+                exp = ImportExpectation { declaration: clone(decl), contractFingerprint: cFp, nativeFingerprint: nFp };
+                projected.push(ProjectedInterface { checked: checked, native: native, expectation: exp });
                 exportSyms.push(clone(sym));
                 expectedSymSet.insert(clone(sym));
                 exportRootSet.insert(clone(decl));
@@ -500,23 +567,9 @@ fn libBuildValidateProgram(
     if !prep.ok { return Result::Err { error: prep.error }; };
     let contractUnits: List<E0DirectUnit> = [];
     for pi in &elab.projected {
-        si = toSelectedImport(&pi.checked);
-        sb = SelectedBinding {
-            declaration: si.declaration,
-            params: si.params,
-            result: si.result,
-            from: si.from,
-            writes: si.writes,
-            bindings: si.bindings,
-            requiresNode: si.requiresNode,
-            ensuresNode: si.ensuresNode,
-            terminationNode: si.terminationNode,
-            readsWorld: si.readsWorld,
-            readsInput: si.readsInput
-        };
         cProg = noFull();
-        cProg.arena = si.arena;
-        cProg.selected = [sb];
+        cProg.arena = clone(pi.checked.arena);
+        cProg.selected = [toSelectedBinding(&pi.checked)];
         contractUnits.push(E0DirectUnit { pkg: String::new(), modu: String::new(), hasModule: false, program: cProg });
     };
     preparedRes = prepareLibValidation(e0, prep.view, linkedProg.clone(), prep.mono, elab.resolvedDecls.clone(), contractUnits);
@@ -684,7 +737,7 @@ fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, c
     runtimeSha = rtShaRes.value;
     compilerSha = compShaRes.value;
 
-    elabRes = libBuildElaborateAndProject(f0, &cfg, cli, stdRoot, &runtimeSha);
+    elabRes = libBuildElaborateAndProject(f0, &e0In, &cfg, cli, stdRoot, &runtimeSha);
     if elabRes is Result::Err {
         dc2 = e0In.close();
         err = (elabRes as Result::Err).error;

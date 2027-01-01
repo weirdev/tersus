@@ -5,11 +5,12 @@ import compiler::capture { CaptureOpts, PkgRoot, captureSourceTextSync };
 import compiler::handoff { ElaboratedUnit, parsePackageReplyTextWithIface };
 import compiler::nativeabi::interfaces {
     CheckedInterface, CheckedParam, CheckedParamBinding, NativeProjectionUnit, ProjectedInterface,
-    loadNativeProjectionUnit, nativeFingerprint, verifySourceEntryCorrespondence
+    loadNativeProjectionUnit, nativeFingerprint
 };
 import compiler::nativeabi::verify {
     checkCallerContractEncoding, checkContractEncoding, checkContractEncodingWithExpected,
-    checkProviderContractEncoding, checkedDigest, checkedFingerprint, projectNativeInterface
+    checkProviderContractEncoding, checkedDigest, checkedFingerprint, projectNativeInterface,
+    verifySourceEntryCorrespondence
 };
 import compiler::os { ExecOut, Worker, callF0Worker, execMemfd, getEnvStr, joinPath, startWorker };
 import data::arena::arena { compactArenaRoots, intAtOr, remapNode };
@@ -22,7 +23,7 @@ import data::codec::codec { IntKind, Lifetime, Type, WordKind };
 import data::defs::defs { DefEntry };
 import data::intrinsics::intrinsics { AstPrim };
 import data::reader::reader { nameValue, parseAstLines };
-import mir::abi::nativecalls { NativeMode, NativePass };
+import mir::abi::nativecalls { NativeMode, NativePass, WriteTarget };
 import mir::analysis::fninfo { parseFnInfo };
 import mir::full::full { FullFunction, fnIndex };
 
@@ -226,6 +227,9 @@ fn makeSyntheticChecked(decl: String, params: List<CheckedParam>, result: Type, 
     };
     return CheckedInterface {
         declaration: decl,
+        lifetimeParams: [],
+        outlives: [],
+        structs: [],
         params: params,
         result: result,
         from: [],
@@ -255,7 +259,7 @@ fn makeTypedIntChecked(lit: &Str<'static>, kind: IntKind, paramTy: Type) -> Chec
     ens = pushClauseBlock(&mut arena, []);
     return makeSyntheticChecked(
         String::fromStr("provider$numbers$api$litCheck"),
-        [CheckedParam { local: 1, name: String::fromStr("x"), ty: clone(paramTy), mode: NativeMode::Owned }],
+        [CheckedParam { local: 1, name: String::fromStr("x"), ty: clone(paramTy), mode: NativeMode::Owned, lt: Lifetime::LScoped }],
         paramTy,
         arena,
         req,
@@ -278,7 +282,7 @@ fn makeUntypedIntChecked(lit: &Str<'static>) -> CheckedInterface ~ {
     ens = pushClauseBlock(&mut arena, []);
     return makeSyntheticChecked(
         String::fromStr("provider$numbers$api$untypedLit"),
-        [CheckedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned }],
+        [CheckedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned, lt: Lifetime::LScoped }],
         Type::TInt,
         arena,
         req,
@@ -308,7 +312,7 @@ fn makeDoublingDagChecked(levels: Int) -> CheckedInterface [{ affirm levels >= 0
     ens = pushClauseBlock(&mut arena, []);
     return makeSyntheticChecked(
         String::fromStr("provider$numbers$api$dag"),
-        [CheckedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned }],
+        [CheckedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned, lt: Lifetime::LScoped }],
         Type::TInt,
         arena,
         req,
@@ -348,7 +352,7 @@ fn makeDoublingDefineChainChecked(levels: Int) -> CheckedInterface [{ affirm lev
     ens = pushClauseBlock(&mut arena, []);
     return makeSyntheticChecked(
         String::fromStr("provider$numbers$api$defChain"),
-        [CheckedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned }],
+        [CheckedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned, lt: Lifetime::LScoped }],
         Type::TInt,
         arena,
         req,
@@ -408,7 +412,7 @@ fn cloneChecked(c: &CheckedInterface) -> CheckedInterface ~ {
     let ps: List<CheckedParam> = [];
     for p in &c.params {
         m = if p.mode is NativeMode::Update { NativeMode::Update } else if p.mode is NativeMode::Shared { NativeMode::Shared } else { NativeMode::Owned };
-        ps.push(CheckedParam { local: p.local, name: clone(p.name), ty: clone(p.ty), mode: m });
+        ps.push(CheckedParam { local: p.local, name: clone(p.name), ty: clone(p.ty), mode: m, lt: clone(p.lt) });
     };
     let bs: List<CheckedParamBinding> = [];
     for b in &c.bindings {
@@ -416,6 +420,9 @@ fn cloneChecked(c: &CheckedInterface) -> CheckedInterface ~ {
     };
     return CheckedInterface {
         declaration: clone(c.declaration),
+        lifetimeParams: clone(c.lifetimeParams),
+        outlives: clone(c.outlives),
+        structs: clone(c.structs),
         params: ps,
         result: clone(c.result),
         from: clone(c.from),
@@ -493,7 +500,7 @@ fn testBaselineAndOrigins(u: &NativeProjectionUnit, v: &NativeProjectionUnit, sc
     renamed.ensuresNode = renamed.ensuresNode +| 1;
     if size(&renamed.params) != 1 { return fail("expected one parameter to alpha-rename"); };
     local = get(&renamed.params, 0).local;
-    renamed.params = [CheckedParam { local: local, name: String::fromStr("arg"), ty: Type::TInt, mode: NativeMode::Owned }];
+    renamed.params = [CheckedParam { local: local, name: String::fromStr("arg"), ty: Type::TInt, mode: NativeMode::Owned, lt: Lifetime::LScoped }];
     renamed.bindings = [CheckedParamBinding { name: String::fromStr("arg"), param: 0 }];
     renamedDigest = requireDigest(&renamed);
     if renamedDigest is Result::Err || (renamedDigest as Result::Ok).value != a.expectation.contractFingerprint {
@@ -509,7 +516,7 @@ fn testBaselineAndOrigins(u: &NativeProjectionUnit, v: &NativeProjectionUnit, sc
     };
 
     changed = cloneChecked(&a.checked);
-    changed.writes = [0];
+    changed.writes = [WriteTarget { param: 0, field: String::new() }];
     if requireDigest(&changed) is Result::Ok { return fail("an owned parameter must not be hashed as an update write"); };
     changed.writes = [];
     for i in 0..size(&changed.arena) {
@@ -550,7 +557,7 @@ fn testBaselineAndOrigins(u: &NativeProjectionUnit, v: &NativeProjectionUnit, sc
     };
 
     reservedParam = cloneChecked(&a.checked);
-    reservedParam.params = [CheckedParam { local: 1, name: String::fromStr("return"), ty: Type::TInt, mode: NativeMode::Owned }];
+    reservedParam.params = [CheckedParam { local: 1, name: String::fromStr("return"), ty: Type::TInt, mode: NativeMode::Owned, lt: Lifetime::LScoped }];
     reservedParam.bindings = [CheckedParamBinding { name: String::fromStr("return"), param: 0 }];
     if requireDigest(&reservedParam) is Result::Ok { return fail("reserved parameter name `return` must be rejected"); };
 
@@ -561,12 +568,13 @@ fn testBaselineAndOrigins(u: &NativeProjectionUnit, v: &NativeProjectionUnit, sc
         return fail("update parameter must classify as NativePass::Update");
     };
     oldCheck = cloneChecked(&oldProj.checked);
-    if oldCheck.writes != [0] { return fail("declared scalar write must survive projection"); };
-    oldCheck.writes = [0, 0];
+    w0 = WriteTarget { param: 0, field: String::new() };
+    if oldCheck.writes != [clone(w0)] { return fail("declared scalar write must survive projection"); };
+    oldCheck.writes = [clone(w0), clone(w0)];
     if requireDigest(&oldCheck) is Result::Ok { return fail("duplicate writes slots must be refused"); };
-    oldCheck.writes = [1];
+    oldCheck.writes = [WriteTarget { param: 1, field: String::new() }];
     if requireDigest(&oldCheck) is Result::Ok { return fail("an out-of-range write must not produce a hash"); };
-    oldCheck.writes = [0];
+    oldCheck.writes = [w0];
     oldCheck.requiresNode = oldCheck.ensuresNode;
     if requireDigest(&oldCheck) is Result::Ok { return fail("entry snapshots must not be accepted in a precondition"); };
 
@@ -577,8 +585,8 @@ fn testBaselineAndOrigins(u: &NativeProjectionUnit, v: &NativeProjectionUnit, sc
     xLoc = get(&pair.params, 0).local;
     yLoc = get(&pair.params, 1).local;
     pair.params = [
-        CheckedParam { local: xLoc, name: String::fromStr("y"), ty: Type::TInt, mode: NativeMode::Update },
-        CheckedParam { local: yLoc, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Update },
+        CheckedParam { local: xLoc, name: String::fromStr("y"), ty: Type::TInt, mode: NativeMode::Update, lt: Lifetime::LScoped },
+        CheckedParam { local: yLoc, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Update, lt: Lifetime::LScoped },
     ];
     if requireDigest(&pair) is Result::Ok { return fail("swapping update parameter names without their bound slots must refuse hashing"); };
 
@@ -827,7 +835,7 @@ fn testPreflightAndBounds(u: &NativeProjectionUnit) -> Int ~ {
     ixEns = pushClauseBlock(&mut intAssertArena, []);
     intAssert = makeSyntheticChecked(
         String::fromStr("provider$numbers$api$intAssert"),
-        [CheckedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned }],
+        [CheckedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned, lt: Lifetime::LScoped }],
         Type::TInt,
         intAssertArena,
         ixReq,
@@ -867,10 +875,10 @@ fn testTwoRoleEncodingAndCli(u: &NativeProjectionUnit, rawU: &ElaboratedUnit, bi
     if !errContains(project(u, "impDiv"), "implication is deferred") { return fail("implication with division must refuse"); };
     if !errContains(project(u, "impMod"), "implication is deferred") { return fail("implication with remainder must refuse"); };
     if project(u, "divAssert") is Result::Err { return fail("division and remainder in affirm must remain accepted"); };
-    if !errContains(project(u, "divDef"), "partial division or remainder is deferred") { return fail("division in define must refuse"); };
-    if !errContains(project(u, "modDef"), "partial division or remainder is deferred") { return fail("remainder in define must refuse"); };
-    if !errContains(project(u, "takeOld"), "input definition cannot depend on an update parameter") { return fail("direct update-dependent input define must refuse"); };
-    if !errContains(project(u, "takeOldChain"), "input definition cannot depend on an update parameter") { return fail("transitively update-dependent input define must refuse"); };
+    if project(u, "divDef") is Result::Err { return fail("guarded division in define is widened in D4b.2 and must project"); };
+    if project(u, "modDef") is Result::Err { return fail("guarded remainder in define is widened in D4b.2 and must project"); };
+    if project(u, "takeOld") is Result::Err { return fail("update-dependent input define is widened in D4b.2 and must project"); };
+    if project(u, "takeOldChain") is Result::Err { return fail("chained update-dependent input define is widened in D4b.2 and must project"); };
     if !errContains(project(u, "quantFn"), "quantifier is deferred") { return fail("quantifier must refuse"); };
     if !errContains(project(u, "rewriteFn"), "unsupported contract clause") { return fail("rewrite clause must refuse"); };
 
@@ -907,8 +915,8 @@ fn testTwoRoleEncodingAndCli(u: &NativeProjectionUnit, rawU: &ElaboratedUnit, bi
         rawU,
         "reqRoleImp",
         [
-            CheckedParam { local: 1, name: String::fromStr("flag"), ty: Type::TBool, mode: NativeMode::Shared },
-            CheckedParam { local: 2, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned },
+            CheckedParam { local: 1, name: String::fromStr("flag"), ty: Type::TBool, mode: NativeMode::Shared, lt: Lifetime::LScoped },
+            CheckedParam { local: 2, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned, lt: Lifetime::LScoped },
         ],
         Type::TInt
     );
@@ -925,8 +933,8 @@ fn testTwoRoleEncodingAndCli(u: &NativeProjectionUnit, rawU: &ElaboratedUnit, bi
         rawU,
         "ensRoleImp",
         [
-            CheckedParam { local: 1, name: String::fromStr("flag"), ty: Type::TBool, mode: NativeMode::Shared },
-            CheckedParam { local: 2, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned },
+            CheckedParam { local: 1, name: String::fromStr("flag"), ty: Type::TBool, mode: NativeMode::Shared, lt: Lifetime::LScoped },
+            CheckedParam { local: 2, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned, lt: Lifetime::LScoped },
         ],
         Type::TInt
     );
@@ -942,7 +950,7 @@ fn testTwoRoleEncodingAndCli(u: &NativeProjectionUnit, rawU: &ElaboratedUnit, bi
     bareRaw = buildRawCheckedForEncoding(
         rawU,
         "bareFlag",
-        [CheckedParam { local: 1, name: String::fromStr("flag"), ty: Type::TBool, mode: NativeMode::Shared }],
+        [CheckedParam { local: 1, name: String::fromStr("flag"), ty: Type::TBool, mode: NativeMode::Shared, lt: Lifetime::LScoped }],
         Type::TBool
     );
     if bareRaw is Result::Err { return fail("could not build raw bareFlag checked record"); };
@@ -979,13 +987,22 @@ fn testTwoRoleEncodingAndCli(u: &NativeProjectionUnit, rawU: &ElaboratedUnit, bi
 
 fn testSignatureAndWidth(u: &NativeProjectionUnit, scopedUnit: &NativeProjectionUnit, stubUnit: &NativeProjectionUnit) -> Int ~ {
     staticRes = project(u, "staticArg");
-    if !describeError(&staticRes, "native interface: unsupported lifetime or parameter mismatch") { d0 = reportError(&staticRes); return fail("static input lifetime must not be erased into the scoped record"); };
-    nominal = project(u, "nominal");
-    if !describeError(&nominal, "native interface: nominal parameter requires source visibility evidence") { d0 = reportError(&nominal); return fail("nominal signatures require source visibility evidence and are not admitted in this slice"); };
+    if staticRes is Result::Err { d0 = reportError(&staticRes); return fail("D4b.2 must preserve &'static Int parameter lifetime cleanly"); };
     scopedRes = project(scopedUnit, "staticArg");
-    if scopedRes is Result::Err { d0 = reportError(&scopedRes); return fail("only the paired scoped source may authorize this same-name declaration"); };
+    if scopedRes is Result::Err { d0 = reportError(&scopedRes); return fail("scoped staticArg must project cleanly"); };
+    staticProj = (staticRes as Result::Ok).value;
+    scopedProj = (scopedRes as Result::Ok).value;
+    if staticProj.expectation.contractFingerprint = scopedProj.expectation.contractFingerprint {
+        return fail("static input lifetime must produce a distinct checked digest from scoped lifetime");
+    };
+    nominal = project(u, "nominal");
+    if nominal is Result::Err { d0 = reportError(&nominal); return fail("D4b.2 plain boundary struct Point must project cleanly with source visibility"); };
+    nomProj = (nominal as Result::Ok).value;
+    if size(&nomProj.checked.structs) != 1 || get(&nomProj.checked.structs, 0).displayName != String::fromStr("Point") {
+        return fail("nominal projection must capture Point boundary struct metadata");
+    };
     floatRes = project(u, "floated");
-    if !describeError(&floatRes, "native interface: floating-point parameter is not supported") { d0 = reportError(&floatRes); return fail("float signatures must refuse until bit constants are normalized"); };
+    if floatRes is Result::Err { d0 = reportError(&floatRes); return fail("D4b.2 F32 boundary signature must project cleanly"); };
     stubRes = project(stubUnit, "checked");
     if !describeError(&stubRes, "native interface: selected declaration is a source stub") { d0 = reportError(&stubRes); return fail("a real F0 import stub must not become a checked candidate"); };
 
