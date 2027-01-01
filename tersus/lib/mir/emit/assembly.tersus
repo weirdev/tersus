@@ -39,6 +39,7 @@ import mir::emit::types {
     Gen,
     addNativeImportSigs,
     allocaAlign,
+    attachNativeExportBoundaryShapes,
     bytesIn,
     closeTypes,
     contextOf,
@@ -93,6 +94,7 @@ import mir::support::support {
     isAggregate,
     runtimeTypeKey
 };
+import mir::verify::verify { verifyProviderExportNonDirectUses };
 
 // Keep this before emit.tersus in file order so its derived Clone is available to EmitWireOpts.
 // Structured LLVM emission options: symbol prefixing for multi-unit seeds, custom entry symbol,
@@ -852,7 +854,10 @@ fn irWithOpts(program: &Program, opts: &EmitOpts) -> EmitResult ~ {
         spOpt = profStart(prof);
         optimized = optimizeProgramWithRoots(clone(program), &protectedRoots);
         dpOpt = profEnd(String::fromStr("PROF:E0"), String::fromStr("ir_opt"), &spOpt);
-        return assembleOwnedIr(&optimized, opts);
+        let emptySel: List<SelectedBinding> = [];
+        let emptyDecls: List<String> = [];
+        let emptySyms: List<String> = [];
+        return assembleOwnedIrCore(program, &optimized, opts, &emptySel, &emptyDecls, &emptySyms);
     };
     optimized = if size(&opts.profileSource.bytes) = 0 { optimizeOwnedForEmit(program) } else { optimizeProgramWithLocations(clone(program), true) };
     return assembleOwnedIr(&optimized, opts);
@@ -881,6 +886,7 @@ fn collectDirectCalledNames(p: &Program) -> HashSet<String> ~ {
 
 // The whole IR of a prepared program, in original function order.
 fn assembleOwnedIrCore(
+    programIn: &Program,
     opt: &Program,
     opts: &EmitOpts,
     selected: &List<SelectedBinding>,
@@ -925,6 +931,16 @@ fn assembleOwnedIrCore(
     spCtx = profStart(prof);
     hosted = programHasExternFn(opt);
     cx = contextOfWithNativeExports(opt, &opts.symbolPrefix, opts.runtimeUnit || opts.libraryMode, opts.libraryMode, nativeExports);
+    if opts.libraryMode {
+        bRes = attachNativeExportBoundaryShapes(&mut cx, opt);
+        if bRes is Result::Err { return failedEntry(&(bRes as Result::Err).error); };
+        if cx.boundaryDifferExports.size() > 0 {
+            preProb = verifyProviderExportNonDirectUses(programIn, &cx.boundaryDifferExports);
+            if size(&preProb.bytes) > 0 { return failedEntry(&preProb); };
+            postProb = verifyProviderExportNonDirectUses(opt, &cx.boundaryDifferExports);
+            if size(&postProb.bytes) > 0 { return failedEntry(&postProb); };
+        };
+    };
     declLines = declarationsFor(opt, opts);
     externDeclLines = noStrings();
     if size(selected) > 0 {
@@ -937,7 +953,7 @@ fn assembleOwnedIrCore(
             importSymMap.insert(clone(get(*nativeImportDecls, ii)), clone(get(*nativeImportSyms, ii)));
         };
         calledFns = collectDirectCalledNames(opt);
-        impRes = addNativeImportSigs(&mut cx, selected, &calledFns, &importSymMap);
+        impRes = addNativeImportSigs(&mut cx, opt, selected, &calledFns, &importSymMap);
         if impRes is Result::Err { return failedEntry(&(impRes as Result::Err).error); };
         for l in &(impRes as Result::Ok).value { externDeclLines.push(clone(l)); };
     };
@@ -1091,7 +1107,7 @@ fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
     let emptySel: List<SelectedBinding> = [];
     let emptyDecls: List<String> = [];
     let emptySyms: List<String> = [];
-    return assembleOwnedIrCore(opt, opts, &emptySel, &emptyDecls, &emptySyms);
+    return assembleOwnedIrCore(opt, opt, opts, &emptySel, &emptyDecls, &emptySyms);
 };
 fn irWithConsumerNative(
     programIn: &Program,
@@ -1101,7 +1117,7 @@ fn irWithConsumerNative(
     nativeImportSyms: &List<String>
 ) -> EmitResult ~ {
     optimized = optimizeOwnedForEmit(programIn);
-    return assembleOwnedIrCore(&optimized, opts, selected, nativeImportDecls, nativeImportSyms);
+    return assembleOwnedIrCore(programIn, &optimized, opts, selected, nativeImportDecls, nativeImportSyms);
 };
 fn ir(programIn: &Program) -> EmitResult ~ {
     opts = defaultEmitOpts();

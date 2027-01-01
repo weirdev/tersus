@@ -14,9 +14,12 @@ import data::ast::ast {
     AstValue,
     pushNode
 };
-import data::codec::codec { Type, pushIntDigits, wordKindWire };
+import data::codec::codec { Size, Type, pushIntDigits, wordKindWire };
 
-import mir::abi::nativecalls { NativeMode };
+import mir::abi::nativecalls {
+    NativeMode, NativePass, NativeSupportEdge, NativeSupportLinkage, NativeSupportReceiver,
+    NativeSupportRole, isSystemListIntType
+};
 import mir::abi::selected { SelectedImport, SelectedParam, SelectedParamBinding };
 
 fn atom<'a>(out: &mut String, text: Str<'a>) -> () writes(out) ~ {
@@ -201,26 +204,97 @@ fn strictTerminationPayload(arena: &List<AstNode>, termNode: Int) -> Result<Bool
     return Result::Ok { value: true };
 };
 
-fn serializeScalarTypeTag(ty: &Type) -> String ~ {
-    if (*ty) is Type::TInt { return String::fromStr("int"); };
-    if (*ty) is Type::TBool { return String::fromStr("bool"); };
-    if (*ty) is Type::TByte { return String::fromStr("byte"); };
-    if (*ty) is Type::TWord { return wordKindWire(((*ty) as Type::TWord).kind).toString(); };
-    return String::new();
+fn writeMachinePass(out: &mut String, pass: &NativePass) -> () writes(out) ~ {
+    if (*pass) is NativePass::Direct {
+        atom(out, "direct");
+        atom(out, ((*pass) as NativePass::Direct).llvm.asStr());
+    } else if (*pass) is NativePass::Indirect {
+        atom(out, "indirect");
+    } else if (*pass) is NativePass::Shared {
+        atom(out, "shared");
+    } else {
+        atom(out, "update");
+    };
+    return ();
 };
 
-fn serializeResultTypeTag(ty: &Type) -> String ~ {
+fn writeBoundaryType(out: &mut String, ty: &Type) -> () writes(out) ~ {
+    if (*ty) is Type::TInt { atom(out, "int"); return (); };
+    if (*ty) is Type::TBool { atom(out, "bool"); return (); };
+    if (*ty) is Type::TByte { atom(out, "byte"); return (); };
+    if (*ty) is Type::TWord {
+        atom(out, "word");
+        atom(out, wordKindWire(((*ty) as Type::TWord).kind));
+        return ();
+    };
+    if (*ty) is Type::TAddr {
+        atom(out, "addr");
+        writeBoundaryType(out, Box::unbox(((*ty) as Type::TAddr).inner));
+        return ();
+    };
+    if (*ty) is Type::TTuple {
+        es = &((*ty) as Type::TTuple).elems;
+        atom(out, "tuple");
+        integer(out, size(es));
+        for i in 0..size(es) { writeBoundaryType(out, &get(*es, i)); };
+        return ();
+    };
+    if (*ty) is Type::TArray {
+        arr = (*ty) as Type::TArray;
+        n = if arr.size is Size::SConst { (arr.size as Size::SConst).n } else { 0 - 1 };
+        atom(out, "array");
+        integer(out, n);
+        writeBoundaryType(out, Box::unbox(arr.elem));
+        return ();
+    };
+    if isSystemListIntType(ty) {
+        atom(out, "list-int-system");
+        return ();
+    };
+    atom(out, "unsupported");
+    return ();
+};
+
+fn writeResultType(out: &mut String, ty: &Type) -> () writes(out) ~ {
     if (*ty) is Type::TRef {
-        inner = Box::unbox(((*ty) as Type::TRef).inner);
-        innerTag = serializeScalarTypeTag(inner);
-        return "ref:".concatString(&innerTag);
+        atom(out, "ref");
+        writeBoundaryType(out, Box::unbox(((*ty) as Type::TRef).inner));
+        return ();
     };
     if (*ty) is Type::TMutRef {
-        inner = Box::unbox(((*ty) as Type::TMutRef).inner);
-        innerTag = serializeScalarTypeTag(inner);
-        return "mutref:".concatString(&innerTag);
+        atom(out, "mutref");
+        writeBoundaryType(out, Box::unbox(((*ty) as Type::TMutRef).inner));
+        return ();
     };
-    return serializeScalarTypeTag(ty);
+    atom(out, "owned");
+    writeBoundaryType(out, ty);
+    return ();
+};
+
+fn writeSupportEdge(out: &mut String, edge: &NativeSupportEdge) -> () writes(out) ~ {
+    atom(out, edge.ownerType.asStr());
+    if edge.role is NativeSupportRole::DropInPlace { atom(out, "drop-in-place"); }
+    else if edge.role is NativeSupportRole::CloneCall { atom(out, "clone-call"); }
+    else { atom(out, "deref-call"); };
+    if edge.receiver is NativeSupportReceiver::InPlaceOwnedPtr { atom(out, "in-place-owned-ptr"); }
+    else if edge.receiver is NativeSupportReceiver::SharedRefPtr { atom(out, "shared-ref-ptr"); }
+    else if edge.receiver is NativeSupportReceiver::DirectValue {
+        atom(out, "direct");
+        atom(out, (edge.receiver as NativeSupportReceiver::DirectValue).llvm.asStr());
+    };
+    writeMachinePass(out, &edge.resultPass);
+    if edge.linkage is NativeSupportLinkage::CoLocatedInternal { atom(out, "co-located-internal"); }
+    else { atom(out, "cross-object-unsupported"); };
+    return ();
+};
+
+fn serializeSupportEdges(edges: &List<NativeSupportEdge>) -> String ~ {
+    out = String { bytes: List::withCapacity(128) };
+    integer(&mut out, size(edges));
+    for edge in edges {
+        writeSupportEdge(&mut out, edge);
+    };
+    return out;
 };
 
 fn serializeNativeModeTag(m: &NativeMode) -> Str<'static> ~ {
@@ -233,10 +307,11 @@ fn serializeCheckedExportFields(
     c: &CheckedInterface,
     symbol: &String,
     contractFp: &String,
-    nativeFp: &String
+    nativeFp: &String,
+    support: &List<NativeSupportEdge>
 ) -> String ~ {
     out = String { bytes: List::withCapacity(1024) };
-    atom(&mut out, "tersus-checked-export-v1");
+    atom(&mut out, "tersus-checked-export-v2");
     atom(&mut out, (*c).declaration.asStr());
     atom(&mut out, (*symbol).asStr());
     atom(&mut out, (*contractFp).asStr());
@@ -247,13 +322,11 @@ fn serializeCheckedExportFields(
     for p in &(*c).params {
         integer(&mut out, p.local);
         atom(&mut out, p.name.asStr());
-        tTag = serializeScalarTypeTag(&p.ty);
-        atom(&mut out, tTag.asStr());
+        writeBoundaryType(&mut out, &p.ty);
         mTag = serializeNativeModeTag(&p.mode);
         atom(&mut out, mTag);
     };
-    rTag = serializeResultTypeTag(&(*c).result);
-    atom(&mut out, rTag.asStr());
+    writeResultType(&mut out, &(*c).result);
     integer(&mut out, size(&(*c).from));
     for f in &(*c).from { integer(&mut out, f); };
     integer(&mut out, size(&(*c).writes));
@@ -273,6 +346,10 @@ fn serializeCheckedExportFields(
         nLen = size(&nb.bytes);
         trimmed = if nLen > 0 && toInt(get(&nb.bytes, nLen - 1)) = 10 { nb.sub(0, nLen - 1) } else { nb.asStr() };
         atom(&mut out, trimmed);
+    };
+    integer(&mut out, size(support));
+    for edge in support {
+        writeSupportEdge(&mut out, edge);
     };
     return out;
 };

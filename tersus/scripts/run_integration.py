@@ -141,6 +141,7 @@ def manifest(compiler):
             Lane(2, [
                 patterns('a'),
                 Suite('impl-headers', ['bash', 'scripts/check-impl-header-integration.sh', compiler]),
+                native('native_abi_widening', mir, checked=False, entry_finish=True),
             ]),
             Lane(2, [
                 native('d2a_partition_stripe', mir, expect_marker='D2A_PARTITION_STRIPE_OK'),
