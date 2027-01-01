@@ -171,13 +171,28 @@ import mir::abi::nativecalls {
     NativeValueShape,
     nativeCallShape
 };
+import mir::analysis::fninfo { parseFnInfo };
 import mir::analysis::types { TypeTable, buildTypeTable, buildTypeTableFiltered, fieldPaths };
 import mir::copies::keys { sameTokens };
 import mir::encode::lifetimes { parseLifetimeProofOp };
 import mir::full::full { FullBlock, FullRecord, fullAt };
 import mir::full::read { noFull, noFunction };
 import mir::full::write { outputFull, writeFull, writeProgram };
-import mir::moves::base { buildMoveProgram, lookupFieldInType, mayHoldReference, ownerOfStr };
+import mir::moves::base {
+    buildMoveCache,
+    buildMoveProgram,
+    lookupFieldInType,
+    mayHoldReference,
+    noPos,
+    ownerOfStr,
+    Place,
+    samePlaceSet,
+    Step
+};
+import mir::moves::domain { BoundaryHolder, emptyMoveState, Loan, loanRows, returnedArgumentLoans };
+import mir::moves::engine { transferGhostPermLoans };
+import mir::moves::engineassign { destinationLoanConflict };
+import mir::moves::enginecalls { needsDestinationLoans, unmergedGhostTransfers };
 import mir::reader::reader { Field, TypeDecl, Variant, ghostProgramAt, programAt, typeDeclDefId };
 import mir::verify::verify { verifyProgram };
 import mir::writer::writer { writeProgramWithGhosts };
@@ -839,6 +854,88 @@ fn hasEncoderFacts(table: &TypeTable, name: &String, expected: Bool) -> Bool ~ {
         table.declContainsRefs.lookup(name, !expected) = expected;
 };
 
+fn testCallDestinationLoans(sample: &String) -> Int ~ {
+    src = replaceFirst(sample, String::fromStr("block 0"), String::fromStr("local 2 ghost none block int\nlocal 3 temp none ref int\nlocal 4 temp none ref int\nlocal 5 temp none mutref ref int\nlocal 6 temp none fn 2 mutref ref int ref int int\nblock 0"));
+    parsed = fullAt(tokenizeMirText(&src));
+    if parsed.out is Option::None { return fail(String::fromStr("call loan fixture did not decode")); };
+    prog = (parsed.out as Option::Some).value;
+    mp = buildMoveProgram(&prog);
+    fns = [parseFnInfo(&prog.entry)];
+    info = &get(fns, 0);
+    let names: HashSet<String> = HashSet::new();
+    cache = buildMoveCache(&mp, &names, &names, &names, &fns);
+    let none: HashSet<Int> = HashSet::new();
+    live = clone(none); live.insert(3); live.insert(4);
+    before = emptyMoveState();
+    before.loans.insert(3, Loan { place: Place { root: 2, steps: [] }, mutable: false, pos: noPos() });
+    extraOnly = emptyMoveState();
+    extraOnly.extraLoans.insert(3, [Place { root: 2, steps: [] }]);
+    destOnly = clone(none); destOnly.insert(2);
+    holderOnly = clone(none); holderOnly.insert(3);
+    both = clone(destOnly); both.insert(3);
+    sets = [clone(none), destOnly, holderOnly, both];
+    for state in [emptyMoveState(), clone(before), extraOnly] {
+        snapshot = clone(state);
+        unfiltered = loanRows(&mp, &cache, info, &snapshot);
+        for drops in &sets {
+            snapshot.mayLiveDrop = clone(drops);
+            for successor in &sets {
+                conflict = false;
+                for row in &unfiltered {
+                    if destinationLoanConflict(row, 2, successor, drops, &none, []) { conflict = true; };
+                };
+                if needsDestinationLoans(&snapshot, successor, 2) != conflict {
+                    return fail(String::fromStr("call destination fast path disagrees with the single-holder loan check"));
+                };
+            };
+        };
+    };
+    after = clone(before);
+    after.loans.insert(4, Loan { place: Place { root: 2, steps: [] }, mutable: false, pos: noPos() });
+    rows = loanRows(&mp, &cache, info, &after);
+    receiver = clone(after);
+    transferred = transferGhostPermLoans(&mp, &cache, info, &live, &before, &mut after, [2], 2);
+    if size(&rows) != 2 || size(&transferred) != 1 || !after.extraLoans.contains(3) || after.extraLoans.contains(4) {
+        return fail(String::fromStr("permission transfer did not match the pre-call loans"));
+    };
+    targets = after.extraLoans.lookupRef(3);
+    if size(targets) != 1 || get(*targets, 0).root != 2 || size(&get(*targets, 0).steps) != 0 {
+        return fail(String::fromStr("permission transfer did not point to the whole destination"));
+    };
+    prior = &get(transferred, 0);
+    boundary = [BoundaryHolder { holder: 3, from: [2], places: [clone((*prior).place)] }];
+    merged = unmergedGhostTransfers(clone(transferred), &boundary, false);
+    // Local 5 updates holder 3. Argument 4 can store the very place already borrowed by 3.
+    receiver.loans.insert(5, Loan { place: Place { root: 3, steps: [] }, mutable: true, pos: noPos() });
+    if receiver.extraLoans.size() != 0 { return fail(String::fromStr("unexpected pre-call receiver loans")); };
+    mayMerge = returnedArgumentLoans(&mp, &cache, info, &mut receiver, mirRow("copy 6"), [mirRow("copy 5"), mirRow("copy 4")], [true, true], [true, false]);
+    expected = [Place { root: 3, steps: [] }, Place { root: 2, steps: [] }];
+    if !mayMerge || receiver.extraLoans.size() != 1 || !receiver.extraLoans.contains(3) || !samePlaceSet(receiver.extraLoans.lookupRef(3), &expected) {
+        return fail(String::fromStr("returned arguments lost the coincident receiver loan"));
+    };
+    received = unmergedGhostTransfers(clone(transferred), [], mayMerge);
+    if !destinationLoanConflict(prior, 2, &live, &none, &none, &merged) || !destinationLoanConflict(prior, 2, &live, &none, &none, &received) {
+        return fail(String::fromStr("a coincident stored loan inherited the transfer exemption"));
+    };
+    forwarded = unmergedGhostTransfers(clone(transferred), [], false);
+    for row in &rows {
+        if destinationLoanConflict(row, 2, &live, &none, &none, &forwarded) != (row.refLocal = 4) {
+            return fail(String::fromStr("only the forwarded loan is exempt"));
+        };
+        after.mayLiveDrop.insert(row.refLocal);
+        if !destinationLoanConflict(row, 2, &live, &after.mayLiveDrop, &none, []) || !destinationLoanConflict(row, 2, &none, &after.mayLiveDrop, &none, []) {
+            return fail(String::fromStr("a pending drop keeps the loan live with or without a later use"));
+        };
+        after.mayLiveDrop.remove(&row.refLocal);
+        if !destinationLoanConflict(row, 2, &live, &after.mayLiveDrop, &none, []) || destinationLoanConflict(row, 2, &none, &after.mayLiveDrop, &none, []) {
+            return fail(String::fromStr("discharging a drop must not erase a successor use"));
+        };
+    };
+    projected = clone(get(&transferred, 0));
+    projected.place.steps.push(Step::SSlot);
+    if !destinationLoanConflict(&projected, 2, &live, &none, &none, &transferred) { return fail(String::fromStr("permission transfer exempted a different place")); };
+    return 0;
+};
 fn testMoveDeclarations(sample: &String, zFirst: Bool) -> Int ~ {
     // Variant owners use sorted names, but the first field in declaration order wins.
     z = String::fromStr("enum \"ZEnum\" 1 \"Shared\" 1 \"f\" bool\n");
@@ -1727,6 +1824,8 @@ fn testAll() -> Int ~ {
     if wireRc != 0 { return wireRc; };
 
     // 7. Test std::io::Write MIR printers via Cursor + failing Write error propagation
+    loanRc = testCallDestinationLoans(&sampleMir3);
+    if loanRc != 0 { return loanRc; };
     for zFirst in [true, false] {
         rc = testMoveDeclarations(&sampleMir3, zFirst);
         if rc != 0 { return rc; };
