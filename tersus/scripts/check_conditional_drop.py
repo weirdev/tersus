@@ -273,7 +273,7 @@ def check_verdicts(binary, tmp_text, failures):
         failures.append(f'unknown reachable field: locals.sw got {g.get(("locals", "sw"))}, expected malformed')
 
 
-MOVE_DECLS = DECLS + """struct Tk<T: ?Drop> { t: Ticket, m: Addr<T> };
+MOVE_DECLS = DECLS.replace('struct Node { s: Shell<Node> };\n', '') + """struct Tk<T: ?Drop> { t: Ticket, m: Addr<T> };
 impl Ticket {
     fn redeem(self: Self) -> Int { Ticket { id: v } = self; return v; };
 };
@@ -356,16 +356,27 @@ fn zeroField(z: Z<Ticket>) -> Int { Z { } = z; return 0; };
 return zeroField(Z<Ticket> { });
 """
 
+# The front end already refuses an absent instance across an await, so the replay holds a selected one and the MIR
+# state declaration is then given an absent argument: the move checker's await rule must refuse it on its own.
 ASYNC = """import std::future::future { ready };
 import std::async::block { blockOn };
 """ + DECLS + """async fn holds() -> Int {
-    s = Shell<Ticket> { marker: Addr::null(), n: 1 };
+    s = Shell<Int> { marker: Addr::null(), n: 1 };
     x = await ready(2);
     Shell { marker: m, n: k } = s;
-    return x + k;
+    return x +| k;
 };
 return blockOn(holds());
 """
+
+
+def absent_state(text):
+    lines = text.split('\n')
+    hits = [i for i, l in enumerate(lines) if l.startswith('enum "holds$State"') and 'named "Shell" 1 type int' in l]
+    if len(hits) != 1:
+        raise RuntimeError(f'holds$State declaration found {len(hits)} times')
+    lines[hits[0]] = lines[hits[0]].replace('named "Shell" 1 type int', 'named "Shell" 1 type named "Ticket" 0')
+    return '\n'.join(lines)
 
 
 def refused_functions(got):
@@ -410,19 +421,37 @@ def check_moves(compiler, root, binary, control, tmp, failures):
     got = run('hook keeps its fields', conditional(leak, absent=absent), 'moves', ok=False)
     if '<Tk as std$core$ownership$Drop>::drop' not in refused_functions(got):
         failures.append(f'hook keeps its fields: the hook was not refused: {got!r}')
-    # A callee that holds the value as droppable: `relaxed` loses its ?Drop relaxation in the replay.
-    nd = 'attrs 1 "$nondrop" str "U" def'
-    xfer = conditional(pos, absent=absent, edits=[(local_fn_meta(pos, 'relaxed'), nd, 'attrs 0 def')])
+    # The replay's copy of the callee holds a droppable instance: the caller's absent value has no such witness.
+    xfer = edit_local(conditional(pos, absent=absent), 'relaxed[Ticket]', 's', 'named "Shell" 1 type named "Ticket" 0', 'named "Shell" 1 type int')
     run('transfer to a droppable parameter', xfer, 'moves', ok=False, contains=('has no Drop for its type arguments and cannot be given to a parameter that may drop it',))
     run('zero-field destructuring control', zero, 'moves', ok=True)
     run('zero-field destructuring', conditional(zero, absent=absent + ('Z<Ticket>',)), 'moves', ok=False, refused={'zeroField'})
-    run('await holds an absent value', conditional(asy, absent=absent), 'spawns', ok=False, contains=('cannot be held across await',))
-    run('await control', asy, 'spawns', ok=True)
+    run('await control', conditional(asy, absent=absent), 'spawns', ok=True)
+    run('await holds an absent value', absent_state(conditional(asy, absent=absent)), 'spawns', ok=False, contains=('cannot be held across await',))
     run('malformed metadata', conditional(pos, absent=absent), 'corrupt', ok=False, contains=('the conditional Drop metadata is malformed',))
-    run('undecidable evidence', conditional(pos, absent=absent, edits=[(local_line(pos, 'xfer', 's'), 'named "Shell" 1 type named "Ticket" 0', 'named "Shell" 1 type named "Unknown" 0')]),
+    run('undecidable evidence', edit_local(conditional(pos, absent=absent), 'xfer', 's', 'named "Shell" 1 type named "Ticket" 0', 'named "Shell" 1 type named "Unknown" 0'),
         'moves', ok=False, contains=('the conditional Drop evidence cannot be decided from type arguments in xfer',))
+    _, rec = producer_mir(compiler, root, DECLS + 'return 0;\n', tmp, 'recursive')
+    run('recursive declaration control', rec, 'moves', ok=True)
+    run('recursive evidence in a declared field', conditional(rec), 'moves', ok=False,
+        contains=('the conditional Drop evidence cannot be decided from type arguments in a field of Node',))
     if control is not None:
         run('control lib on conditional negative', conditional(neg, absent=absent), 'moves', ok=False, contains=('conditional Drop candidates are not move checked yet',), exe=control)
+
+
+def edit_local(text, fn, local, old, new):
+    """Replace `old` in the declaration of a named local of exactly one function."""
+    lines = text.split('\n')
+    start = next(i for i, l in enumerate(lines) if re.match(rf'(function|main) "{re.escape(fn)}" ', l))
+    for i in range(start, len(lines)):
+        if lines[i] == 'end':
+            break
+        if re.match(rf'local \d+ \w+ some "{re.escape(local)}" ', lines[i]):
+            if old not in lines[i]:
+                raise RuntimeError(f'{fn}.{local}: {old!r} not in {lines[i]!r}')
+            lines[i] = lines[i].replace(old, new, 1)
+            return '\n'.join(lines)
+    raise RuntimeError(f'no local {local} in {fn}')
 
 
 def local_fn_meta(text, fn):
@@ -455,7 +484,7 @@ def main():
         for f in failures:
             print('FAIL:', f)
         sys.exit(1)
-    print(f'PASS: {len(EXPECTED)} verdicts, 4 undecidable shapes, {len(NEGATIVES) + len(PAYLOAD_NEGATIVES) + 2} refused move shapes, transfer, await and metadata checks')
+    print(f'PASS: {len(EXPECTED)} verdicts, 4 undecidable shapes, {len(NEGATIVES) + len(PAYLOAD_NEGATIVES) + 2} refused move shapes, transfer, await, recursion and metadata checks')
 
 
 if __name__ == '__main__':

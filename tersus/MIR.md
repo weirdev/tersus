@@ -388,8 +388,11 @@ A candidate family has a drop of its own for every structural rule. A
 like a nominal linear one, with its fields' obligations, even when no field
 is linear. Only taking it apart discharges it: a destructuring assignment
 that reads its fields. Reading a field, testing a variant or matching does
-not, even in the family's own impl, and a value with no fields to read
-cannot be discharged (a fieldless variant included). A drop hook's own
+not, even in the family's own impl. A value with no fields to read cannot be
+discharged, and neither can an enum value, since a match only observes it:
+zero-field destructuring reaches MIR as an erased dissolve with no read. How
+such values are consumed is a design decision left to activation; until
+then they are refused, with no new syntax or special case. A drop hook's own
 value keeps its fields' obligations, each judged by its own verdict. A value
 that owes a conditional drop may be given by value only to a parameter that
 owes the same parts in the callee's own `?Drop` context; a callee whose
