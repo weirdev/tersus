@@ -1,8 +1,9 @@
 import std::async::block { blockOn };
-import std::core::storage { sliceGetByte };
+import std::core::storage { listPopValue, sliceGetByte };
 import std::env { arg };
 import std::io { Cursor, IoError, IoErrorKind, Write };
 import std::process { id };
+import std::sync::locks { OnceCell, OnceValue };
 import std::sys::exit { rtEntryFinish };
 import std::sys::mem {
     threadModeAuto,
@@ -73,7 +74,15 @@ import compiler::capture {
     virtualStdMount,
     virtualStdPrefix
 };
-import compiler::handoff { parsePackageReplyTextWithIface };
+import compiler::handoff {
+    HandoffResult,
+    ReplyFrame,
+    decodeFrameMetadata,
+    launchDecodes,
+    parsePackageReplyNextBatch,
+    parsePackageReplyTextWithIface,
+    scanFrames
+};
 import compiler::os {
     callE0Worker,
     callF0Worker,
@@ -199,6 +208,7 @@ import mir::full::read {
     noFunction,
     readFullMetadata
 };
+import mir::full::tokens { pushTokenLine };
 import mir::full::write { outputFull, pushFull, writeFull, writeProgram };
 import mir::moves::base { buildMoveProgram, lookupFieldInType, mayHoldReference, ownerOfStr };
 import mir::reader::reader {
@@ -423,6 +433,146 @@ fn dropCandidateWire(main: &List<List<Token>>, isEnum: Bool, suffix: Str<'_>) ->
     if size(main) < 3 { return []; };
     for i in 3..size(main) { rows.push(clone(get(main, i))); };
     return rows;
+};
+
+fn conditionFrame(sample: &String, header: Str<'_>, rows: Str<'_>) -> String ~ {
+    fixture = dropCandidateWire(tokenizeMirText(sample), false, "");
+    if size(&fixture) < 10 { return String::new(); };
+    // Add two definitions and a generic, removing the two pre-checked ownership records.
+    count = String::fromInt(size(&fixture) +| 1);
+    out = "tersus-elaborated 1\nmodule \"\" none\nlowering 0\naccepted\ninterface none\nmir ".concatString(&count).concatStr("\n");
+    for row in &fixture {
+        if size(row) = 0 { return String::new(); };
+        tag = &get(row, 0).text;
+        if (*tag).eqStr("defs") { d = out.pushStrView("defs 7\n"); }
+        else if (*tag).eqStr("declared") { d = out.pushStrView("declared 2 \"Boxed\" \"Crate\"\n"); }
+        else if (*tag).eqStr("ownership") { d = out.pushStrView("generic \"Crate\" 1 \"V\" type 1 \"mark\" int\n"); }
+        else if !(*tag).eqStr("owned") {
+            if (*tag).eqStr("generic") {
+                d = out.pushStrView("def 5 struct \"Crate\" \"Crate\" \"\" \"\" \"lib\" 1 1 -1 -1 -1 \"\" 0 1 0 0\n");
+                d = out.pushStrView("def 6 trait_impl \"crate_hook\" \"h\" \"\" \"\" \"lib\" 3 1 5 2 4 \"\" 0 1 0 0\n");
+            };
+            d = pushTokenLine(&mut out, row);
+            d = out.pushStrView("\n");
+        };
+    };
+    d = out.pushStrView("ownership\ndata 55");
+    d = out.pushStrView(header);
+    d = out.pushStrView("\ntersus-ast 2 ownership\nEntriesEnd\nNameEnd\nNamePart \"Drop\" 1\nNamesEnd\nNameEnd\nNamePart \"Dispose\" 4\nNamesCons 5 3\nNamesEntry 2 6\nEntriesCons 7 0\nEntriesEnd\nNameEnd\nNamePart \"Crate\" 10\nNamesEnd\nNameEnd\nNamesCons 13 12\nNameEnd\nNamesCons 15 14\nNameEnd\nNamesCons 17 16\nNameEnd\nNamesCons 19 18\nNameEnd\nNamePart \"crate_hook\" 21\nNamesCons 22 20\nNameEnd\nNamePart \"Dispose\" 24\nNamesCons 25 23\nNameEnd\nNamesCons 27 26\nNamesEntry 11 28\nEntriesCons 29 9\nNameEnd\nNamePart \"Boxed\" 31\nNamesEnd\nNameEnd\nNamesCons 34 33\nNameEnd\nNamesCons 36 35\nNameEnd\nNamesCons 38 37\nNameEnd\nNamesCons 40 39\nNameEnd\nNamePart \"run_hook\" 42\nNamesCons 43 41\nNameEnd\nNamePart \"Dispose\" 45\nNamesCons 46 44\nNameEnd\nNamesCons 48 47\nNamesEntry 32 49\nEntriesCons 50 30\nOwnershipFacts 8 51\nroot 52\n");
+    d = out.pushStrView(rows);
+    d = out.pushStrView("libraries 0\nend\n");
+    return out;
+};
+
+fn handoffStops(text: &String, keep: Bool, expected: Str<'_>) -> Bool ~ {
+    p = parsePackageReplyTextWithIface(text, keep);
+    return !p.ok && !p.refused && size(&p.units) = 0 && p.error.eqStr(expected);
+};
+
+// Opt-in only: inspect the worker's cell after join, before decodeBatch can retry an empty cell.
+fn witnessDropWorker(text: &String, start: Int, keep: Bool) -> String ~ {
+    if start < 0 { return String::fromStr("bad worker frame offset"); };
+    cursor = Lines { pos: start };
+    let frames: List<ReplyFrame> = [];
+    refused = false;
+    status = scanFrames(text.asStr(), &mut cursor, keep, true, &mut frames, &mut refused);
+    if status is Result::Err || size(&frames) != 2 || refused { return String::fromStr("bad worker frames"); };
+    let cells: List<OnceCell<HandoffResult>> = [];
+    for i in 0..2 { cells.push(OnceCell::new()); };
+    joined = launchDecodes(text, &frames, &cells, 0);
+    if size(&cells) != 2 { return String::fromStr("missing worker cells"); };
+    (cells, first) = listPopValue(cells);
+    let OnceValue::Value { value: result } = first.intoInner() else { return String::fromStr("worker did not publish"); };
+    if result.ok || !result.error.eqStr("ownership handoff: conditional Drop is not enabled") { return String::fromStr("wrong worker verdict"); };
+    return String::new();
+};
+
+fn testDropFrameLimits(sample: &String, plain: &String, candidate: &String, worker: Option<Bool>) -> String ~ {
+    spaces = String::fromStr(" ");
+    for i in 0..20 { copy = clone(spaces); d = spaces.pushStr(&copy); };
+    padded = conditionFrame(sample, spaces.asStr(), "");
+    if !parsePackageReplyTextWithIface(&padded, false).ok { return String::fromStr("legacy padded header changed"); };
+    if size(&spaces.bytes) < 1000000 { return String::fromStr("short padding fixture"); };
+    rowText = "\"Boxed\" dropif 1 0";
+    headerPad = spaces.slice(0, 1000000 - "data 55 dropif 1".bytes.len);
+    rowPad = spaces.slice(0, 1000000 - rowText.bytes.len);
+    header = " dropif 1".concatString(&headerPad);
+    row = rowText.concatString(&rowPad);
+    exact = conditionFrame(sample, header.asStr(), clone(row).concatStr("\n").asStr());
+    if !handoffStops(&exact, false, "ownership handoff: conditional Drop is not enabled") { return String::fromStr("record at limit rejected"); };
+    oversized = conditionFrame(sample, header.concatStr(" ").asStr(), "\"Boxed\" dropif 1 0\n");
+    if !handoffStops(&oversized, false, "ownership handoff: malformed Drop condition section") { return String::fromStr("oversized header accepted"); };
+    longRow = conditionFrame(sample, " dropif 1", row.concatStr(" \n").asStr());
+    if !handoffStops(&longRow, false, "ownership handoff: invalid Drop condition") { return String::fromStr("oversized row accepted"); };
+    // Decoding the accepted frames after a lowering refusal must still surface the transport error.
+    start = "tersus-elaborated 1\n".bytes.len;
+    if size(&plain.bytes) < start + 4 || size(&candidate.bytes) < start + 4 { return String::fromStr("short reply fixture"); };
+    prefix = "tersus-elaborated 1\nmodule \"bad\" none\nlowering 0\naccepted\ninterface none\nmir refused \"Type error: earlier\"\n";
+    tail = candidate.slice(start, size(&candidate.bytes));
+    earlier = prefix.concatString(&tail);
+    if !handoffStops(&earlier, false, "ownership handoff: conditional Drop is not enabled") { return String::fromStr("serial tail masked"); };
+    // launchDecodes runs the last frame synchronously. Put the extension in the worker's frame.
+    first = candidate.slice(start, size(&candidate.bytes) - 4);
+    pad = spaces.slice(0, 262144);
+    paddedFirst = replaceFirst(&first, String::fromStr("tersus-mir 4"), pad.concatStr("tersus-mir 4"));
+    last = plain.slice(start, size(&plain.bytes));
+    batch = paddedFirst.concat(&last);
+    if size(&batch.bytes) < 262144 || size(&batch.bytes) > 4194304 { return String::fromStr("wrong parallel batch size"); };
+    parallel = prefix.concatString(&batch);
+    if !handoffStops(&parallel, true, "ownership handoff: conditional Drop is not enabled") { return String::fromStr("parallel tail masked"); };
+    streamed = "tersus-elaborated 1\n".concatString(&batch);
+    if let Option::Some { value: keep } = worker { return witnessDropWorker(&streamed, start, keep); };
+    step = parsePackageReplyNextBatch(&streamed, start, false);
+    if step.ok || step.refused || size(&step.units) != 0 || !step.error.eqStr("ownership handoff: conditional Drop is not enabled") { return String::fromStr("streamed handoff escaped"); };
+    return String::new();
+};
+
+fn testDropHandoff(sample: &String) -> String ~ {
+    plain = conditionFrame(sample, "", "");
+    input = conditionFrame(sample, " dropif 2", "\"Boxed\" dropif 2 0 5\n\"Crate\" dropif 1 0\n");
+    for keep in [true, false] {
+        baseline = parsePackageReplyTextWithIface(&plain, keep);
+        if !baseline.ok || size(&baseline.units) != 1 { return "bad handoff control: ".concatString(&baseline.error); };
+        let frames: List<ReplyFrame> = [];
+        cursor = Lines { pos: "tersus-elaborated 1\n".bytes.len };
+        refused = false;
+        status = scanFrames(input.asStr(), &mut cursor, keep, true, &mut frames, &mut refused);
+        if status is Result::Err || size(&frames) != 1 || refused { return String::fromStr("Drop metadata framing failed"); };
+        res = decodeFrameMetadata(&input, &get(frames, 0));
+        if !res.ok || size(&res.program.ownership) != 2 { return "Drop ownership adapter failed: ".concatString(&res.error); };
+        legacy = &get(baseline.units, 0).program.ownership;
+        if size(legacy) != 2 || get(*legacy, 0).tokens != mirRow("owned \"Boxed\" \"\" \"Dispose\" \"run_hook\" \"\" \"\" \"\" \"\"") || get(*legacy, 1).tokens != mirRow("owned \"Crate\" \"\" \"Dispose\" \"crate_hook\" \"\" \"\" \"\" \"\"") { return String::fromStr("legacy ownership changed"); };
+        for i in 0..2 {
+            fact = &get(res.program.ownership, i);
+            let Option::Some { value: c } = decodeDropCondition(&res.program, &(*fact).tokens) else { return String::fromStr("lost handoff condition"); };
+            if (*fact).defId != c.ownerDef || c.providerDef != 2 { return String::fromStr("wrong candidate identity"); };
+            if i = 0 && (c.slots != [0, 5] || c.ownerDef != 1 || c.hookDef != 3) { return String::fromStr("wrong Boxed candidate"); };
+            if i = 1 && (c.slots != [0] || c.ownerDef != 5 || c.hookDef != 6) { return String::fromStr("wrong Crate candidate"); };
+        };
+        if !handoffStops(&input, keep, "ownership handoff: conditional Drop is not enabled") { return String::fromStr("conditional handoff escaped"); };
+        for mutation in [
+            ("NamePart \"Dispose\" 4", "NamePart \"Elsewhere\" 4"),
+            ("declared 2 \"Boxed\" \"Crate\"\nnested 0", "declared 0\nnested 2 \"Boxed\" \"Crate\""),
+            ("drops 0", "drops 1 \"Boxed\""),
+            ("\"Shown\" \"\" \"\"", "\"Shown\" \"foreign\" \"\""),
+            ("\"Crate\" \"Crate\" \"\" \"\"", "\"Crate\" \"Crate\" \"\" \"other\""),
+            ("\"run_hook\" \"h\" \"\" \"\"", "\"run_hook\" \"h\" \"imported\" \"\""),
+            ("module \"\" none", "module \"app\" none"),
+            ("module \"\" none", "module \"\" \"\""),
+        ] {
+            tampered = replaceFirst(&input, mutation.0.toString(), mutation.1.toString());
+            if !handoffStops(&tampered, keep, "ownership handoff: invalid Drop condition") { return "accepted inconsistent Drop metadata: ".concat(mutation.0); };
+        };
+        for item in [(" dropif 1", "\"Boxed\" dropif 1 1\n"), (" dropif 1", "\"Boxed\" dropif 1 05\n"), (" dropif 1", "\"Shown\" dropif 1 0\n"), (" dropif 2", "\"Boxed\" dropif 1 0\n\"Boxed\" dropif 1 0\n"), (" dropif 2", "\"Crate\" dropif 1 0\n\"Boxed\" dropif 2 0 5\n"), (" dropif 1", "")] {
+            bad = conditionFrame(sample, item.0, item.1);
+            if !handoffStops(&bad, keep, "ownership handoff: invalid Drop condition") { return "wrong condition failure: ".concat(item.1); };
+        };
+        for badHeader in [" dropif 0", " dropif 01", " bad 1"] {
+            bad = conditionFrame(sample, badHeader, "");
+            if !handoffStops(&bad, keep, "ownership handoff: malformed Drop condition section") { return "wrong framing failure: ".concat(badHeader); };
+        };
+    };
+    return testDropFrameLimits(sample, &plain, &input, Option::None);
 };
 
 fn testDropConditionReader(sample: &String) -> String ~ {
@@ -1707,6 +1857,13 @@ fn testFailedObjectPublication(ir: &String, dir: &String, stale: &String) -> Str
 };
 
 fn testReplyBatch(mir: &String, rows: Int, keep: Bool, scenario: &String) -> Int ~ {
+    if scenario.eqStr("drop-worker") {
+        ordinary = conditionFrame(mir, "", "");
+        extended = conditionFrame(mir, " dropif 1", "\"Boxed\" dropif 1 0\n");
+        err = testDropFrameLimits(mir, &ordinary, &extended, Option::Some { value: keep });
+        if !err.isEmpty() { return fail(&err); };
+        return 0;
+    };
     // Pad the first MIR line to exercise the parallel path without a large fixture.
     spaces = String::fromStr(" ");
     for i in 0..18 { copy = clone(spaces); d = spaces.pushStr(&copy); };
@@ -1795,6 +1952,8 @@ fn testAll() -> Int ~ {
         if testReplyBatch(&sampleMir3, size(&sLines), false, which) != 0 || testReplyBatch(&sampleMir3, size(&sLines), true, which) != 0 { return 1; };
     };
 
+    handoffErr = testDropHandoff(&sampleMir3);
+    if size(&handoffErr.bytes) > 0 { return fail(&handoffErr); };
     dropErr = testDropConditionReader(&sampleMir3);
     if size(&dropErr.bytes) > 0 { return fail(&dropErr); };
     abiErr = testNativeCallShape();

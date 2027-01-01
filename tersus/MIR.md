@@ -367,6 +367,20 @@ ordinary row. The fixture synthesizes a second input by adding the suffix
 and removing the nominal Drop mark, then replays both through the direct
 dispatcher.
 
+The package handoff can read the same metadata without changing the seven
+names in the ownership AST. After `ownership`, an extended header reads
+`data N dropif M`. The next `N` lines are the unchanged AST, followed by
+`M` lines of `"OWNER" dropif K SLOT...` in checked ownership order. All
+counts are positive. The extended header and each condition line are limited
+to 1,000,000 bytes each, excluding the newline. Every owner must be listed
+in `declared`; membership in `nested` alone is insufficient. The owner and
+hook definitions must match the frame's package and module (`none` maps to
+an empty module). The provider must agree with both the AST's Drop protocol
+and the full MIR definitions, but may come from a different module.
+An extended frame is for metadata inspection only. The compiler rejects it
+before delivering a unit, even when the interface was not requested. F0
+still emits only `data N`.
+
 The production transformations are `insertOwnership` and `expandRefWrites` in
 `lib/mir/ownership/`, dispatched by `compiler/backend/` through
 `lib/mir/emit/emit.tersus` (`pass expand`, `pass ownership`, `pass mono-ownership`,
