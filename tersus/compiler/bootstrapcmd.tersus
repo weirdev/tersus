@@ -32,6 +32,8 @@ import compiler::clioutput { eprintLine, eprintStr, failLine };
 import compiler::os {
     absPath,
     ensureDir,
+    getEnvStr,
+    isFile,
     joinPath,
     joinPathStr,
     monotonicMs,
@@ -39,6 +41,7 @@ import compiler::os {
     removeTree,
     sha256String,
     startWorker,
+    trimAsciiStr,
     writeFileAtomic,
     StatusOut,
     statusErr,
@@ -77,6 +80,78 @@ fn compileCapturedToIrIsolatedWithOpts(tc: &Toolchain, toolBin: &String, val: &V
     return lowerAndEmitFusedWithOpts(&eW2, linked.linkedProg, false, &effEmitOpts, String::new());
 };
 
+fn unitIrCacheDisabled() -> Bool ~ {
+    ev = getEnvStr("TERSUS_NO_UNIT_CACHE");
+    if ev.ok {
+        v = ev.value.asStr();
+        if v.same("1") || v.same("true") { return true; };
+    };
+    dumpEv = getEnvStr("TERSUS_DUMP_PASS_DIR");
+    if dumpEv.ok && size(&dumpEv.value.bytes) > 0 { return true; };
+    traceEv = getEnvStr("TERSUS_TRACE_PACK_ORIGINS");
+    if traceEv.ok && traceEv.value.asStr().same("1") { return true; };
+    return false;
+};
+
+fn unitIrCacheKey(
+    unitName: &String,
+    binSha: &String,
+    verdictNs: &String,
+    capReq: &String,
+    emitOpts: &EmitUnitOpts,
+    hasStd: Bool
+) -> String ~ {
+    reqSha = sha256String(capReq);
+    buf = String { bytes: List::withCapacity(512) };
+    d0 = buf.pushStrView("unit-ir-v1\n");
+    d1 = buf.pushStr(unitName);
+    d2 = buf.pushByte(toByte(10));
+    d3 = buf.pushStr(binSha);
+    d4 = buf.pushByte(toByte(10));
+    d5 = buf.pushStr(verdictNs);
+    d6 = buf.pushByte(toByte(10));
+    d7 = buf.pushStr(&reqSha);
+    d8 = buf.pushByte(toByte(10));
+    d9 = buf.pushStr(&emitOpts.symbolPrefix);
+    d10 = buf.pushByte(toByte(10));
+    d11 = buf.pushStr(&emitOpts.entrySymbol);
+    d12 = buf.pushByte(toByte(10));
+    d13 = buf.pushStrView(if emitOpts.externalRtState { "1" } else { "0" });
+    d14 = buf.pushStrView(if emitOpts.omitDecls { "1" } else { "0" });
+    d15 = buf.pushStrView(if emitOpts.runtimeUnit { "1" } else { "0" });
+    d16 = buf.pushStrView(if hasStd { "1" } else { "0" });
+    full = sha256String(&buf);
+    kLen = if size(&full.bytes) < 16 { size(&full.bytes) } else { 16 };
+    return full.sub(0, kLen).toString();
+};
+
+fn loadCachedUnitIr(cacheDir: &String, unitName: &String, key16: &String) -> StatusOut ~ {
+    base = "unit-ir-v1-".concatString(unitName).concatStr("-").concat(key16);
+    irPath = joinPath(cacheDir, clone(base).concatStr(".ll"));
+    shaPath = joinPath(cacheDir, base.concatStr(".sha256"));
+    if !isFile(&irPath) || !isFile(&shaPath) { return statusErr(String::new()); };
+    sRd = readFileAll(&shaPath);
+    if !sRd.ok { return statusErr(String::new()); };
+    expected = trimAsciiStr(sRd.value.asStr());
+    if expected.bytes.len != 64 { return statusErr(String::new()); };
+    irRd = readFileAll(&irPath);
+    if !irRd.ok { return statusErr(String::new()); };
+    if sha256String(&irRd.value).asStr() != expected { return statusErr(String::new()); };
+    return statusOk(irRd.value);
+};
+
+fn storeCachedUnitIr(cacheDir: &String, unitName: &String, key16: &String, ir: &String) -> Int ~ {
+    if size(&cacheDir.bytes) = 0 || !ensureDir(cacheDir) { return 0; };
+    base = "unit-ir-v1-".concatString(unitName).concatStr("-").concat(key16);
+    irPath = joinPath(cacheDir, clone(base).concatStr(".ll"));
+    shaPath = joinPath(cacheDir, base.concatStr(".sha256"));
+    irSha = sha256String(ir);
+    if writeFileAtomic(&irPath, ir, 420) {
+        dW = writeFileAtomic(&shaPath, &irSha, 420);
+    };
+    return 0;
+};
+
 fn compileEntryToIrIsolatedWithOpts(tc: &Toolchain, toolBin: &String, val: &ValInfo, opts: &CaptureOpts, target: &String, skipCache: Bool, emitOpts: &EmitUnitOpts) -> EmitOut ~ {
     prof = profEnabled();
     tAll = monotonicMs();
@@ -98,6 +173,22 @@ fn compileEntryToIrIsolatedWithOpts(tc: &Toolchain, toolBin: &String, val: &ValI
     cap = if target.eqStr("-") { captureStdinSync(&effOpts) } else { captureFileEntrySync(&effOpts, target) };
     dpCap = profLog(prof, "capture", tCap);
     if !cap.ok { return emitErr(cap.error); };
+    useUnitCache = !skipCache && !prof && !unitIrCacheDisabled() && eW.inproc && fW.inproc
+        && size(&tc.cacheDir.bytes) > 0 && size(&val.verdictNs.bytes) > 0 && size(&emitOpts.entrySymbol.bytes) > 0;
+    uKey = String::new();
+    if useUnitCache {
+        binImg = eW.exeIdentity();
+        if binImg.running && binImg.digest.ok && size(&binImg.digest.value.bytes) = 64 && binImg.digest.value = val.e0Sha {
+            uKey = unitIrCacheKey(&emitOpts.entrySymbol, &binImg.digest.value, &val.verdictNs, &cap.request, emitOpts, cap.hasStd);
+            cached = loadCachedUnitIr(&tc.cacheDir, &emitOpts.entrySymbol, &uKey);
+            if cached.ok {
+                dF0 = fW.close();
+                dE0 = eW.close();
+                dpHit = profLog(prof, "unit_ir_cache_hit", tAll);
+                return EmitOut { ok: true, refused: false, error: String::new(), ir: cached.value, hosted: false };
+            };
+        };
+    };
     linked = elaborateAndLinkCachedWithClose(&fW, &eW, cap.request, cap.hasStd, &sc, &ws, usedCat, true);
     if !linked.ok { return emitErr(linked.error); };
     // Linking owns the selected stdlib MIR now; validation does not need the cached copies.
@@ -111,6 +202,9 @@ fn compileEntryToIrIsolatedWithOpts(tc: &Toolchain, toolBin: &String, val: &ValI
     effEmitOpts = clone(emitOpts);
     effEmitOpts.trustedStd = cap.hasStd;
     ir = lowerAndEmitFusedWithOpts(&eW2, linked.linkedProg, false, &effEmitOpts, String::new());
+    if ir.ok && !ir.hosted && size(&uKey.bytes) > 0 {
+        dSt = storeCachedUnitIr(&tc.cacheDir, &emitOpts.entrySymbol, &uKey, &ir.ir);
+    };
     dpAll = profLog(prof, "compile_unit_total", tAll);
     return ir;
 };

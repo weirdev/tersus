@@ -1,11 +1,14 @@
+import std::fs;
 import std::sync::locks { OnceCell };
+
+import data::codec::codec { pushIntDigits };
 
 import compiler::bootstrap::abi { checkedFlagOverrideIr, hostedEntryShimIr };
 import compiler::bootstrap::bootstrap { Toolchain, joinWrapStr };
 import compiler::bootstrap::materialize { compileIrToObject, objectCompileFlags };
 import compiler::os {
-    StatusOut, ensureDirAsync, execMemfd, getEnv, getEnvStr, getExePath, isFile, isFileAsync, joinPath, joinPathStr,
-    readFileAll, readFileAllAsync, sha256String, statusErr, statusOk, trimAscii, trimAsciiStr
+    MaybeString, StatusOut, absPath, ensureDirAsync, execMemfd, getEnv, getEnvStr, getExePath, isFile, isFileAsync, joinPath, joinPathStr,
+    pathIdentity, readFileAll, readFileAllAsync, sha256FileStd, sha256String, statusErr, statusOk, trimAscii, trimAsciiStr
 };
 
 fn toolchainErr(msg: String) -> Toolchain ~ {
@@ -59,6 +62,41 @@ fn clangIdentity(clangPath: &String) -> StatusOut ~ {
     d0 = id.pushByte(toByte(10));
     d1 = id.pushStr(&res.stdout);
     return statusOk(id);
+};
+
+// Hash small wrapper scripts (<= 1 MiB) byte-for-byte so script edits invalidate the validator cache,
+// while keying multi-hundred-MiB native clang binaries on (absPath, dev, ino, size, mtimeSec, clangIdentity)
+// to avoid reading ~800 MiB over network filesystems on every compiler invocation while detecting symlink
+// retargets and inode replacements.
+fn clangFileDigest(clangPath: &String) -> MaybeString ~ {
+    mdRes = fs::metadata(clangPath.asStr());
+    if mdRes is Result::Ok {
+        md = (mdRes as Result::Ok).value;
+        if md.size > 1048576 {
+            pid = pathIdentity(clangPath);
+            cid = clangIdentity(clangPath);
+            if pid.ok && cid.ok {
+                ap = absPath(clangPath);
+                cap = 320 +| size(&ap.bytes) +| size(&cid.value.bytes);
+                if cap < 0 { cap = 0; };
+                buf = String { bytes: List::withCapacity(cap) };
+                d0 = buf.pushStrView("clang-meta-v2\n");
+                d1 = buf.pushStr(&ap);
+                d2 = buf.pushByte(toByte(10));
+                d3 = pushIntDigits(&mut buf, pid.dev);
+                d4 = buf.pushByte(toByte(10));
+                d5 = pushIntDigits(&mut buf, pid.ino);
+                d6 = buf.pushByte(toByte(10));
+                d7 = pushIntDigits(&mut buf, md.size);
+                d8 = buf.pushByte(toByte(10));
+                d9 = pushIntDigits(&mut buf, md.mtimeSec);
+                d10 = buf.pushByte(toByte(10));
+                d11 = buf.pushStr(&cid.value);
+                return MaybeString { ok: true, value: sha256String(&buf) };
+            };
+        };
+    };
+    return sha256FileStd(clangPath);
 };
 
 // Cached objects are keyed by the compiler identity and flags as well as the IR digest.

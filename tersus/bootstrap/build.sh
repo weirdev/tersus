@@ -65,6 +65,59 @@ else
     RUNTIME_INPUT="$RUNTIME_SEED"
 fi
 
+BOOT_OBJ_CACHE=""
+if [ -n "${TERSUS_CACHE_DIR:-}" ]; then
+    case "$TERSUS_CACHE_DIR" in
+        /*) _CD_ABS="$TERSUS_CACHE_DIR" ;;
+        *) _CD_ABS="$PWD/$TERSUS_CACHE_DIR" ;;
+    esac
+    BOOT_OBJ_CACHE="$_CD_ABS/boot-obj"
+    mkdir -p "$BOOT_OBJ_CACHE"
+    if [ -z "${TERSUS_THINLTO_CACHE_DIR:-}" ]; then
+        TERSUS_THINLTO_CACHE_DIR="$_CD_ABS/boot-thinlto"
+    fi
+fi
+
+compile_cached_obj() {
+    src_ll="$1"
+    out_obj="$2"
+    label="$3"
+    if [ -n "$BOOT_OBJ_CACHE" ]; then
+        if c_ver=$("$CLANG" --version 2>&1) && [ -n "$c_ver" ]; then
+            c_bin=$(command -v -- "$CLANG" 2>/dev/null || printf '%s' "$CLANG")
+            c_wrap=""
+            if [ -f "$c_bin" ]; then
+                c_sz=$(wc -c < "$c_bin" 2>/dev/null | tr -d ' ' || echo 0)
+                if [ "${c_sz:-0}" -gt 0 ] && [ "${c_sz:-0}" -le 1048576 ] 2>/dev/null; then
+                    c_wrap=$(sha256sum "$c_bin" | awk '{print $1}')
+                fi
+            fi
+            key=$(printf 'boot-obj-v2\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+                "$label" "$PROFILE_BUILD" "$PROFILE_CFLAGS" "$CLANG" "$c_bin" "$c_wrap" "$c_ver" \
+                "$(sha256sum "$src_ll" | awk '{print $1}')" | sha256sum | awk '{print substr($1,1,16)}')
+            cached="$BOOT_OBJ_CACHE/${label}-${key}.o"
+            cached_sha="$BOOT_OBJ_CACHE/${label}-${key}.sha256"
+            if [ -f "$cached" ] && [ -f "$cached_sha" ]; then
+                exp_sha=$(awk '{print $1; exit}' "$cached_sha")
+                act_sha=$(sha256sum "$cached" | awk '{print $1}')
+                if [ -n "$exp_sha" ] && [ "$exp_sha" = "$act_sha" ]; then
+                    cp "$cached" "$out_obj"
+                    return 0
+                fi
+            fi
+            "$CLANG" -O2 $PROFILE_CFLAGS -ffreestanding -fno-builtin -Wno-override-module -c "$src_ll" -o "$out_obj"
+            out_sha=$(sha256sum "$out_obj" | awk '{print $1}')
+            if cp "$out_obj" "$cached.tmp.$$" 2>/dev/null && mv -f "$cached.tmp.$$" "$cached" 2>/dev/null; then
+                printf '%s\n' "$out_sha" > "$cached_sha.tmp.$$" 2>/dev/null && mv -f "$cached_sha.tmp.$$" "$cached_sha" 2>/dev/null || rm -f "$cached_sha.tmp.$$" 2>/dev/null || true
+            else
+                rm -f "$cached.tmp.$$" 2>/dev/null || true
+            fi
+            return 0
+        fi
+    fi
+    "$CLANG" -O2 $PROFILE_CFLAGS -ffreestanding -fno-builtin -Wno-override-module -c "$src_ll" -o "$out_obj"
+}
+
 if [ "$JOBS" -le 1 ]; then
     if [ "$PROFILE_BUILD" -eq 1 ]; then
         awk '$0 == "attributes #0 = { nounwind }" { print "attributes #0 = { nounwind \"frame-pointer\"=\"all\" }"; next } { print }' "$TERSUS_SEED" > "$TMP/tersus_prof.ll"
@@ -72,15 +125,15 @@ if [ "$JOBS" -le 1 ]; then
     else
         TERSUS_INPUT="$TERSUS_SEED"
     fi
-    "$CLANG" -O2 $PROFILE_CFLAGS -ffreestanding -fno-builtin -Wno-override-module -c "$RUNTIME_INPUT" -o "$TMP/runtime.o"
-    "$CLANG" -O2 $PROFILE_CFLAGS -ffreestanding -fno-builtin -Wno-override-module -c "$HERE/entry_fast.ll" -o "$TMP/entry.o"
+    compile_cached_obj "$RUNTIME_INPUT" "$TMP/runtime.o" "runtime"
+    compile_cached_obj "$HERE/entry_fast.ll" "$TMP/entry.o" "entry"
     "$CLANG" -O2 $PROFILE_CFLAGS -ffreestanding -fno-builtin -Wno-override-module -c "$TERSUS_INPUT" -o "$TMP/tersus.o"
     "$CLANG" -nostdlib -static -o "$OUT.tmp.$$" "$TMP/tersus.o" "$TMP/runtime.o" "$TMP/entry.o"
 else
     # Compile runtime and entry in the background while splitting tersus.ll into $CHUNKS balanced chunks.
-    "$CLANG" -O2 $PROFILE_CFLAGS -ffreestanding -fno-builtin -Wno-override-module -c "$RUNTIME_INPUT" -o "$TMP/runtime.o" &
+    compile_cached_obj "$RUNTIME_INPUT" "$TMP/runtime.o" "runtime" &
     p_rt=$!
-    "$CLANG" -O2 $PROFILE_CFLAGS -ffreestanding -fno-builtin -Wno-override-module -c "$HERE/entry_fast.ll" -o "$TMP/entry.o" &
+    compile_cached_obj "$HERE/entry_fast.ll" "$TMP/entry.o" "entry" &
     p_en=$!
 
     use_thinlto=0
