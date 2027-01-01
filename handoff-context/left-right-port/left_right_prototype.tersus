@@ -1,0 +1,1465 @@
+// Straightforward port of Jon Gjengset's `left-right` Rust crate (v0.11.5) to Tersus.
+//
+// Keeps two heap-allocated copies of a backing data structure `T`:
+//   - Readers access the active read copy without taking a lock, synchronizing only via their own
+//     per-handle `epoch: Arc<AtomicInt>` + `fence(Ordering::SeqCst)` + `Acquire` load of `inner`.
+//   - A single `WriteHandle<T, O>` records mutations of type `O` in an oplog, waits for readers
+//     from the previous epoch to depart, replays the oplog onto the inactive write copy via
+//     `Absorb<O>`, swaps the atomic pointer `inner`, and snapshots reader epochs.
+//
+// Assumptions required (see `./tersus assumptions examples/left_right.tersus`):
+//   1. `assumeFilledSlot` (`Block::assumeRaw` + `assume count = 1` + `assume filled(0) = true`)
+//   2. `retireFilledSlot` (`assume count = 0` before `Block::retire`)
+// Both are isolated inside tiny ghost shims so callers' proof contexts stay consistent.
+
+import std::arc { Arc };
+import std::atomic::atomic { AtomicInt, Ordering, fence, spinHint };
+import std::cell { Cell };
+import std::core::convert { AsRef, Borrow };
+import std::core::ownership { Clone, Copy, Deref, Drop };
+import std::core::storage { listPopValue };
+import std::core::types { Option };
+import std::slice::slice { ListIntoIter, listIntoIterNext, listIntoIterRemaining };
+import std::sync::locks { Mutex, MutexValGuard };
+import std::sync::park { yieldNow };
+import std::thread { Thread };
+
+// ---- Trusted ghost shims (all assumptions in this file live here) ----
+
+// Witness an externally-synchronized, already-initialized 1-slot heap allocation at `p`.
+// Needed because `left-right`'s soundness rests on multi-location SeqCst store-buffer ordering
+// across `inner` and N dynamic per-reader `epoch` atomics (not a single `atomic_invariant` CAS),
+// and `Block::assumeRaw` yields an empty block (`count = 0`, `filled = false`).
+ghost fn assumeFilledSlot<T>(p: Addr<T>) -> Block<T>
+    [{}]
+    [{
+        affirm base(return) === p;
+        affirm whole(return);
+        affirm cap(return) = 1;
+        affirm count(return) = 1;
+        affirm filled(return, 0) = true;
+    }]
+{
+    ghost b = Block::assumeRaw(p, 1);
+    assume count(b) = 1;
+    assume filled(b, 0) = true;
+    return b;
+};
+
+// Consume a linear `Block<T>` for a still-live 1-slot allocation without freeing `p` or dropping `T`.
+// Needed because `Block::retire` requires `count(b) = 0` and Tersus has no `Block::retireFilled`.
+ghost fn retireFilledSlot<T>(b: Block<T>) -> Int
+    [{
+        affirm whole(b);
+        affirm cap(b) = 1;
+        affirm count(b) = 1;
+        affirm filled(b, 0) = true;
+    }]
+    [{ affirm return = 0; }]
+{
+    assume count(b) = 0;
+    return Block::retire(b);
+};
+
+// Allocate a 1-slot heap copy of `value` and return its raw address (`Box::into_raw(Box::new(value))`).
+fn allocRawCopy<T>(value: T) -> Addr<T> [{}] [{}] {
+    (p, ghost b0) = Addr::alloc(1);
+    affirm extent(origin(b0)) = 1;
+    ghost b1 = Addr::write(p, 0, value, b0);
+    ghost dRet = retireFilledSlot(b1);
+    return p;
+};
+
+// Reclaim a raw 1-slot heap copy back into an owned `Box<T>` (`Box::from_raw(p)`).
+fn reclaimBox<T>(p: Addr<T>) -> Box<T> [{}] [{}] {
+    ghost b = assumeFilledSlot(p);
+    (val, ghost eb) = Addr::take(p, 0, b);
+    dFree = Addr::free(p, eb);
+    return Box::new(val);
+};
+
+// Zero-cost erased phantom marker (Tersus std has no `PhantomData<T>`).
+ghost struct Phantom<T> { };
+impl<T> Clone for Phantom<T> { };
+impl<T> Copy for Phantom<T> { };
+
+// ---- Default trait (Tersus std has no `std::default::Default`) ----
+
+trait Default {
+    fn default() -> Self [{}] [{}];
+};
+
+// ---- Absorb<O> trait ----
+
+// Types that can deterministically incorporate operations of type `O` across both copies.
+// `where Self: Drop` is required because `Box<Self>` requires `T: Drop` (after Phase 1B `?Drop`).
+trait Absorb<O> where Self: Drop {
+    fn absorbFirst(self: &mut Self, operation: &mut O, other: &Self) -> Int [{}] [{}];
+
+    fn absorbSecond(self: &mut Self, operation: O, other: &Self) -> Int [{}] [{}] {
+        op = operation;
+        return self.absorbFirst(&mut op, other);
+    };
+
+    fn dropFirst(this: Box<Self>) -> Int [{}] [{}] {
+        return 0;
+    };
+
+    fn dropSecond(this: Box<Self>) -> Int [{}] [{}] {
+        return 0;
+    };
+
+    fn syncWith(self: &mut Self, first: &Self) -> Int [{}] [{}];
+};
+
+// ---- EpochSlab (compact free-list slab for reader epochs, replacing `slab::Slab`) ----
+
+// Avoids `mem::replace` on `&mut Option<T>` from `List::getMut` (not yet modeled by the validator)
+// by cloning the removed `Arc<AtomicInt>` handle before clearing the slot with `List::set`.
+struct EpochSlab {
+    entries: List<Option<Arc<AtomicInt>>>,
+    free: List<Int>,
+    live: Int,
+};
+
+impl EpochSlab {
+    fn new() -> Self [{}] [{}] {
+        return Self { entries: [], free: [], live: 0 };
+    };
+
+    fn capacity(self: &Self) -> Int [{}] [{ affirm return >= 0; affirm return = size(self.entries); }] {
+        return size(&self.entries);
+    };
+
+    fn len(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
+        if self.live < 0 { return 0; };
+        return self.live;
+    };
+
+    fn insert(self: &mut Self, val: Arc<AtomicInt>) -> Int [{}] [{ affirm return >= 0; }] {
+        if size(&(*self).free) > 0 {
+            idx = get(&(*self).free, size(&(*self).free) - 1);
+            dPop = (*self).free.pop();
+            if idx >= 0 && idx < size(&(*self).entries) {
+                (*self).entries.set(idx, Option::Some { value: val });
+                (*self).live = (*self).live +| 1;
+                return idx;
+            };
+        };
+        idx = size(&(*self).entries);
+        (*self).entries.push(Option::Some { value: val });
+        (*self).live = (*self).live +| 1;
+        return idx;
+    };
+
+    fn remove(self: &mut Self, idx: Int) -> Option<Arc<AtomicInt>> [{}] [{}] {
+        if idx < 0 || idx >= size(&(*self).entries) {
+            return Option::None;
+        };
+        slot = (*self).entries.getRef(idx);
+        if *slot is Option::Some {
+            prev = Arc::clone(&((*slot) as Option::Some).value);
+            (*self).entries.set(idx, Option::None);
+            (*self).free.push(idx);
+            if (*self).live > 0 {
+                (*self).live = (*self).live - 1;
+            };
+            return Option::Some { value: prev };
+        };
+        return Option::None;
+    };
+
+    fn slotRef(self: &Self, idx: Int) -> &Option<Arc<AtomicInt>> from self
+        [{ affirm idx >= 0; affirm idx < size(self.entries); }]
+        [{}]
+    {
+        return self.entries.getRef(idx);
+    };
+};
+
+// ---- OpQueue<O> (two-stack FIFO queue over List<O>, replacing `VecDeque<O>`) ----
+
+// Uses two `List<O>` stacks (`front` reversed, `back` in push order) so `push` and `popFront`
+// are amortized O(1) for arbitrary non-`Copy`, non-`Clone` `O`, with automatic `Drop` and zero
+// `mem::replace` or raw-block `forall` proofs.
+struct OpQueue<O> {
+    front: List<O>,
+    back: List<O>,
+};
+
+impl<O> OpQueue<O> {
+    fn new() -> Self [{}] [{}] {
+        return Self { front: [], back: [] };
+    };
+
+    fn len(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
+        a = size(&self.front);
+        b = size(&self.back);
+        if a <= 9223372036854775807 - b {
+            return a + b;
+        };
+        return 9223372036854775807;
+    };
+
+    fn isEmpty(self: &Self) -> Bool [{}] [{}] {
+        return size(&self.front) = 0 && size(&self.back) = 0;
+    };
+
+    fn push(self: &mut Self, op: O) -> Int [{}] [{}] {
+        (*self).back.push(op);
+        return 0;
+    };
+};
+
+// Pop the front element of `q` by value via `listPopValue` (no `O: Clone` bound needed).
+fn opQueuePopFront<O>(q: OpQueue<O>) -> (Option<O>, OpQueue<O>) [{}] [{}] {
+    OpQueue { front: fr, back: bk } = q;
+    f = fr;
+    b = bk;
+    if size(&f) = 0 {
+        while size(&b) > 0
+            [{ affirm size(b) >= 0; }]
+            shrinks size(b)
+        {
+            (b2, elem) = listPopValue(b);
+            b = b2;
+            f.push(elem);
+        };
+    };
+    if size(&f) = 0 {
+        return (Option::None, OpQueue<O> { front: f, back: b });
+    };
+    (f2, out) = listPopValue(f);
+    return (Option::Some { value: out }, OpQueue<O> { front: f2, back: b });
+};
+
+// Apply `wVal.absorbFirst(&mut op, rRef)` to every operation currently in `q` in exact FIFO order.
+// Uses `listPopValue` rather than `List::getMut` because passing a `&mut O` borrowed from
+// `List::getMut` directly into a generic trait call is not yet modeled by the validator.
+fn opQueueAbsorbFirstAll<T: Absorb<O>, O>(
+    qIn: OpQueue<O>,
+    wVal: &mut T,
+    rRef: &T
+) -> OpQueue<O> [{}] [{}] {
+    OpQueue { front: fr, back: bk } = qIn;
+    f = fr;
+    let revOut: List<O> = [];
+    // `front` is stored reversed (oldest at tail), so popping pops in FIFO order.
+    while size(&f) > 0
+        [{ affirm size(f) >= 0; }]
+        shrinks size(f)
+    {
+        (f2, op) = listPopValue(f);
+        f = f2;
+        d = (*wVal).absorbFirst(&mut op, rRef);
+        revOut.push(op);
+    };
+    // Reverse `back` into `bRev` so popping from `bRev` visits `back` in FIFO order.
+    b = bk;
+    let bRev: List<O> = [];
+    while size(&b) > 0
+        [{ affirm size(b) >= 0; }]
+        shrinks size(b)
+    {
+        (b2, op) = listPopValue(b);
+        b = b2;
+        bRev.push(op);
+    };
+    while size(&bRev) > 0
+        [{ affirm size(bRev) >= 0; }]
+        shrinks size(bRev)
+    {
+        (bRev2, op) = listPopValue(bRev);
+        bRev = bRev2;
+        d = (*wVal).absorbFirst(&mut op, rRef);
+        revOut.push(op);
+    };
+    // `revOut` is now in push order (oldest at index 0, newest at tail), which is the `back` invariant.
+    return OpQueue<O> { front: [], back: revOut };
+};
+
+// ---- Shared pointer wrapper (`@sharesInner` isolated from `ReadHandle`'s owned `Cell<Int>`) ----
+
+// Putting `@sharesInner` directly on `ReadHandle<T>` would falsely treat `ReadHandle.enters`
+// (`Cell<Int>`) as cross-thread shared and reject moving `ReadHandle<Int>` into `Thread::spawn`.
+// Isolating `SharedPtr<T>` enforces `T: Sync` when moving `ReadHandle<T>` / `ReadHandleFactory<T>`
+// across threads while allowing `ReadHandle<T>` to be `Send` and `!Sync`.
+@sharesInner
+struct SharedPtr<T> {
+    pub inner: Arc<AtomicInt>,
+    pub marker: Addr<T>,
+};
+
+impl<T> SharedPtr<T> {
+    fn new(raw: Int) -> Self [{}] [{}] {
+        return Self { inner: Arc::new(AtomicInt::new(raw)), marker: Addr::null() };
+    };
+
+    fn clone(self: &Self) -> Self [{}] [{}] {
+        return Self { inner: self.inner.clone(), marker: Addr::null() };
+    };
+
+    fn load(self: &Self, ord: Ordering) -> Int [{}] [{}] {
+        return (*self.inner).load(ord);
+    };
+
+    fn swap(self: &Self, val: Int, ord: Ordering) -> Int [{}] [{}] {
+        return (*self.inner).swap(val, ord);
+    };
+};
+
+// ---- Bounded mutex helper for `ReadHandle::drop` (since `Drop::drop` cannot be `~`) ----
+
+fn removeEpochBounded(epochs: &Arc<Mutex<EpochSlab>>, idx: Int, expectedAddr: Int) -> Int
+    [{}]
+    [{}]
+{
+    tries = 0;
+    while tries < 1000000000
+        [{ affirm tries >= 0; affirm tries <= 1000000000; }]
+        shrinks 1000000000 - tries
+    {
+        got = (*(*epochs)).tryWithLock(0, fn(slab: &mut EpochSlab) -> Int {
+            prev = slab.remove(idx);
+            if prev is Option::Some {
+                e = prev.unwrap();
+                if (*e).rawAddr() != expectedAddr {
+                    return intrinsic::trap(104);
+                };
+            };
+            return 1;
+        });
+        if got = 1 {
+            return 0;
+        };
+        dy = yieldNow();
+        tries = tries + 1;
+    };
+    return intrinsic::trap(102);
+};
+
+// ---- ReadGuard<'rh, T> ----
+
+struct ReadGuard<'rh, T> {
+    ptr: Addr<T>,
+    ghost blk: Block<T>,
+    epoch: &'rh Arc<AtomicInt>,
+    enters: &'rh Cell<Int>,
+} invariant
+    [{
+        affirm base(blk) === ptr;
+        affirm whole(blk);
+        affirm cap(blk) = 1;
+        affirm count(blk) = 1;
+        affirm filled(blk, 0) = true;
+    }];
+
+impl<'rh, T> Deref for ReadGuard<'rh, T> {
+    type Target = T;
+    fn deref(self: &Self) -> &T from self [{}] [{}] {
+        return Addr::getRef(self.ptr, 0, self.blk);
+    };
+};
+
+impl<'rh, T> Borrow<T> for ReadGuard<'rh, T> {
+    fn borrow(self: &Self) -> &T from self [{}] [{}] {
+        return Addr::getRef(self.ptr, 0, self.blk);
+    };
+};
+
+impl<'rh, T> AsRef<T> for ReadGuard<'rh, T> {
+    fn asRef(self: &Self) -> &T from self [{}] [{}] {
+        return Addr::getRef(self.ptr, 0, self.blk);
+    };
+};
+
+impl<'rh, T> Drop for ReadGuard<'rh, T> {
+    fn drop(self: Self) -> Int {
+        enters = self.enters.get() -| 1;
+        dSet = self.enters.set(enters);
+        if enters = 0 {
+            dEp = (*(*self.epoch)).fetchAdd(1, Ordering::AcqRel);
+        };
+        ghost dRet = retireFilledSlot(self.blk);
+        return 0;
+    };
+};
+
+impl<'rh, T> ReadGuard<'rh, T> {
+    // Explicitly release the guard before enclosing function exit (matching `std::cell::Ref::release`).
+    fn release(self: Self) -> Int [{}] [{}] {
+        return 0;
+    };
+
+    // Map a `ReadGuard<'rh, T>` to a sub-component `ReadGuard<'rh, U>`.
+    // Destructuring `orig` suppresses `Drop` (replacing Rust's `mem::forget(orig)`).
+    fn map<U, F: Fn(self, &T) -> &U>(orig: Self, f: F) -> ReadGuard<'rh, U> [{}] [{}] {
+        ReadGuard { ptr: p, blk: b, epoch: ep, enters: ent } = orig;
+        r = Addr::getRef(p, 0, b);
+        uRef = f(r);
+        uAddr = Addr::fromInt(intrinsic::refAddr(uRef));
+        ghost uBlk = assumeFilledSlot(uAddr);
+        ghost dRet = retireFilledSlot(b);
+        return ReadGuard<'rh, U> { ptr: uAddr, blk: uBlk, epoch: ep, enters: ent };
+    };
+
+    // Fallibly map a `ReadGuard<'rh, T>` to `Option<ReadGuard<'rh, U>>`.
+    // Drops `orig` (releasing the epoch if outermost) when `f` returns `Option::None`.
+    fn tryMap<U, F: Fn(self, &T) -> Option<&U>>(orig: Self, f: F) -> Option<ReadGuard<'rh, U>>
+        [{}]
+        [{}]
+    {
+        ReadGuard { ptr: p, blk: b, epoch: ep, enters: ent } = orig;
+        r = Addr::getRef(p, 0, b);
+        uOpt = f(r);
+        if uOpt is Option::Some {
+            uRef = uOpt.unwrap();
+            uAddr = Addr::fromInt(intrinsic::refAddr(uRef));
+            ghost uBlk = assumeFilledSlot(uAddr);
+            ghost dRet = retireFilledSlot(b);
+            return Option::Some { value: ReadGuard<'rh, U> { ptr: uAddr, blk: uBlk, epoch: ep, enters: ent } };
+        };
+        // Reassemble `orig` so its `Drop` runs and releases the epoch/enters count.
+        rebuilt = ReadGuard<'rh, T> { ptr: p, blk: b, epoch: ep, enters: ent };
+        return Option::None;
+    };
+};
+
+// ---- ReadHandleFactory<T> (Send + Sync + cloneable) ----
+
+struct ReadHandleFactory<T> {
+    shared: SharedPtr<T>,
+    epochs: Arc<Mutex<EpochSlab>>,
+};
+
+// ---- ReadHandle<T> (Send when T: Sync, !Sync because of `enters: Cell<Int>`) ----
+
+struct ReadHandle<T> {
+    shared: SharedPtr<T>,
+    epochs: Arc<Mutex<EpochSlab>>,
+    epoch: Arc<AtomicInt>,
+    epochIdx: Int,
+    enters: Cell<Int>,
+};
+
+impl<T> Drop for ReadHandle<T> {
+    fn drop(self: Self) -> Int {
+        if self.enters.get() != 0 {
+            return intrinsic::trap(104);
+        };
+        return removeEpochBounded(&self.epochs, self.epochIdx, (*self.epoch).rawAddr());
+    };
+};
+
+impl<T> ReadHandle<T> {
+    fn newWithArc(shared: SharedPtr<T>, epochs: Arc<Mutex<EpochSlab>>) -> Self [{}] [{}] ~ {
+        ep = Arc::new(AtomicInt::new(0));
+        epClone = ep.clone();
+        idx = (*epochs).withLock(move fn(self, slab: &mut EpochSlab) -> Int {
+            return slab.insert(epClone);
+        });
+        return Self {
+            shared: shared,
+            epochs: epochs,
+            epoch: ep,
+            epochIdx: idx,
+            enters: Cell::new(0),
+        };
+    };
+
+    fn new(innerVal: T, epochs: Arc<Mutex<EpochSlab>>) -> Self [{}] [{}] ~ {
+        store = allocRawCopy(innerVal);
+        let shared: SharedPtr<T> = SharedPtr::new(Addr::toInt(store));
+        return Self::newWithArc(shared, epochs);
+    };
+
+    // Note: inherent `clone` rather than `impl Clone` because `trait Clone` requires
+    // `affirm return === self;` and non-`~`, whereas each `ReadHandle` clone registers a
+    // distinct epoch counter in `epochs` under a mutex.
+    fn clone(self: &Self) -> Self [{}] [{}] ~ {
+        return Self::newWithArc(self.shared.clone(), self.epochs.clone());
+    };
+
+    fn factory(self: &Self) -> ReadHandleFactory<T> [{}] [{}] {
+        return ReadHandleFactory { shared: self.shared.clone(), epochs: self.epochs.clone() };
+    };
+
+    fn enter<'rh>(self: &'rh Self) -> Option<ReadGuard<'rh, T>> from self [{}] [{}] {
+        enters = self.enters.get();
+        if enters != 0 {
+            raw = self.shared.load(Ordering::Acquire);
+            if raw != 0 {
+                p = Addr::fromInt(raw);
+                dSet = self.enters.set(enters +| 1);
+                return Option::Some {
+                    value: ReadGuard<'rh, T> {
+                        ptr: p,
+                        blk: assumeFilledSlot(p),
+                        epoch: &self.epoch,
+                        enters: &self.enters,
+                    },
+                };
+            };
+            return intrinsic::trap(104);
+        };
+        dEnter = (*self.epoch).fetchAdd(1, Ordering::AcqRel);
+        dFence = fence(Ordering::SeqCst);
+        raw = self.shared.load(Ordering::Acquire);
+        if raw != 0 {
+            p = Addr::fromInt(raw);
+            dSet = self.enters.set(1);
+            return Option::Some {
+                value: ReadGuard<'rh, T> {
+                    ptr: p,
+                    blk: assumeFilledSlot(p),
+                    epoch: &self.epoch,
+                    enters: &self.enters,
+                },
+            };
+        };
+        dLeave = (*self.epoch).fetchAdd(1, Ordering::AcqRel);
+        return Option::None;
+    };
+
+    fn wasDropped(self: &Self) -> Bool [{}] [{}] {
+        return self.shared.load(Ordering::Acquire) = 0;
+    };
+
+    fn rawHandle(self: &Self) -> Option<Addr<T>> [{}] [{}] {
+        raw = self.shared.load(Ordering::Acquire);
+        if raw = 0 {
+            return Option::None;
+        };
+        return Option::Some { value: Addr::fromInt(raw) };
+    };
+};
+
+impl<T> ReadHandleFactory<T> {
+    fn clone(self: &Self) -> Self [{}] [{}] {
+        return Self { shared: self.shared.clone(), epochs: self.epochs.clone() };
+    };
+
+    fn handle(self: &Self) -> ReadHandle<T> [{}] [{}] ~ {
+        return ReadHandle::newWithArc(self.shared.clone(), self.epochs.clone());
+    };
+};
+
+// ---- Taken<T, O> (linear owned backing data structure dropped via `Absorb::dropSecond`) ----
+
+// Linear rather than `impl<T: Absorb<O>, O> Drop` because bounded `Drop` impls currently hit a
+// Tersus compiler bug (`lib/elaborate/traitimpls.tersus:2396-2401`, `checkScopedDropImpl` pushes
+// `DropDef` to `st.genericOut` so bounded `Drop::drop` silently never runs). Linearity statically
+// guarantees every `Taken<T, O>` is either destroyed via `dropTaken()` (`T::dropSecond`) or
+// explicitly unwrapped via `intoBox()` / `intoInner()`.
+linear struct Taken<T: Absorb<O>, O> {
+    inner: Box<T>,
+    ghost marker: Phantom<O>,
+};
+
+impl<T: Absorb<O>, O> Deref for Taken<T, O> {
+    type Target = T;
+    fn deref(self: &Self) -> &T from self [{}] [{}] {
+        return &*self.inner;
+    };
+};
+
+impl<T: Absorb<O>, O> Taken<T, O> {
+    fn fromBox(b: Box<T>) -> Self [{}] [{}] {
+        return Self { inner: b, marker: Phantom { } };
+    };
+
+    // Destroy the taken copy via `Absorb::dropSecond` (replaces implicit `Drop for Taken`).
+    fn dropTaken(self: Self) -> Int [{}] [{}] {
+        Taken { inner: b, marker: m } = self;
+        return T::dropSecond(b);
+    };
+
+    // Unwrap the owned `Box<T>` directly, skipping `Absorb::dropSecond`.
+    fn intoBox(self: Self) -> Box<T> [{}] [{}] {
+        Taken { inner: b, marker: m } = self;
+        return b;
+    };
+
+    // Unbox `T` directly, skipping `Absorb::dropSecond`.
+    fn intoInner(self: Self) -> T [{}] [{}] {
+        Taken { inner: b, marker: m } = self;
+        return Box::unbox(b);
+    };
+};
+
+// ---- WriteHandle<T, O> (linear single-writer handle) ----
+
+// Linear rather than `impl<T: Absorb<O>, O> Drop` for two independent reasons:
+//   1. Teardown calls `publish()` and `waitEpochs()`, which are unbounded `~` loops waiting on
+//      concurrent readers, whereas Tersus's `Drop::drop` is required to terminate (non-`~`).
+//   2. Bounded `impl<T: Absorb<O>, O> Drop` hits the `checkScopedDropImpl` bug noted on `Taken`.
+// Linearity ensures every `WriteHandle<T, O>` is cleanly shut down via `take()` or `close()` (~),
+// without needing Rust's runtime `taken: bool` flag.
+linear struct WriteHandle<T: Absorb<O>, O> {
+    epochs: Arc<Mutex<EpochSlab>>,
+    wHandle: Addr<T>,
+    oplog: OpQueue<O>,
+    swapIndex: Int,
+    rHandle: ReadHandle<T>,
+    lastEpochs: List<Int>,
+    refreshes: Int,
+    first: Bool,
+    second: Bool,
+};
+
+impl<T: Absorb<O>, O> Deref for WriteHandle<T, O> {
+    type Target = ReadHandle<T>;
+    fn deref(self: &Self) -> &ReadHandle<T> from self [{}] [{}] {
+        return &self.rHandle;
+    };
+};
+
+// Ensure `lastEpochs` has at least `n` slots, zero-initialized.
+fn ensureLastEpochsLen(lastEpochs: &mut List<Int>, n: Int) -> Int
+    [{ affirm n >= 0; }]
+    [{ affirm size(*lastEpochs) >= n; }]
+{
+    while size(&*lastEpochs) < n
+        [{ affirm size(*lastEpochs) >= 0; }]
+        shrinks n - size(*lastEpochs)
+    {
+        (*lastEpochs).push(0);
+    };
+    return 0;
+};
+
+// Snapshot every live reader's current epoch counter into `lastEpochs`.
+fn snapshotEpochs(lastEpochs: &mut List<Int>, slab: &EpochSlab) -> Int [{}] [{}] {
+    cap = slab.capacity();
+    dEnsure = ensureLastEpochsLen(lastEpochs, cap);
+    i = 0;
+    while i < cap
+        [{ affirm i >= 0; affirm i <= cap; affirm size(*lastEpochs) >= cap; }]
+        shrinks cap - i
+    {
+        slot = slab.slotRef(i);
+        if *slot is Option::Some {
+            epRef = &((*slot) as Option::Some).value;
+            (*lastEpochs).set(i, (*(*epRef)).load(Ordering::Acquire));
+        };
+        i = i + 1;
+    };
+    return 0;
+};
+
+// Unbounded wait until every reader that was in an odd epoch after the previous swap has moved on.
+fn waitEpochs(lastEpochs: &mut List<Int>, slab: &EpochSlab) -> Int [{}] [{}] ~ {
+    cap = slab.capacity();
+    dEnsure = ensureLastEpochsLen(lastEpochs, cap);
+    iter = 0;
+    starti = 0;
+    done = false;
+    while !done
+        [{ affirm starti >= 0; affirm starti <= cap; affirm size(*lastEpochs) >= cap; }]
+        ~
+    {
+        allClear = true;
+        i = starti;
+        while i < cap && allClear
+            [{ affirm i >= 0; affirm i <= cap; affirm size(*lastEpochs) >= cap; affirm starti >= 0; affirm starti <= cap; }]
+            shrinks cap - i
+        {
+            slot = slab.slotRef(i);
+            if *slot is Option::Some {
+                prev = get(&*lastEpochs, i);
+                if intrinsic::bitAnd(prev, 1) != 0 {
+                    epRef = &((*slot) as Option::Some).value;
+                    now = (*(*epRef)).load(Ordering::Acquire);
+                    if now = prev {
+                        starti = i;
+                        allClear = false;
+                    };
+                };
+            };
+            i = i + 1;
+        };
+        if allClear {
+            done = true;
+        } else {
+            if iter < 20 {
+                iter = iter + 1;
+                dSpin = spinHint();
+            } else {
+                dy = yieldNow();
+            };
+        };
+    };
+    return 0;
+};
+
+// Helper taking `rRef: &T` as a parameter (passing an `Addr::getRef` local directly into a
+// generic `&mut Self` trait call in the same function hits an unmodeled validator operation).
+fn applyOplogWithReadRef<T: Absorb<O>, O>(
+    wPtr: Addr<T>,
+    rRef: &T,
+    oplogIn: OpQueue<O>,
+    swapIndex: Int,
+    second: Bool
+) -> (OpQueue<O>, Int, Bool) [{}] [{}] {
+    ghost wBlk = assumeFilledSlot(wPtr);
+    (wVal, ghost wEmpty) = Addr::take(wPtr, 0, wBlk);
+
+    sec = second;
+    if sec {
+        dSync = wVal.syncWith(rRef);
+        sec = false;
+    };
+
+    q = oplogIn;
+
+    // Drain operations `[0..swapIndex]` that only the write copy still needs (`absorbSecond`).
+    si = swapIndex;
+    if si > 0 {
+        drained = 0;
+        while drained < si
+            [{ affirm drained >= 0; affirm drained <= si; }]
+            shrinks si - drained
+        {
+            (opOpt, qNext) = opQueuePopFront(q);
+            q = qNext;
+            if opOpt is Option::Some {
+                op = opOpt.unwrap();
+                d2 = wVal.absorbSecond(op, rRef);
+            };
+            drained = drained + 1;
+        };
+    };
+
+    // Apply remaining operations via `absorbFirst` (`&mut O`), keeping them for the next cycle.
+    q = opQueueAbsorbFirstAll(q, &mut wVal, rRef);
+
+    newSwapIndex = q.len();
+    ghost wDone = Addr::write(wPtr, 0, wVal, wEmpty);
+    ghost dRetW = retireFilledSlot(wDone);
+    return (q, newSwapIndex, sec);
+};
+
+// Apply pending oplog updates onto `wPtr` using `rPtr` as read-only `other`.
+// Because Tersus has no `Addr::getMut`, `T` is moved out via `Addr::take`, mutated via `&mut`,
+// and written back via `Addr::write` (same pattern as `std::sync::locks::{MutexCore,RwCore}`).
+fn applyOplogToWriteCopy<T: Absorb<O>, O>(
+    wPtr: Addr<T>,
+    rPtr: Addr<T>,
+    oplogIn: OpQueue<O>,
+    swapIndex: Int,
+    second: Bool
+) -> (OpQueue<O>, Int, Bool) [{}] [{}] {
+    ghost rBlk = assumeFilledSlot(rPtr);
+    rRef = Addr::getRef(rPtr, 0, rBlk);
+    res = applyOplogWithReadRef(wPtr, rRef, oplogIn, swapIndex, second);
+    ghost dRetR = retireFilledSlot(rBlk);
+    return res;
+};
+
+fn absorbDirectOne<T: Absorb<O>, O>(wPtr: Addr<T>, op: O, rRef: &T) -> Int [{}] [{}] {
+    ghost wBlk = assumeFilledSlot(wPtr);
+    (wVal, ghost wEmpty) = Addr::take(wPtr, 0, wBlk);
+    dAbs = wVal.absorbSecond(op, rRef);
+    ghost wDone = Addr::write(wPtr, 0, wVal, wEmpty);
+    ghost dRetW = retireFilledSlot(wDone);
+    return 0;
+};
+
+fn absorbDirectMany<T: Absorb<O>, O>(wPtr: Addr<T>, ops: List<O>, rRef: &T) -> Int [{}] [{}] {
+    it = ops.intoIter();
+    ghost wBlk = assumeFilledSlot(wPtr);
+    (wVal, ghost wEmpty) = Addr::take(wPtr, 0, wBlk);
+    while listIntoIterRemaining(&it) > 0
+        [{ affirm listIntoIterRemaining(it) >= 0; }]
+        shrinks listIntoIterRemaining(it)
+    {
+        nextOpt = listIntoIterNext(&mut it);
+        if nextOpt is Option::Some {
+            op = nextOpt.unwrap();
+            dAbs = wVal.absorbSecond(op, rRef);
+        };
+    };
+    ghost wDone = Addr::write(wPtr, 0, wVal, wEmpty);
+    ghost dRetW = retireFilledSlot(wDone);
+    return 0;
+};
+
+impl<T: Absorb<O>, O> WriteHandle<T, O> {
+    fn new(wVal: T, epochs: Arc<Mutex<EpochSlab>>, rHandle: ReadHandle<T>) -> Self [{}] [{}] {
+        return Self {
+            epochs: epochs,
+            wHandle: allocRawCopy(wVal),
+            oplog: OpQueue::new(),
+            swapIndex: 0,
+            rHandle: rHandle,
+            lastEpochs: [],
+            refreshes: 0,
+            first: true,
+            second: true,
+        };
+    };
+
+    fn hasPendingOperations(self: &Self) -> Bool [{}] [{}] {
+        return self.swapIndex < self.oplog.len();
+    };
+
+    fn oplogLen(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
+        return self.oplog.len();
+    };
+
+    fn refreshCount(self: &Self) -> Int [{}] [{ affirm return >= 0; }] {
+        if self.refreshes < 0 { return 0; };
+        return self.refreshes;
+    };
+
+    fn rawWriteHandle(self: &mut Self) -> Addr<T> [{}] [{}] {
+        return (*self).wHandle;
+    };
+
+    fn append(self: Self, op: O) -> Self [{}] [{}] {
+        WriteHandle {
+            epochs: epochs,
+            wHandle: wHandle,
+            oplog: oplog,
+            swapIndex: swapIndex,
+            rHandle: rHandle,
+            lastEpochs: lastEpochs,
+            refreshes: refreshes,
+            first: first,
+            second: second,
+        } = self;
+
+        q = oplog;
+        if first {
+            // Before the first `publish()`, no reader has ever seen `wHandle`, and `rHandle.shared`
+            // is immutable because `self` is the sole writer.
+            rRaw = rHandle.shared.load(Ordering::Acquire);
+            if rRaw = 0 {
+                return intrinsic::trap(104);
+            };
+            rPtr = Addr::fromInt(rRaw);
+            ghost rBlk = assumeFilledSlot(rPtr);
+            rRef = Addr::getRef(rPtr, 0, rBlk);
+            dAbs = absorbDirectOne(wHandle, op, rRef);
+            ghost dRetR = retireFilledSlot(rBlk);
+        } else {
+            dp = q.push(op);
+        };
+
+        return Self {
+            epochs: epochs,
+            wHandle: wHandle,
+            oplog: q,
+            swapIndex: swapIndex,
+            rHandle: rHandle,
+            lastEpochs: lastEpochs,
+            refreshes: refreshes,
+            first: first,
+            second: second,
+        };
+    };
+
+    fn extend(self: Self, ops: List<O>) -> Self [{}] [{}] {
+        WriteHandle {
+            epochs: epochs,
+            wHandle: wHandle,
+            oplog: oplog,
+            swapIndex: swapIndex,
+            rHandle: rHandle,
+            lastEpochs: lastEpochs,
+            refreshes: refreshes,
+            first: first,
+            second: second,
+        } = self;
+
+        q = oplog;
+        if first {
+            rRaw = rHandle.shared.load(Ordering::Acquire);
+            if rRaw = 0 {
+                return intrinsic::trap(104);
+            };
+            rPtr = Addr::fromInt(rRaw);
+            ghost rBlk = assumeFilledSlot(rPtr);
+            rRef = Addr::getRef(rPtr, 0, rBlk);
+            dAbs = absorbDirectMany(wHandle, ops, rRef);
+            ghost dRetR = retireFilledSlot(rBlk);
+        } else {
+            it = ops.intoIter();
+            while listIntoIterRemaining(&it) > 0
+                [{ affirm listIntoIterRemaining(it) >= 0; }]
+                shrinks listIntoIterRemaining(it)
+            {
+                nextOpt = listIntoIterNext(&mut it);
+                if nextOpt is Option::Some {
+                    op = nextOpt.unwrap();
+                    dp = q.push(op);
+                };
+            };
+        };
+
+        return Self {
+            epochs: epochs,
+            wHandle: wHandle,
+            oplog: q,
+            swapIndex: swapIndex,
+            rHandle: rHandle,
+            lastEpochs: lastEpochs,
+            refreshes: refreshes,
+            first: first,
+            second: second,
+        };
+    };
+
+    // Unbounded-wait publish (faithful to Rust `WriteHandle::publish`).
+    fn publish(self: Self) -> Self [{}] [{}] ~ {
+        WriteHandle {
+            epochs: epochs,
+            wHandle: wHandle,
+            oplog: oplog,
+            swapIndex: swapIndex,
+            rHandle: rHandle,
+            lastEpochs: lastEpochs,
+            refreshes: refreshes,
+            first: first,
+            second: second,
+        } = self;
+
+        g = (*epochs).lockVal();
+        dw = waitEpochs(&mut lastEpochs, &g.value);
+
+        q = oplog;
+        si = swapIndex;
+        fi = first;
+        se = second;
+
+        if !fi {
+            rRaw = rHandle.shared.load(Ordering::Acquire);
+            if rRaw = 0 {
+                du = g.unlock();
+                return intrinsic::trap(104);
+            };
+            (q2, si2, se2) = applyOplogToWriteCopy(wHandle, Addr::fromInt(rRaw), q, si, se);
+            q = q2;
+            si = si2;
+            se = se2;
+        } else {
+            fi = false;
+        };
+
+        oldR = rHandle.shared.swap(Addr::toInt(wHandle), Ordering::Release);
+        nextW = Addr::fromInt(oldR);
+        df = fence(Ordering::SeqCst);
+        ds = snapshotEpochs(&mut lastEpochs, &g.value);
+        du = g.unlock();
+
+        return Self {
+            epochs: epochs,
+            wHandle: nextW,
+            oplog: q,
+            swapIndex: si,
+            rHandle: rHandle,
+            lastEpochs: lastEpochs,
+            refreshes: refreshes +| 1,
+            first: fi,
+            second: se,
+        };
+    };
+
+    fn flush(self: Self) -> Self [{}] [{}] ~ {
+        if self.hasPendingOperations() {
+            return self.publish();
+        };
+        return self;
+    };
+
+    // Unbounded-wait `take(self) -> Taken<T, O>`.
+    fn take(self: Self) -> Taken<T, O> [{}] [{}] ~ {
+        w = self;
+        if w.first || !w.oplog.isEmpty() {
+            w = w.publish();
+        };
+        if !w.oplog.isEmpty() {
+            w = w.publish();
+        };
+        if !w.oplog.isEmpty() {
+            return intrinsic::trap(104);
+        };
+
+        WriteHandle {
+            epochs: epochs,
+            wHandle: wHandle,
+            oplog: oplog,
+            swapIndex: swapIndex,
+            rHandle: rHandle,
+            lastEpochs: lastEpochs,
+            refreshes: refreshes,
+            first: first,
+            second: second,
+        } = w;
+
+        rRaw = rHandle.shared.swap(0, Ordering::Release);
+        g = (*epochs).lockVal();
+        dw = waitEpochs(&mut lastEpochs, &g.value);
+        df = fence(Ordering::SeqCst);
+        du = g.unlock();
+
+        dDrop1 = T::dropFirst(reclaimBox(wHandle));
+        if rRaw = 0 {
+            return intrinsic::trap(104);
+        };
+        return Taken::fromBox(reclaimBox(Addr::fromInt(rRaw)));
+    };
+
+    // Explicit unbounded-wait close (replaces implicit `Drop for WriteHandle`).
+    fn close(self: Self) -> Int [{}] [{}] ~ {
+        taken = self.take();
+        return taken.dropTaken();
+    };
+};
+
+// ---- Top-level constructors ----
+
+// Construct a pair from two caller-supplied equal copies (useful when `T` cannot implement
+// Tersus's `trait Clone`, whose postcondition `affirm return === self;` excludes types holding `Arc`).
+fn newPair<T: Absorb<O>, O>(wVal: T, rVal: T) -> (WriteHandle<T, O>, ReadHandle<T>) [{}] [{}] ~ {
+    epochs = Arc::new(Mutex::new(EpochSlab::new()));
+    r = ReadHandle::new(rVal, epochs.clone());
+    let w: WriteHandle<T, O> = WriteHandle::new(wVal, epochs, r.clone());
+    return (w, r);
+};
+
+fn newFromEmpty<T: Absorb<O> + Clone, O>(t: T) -> (WriteHandle<T, O>, ReadHandle<T>) [{}] [{}] ~ {
+    return newPair(t.clone(), t);
+};
+
+fn new<T: Absorb<O> + Default, O>() -> (WriteHandle<T, O>, ReadHandle<T>) [{}] [{}] ~ {
+    let wVal: T = T::default();
+    let rVal: T = T::default();
+    return newPair(wVal, rVal);
+};
+
+// ============================================================================
+// Tests (porting left-right's unit tests + multi-threaded OS-thread tests)
+// ============================================================================
+
+// ---- Test data structure 1: Counter (from left-right crate root docs) ----
+
+struct Counter {
+    pub val: Int,
+};
+impl Clone for Counter { };
+impl Default for Counter {
+    fn default() -> Self [{}] [{}] { return Self { val: 0 }; };
+};
+
+enum CounterOp {
+    Add { delta: Int },
+    Set { next: Int },
+};
+
+impl Absorb<CounterOp> for Counter {
+    fn absorbFirst(self: &mut Self, op: &mut CounterOp, other: &Self) -> Int [{}] [{}] {
+        match *op {
+            CounterOp::Add { delta: d } => { (*self).val = (*self).val +% d; },
+            CounterOp::Set { next: n } => { (*self).val = n; },
+        };
+        return 0;
+    };
+
+    fn syncWith(self: &mut Self, first: &Self) -> Int [{}] [{}] {
+        (*self).val = first.val;
+        return 0;
+    };
+};
+
+fn readCounter(r: &ReadHandle<Counter>) -> Int [{}] [{}] {
+    gOpt = r.enter();
+    if gOpt is Option::Some {
+        g = gOpt.unwrap();
+        return g.val;
+    };
+    return 0 - 1;
+};
+
+// ---- Test data structure 2: Non-Copy Record with custom dropFirst/dropSecond tracking ----
+
+struct TrackedDoc {
+    pub title: String,
+    pub tags: List<String>,
+    pub dropFirstAddr: Int,
+    pub dropSecondAddr: Int,
+};
+impl Clone for TrackedDoc { };
+
+enum DocOp {
+    SetTitle { title: String },
+    AddTag { tag: String },
+};
+
+impl Absorb<DocOp> for TrackedDoc {
+    fn absorbFirst(self: &mut Self, op: &mut DocOp, other: &Self) -> Int [{}] [{}] {
+        match &*op {
+            DocOp::SetTitle { title: t } => { (*self).title = t.clone(); },
+            DocOp::AddTag { tag: s } => { (*self).tags.push(s.clone()); },
+        };
+        return 0;
+    };
+
+    fn absorbSecond(self: &mut Self, op: DocOp, other: &Self) -> Int [{}] [{}] {
+        match op {
+            DocOp::SetTitle { title: t } => { (*self).title = t; },
+            DocOp::AddTag { tag: s } => { (*self).tags.push(s); },
+        };
+        return 0;
+    };
+
+    fn dropFirst(this: Box<Self>) -> Int [{}] [{}] {
+        d = intrinsic::atomicRmw64(this.dropFirstAddr, 1, 1, 3);
+        return 0;
+    };
+
+    fn dropSecond(this: Box<Self>) -> Int [{}] [{}] {
+        d = intrinsic::atomicRmw64(this.dropSecondAddr, 1, 1, 3);
+        return 0;
+    };
+
+    fn syncWith(self: &mut Self, first: &Self) -> Int [{}] [{}] {
+        (*self).title = first.title.clone();
+        (*self).tags = first.tags.clone();
+        return 0;
+    };
+};
+
+fn testBasicAndFirstPublish() -> Int [{}] [{}] ~ {
+    let p0: (WriteHandle<Counter, CounterOp>, ReadHandle<Counter>) = new();
+    (w, r) = p0;
+    if readCounter(&r) != 0 { d = w.close(); return 1; };
+
+    // Before first publish: append mutates wHandle directly via absorbSecond, oplog stays empty.
+    w = w.append(CounterOp::Add { delta: 5 });
+    if w.oplogLen() != 0 { d = w.close(); return 2; };
+    if readCounter(&r) != 0 { d = w.close(); return 3; };
+    // Reading through WriteHandle via Deref<Target = ReadHandle<T>> sees pre-publish value.
+    if readCounter(&*w) != 0 { d = w.close(); return 4; };
+
+    w = w.publish();
+    if readCounter(&r) != 5 { d = w.close(); return 5; };
+    if readCounter(&*w) != 5 { d = w.close(); return 6; };
+
+    // After first publish: ops are buffered in oplog.
+    w = w.append(CounterOp::Add { delta: 7 });
+    w = w.append(CounterOp::Add { delta: 3 });
+    if w.oplogLen() != 2 { d = w.close(); return 7; };
+    if !w.hasPendingOperations() { d = w.close(); return 8; };
+    if readCounter(&r) != 5 { d = w.close(); return 9; };
+
+    // Second publish triggers syncWith + absorbFirst.
+    w = w.publish();
+    if readCounter(&r) != 15 { d = w.close(); return 10; };
+    if w.hasPendingOperations() { d = w.close(); return 11; };
+
+    // flush() is a no-op when no pending operations exist (does not block even if a reader is entered!).
+    flushErr = 0;
+    pinned = r.enter();
+    if pinned is Option::None {
+        flushErr = 12;
+    } else {
+        pg = pinned.unwrap();
+        refBefore = w.refreshCount();
+        w = w.flush();
+        if w.refreshCount() != refBefore { flushErr = 13; };
+        dRel = pg.release();
+    };
+    if flushErr != 0 { d = w.close(); return flushErr; };
+
+    // Third publish drains oplog via absorbSecond.
+    w = w.append(CounterOp::Set { next: 42 });
+    w = w.flush();
+    if readCounter(&r) != 42 { d = w.close(); return 14; };
+
+    dc = w.close();
+    if !r.wasDropped() { return 15; };
+    if readCounter(&r) != 0 - 1 { return 16; };
+    return 0;
+};
+
+fn testReentrantAndGuardMap() -> Int [{}] [{}] ~ {
+    dfCnt = AtomicInt::new(0);
+    dsCnt = AtomicInt::new(0);
+    initDoc = TrackedDoc {
+        title: String::fromStr("hello"),
+        tags: [],
+        dropFirstAddr: dfCnt.rawAddr(),
+        dropSecondAddr: dsCnt.rawAddr(),
+    };
+    let pDoc: (WriteHandle<TrackedDoc, DocOp>, ReadHandle<TrackedDoc>) = newFromEmpty(initDoc);
+    (w, r) = pDoc;
+
+    w = w.extend([
+        DocOp::SetTitle { title: String::fromStr("left-right") },
+        DocOp::AddTag { tag: String::fromStr("alpha") },
+        DocOp::AddTag { tag: String::fromStr("beta") },
+    ]);
+    w = w.publish();
+
+    // Nested re-entrant enter() + ReadGuard::map + ReadGuard::tryMap (both Some and None).
+    err = 0;
+    {
+        g1Opt = r.enter();
+        g2Opt = r.enter();
+        if g1Opt is Option::None {
+            err = 21;
+        } else if g2Opt is Option::None {
+            err = 22;
+        } else {
+            g1 = g1Opt.unwrap();
+            g2 = g2Opt.unwrap();
+            gTitle = ReadGuard::map(g1, fn(self, d: &TrackedDoc) -> &String { return &d.title; });
+            if !(*gTitle).eqStr("left-right") { err = 23; };
+            dRelTitle = gTitle.release();
+
+            gTag = ReadGuard::tryMap(g2, fn(self, d: &TrackedDoc) -> Option<&String> {
+                if size(&d.tags) > 1 {
+                    return Option::Some { value: d.tags.getRef(1) };
+                };
+                return Option::None;
+            });
+            if gTag is Option::None {
+                err = 24;
+            } else {
+                gt = gTag.unwrap();
+                if !(*gt).eqStr("beta") { err = 25; };
+                dRelTag = gt.release();
+            };
+        };
+    };
+    if err != 0 { d = w.close(); return err; };
+
+    // tryMap returning None must still drop the guard and release the epoch (otherwise publish hangs).
+    {
+        gMissOpt = r.enter();
+        if gMissOpt is Option::None {
+            err = 26;
+        } else {
+            gMiss = ReadGuard::tryMap(gMissOpt.unwrap(), fn(self, d: &TrackedDoc) -> Option<&String> {
+                if size(&d.tags) > 99 {
+                    return Option::Some { value: d.tags.getRef(0) };
+                };
+                return Option::None;
+            });
+            if gMiss is Option::Some { err = 27; };
+        };
+    };
+    if err != 0 { d = w.close(); return err; };
+
+    w = w.append(DocOp::AddTag { tag: String::fromStr("gamma") });
+    w = w.publish();
+
+    // Closing WriteHandle invokes both dropFirst and dropSecond once.
+    dc = w.close();
+    if !r.wasDropped() { return 28; };
+    if dfCnt.load(Ordering::Acquire) != 1 { return 29; };
+    if dsCnt.load(Ordering::Acquire) != 1 { return 30; };
+    return 0;
+};
+
+fn testTakeVariants() -> Int [{}] [{}] ~ {
+    // Case 1: no operations
+    let p1: (WriteHandle<Counter, CounterOp>, ReadHandle<Counter>) = newFromEmpty(Counter { val: 2 });
+    (w1, r1) = p1;
+    t1 = w1.take();
+    v1 = t1.val;
+    d1 = t1.dropTaken();
+    if v1 != 2 { return 31; };
+    if !r1.wasDropped() { return 32; };
+
+    // Case 2: pending op before first publish
+    let p2: (WriteHandle<Counter, CounterOp>, ReadHandle<Counter>) = newFromEmpty(Counter { val: 2 });
+    (w2, r2) = p2;
+    w2 = w2.append(CounterOp::Add { delta: 1 });
+    t2 = w2.take();
+    v2 = t2.val;
+    d2 = t2.dropTaken();
+    if v2 != 3 { return 33; };
+
+    // Case 3: published once + pending op
+    let p3: (WriteHandle<Counter, CounterOp>, ReadHandle<Counter>) = newFromEmpty(Counter { val: 2 });
+    (w3, r3) = p3;
+    w3 = w3.append(CounterOp::Add { delta: 1 });
+    w3 = w3.publish();
+    w3 = w3.append(CounterOp::Add { delta: 1 });
+    t3 = w3.take();
+    v3 = t3.val;
+    d3 = t3.dropTaken();
+    if v3 != 4 { return 34; };
+
+    // Case 4: published twice + pending op
+    let p4: (WriteHandle<Counter, CounterOp>, ReadHandle<Counter>) = newFromEmpty(Counter { val: 2 });
+    (w4, r4) = p4;
+    w4 = w4.append(CounterOp::Add { delta: 1 });
+    w4 = w4.publish();
+    w4 = w4.append(CounterOp::Add { delta: 1 });
+    w4 = w4.publish();
+    w4 = w4.append(CounterOp::Add { delta: 2 });
+    t4 = w4.take();
+    v4 = t4.val;
+    d4 = t4.dropTaken();
+    if v4 != 6 { return 35; };
+
+    // Case 5: Taken::intoBox suppresses dropSecond
+    dfCnt = AtomicInt::new(0);
+    dsCnt = AtomicInt::new(0);
+    doc = TrackedDoc {
+        title: String::fromStr("boxed"),
+        tags: [],
+        dropFirstAddr: dfCnt.rawAddr(),
+        dropSecondAddr: dsCnt.rawAddr(),
+    };
+    let p5: (WriteHandle<TrackedDoc, DocOp>, ReadHandle<TrackedDoc>) = newFromEmpty(doc);
+    (w5, r5) = p5;
+    t5 = w5.take();
+    b5 = t5.intoBox();
+    if !b5.title.eqStr("boxed") { return 36; };
+    if dfCnt.load(Ordering::Acquire) != 1 { return 37; };
+    if dsCnt.load(Ordering::Acquire) != 0 { return 38; };
+    return 0;
+};
+
+fn testConcurrentReadersAndBlockingPublish() -> Int [{}] [{}] ~ {
+    let p0: (WriteHandle<Counter, CounterOp>, ReadHandle<Counter>) = new();
+    (w, r0) = p0;
+    fac = r0.factory();
+
+    // Part A: Blocking-reader test — reader holds ReadGuard while writer calls publish().
+    inGuard = Arc::new(AtomicInt::new(0));
+    releaseGuard = Arc::new(AtomicInt::new(0));
+    publishDone = Arc::new(AtomicInt::new(0));
+
+    w = w.append(CounterOp::Set { next: 10 });
+    w = w.publish();
+
+    rBlock = r0.clone();
+    inGuardC = inGuard.clone();
+    releaseGuardC = releaseGuard.clone();
+    publishDoneC = publishDone.clone();
+
+    tReaderBlock = Thread::spawn(move fn(self) -> Int ~ {
+        gOpt = rBlock.enter();
+        if gOpt is Option::None { return 1; };
+        g = gOpt.unwrap();
+        seen = g.val;
+        dMark = (*inGuardC).store(1, Ordering::Release);
+        // Wait until releaser signals; verify publish did NOT complete while guard is held.
+        while (*releaseGuardC).load(Ordering::Acquire) = 0 [{}] ~ {
+            dy = yieldNow();
+        };
+        premature = (*publishDoneC).load(Ordering::Acquire);
+        dRelG = g.release();
+        if seen != 10 { return 2; };
+        if premature != 0 { return 3; };
+        return 0;
+    });
+
+    while (*inGuard).load(Ordering::Acquire) = 0 [{}] ~ {
+        dy = yieldNow();
+    };
+    // First publish flips readers to the other copy (20) and snapshots `rBlock`'s odd epoch;
+    // it does NOT need to wait on `rBlock` because `rBlock` is reading the copy that just became `wHandle`.
+    w = w.append(CounterOp::Set { next: 20 });
+    w = w.publish();
+    // Second publish needs exclusive access to the copy `rBlock` is still reading, so it MUST block
+    // until `rBlock` drops its `ReadGuard`.
+    w = w.append(CounterOp::Set { next: 30 });
+
+    releaseGuardC2 = releaseGuard.clone();
+    tReleaser = Thread::spawn(move fn(self) -> Int ~ {
+        i = 0;
+        while i < 50 [{ affirm i >= 0; affirm i <= 50; }] shrinks 50 - i {
+            dy = yieldNow();
+            i = i + 1;
+        };
+        dRel = (*releaseGuardC2).store(1, Ordering::Release);
+        return 0;
+    });
+
+    w = w.publish();
+    dDone = (*publishDone).store(1, Ordering::Release);
+    rbRes = tReaderBlock.join();
+    relRes = tReleaser.join();
+    if rbRes != 0 { dc = w.close(); return 40 +% rbRes; };
+    if relRes != 0 { dc = w.close(); return 45; };
+    if readCounter(&r0) != 30 { dc = w.close(); return 46; };
+
+    // Part B: 3 concurrent OS reader threads (cloned handle + shared ReadHandleFactory)
+    // reading lock-free while writer performs 200 monotonic publishes (30 -> 230).
+    rA = r0.clone();
+    facB = fac.clone();
+    facC = fac.clone();
+
+    tA = Thread::spawn(move fn(self) -> Int ~ {
+        last = 0;
+        reads = 0;
+        while last < 230 [{}] ~ {
+            v = readCounter(&rA);
+            if v < 0 { return 0 - 1; };
+            if v < last { return 0 - 2; };
+            last = v;
+            reads = reads +% 1;
+        };
+        return reads;
+    });
+
+    tB = Thread::spawn(move fn(self) -> Int ~ {
+        rB = facB.handle();
+        last = 0;
+        reads = 0;
+        while last < 230 [{}] ~ {
+            v = readCounter(&rB);
+            if v < 0 { return 0 - 1; };
+            if v < last { return 0 - 2; };
+            last = v;
+            reads = reads +% 1;
+        };
+        return reads;
+    });
+
+    tC = Thread::spawn(move fn(self) -> Int ~ {
+        rC = facC.handle();
+        last = 0;
+        reads = 0;
+        while last < 230 [{}] ~ {
+            v = readCounter(&rC);
+            if v < 0 { return 0 - 1; };
+            if v < last { return 0 - 2; };
+            last = v;
+            reads = reads +% 1;
+        };
+        return reads;
+    });
+
+    step = 0;
+    while step < 200 [{ affirm step >= 0; affirm step <= 200; }] shrinks 200 - step {
+        w = w.append(CounterOp::Add { delta: 1 });
+        w = w.publish();
+        step = step + 1;
+    };
+
+    ra = tA.join();
+    rb = tB.join();
+    rc = tC.join();
+    if ra <= 0 || rb <= 0 || rc <= 0 { dc = w.close(); return 47; };
+
+    dc = w.close();
+    if !r0.wasDropped() { return 48; };
+    return 0;
+};
+
+r1 = testBasicAndFirstPublish();
+if r1 != 0 { return r1; };
+r2 = testReentrantAndGuardMap();
+if r2 != 0 { return r2; };
+r3 = testTakeVariants();
+if r3 != 0 { return r3; };
+r4 = testConcurrentReadersAndBlockingPublish();
+if r4 != 0 { return r4; };
+return 100;
