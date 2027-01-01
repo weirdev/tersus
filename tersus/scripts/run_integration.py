@@ -69,6 +69,15 @@ def manifest(compiler):
             'bash', 'scripts/check-flat-pattern-integration.sh', f'--part={part}', compiler,
         ])
 
+    def unit(name, packages, files):
+        argv = ['env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler]
+        for package in packages:
+            path = {'compiler': ROOT / 'compiler', 'testrun': ROOT / 'tools/test'}.get(
+                package, ROOT / 'lib' / package)
+            argv.extend(['--package-root', f'{package}={path}'])
+        argv.extend(['--freestanding-checked', 'test', '--unit', *files])
+        return Suite(name, argv)
+
     # Lanes run concurrently; each lane runs its suites in order.
     return [
         Bucket('integration-heavy-a', [
@@ -134,6 +143,10 @@ def manifest(compiler):
             Lane(2, [
                 native('native_interfaces', mir, checked=False, entry_finish=True),
                 native('native_lib_build', mir, checked=False, entry_finish=True),
+                unit('unit-validation-b', ('data', 'validation'), (
+                    'lib/validation/relations.tersus',
+                    'lib/validation/hull.tersus',
+                )),
             ]),
         ]),
         Bucket('integration-patterns-a', [
@@ -144,6 +157,7 @@ def manifest(compiler):
             Lane(2, [
                 native('d2a_partition_stripe', mir, expect_marker='D2A_PARTITION_STRIPE_OK'),
                 *both('native_threads'),
+                unit('unit-mir', ('data', 'mir'), ('lib/mir/support/cfg.tersus',)),
             ]),
         ]),
         Bucket('integration-patterns-b1', [
@@ -175,6 +189,11 @@ def manifest(compiler):
                 python('source_fixtures'),
                 python('protected_payloads'),
                 native('protected_payload_units', ('data', 'mir'), entry_finish=True),
+                unit('unit-validation-a', ('data', 'validation'), (
+                    'lib/validation/valint.tersus',
+                    'lib/validation/differences.tersus',
+                    'lib/validation/floatFacts.tersus',
+                )),
             ]),
         ]),
         Bucket('integration-runtime-a', [

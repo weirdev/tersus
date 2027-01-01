@@ -143,16 +143,16 @@ class ManifestTest(unittest.TestCase):
              'inproc_workers:checked', 'inproc_workers:fast',
              'os_linux_freestanding:checked', 'os_linux_freestanding:fast',
              'failure_workers:checked'],
-            ['native_interfaces:fast', 'native_lib_build:fast'],
+            ['native_interfaces:fast', 'native_lib_build:fast', 'unit-validation-b'],
         ])
         patterns_a = buckets['integration-patterns-a']
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_a.lanes], [
             ['flat-patterns-a', 'impl-headers'],
-            ['d2a_partition_stripe:checked', 'native_threads:checked', 'native_threads:fast'],
+            ['d2a_partition_stripe:checked', 'native_threads:checked', 'native_threads:fast', 'unit-mir'],
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b2.lanes], [
             ['flat-patterns-b2b', 'native_build_options'],
-            ['check_max_flow_certificate', 'source_fixtures', 'protected_payloads', 'protected_payload_units:checked'],
+            ['check_max_flow_certificate', 'source_fixtures', 'protected_payloads', 'protected_payload_units:checked', 'unit-validation-a'],
         ])
         self.assertEqual(patterns_b2.lanes[0].suites[-1].argv, [
             'env', 'TERSUS_THINLTO_JOBS=2', 'python3', 'tests/integration/native_build_options.py', './tersus',
@@ -264,6 +264,39 @@ class ManifestTest(unittest.TestCase):
             ['python3', '-B', 'scripts/testing/mutations.py', '--compiler', compiler, '--baseline', 'cli_flags'],
             ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'backends'],
             ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'codec'],
+        ])
+
+    def test_package_unit_suites_use_requested_compiler_and_roots(self):
+        compiler = '/tmp/alternate compiler'
+        b_va, = runner.select(runner.manifest(compiler), 'integration-patterns-b2', ['unit-validation-a'])
+        s_va, = [s for lane in b_va.lanes for s in lane.suites]
+        self.assertEqual(s_va.argv, [
+            'env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler,
+            '--package-root', f'data={runner.ROOT}/lib/data',
+            '--package-root', f'validation={runner.ROOT}/lib/validation',
+            '--freestanding-checked', 'test', '--unit',
+            'lib/validation/valint.tersus',
+            'lib/validation/differences.tersus',
+            'lib/validation/floatFacts.tersus',
+        ])
+        b_vb, = runner.select(runner.manifest(compiler), 'integration-proof-cache', ['unit-validation-b'])
+        s_vb, = [s for lane in b_vb.lanes for s in lane.suites]
+        self.assertEqual(s_vb.argv, [
+            'env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler,
+            '--package-root', f'data={runner.ROOT}/lib/data',
+            '--package-root', f'validation={runner.ROOT}/lib/validation',
+            '--freestanding-checked', 'test', '--unit',
+            'lib/validation/relations.tersus',
+            'lib/validation/hull.tersus',
+        ])
+        b_mir, = runner.select(runner.manifest(compiler), 'integration-patterns-a', ['unit-mir'])
+        s_mir, = [s for lane in b_mir.lanes for s in lane.suites]
+        self.assertEqual(s_mir.argv, [
+            'env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler,
+            '--package-root', f'data={runner.ROOT}/lib/data',
+            '--package-root', f'mir={runner.ROOT}/lib/mir',
+            '--freestanding-checked', 'test', '--unit',
+            'lib/mir/support/cfg.tersus',
         ])
 
     def test_checked_and_fast_variants(self):
