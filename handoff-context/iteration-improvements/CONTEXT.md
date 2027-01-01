@@ -34,7 +34,7 @@ This workstream delivers Rust-like iteration ergonomics for Tersus while preserv
 
 | Item | GitHub Branch | PR | Current Commit SHA | Base Commit | Status & Notes |
 |---|---|---|---|---|---|
-| **Phase 6c** (`MT-451`) | `handoff/mt/MT-451-phase6c-for-in` | `#790` | `a1d9455f0daf146c7356495bfc04bd837a9ca791` *(update in flight for 2 latest P2 fixes on `e88b9a2eeb94`)* | `384153aac6dd` *(rebasing onto `e88b9a2eeb94`)* | Unified trait-based `for` loops (`AstStatement::ForIn`, wire tag `328`, LangItems `37..41`, `WhileLetPlan` lowering, 100+ cases in `tests/corpus/iteration.tests`). Fits comfortably under `56.9 MiB` (`frontend.ll` ~`56.4 MiB`, `+0.5 MiB` headroom after `#846`). See Section 3 for the 2 latest P2 review items. |
+| **Phase 6c** (`MT-451`) | `handoff/mt/MT-451-phase6c-for-in` | `#790` | `8f02aa3e5e6167b3b452136646ab7abd67c06cc5` (`tersus.sha256` `907a2be1716b`) | `e88b9a2eeb94` | Unified trait-based `for` loops (`AstStatement::ForIn`, wire tag `328`, LangItems `37..41`, `WhileLetPlan` lowering, 102/102 cases in `tests/corpus/iteration.tests`). Lean Stage B certified on `e88b9a2eeb94` (`T1 == T2 & R1 == R2` `907a2be1716b`, `check_format.py` 18/18, `perf_guard lint` 0 anti-patterns, `check-ir` 4/4 `frontend` `56.5/56.9 MiB`, `check-alloc` 19/19, 645/645 focused corpus tests). All 15 Codex review threads resolved/fixed. |
 | **Phase 7b** (`MT-548`) | `handoff/mt/MT-548-phase7b-compiler-iters` | `#824` | `02cdde40ad67b087cd57300393dcc9d22cb118bf` | `d9e60aeea45a` | Zero-alloc `AstListIter<'a>` across 78 read-only `listItems()` loops in `lib/elaborate/lower/{lower,lowerout,lowerexpr}.tersus` + 14 `HashMap`/`HashSet` direct-ref loops in `lib/mir/`. Stage A certified (9,148/9,148 corpus, matched-hardware A/B wall `-4.6%`, `fe_lower:validation` `-35.5K` allocs, 2/2 independent reviews PASS, Codex-clean). Only needs rebase + Stage B recertification onto latest `master`. |
 
 ## 3. Phase 6c (`MT-451` / PR `#790`) Review Status & Technical Notes
@@ -51,7 +51,7 @@ This workstream delivers Rust-like iteration ergonomics for Tersus while preserv
   - `AstStatement::PackLoop` counter writes detected in `forInStmtsAssignVar` (`patterns.tersus`).
   - `peExpandStatement` in `lib/elaborate/preds.tersus` traverses `AstStatement::ForIn` (`source`, `vs`, `xs`).
   - Non-range single-variable `PatBind` routed through `scopeFlatPatternIn` (`checklocals.tersus`) and `st.consts` routed through `AstStatement::LetPattern` in `forInCheckSequenceOnVar` (`patterns.tersus`) so named `const` patterns are rejected as refutable.
-- **Latest 2 P2 review findings (`PRRT_kwDOJixl5c7LCe18`, `PRRT_kwDOJixl5c7LCe1_` — fixes implemented & certifying on `e88b9a2eeb94`):**
+- **Latest 2 P2 review findings (`PRRT_kwDOJixl5c7LCe18`, `PRRT_kwDOJixl5c7LCe1_` — fixed & certified in `8f02aa3e5e61` on `e88b9a2eeb94`):**
   1. `PRRT_kwDOJixl5c7LCe18` (`patterns.tersus` `forInRewriteIdxValidations`): recursively rewrite index references across all `AstValidation` variants (`ProofAssert`, `Assume`, `ProofBy`, `ProofIf`, `AssignProofVar`, `ProofCall`), respecting `Forall` and `AssignProofVar` shadowing.
   2. `PRRT_kwDOJixl5c7LCe1_` (`patterns.tersus` `forInStmtsAssignVar`): pass `hasIndexedIter: Bool` so an inner `IndexedIterator` loop (`for i, x in &xs {}`) shadowing an outer range counter `i` is recognized as body-local rather than a counter write, while Sequence-fallback counters remain rejected.
 
