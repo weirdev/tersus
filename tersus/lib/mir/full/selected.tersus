@@ -6,7 +6,15 @@ import data::arena::arena { remapNode };
 import data::ast::ast { AstNode };
 import data::codec::codec { Lifetime, Token, Type };
 
-import mir::abi::nativecalls { NativeMode };
+import mir::abi::nativecalls {
+    NativeMode,
+    sameBoundaryStructList,
+    sameBoundaryType,
+    sameCheckedBoundaryType,
+    sameIntSet,
+    sameStringSet,
+    typeHoldsRef
+};
 import mir::abi::selected { SelectedBinding, SelectedImport, sameNativeMode, validSelectedBinding };
 import mir::full::equality { sameAst };
 import mir::full::full { FullFunction, FullProgram };
@@ -14,14 +22,14 @@ import mir::full::tokens { integerAt, textAt, wordIs };
 import mir::reader::reader { headerAt, localDeclAt };
 
 fn sameSelectedBinding(a: &SelectedBinding, an: &List<AstNode>, b: &SelectedBinding, bn: &List<AstNode>) -> Bool ~ {
-    if a.declaration != b.declaration || a.result != b.result || a.from != b.from || a.writes != b.writes || a.readsWorld != b.readsWorld || a.readsInput != b.readsInput {
+    if a.declaration != b.declaration || a.lifetimeParams != b.lifetimeParams || a.outlives != b.outlives || !sameBoundaryStructList(&a.structs, &b.structs) || !sameBoundaryType(&a.result, &b.result) || a.from != b.from || a.writes != b.writes || a.readsWorld != b.readsWorld || a.readsInput != b.readsInput {
         return false;
     };
     if size(&a.params) != size(&b.params) || size(&a.bindings) != size(&b.bindings) { return false; };
     for i in 0..size(&a.params) {
         pa = get(&a.params, i);
         pb = get(&b.params, i);
-        if pa.local != pb.local || pa.name != pb.name || pa.ty != pb.ty || !sameNativeMode(&pa.mode, &pb.mode) {
+        if pa.local != pb.local || pa.name != pb.name || !sameBoundaryType(&pa.ty, &pb.ty) || !sameNativeMode(&pa.mode, &pb.mode) || pa.lt != pb.lt {
             return false;
         };
     };
@@ -67,64 +75,109 @@ fn intListHasSel(xs: &List<Int>, target: Int) -> Bool ~ {
     return false;
 };
 
-fn stubParamTypeMatches(stubTy: &Type, stubMode: &NativeMode, wantTy: &Type) -> Bool ~ {
+fn stubParamTypeMatches(stubTy: &Type, stubMode: &NativeMode, wantTy: &Type, wantLt: &Lifetime) -> Bool ~ {
     if (*stubMode) is NativeMode::Update {
-        if (*stubTy) is Type::TMutRef {
-            r = (*stubTy) as Type::TMutRef;
-            return r.lt is Lifetime::LScoped && Box::unbox(r.inner) = *wantTy;
-        };
-        return *stubTy = *wantTy;
+        if !((*stubTy) is Type::TMutRef) { return false; };
+        r = (*stubTy) as Type::TMutRef;
+        return r.lt = *wantLt && sameCheckedBoundaryType(Box::unbox(r.inner), wantTy, true);
     };
     if (*stubMode) is NativeMode::Shared {
-        if (*stubTy) is Type::TRef {
-            r = (*stubTy) as Type::TRef;
-            return r.lt is Lifetime::LScoped && Box::unbox(r.inner) = *wantTy;
-        };
-        return *stubTy = *wantTy;
+        if !((*stubTy) is Type::TRef) { return false; };
+        r = (*stubTy) as Type::TRef;
+        return r.lt = *wantLt && sameCheckedBoundaryType(Box::unbox(r.inner), wantTy, true);
     };
-    return *stubTy = *wantTy;
+    return ((*wantLt) is Lifetime::LScoped) && sameCheckedBoundaryType(stubTy, wantTy, true);
+};
+
+fn stubSpecWrites(spec: &List<Token>) -> Option<List<String>> ~ {
+    n = size(spec);
+    for i in 0..n {
+        if wordIs(spec, i, "writes") && i + 1 < n {
+            cOpt = integerAt(spec, i + 1);
+            if cOpt is Option::None { return Option::None; };
+            cnt = (cOpt as Option::Some).value;
+            if cnt < 0 || i +| 2 +| cnt > n { return Option::None; };
+            let out: List<String> = List::withCapacity(cnt);
+            for j in 0..cnt {
+                out.push(textAt(spec, i +| 2 +| j));
+            };
+            return Option::Some { value: out };
+        };
+    };
+    return Option::None;
 };
 
 // Verify that a consumer source stub matches the selected import's parameter count,
-// parameter types, borrow/update modes, and return type before finishLowered strips stubs.
-fn stubMatchesSelectedImport(stubFn: &FullFunction, imp: &SelectedImport) -> Bool ~ {
+// exact pre-erasure parameter types (including ghost positions & lifetimes), borrow/update modes,
+// exact writes paths, order-independent borrow origins, and exact return type before finishLowered strips stubs.
+fn stubMatchesSelectedImportReason(stubFn: &FullFunction, imp: &SelectedImport) -> String ~ {
     hRes = headerAt(&stubFn.header);
-    if hRes.out is Option::None { return false; };
+    if hRes.out is Option::None { return String::fromStr("header parse failed"); };
     h = (hRes.out as Option::Some).value;
-    if size(&h.sizeParams) != 0 || size(&h.typeParams) != 0 || !h.hasReturn { return false; };
-    if h.returns != imp.result { return false; };
+    if h.sizeParams != imp.lifetimeParams || size(&h.typeParams) != 0 || !h.hasReturn {
+        return String::fromStr("sizeParams/typeParams/hasReturn mismatch");
+    };
+    if !sameCheckedBoundaryType(&h.returns, &imp.result, true) {
+        return String::fromStr("return type mismatch");
+    };
     nParams = size(&imp.params);
-    if size(&h.params) != nParams { return false; };
+    if size(&h.params) != nParams { return String::fromStr("param count mismatch"); };
+    let stubParamNames: List<String> = List::withCapacity(nParams);
     for j in 0..nParams {
         local = get(&h.params, j);
         impParam = get(&imp.params, j);
         found = false;
+        pName = String::new();
         for row in &stubFn.locals {
             if !found && integerAt(&row.tokens, 1).unwrapOr(-1) = local {
                 lRes = localDeclAt(&row.tokens);
-                if lRes.out is Option::None { return false; };
+                if lRes.out is Option::None { return String::fromStr("local decl parse failed"); };
                 l = (lRes.out as Option::Some).value;
                 stubMode = if intListHasSel(&h.mutBorrowed, local) { NativeMode::Update }
                     else if intListHasSel(&h.borrowed, local) { NativeMode::Shared }
                     else { NativeMode::Owned };
-                if !sameNativeMode(&stubMode, &impParam.mode) || !stubParamTypeMatches(&l.ty, &stubMode, &impParam.ty) {
-                    return false;
+                if !sameNativeMode(&stubMode, &impParam.mode) {
+                    return String::fromStr("param mode mismatch");
                 };
+                if !stubParamTypeMatches(&l.ty, &stubMode, &impParam.ty, &impParam.lt) {
+                    return String::fromStr("param type/lifetime mismatch");
+                };
+                pName = if l.named { clone(l.name) } else { clone(impParam.name) };
                 found = true;
             };
         };
-        if !found { return false; };
+        if !found { return String::fromStr("missing param local"); };
+        stubParamNames.push(pName);
     };
-    if imp.result is Type::TRef || imp.result is Type::TMutRef {
-        if size(&h.from) != size(&imp.from) { return false; };
+    if typeHoldsRef(&imp.result, &imp.structs, 0) {
+        let wantFromLocals: List<Int> = List::withCapacity(size(&imp.from));
         for fi in 0..size(&imp.from) {
             slot = get(&imp.from, fi);
-            if slot < 0 || slot >= nParams || get(&h.from, fi) != get(&h.params, slot) { return false; };
+            if slot < 0 || slot >= nParams { return String::fromStr("from slot out of range"); };
+            wantFromLocals.push(get(&h.params, slot));
         };
+        if !sameIntSet(&h.from, &wantFromLocals) { return String::fromStr("from set mismatch"); };
     } else if size(&h.from) != 0 || size(&imp.from) != 0 {
-        return false;
+        return String::fromStr("unexpected non-empty from");
     };
-    return true;
+    swOpt = stubSpecWrites(&stubFn.spec);
+    if swOpt is Option::None {
+        if size(&imp.writes) != 0 { return String::fromStr("missing stub writes spec"); };
+    } else {
+        sw = (swOpt as Option::Some).value;
+        let expectedWrites: List<String> = List::withCapacity(size(&imp.writes));
+        for w in &imp.writes {
+            if w.param < 0 || w.param >= nParams { return String::fromStr("writes param out of range"); };
+            baseW = clone(get(&stubParamNames, w.param));
+            if size(&w.field.bytes) > 0 {
+                expectedWrites.push(baseW.concatStr(".").concat(&w.field));
+            } else {
+                expectedWrites.push(baseW);
+            };
+        };
+        if !sameStringSet(&sw, &expectedWrites) { return String::fromStr("writes path mismatch"); };
+    };
+    return String::new();
 };
 
 // Establish selected bindings on a consumer unit BEFORE finishLowered strips stubs.
@@ -163,8 +216,9 @@ fn bindSelectedImports(progIn: FullProgram, imports: &List<SelectedImport>) -> R
         };
         sIdx = stubByName.lookup(&imp.declaration, 0 - 1);
         if sIdx >= 0 && sIdx < size(&prog.functions) {
-            if !stubMatchesSelectedImport(&get(prog.functions, sIdx), imp) {
-                return Result::Err { error: "selected import: consumer stub signature mismatch for ".concatString(&imp.declaration) };
+            mErr = stubMatchesSelectedImportReason(&get(prog.functions, sIdx), imp);
+            if size(&mErr.bytes) > 0 {
+                return Result::Err { error: "selected import: consumer stub signature mismatch for ".concatString(&imp.declaration).concatStr(" (").concat(&mErr).concatStr(")") };
             };
         };
         nImp = size(&imp.arena);
@@ -186,6 +240,9 @@ fn bindSelectedImports(progIn: FullProgram, imports: &List<SelectedImport>) -> R
         termId = if imp.terminationNode >= 0 { base + imp.terminationNode } else { 0 - 1 };
         bound = SelectedBinding {
             declaration: clone(imp.declaration),
+            lifetimeParams: clone(imp.lifetimeParams),
+            outlives: clone(imp.outlives),
+            structs: clone(imp.structs),
             params: clone(imp.params),
             result: clone(imp.result),
             from: clone(imp.from),

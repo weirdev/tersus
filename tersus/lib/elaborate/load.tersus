@@ -1,5 +1,6 @@
 import data::arena::arena { reorderArena };
 import data::ast::ast {
+    AstEntry,
     AstName,
     AstNode,
     AstOptName,
@@ -45,11 +46,15 @@ import elaborate::resolve { moduleLeaf };
 import elaborate::rewrite { functValue, nameEnd, statementOf };
 import elaborate::snapshot {
     Dir,
+    NativeMod,
+    NativePkg,
     Snap,
     pathBaseName,
     canonicalRoot,
     dirNameOf,
     fileStem,
+    findNativeModIndex,
+    findNativePkgIndex,
     hasFile,
     hasSuffix,
     joinPath,
@@ -398,6 +403,78 @@ fn implBoundedNames(program: AstProgram) -> Named ~ {
 };
 
 
+fn nativePkgRoot(pkgName: &String) -> String ~ {
+    return catSStr(catStrS("<native:", pkgName), ">");
+};
+fn nativeFilePath(pkgName: &String, hasMod: Bool, modu: &String, stem: &String) -> String ~ {
+    base = nativePkgRoot(pkgName);
+    if hasMod && size(&modu.bytes) > 0 {
+        base = joinPath(&base, modu);
+    };
+    fname = catSStr(stem, ".tersus");
+    return joinPath(&base, &fname);
+};
+fn buildNativeLayout(np: &NativePkg) -> Layout ~ {
+    root = nativePkgRoot(&np.name);
+    let rootFiles: List<FE> = [];
+    for stem in sortNames(clone(np.rootFiles)) {
+        fname = catSStr(&stem, ".tersus");
+        rootFiles.push(FE { name: fname, stem: clone(stem), path: nativeFilePath(&np.name, false, String::new(), &stem) });
+    };
+    let modFiles: HashMap<String, List<FE>> = HashMap::new();
+    for mi in 0..size(&np.modules) {
+        nm = &get(np.modules, mi);
+        if (*nm).hasMod {
+            let fes: List<FE> = [];
+            for fi in 0..size(&(*nm).files) {
+                nf = &get((*nm).files, fi);
+                fname = catSStr(&(*nf).stem, ".tersus");
+                fes.push(FE { name: fname, stem: clone((*nf).stem), path: nativeFilePath(&np.name, true, &(*nm).modu, &(*nf).stem) });
+            };
+            modFiles.insert(clone((*nm).modu), fes);
+        };
+    };
+    sortedMods = sortNames(clone(np.modNames));
+    return Layout {
+        name: clone(np.name),
+        root: root,
+        rootFiles: rootFiles,
+        modNames: sortedMods,
+        modFiles: modFiles,
+        missingDirs: HashSet::new(),
+        noPrelude: np.noPrelude,
+        isPackage: true,
+        coreModules: clone(np.coreModules)
+    };
+};
+fn buildNativePMod(np: &NativePkg, layout: &Layout, id: &ModId) -> PMod ~ {
+    let files: List<LFile> = [];
+    mIdx = findNativeModIndex(np, id.has, &id.modu);
+    if mIdx >= 0 && mIdx < size(&np.modules) {
+        nm = &get(np.modules, mIdx);
+        for fi in 0..size(&(*nm).files) {
+            nf = &get((*nm).files, fi);
+            fname = catSStr(&(*nf).stem, ".tersus");
+            fe = FE { name: fname, stem: clone((*nf).stem), path: nativeFilePath(&np.name, id.has, &id.modu, &(*nf).stem) };
+            let res: List<Reexport> = [];
+            for ri in 0..size(&(*nf).reexports) {
+                re = &get((*nf).reexports, ri);
+                oModId = ModId { pkg: clone((*re).originPkg), modu: clone((*re).originMod), has: (*re).hasOriginMod };
+                oPath = nativeFilePath(&(*re).originPkg, (*re).hasOriginMod, &(*re).originMod, &(*re).originFile);
+                res.push(Reexport {
+                    localName: clone((*re).localName),
+                    originMod: oModId,
+                    originFile: clone((*re).originFile),
+                    originPath: oPath,
+                    originName: clone((*re).originName)
+                });
+            };
+            files.push(LFile { entry: fe, names: clone((*nf).decls), imports: [], reexports: res });
+        };
+    };
+    return PMod { id: clone(id), layout: clone(layout), files: files };
+};
+
 // ---- Modules.parseModule ----
 fn parseModule(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, has: Bool, name: &String) -> PMR ~ {
     id = layoutId(layout, has, name);
@@ -409,6 +486,12 @@ fn parseModule(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, has: Bo
             known = clone(*knownRef);
             return PMR { ls: ls, pm: known };
         };
+    };
+    npIdx = findNativePkgIndex(snap, &layout.name);
+    if npIdx >= 0 && npIdx < size(&snap.nativePkgs) {
+        pmNat = buildNativePMod(&get(snap.nativePkgs, npIdx), layout, &id);
+        ls.parsed.insert(key, clone(pmNat));
+        return PMR { ls: ls, pm: pmNat };
     };
     if indexIn(&ls.parsing, &key) >= 0 {
         chain = [];
@@ -650,24 +733,125 @@ fn seedImport(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, id: &Mod
     if !ls.ok { return SeedR { ls: ls, decls: emptyDecls() }; };
     collapsed = collapsedFile(&tl, has, &tname);
     d = emptyDecls();
+    npIdx = findNativePkgIndex(snap, &tpm.id.pkg);
     for f in &tpm.files {
-        if (!ri.hasFile || ri.file = f.entry.stem) && HashMap::contains(&ls.programs, &f.entry.path) {
-            program = HashMap::lookupRef(&ls.programs, &f.entry.path);
+        if !ri.hasFile || ri.file = f.entry.stem {
             isCollapsed = collapsed.ok && collapsed.entry.stem = f.entry.stem;
-            for s in statementsOfProgram(program) {
-                d = seedStatement(d, &(*program).nodes, s, &ri, &tpm.id, &f.entry.stem, isCollapsed);
-            };
-            for re in &f.reexports {
-                if reexportCoveredBy(&ri, &re.localName) && HashMap::contains(&ls.programs, &re.originPath) {
-                    origProg = HashMap::lookupRef(&ls.programs, &re.originPath);
-                    for s in statementsOfProgram(origProg) {
-                        d = seedReexportStatement(d, &(*origProg).nodes, s, re, &ri, &f.entry.stem, isCollapsed);
+            if HashMap::contains(&ls.programs, &f.entry.path) {
+                program = HashMap::lookupRef(&ls.programs, &f.entry.path);
+                for s in statementsOfProgram(program) {
+                    d = seedStatement(d, &(*program).nodes, s, &ri, &tpm.id, &f.entry.stem, isCollapsed);
+                };
+                for re in &f.reexports {
+                    if reexportCoveredBy(&ri, &re.localName) && HashMap::contains(&ls.programs, &re.originPath) {
+                        origProg = HashMap::lookupRef(&ls.programs, &re.originPath);
+                        for s in statementsOfProgram(origProg) {
+                            d = seedReexportStatement(d, &(*origProg).nodes, s, re, &ri, &f.entry.stem, isCollapsed);
+                        };
+                    };
+                };
+            } else if npIdx >= 0 && npIdx < size(&snap.nativePkgs) {
+                np = &get(snap.nativePkgs, npIdx);
+                nmIdx = findNativeModIndex(np, tpm.id.has, &tpm.id.modu);
+                if nmIdx >= 0 && nmIdx < size(&(*np).modules) {
+                    nm = &get((*np).modules, nmIdx);
+                    d = seedNativeStructs(d, &(*nm).iface, &f.entry.stem, isCollapsed, &ri, false, String::new(), String::new());
+                };
+                for re in &f.reexports {
+                    if reexportCoveredBy(&ri, &re.localName) {
+                        onpIdx = findNativePkgIndex(snap, &re.originMod.pkg);
+                        if onpIdx >= 0 && onpIdx < size(&snap.nativePkgs) {
+                            onp = &get(snap.nativePkgs, onpIdx);
+                            onmIdx = findNativeModIndex(onp, re.originMod.has, &re.originMod.modu);
+                            if onmIdx >= 0 && onmIdx < size(&(*onp).modules) {
+                                onm = &get((*onp).modules, onmIdx);
+                                d = seedNativeStructs(d, &(*onm).iface, &f.entry.stem, isCollapsed, &ri, true, clone(re.originName), clone(re.localName));
+                            };
+                        };
                     };
                 };
             };
         };
     };
     return SeedR { ls: ls, decls: d };
+};
+
+fn seedNativeStructEntry(d0: Decls, nodes: &List<AstNode>, canon: &String, old: &String, localVisible: &String, params: List<String>, fsNode: Int, stem: &String, isCollapsed: Bool, ri: &RImp) -> Decls ~ {
+    d = d0;
+    for prefix in seedPrefixes(stem, isCollapsed, localVisible, ri) {
+        parts = clone(prefix);
+        for p in splitPath(old) { parts.push(clone(p)); };
+        spelling = renderPath(&parts);
+        seed = stepStruct(emptyDecls(), &spelling, clone(params), fieldsAt(nodes, fsNode));
+        d = addImported(d, Decls { types: [nameEnt(clone(spelling), [clone(*canon)])], ..seed });
+    };
+    return d;
+};
+
+fn seedNativeStructs(d0: Decls, iface: &AstProgram, stem: &String, isCollapsed: Bool, ri: &RImp, isReexport: Bool, origName: String, localName: String) -> Decls ~ {
+    d = d0;
+    root = nodeIn(&iface.nodes, iface.root);
+    if !(root is AstNode::OwnershipInterface) { return d; };
+    baseNd = nodeIn(&iface.nodes, (root as AstNode::OwnershipInterface).base);
+    if !(baseNd is AstNode::Interface) { return d; };
+    iv = (baseNd as AstNode::Interface).value;
+    let dispByCanon: HashMap<String, String> = HashMap::new();
+    let stemByCanon: HashMap<String, String> = HashMap::new();
+    if iv.defs >= 0 {
+        for e in listItems(&iface.nodes, iv.defs) {
+            nd = nodeIn(&iface.nodes, e);
+            if nd is AstNode::Entry && (nd as AstNode::Entry).value is AstEntry::DefEntryNode {
+                de = (nd as AstNode::Entry).value as AstEntry::DefEntryNode;
+                cn = nameText(&iface.nodes, de.canonical);
+                dispByCanon.insert(clone(cn), nameText(&iface.nodes, de.display));
+                stemByCanon.insert(cn, nameText(&iface.nodes, de.fileStem));
+            };
+        };
+    };
+    for e in listItems(&iface.nodes, iv.ctors) {
+        nd = nodeIn(&iface.nodes, e);
+        if nd is AstNode::Entry && (nd as AstNode::Entry).value is AstEntry::CtorEntry {
+            ce = (nd as AstNode::Entry).value as AstEntry::CtorEntry;
+            cn = nameText(&iface.nodes, ce.n);
+            own = nameText(&iface.nodes, ce.owner);
+            if cn = own {
+                dIdx = dispByCanon.lookupIndex(&cn);
+                fIdx = stemByCanon.lookupIndex(&cn);
+                if dIdx >= 0 && fIdx >= 0 {
+                    disp = dispByCanon.valueRefAt(dIdx);
+                    fst = stemByCanon.valueRefAt(fIdx);
+                    if size(&(*disp).bytes) > 0 {
+                        if !isReexport && *fst = *stem && (!ri.hasSymbol || *disp = ri.symbol || beforeColon(disp) = ri.symbol) {
+                            d = seedNativeStructEntry(d, &iface.nodes, &cn, disp, disp, [], ce.fs, stem, isCollapsed, ri);
+                        } else if isReexport && (*disp = origName || beforeColon(disp) = origName) {
+                            d = seedNativeStructEntry(d, &iface.nodes, &cn, disp, &localName, [], ce.fs, stem, isCollapsed, ri);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    for e in listItems(&iface.nodes, iv.generics) {
+        nd = nodeIn(&iface.nodes, e);
+        if nd is AstNode::Entry && (nd as AstNode::Entry).value is AstEntry::GenericEntry {
+            ge = (nd as AstNode::Entry).value as AstEntry::GenericEntry;
+            cn = nameText(&iface.nodes, ge.n);
+            dIdx = dispByCanon.lookupIndex(&cn);
+            fIdx = stemByCanon.lookupIndex(&cn);
+            if dIdx >= 0 && fIdx >= 0 {
+                disp = dispByCanon.valueRefAt(dIdx);
+                fst = stemByCanon.valueRefAt(fIdx);
+                if size(&(*disp).bytes) > 0 {
+                    if !isReexport && *fst = *stem && (!ri.hasSymbol || *disp = ri.symbol || beforeColon(disp) = ri.symbol) {
+                        d = seedNativeStructEntry(d, &iface.nodes, &cn, disp, disp, namesText(&iface.nodes, ge.ps), ge.fs, stem, isCollapsed, ri);
+                    } else if isReexport && (*disp = origName || beforeColon(disp) = origName) {
+                        d = seedNativeStructEntry(d, &iface.nodes, &cn, disp, &localName, namesText(&iface.nodes, ge.ps), ge.fs, stem, isCollapsed, ri);
+                    };
+                };
+            };
+        };
+    };
+    return d;
 };
 fn seedReexportStatement(d: Decls, nodes: &List<AstNode>, s: Int, re: &Reexport, ri: &RImp, stem: &String, isCollapsed: Bool) -> Decls ~ {
     stmt = statementOf(nodes, s);
@@ -1021,6 +1205,26 @@ fn ensureLayout(ls: LS, snap: &Snap, source: &Layout, pkg: &String) -> EnsureR ~
     bad = Layout { name: String::new(), root: String::new(), rootFiles: [], modNames: [], modFiles: HashMap::new(), missingDirs: HashSet::new(), noPrelude: false, isPackage: false, coreModules: [] };
     requested = requestedRoots(snap, pkg);
     sibling = joinPath(dirNameOf(&source.root), pkg);
+    npIdx = findNativePkgIndex(snap, pkg);
+    if npIdx >= 0 && npIdx < size(&snap.nativePkgs) {
+        shownNat = showText(pkg);
+        if size(&requested) > 0 {
+            return EnsureR { ls: ls, ok: false, msg: cat(cat(String::fromStr("conflicting roots for package "), &shownNat), String::fromStr(": --native-package and --package-root")), layout: bad };
+        };
+        if source.isPackage && source.name = *pkg {
+            return EnsureR { ls: ls, ok: false, msg: cat(cat(String::fromStr("conflicting roots for package "), &shownNat), String::fromStr(": --native-package and entry package")), layout: bad };
+        };
+        if source.isPackage && sourceHasMarker(&ls.provider, snap, &sibling) {
+            return EnsureR { ls: ls, ok: false, msg: cat(cat(String::fromStr("conflicting roots for package "), &shownNat), String::fromStr(": --native-package and sibling source root")), layout: bad };
+        };
+        if HashMap::contains(&ls.layouts, pkg) {
+            knownNat = HashMap::lookup(&ls.layouts, pkg, clone(bad));
+            return EnsureR { ls: ls, ok: true, msg: String::new(), layout: knownNat };
+        };
+        natLayout = buildNativeLayout(&get(snap.nativePkgs, npIdx));
+        ls.layouts.insert(clone(*pkg), clone(natLayout));
+        return EnsureR { ls: ls, ok: true, msg: String::new(), layout: natLayout };
+    };
     why = prepareSourceImport(&mut ls.provider, snap, &requested, source.isPackage, &sibling);
     if size(why.bytes) != 0 { return EnsureR { ls: failed(ls, why), ok: false, msg: String::new(), layout: bad }; };
     eligible = clone(requested);
@@ -1136,6 +1340,10 @@ fn rootProbe(ls: LS, snap: &Snap, layout: &Layout, path: &List<String>) -> PMR ~
     key = modKey(&rootId);
     rpIdx = ls.parsed.lookupIndex(&key);
     if rpIdx >= 0 { knownPm = clone(*ls.parsed.valueRefAt(rpIdx)); return PMR { pm: knownPm, ls: ls }; };
+    npIdx = findNativePkgIndex(snap, &layout.name);
+    if npIdx >= 0 && npIdx < size(&snap.nativePkgs) {
+        return PMR { ls: ls, pm: buildNativePMod(&get(snap.nativePkgs, npIdx), layout, &rootId) };
+    };
     entries = rootProbeEntries(layout, path);
     if size(entries) = 0 { return PMR { ls: ls, pm: emptyMod(layout, &rootId) }; };
     files = [];
@@ -1427,6 +1635,10 @@ fn loadEntry(ls: LS, snap: &Snap) -> Loaded ~ {
     return loadLayout(ls, snap, &entryPath, soloLayout(&entryPath, snap.noPrelude));
 };
 fn loadLayout(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout) -> Loaded ~ {
+    if layout.isPackage && findNativePkgIndex(snap, &layout.name) >= 0 {
+        shownEnt = showText(&layout.name);
+        return notLoaded(ls, cat(cat(String::fromStr("conflicting roots for package "), &shownEnt), String::fromStr(": --native-package and entry package")));
+    };
     entryDir = dirNameOf(entryPath);
     has = entryDir != layout.root;
     name = String::new();

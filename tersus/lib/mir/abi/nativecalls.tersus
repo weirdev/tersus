@@ -1,9 +1,12 @@
 import std::core::types { Option, Result };
+import std::map::map { HashMap };
+import std::set::set { HashSet };
 
-import data::codec::codec { Type };
+import data::codec::codec { FloatKind, GenericArg, Lifetime, Region, Size, Type, typeNamedKey };
 
 import mir::abi::layout {
     LayoutGraph,
+    boundedLayoutGraph,
     checkNativeLayout,
     intRegAggregateText,
     isRegLayout,
@@ -11,12 +14,36 @@ import mir::abi::layout {
     llvmType,
     pointerRegAggregateTextOf
 };
-import mir::reader::reader { TypeDecl };
-import mir::support::support { Layout, isAggregate };
+import mir::reader::reader { Field, TypeDecl, typeDeclDefId };
+import mir::support::support { Layout, declName, isAggregate };
 
 enum NativeMode { Owned, Shared, Update };
 impl Clone for NativeMode { };
 struct NativeParam { pub ty: Type, pub mode: NativeMode };
+
+struct LifetimeOutlives { pub lhs: Lifetime, pub rhs: Lifetime };
+impl Clone for LifetimeOutlives { };
+impl Eq for LifetimeOutlives { };
+
+struct BoundaryField { pub name: String, pub ty: Type, pub isPub: Bool };
+impl Clone for BoundaryField { };
+
+struct BoundaryStruct {
+    pub name: String,
+    pub displayName: String,
+    pub pkg: String,
+    pub modu: String,
+    pub fileStem: String,
+    pub lifetimeParams: List<String>,
+    pub outlives: List<LifetimeOutlives>,
+    pub fields: List<BoundaryField>,
+    pub isCopy: Bool,
+};
+impl Clone for BoundaryStruct { };
+
+struct WriteTarget { pub param: Int, pub field: String };
+impl Clone for WriteTarget { };
+impl Eq for WriteTarget { };
 
 enum NativePass {
     Direct { llvm: String },
@@ -24,9 +51,1309 @@ enum NativePass {
     Shared,
     Update,
 };
+impl Clone for NativePass { };
 
 struct NativeValueShape { pub ty: Type, pub layout: Layout, pub pass: NativePass };
+impl Clone for NativeValueShape { };
 struct NativeCallShape { pub params: List<NativeValueShape>, pub result: Option<NativeValueShape> };
+impl Clone for NativeCallShape { };
+
+enum NativeSupportRole {
+    DropInPlace,
+    CloneCall,
+    DerefCall,
+};
+impl Clone for NativeSupportRole { };
+
+// Explicit receiver classification for generated ownership support edges:
+// Drop ALWAYS uses InPlaceOwnedPtr (mutable/owning in-place pointer), NEVER SharedRefPtr.
+enum NativeSupportReceiver {
+    InPlaceOwnedPtr,
+    SharedRefPtr,
+    DirectValue { llvm: String },
+};
+impl Clone for NativeSupportReceiver { };
+
+enum NativeSupportLinkage {
+    CoLocatedInternal,
+    CrossObjectUnsupported,
+};
+impl Clone for NativeSupportLinkage { };
+
+struct NativeSupportEdge {
+    pub ownerType: String,
+    pub role: NativeSupportRole,
+    pub receiver: NativeSupportReceiver,
+    pub resultPass: NativePass,
+    pub linkage: NativeSupportLinkage,
+};
+impl Clone for NativeSupportEdge { };
+
+fn sameNativePass(a: &NativePass, b: &NativePass) -> Bool ~ {
+    if (*a) is NativePass::Direct && (*b) is NativePass::Direct {
+        return ((*a) as NativePass::Direct).llvm = ((*b) as NativePass::Direct).llvm;
+    };
+    if (*a) is NativePass::Indirect { return (*b) is NativePass::Indirect; };
+    if (*a) is NativePass::Shared { return (*b) is NativePass::Shared; };
+    if (*a) is NativePass::Update { return (*b) is NativePass::Update; };
+    return false;
+};
+
+fn sameNativeSupportRole(a: &NativeSupportRole, b: &NativeSupportRole) -> Bool ~ {
+    if (*a) is NativeSupportRole::DropInPlace { return (*b) is NativeSupportRole::DropInPlace; };
+    if (*a) is NativeSupportRole::CloneCall { return (*b) is NativeSupportRole::CloneCall; };
+    return (*b) is NativeSupportRole::DerefCall;
+};
+
+fn sameNativeSupportReceiver(a: &NativeSupportReceiver, b: &NativeSupportReceiver) -> Bool ~ {
+    if (*a) is NativeSupportReceiver::InPlaceOwnedPtr { return (*b) is NativeSupportReceiver::InPlaceOwnedPtr; };
+    if (*a) is NativeSupportReceiver::SharedRefPtr { return (*b) is NativeSupportReceiver::SharedRefPtr; };
+    if (*a) is NativeSupportReceiver::DirectValue && (*b) is NativeSupportReceiver::DirectValue {
+        return ((*a) as NativeSupportReceiver::DirectValue).llvm = ((*b) as NativeSupportReceiver::DirectValue).llvm;
+    };
+    return false;
+};
+
+fn sameNativeSupportLinkage(a: &NativeSupportLinkage, b: &NativeSupportLinkage) -> Bool ~ {
+    if (*a) is NativeSupportLinkage::CoLocatedInternal { return (*b) is NativeSupportLinkage::CoLocatedInternal; };
+    return (*b) is NativeSupportLinkage::CrossObjectUnsupported;
+};
+
+fn sameNativeSupportEdge(a: &NativeSupportEdge, b: &NativeSupportEdge) -> Bool ~ {
+    return a.ownerType = b.ownerType
+        && sameNativeSupportRole(&a.role, &b.role)
+        && sameNativeSupportReceiver(&a.receiver, &b.receiver)
+        && sameNativePass(&a.resultPass, &b.resultPass)
+        && sameNativeSupportLinkage(&a.linkage, &b.linkage);
+};
+
+fn sameNativeSupportList(a: &List<NativeSupportEdge>, b: &List<NativeSupportEdge>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if !sameNativeSupportEdge(&get(*a, i), &get(*b, i)) { return false; };
+    };
+    return true;
+};
+
+fn nativeSupportEdgeError(edge: &NativeSupportEdge) -> String ~ {
+    if size(&edge.ownerType.bytes) = 0 {
+        return String::fromStr("native support edge: empty owner type");
+    };
+    if !(edge.linkage is NativeSupportLinkage::CoLocatedInternal) {
+        return String::fromStr("native support edge: unsupported cross-object support linkage");
+    };
+    if edge.role is NativeSupportRole::DropInPlace {
+        if edge.receiver is NativeSupportReceiver::SharedRefPtr {
+            return "native support edge: Drop receiver cannot be classified as a shared loan for ".concatString(&edge.ownerType);
+        };
+        if !(edge.receiver is NativeSupportReceiver::InPlaceOwnedPtr) {
+            return "native support edge: Drop requires an in-place owned pointer receiver for ".concatString(&edge.ownerType);
+        };
+        if !(edge.resultPass is NativePass::Direct) || !((edge.resultPass as NativePass::Direct).llvm.eqStr("i64")) {
+            return "native support edge: Drop must return direct i64 for ".concatString(&edge.ownerType);
+        };
+        return String::new();
+    };
+    if edge.role is NativeSupportRole::CloneCall {
+        if edge.receiver is NativeSupportReceiver::InPlaceOwnedPtr {
+            return "native support edge: Clone cannot take an in-place drop receiver for ".concatString(&edge.ownerType);
+        };
+        if edge.receiver is NativeSupportReceiver::DirectValue && size(&((edge.receiver as NativeSupportReceiver::DirectValue).llvm).bytes) = 0 {
+            return "native support edge: Clone direct receiver missing LLVM type for ".concatString(&edge.ownerType);
+        };
+        if !(edge.resultPass is NativePass::Direct) && !(edge.resultPass is NativePass::Indirect) {
+            return "native support edge: Clone must return direct or indirect value for ".concatString(&edge.ownerType);
+        };
+        return String::new();
+    };
+    if !(edge.receiver is NativeSupportReceiver::SharedRefPtr) {
+        return "native support edge: Deref requires a shared pointer receiver for ".concatString(&edge.ownerType);
+    };
+    if !(edge.resultPass is NativePass::Direct) || !((edge.resultPass as NativePass::Direct).llvm.eqStr("ptr")) {
+        return "native support edge: Deref must return direct ptr for ".concatString(&edge.ownerType);
+    };
+    return String::new();
+};
+
+fn validNativeSupportEdge(edge: &NativeSupportEdge) -> Result<(), String> ~ {
+    err = nativeSupportEdgeError(edge);
+    if size(&err.bytes) > 0 { return Result::Err { error: err }; };
+    return Result::Ok { value: () };
+};
+
+fn isSystemListIntType(ty: &Type) -> Bool ~ {
+    if !((*ty) is Type::TNamed) { return false; };
+    nt = (*ty) as Type::TNamed;
+    if nt.base.eqStr("std$core$types$List<Int>") && size(&nt.args) = 0 { return true; };  // perf-lint: allow: Phase 1 D4b.1 System-specialized List<Int, System> boundary type
+    if !nt.base.eqStr("std$core$types$List") { return false; };  // perf-lint: allow: Phase 1 D4b.1 System-specialized List<Int, System> boundary type
+    nArgs = size(&nt.args);
+    if nArgs = 1 {
+        a0 = get(&nt.args, 0);
+        return a0 is GenericArg::TypeArg && (a0 as GenericArg::TypeArg).ty is Type::TInt;
+    };
+    if nArgs = 2 {
+        a0 = get(&nt.args, 0);
+        a1 = get(&nt.args, 1);
+        return a0 is GenericArg::TypeArg && (a0 as GenericArg::TypeArg).ty is Type::TInt
+            && a1 is GenericArg::RegionArg && (a1 as GenericArg::RegionArg).rg is Region::RSystem;
+    };
+    return false;
+};
+
+fn canonicalSystemListIntType() -> Type ~ {
+    return Type::TNamed {
+        defId: 0 - 1,
+        base: String::fromStr("std$core$types$List"),
+        args: [
+            GenericArg::TypeArg { ty: Type::TInt },
+            GenericArg::RegionArg { rg: Region::RSystem }
+        ]
+    };
+};
+
+fn hasNonSystemRegionType(ty: &Type) -> Bool ~ {
+    if (*ty) is Type::TRef { return hasNonSystemRegionType(Box::unbox(((*ty) as Type::TRef).inner)); };
+    if (*ty) is Type::TMutRef { return hasNonSystemRegionType(Box::unbox(((*ty) as Type::TMutRef).inner)); };
+    if (*ty) is Type::TAddr { return hasNonSystemRegionType(Box::unbox(((*ty) as Type::TAddr).inner)); };
+    if (*ty) is Type::TArray { return hasNonSystemRegionType(Box::unbox(((*ty) as Type::TArray).elem)); };
+    if (*ty) is Type::TBlock {
+        b = (*ty) as Type::TBlock;
+        return !(b.region is Region::RSystem) || hasNonSystemRegionType(Box::unbox(b.inner));
+    };
+    if (*ty) is Type::TTuple {
+        for e in &((*ty) as Type::TTuple).elems {
+            if hasNonSystemRegionType(e) { return true; };
+        };
+        return false;
+    };
+    if (*ty) is Type::TNamed {
+        for arg in &((*ty) as Type::TNamed).args {
+            if arg is GenericArg::RegionArg && !((arg as GenericArg::RegionArg).rg is Region::RSystem) { return true; };
+            if arg is GenericArg::TypeArg && hasNonSystemRegionType(&(arg as GenericArg::TypeArg).ty) { return true; };
+        };
+        return false;
+    };
+    return false;
+};
+
+fn isSupportedFloatKind(k: FloatKind) -> Bool ~ {
+    return k is FloatKind::F32 || k is FloatKind::F64;
+};
+
+fn isScalarBoundaryType(ty: &Type) -> Bool ~ {
+    if (*ty) is Type::TFloat { return isSupportedFloatKind(((*ty) as Type::TFloat).kind); };
+    return (*ty) is Type::TInt || (*ty) is Type::TBool || (*ty) is Type::TByte || (*ty) is Type::TWord;
+};
+
+fn findBoundaryStruct(structs: &List<BoundaryStruct>, name: &String) -> Int
+    [{}]
+    [{ affirm return >= 0 - 1; affirm return < size(structs); }] ~ {
+    for i in 0..size(structs) {
+        if get(*structs, i).name = *name { return i; };
+    };
+    return 0 - 1;
+};
+
+fn sameBoundaryStruct(a: &BoundaryStruct, b: &BoundaryStruct) -> Bool ~ {
+    if a.name != b.name || a.displayName != b.displayName || a.pkg != b.pkg || a.modu != b.modu || a.fileStem != b.fileStem || a.isCopy != b.isCopy {
+        return false;
+    };
+    if a.lifetimeParams != b.lifetimeParams || a.outlives != b.outlives || size(&a.fields) != size(&b.fields) {
+        return false;
+    };
+    for i in 0..size(&a.fields) {
+        fa = &get(a.fields, i);
+        fb = &get(b.fields, i);
+        if (*fa).name != (*fb).name || (*fa).isPub != (*fb).isPub || !sameBoundaryType(&(*fa).ty, &(*fb).ty) {
+            return false;
+        };
+    };
+    return true;
+};
+
+fn sameBoundaryStructList(a: &List<BoundaryStruct>, b: &List<BoundaryStruct>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if !sameBoundaryStruct(&get(*a, i), &get(*b, i)) { return false; };
+    };
+    return true;
+};
+
+fn isGhostBoundaryType(ty: &Type) -> Bool ~ {
+    if (*ty) is Type::TBlock { return true; };
+    if (*ty) is Type::TRef { return isGhostBoundaryType(Box::unbox(((*ty) as Type::TRef).inner)); };
+    if (*ty) is Type::TMutRef { return isGhostBoundaryType(Box::unbox(((*ty) as Type::TMutRef).inner)); };
+    if (*ty) is Type::TTuple {
+        es = &((*ty) as Type::TTuple).elems;
+        if size(es) = 0 { return false; };
+        for i in 0..size(es) {
+            if !isGhostBoundaryType(&get(*es, i)) { return false; };
+        };
+        return true;
+    };
+    return false;
+};
+
+fn eraseBoundaryType(ty: &Type) -> Type ~ {
+    if isSystemListIntType(ty) { return canonicalSystemListIntType(); };
+    if (*ty) is Type::TAddr {
+        return Type::TAddr { inner: Box::new(eraseBoundaryType(Box::unbox(((*ty) as Type::TAddr).inner))) };
+    };
+    if (*ty) is Type::TRef {
+        return Type::TRef { inner: Box::new(eraseBoundaryType(Box::unbox(((*ty) as Type::TRef).inner))), lt: Lifetime::LScoped };
+    };
+    if (*ty) is Type::TMutRef {
+        return Type::TMutRef { inner: Box::new(eraseBoundaryType(Box::unbox(((*ty) as Type::TMutRef).inner))), lt: Lifetime::LScoped };
+    };
+    if (*ty) is Type::TTuple {
+        es = &((*ty) as Type::TTuple).elems;
+        let out: List<Type> = [];
+        for i in 0..size(es) {
+            e = &get(*es, i);
+            if !isGhostBoundaryType(e) { out.push(eraseBoundaryType(e)); };
+        };
+        return Type::TTuple { elems: out };
+    };
+    if (*ty) is Type::TArray {
+        arr = (*ty) as Type::TArray;
+        return Type::TArray { elem: Box::new(eraseBoundaryType(Box::unbox(arr.elem))), size: clone(arr.size) };
+    };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        let outArgs: List<GenericArg<Type>> = [];
+        for arg in &nt.args {
+            if arg is GenericArg::TypeArg {
+                outArgs.push(GenericArg::TypeArg { ty: eraseBoundaryType(&(arg as GenericArg::TypeArg).ty) });
+            } else if !(arg is GenericArg::LifetimeArg) {
+                outArgs.push(clone(arg));
+            };
+        };
+        return Type::TNamed { defId: nt.defId, base: clone(nt.base), args: outArgs };
+    };
+    return clone(*ty);
+};
+
+fn eraseBoundaryReturnType(ty: &Type) -> Type ~ {
+    if isGhostBoundaryType(ty) { return Type::TInt; };
+    return eraseBoundaryType(ty);
+};
+
+fn typeHoldsRefMemo(ty: &Type, structs: &List<BoundaryStruct>, depth: Int, memo: &mut HashMap<Int, Bool>) -> Bool writes(memo) ~ {
+    if depth > 32 { return true; };
+    if (*ty) is Type::TRef || (*ty) is Type::TMutRef { return true; };
+    if (*ty) is Type::TTuple {
+        for e in &((*ty) as Type::TTuple).elems {
+            if typeHoldsRefMemo(e, structs, depth +| 1, memo) { return true; };
+        };
+        return false;
+    };
+    if (*ty) is Type::TArray {
+        return typeHoldsRefMemo(Box::unbox(((*ty) as Type::TArray).elem), structs, depth +| 1, memo);
+    };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        si = findBoundaryStruct(structs, &nt.base);
+        if si >= 0 && si < size(structs) {
+            mi = memo.lookupIndex(si);
+            if mi >= 0 { return *memo.valueRefAt(mi); };
+            st = &get(*structs, si);
+            res = false;
+            for f in &(*st).fields {
+                if !res && typeHoldsRefMemo(&f.ty, structs, depth +| 1, memo) { res = true; };
+            };
+            memo.insert(si, res);
+            return res;
+        };
+    };
+    return false;
+};
+
+fn typeHoldsRef(ty: &Type, structs: &List<BoundaryStruct>, depth: Int) -> Bool ~ {
+    let memo: HashMap<Int, Bool> = HashMap::new();
+    return typeHoldsRefMemo(ty, structs, depth, &mut memo);
+};
+
+fn isSupportedNativeBoundaryValueTypeWithStructs(ty: &Type, structs: &List<BoundaryStruct>, depth: Int) -> Bool ~ {
+    if depth > 32 { return false; };
+    if isScalarBoundaryType(ty) { return true; };
+    if (*ty) is Type::TAddr {
+        return isSupportedNativeBoundaryValueTypeWithStructs(Box::unbox(((*ty) as Type::TAddr).inner), structs, depth +| 1);
+    };
+    if (*ty) is Type::TBlock {
+        b = (*ty) as Type::TBlock;
+        inner = Box::unbox(b.inner);
+        return (b.region is Region::RSystem) && !isGhostBoundaryType(inner) && isSupportedNativeBoundaryValueTypeWithStructs(inner, structs, depth +| 1);
+    };
+    if (*ty) is Type::TRef {
+        return isSupportedNativeBoundaryValueTypeWithStructs(Box::unbox(((*ty) as Type::TRef).inner), structs, depth +| 1);
+    };
+    if (*ty) is Type::TMutRef {
+        return isSupportedNativeBoundaryValueTypeWithStructs(Box::unbox(((*ty) as Type::TMutRef).inner), structs, depth +| 1);
+    };
+    if (*ty) is Type::TTuple {
+        for e in &((*ty) as Type::TTuple).elems {
+            if !isSupportedNativeBoundaryValueTypeWithStructs(e, structs, depth +| 1) { return false; };
+        };
+        return true;
+    };
+    if (*ty) is Type::TArray {
+        arr = (*ty) as Type::TArray;
+        if !(arr.size is Size::SConst) || (arr.size as Size::SConst).n < 0 { return false; };
+        return isSupportedNativeBoundaryValueTypeWithStructs(Box::unbox(arr.elem), structs, depth +| 1);
+    };
+    if isSystemListIntType(ty) { return true; };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        si = findBoundaryStruct(structs, &nt.base);
+        if si < 0 || si >= size(structs) { return false; };
+        st = &get(*structs, si);
+        if size(&nt.args) != size(&(*st).lifetimeParams) { return false; };
+        for arg in &nt.args {
+            if !(arg is GenericArg::LifetimeArg) { return false; };
+        };
+        return true;
+    };
+    return false;
+};
+
+fn validBoundaryTypeInstantiationsMemo(
+    ty: &Type,
+    structs: &List<BoundaryStruct>,
+    fnOutlives: &List<LifetimeOutlives>,
+    depth: Int,
+    checked: &mut HashSet<String>,
+    budget: &mut Int
+) -> Bool writes(checked, budget) ~ {
+    if depth > 32 || *budget <= 0 { return false; };
+    *budget = *budget -| 1;
+    if (*ty) is Type::TMutRef {
+        r = (*ty) as Type::TMutRef;
+        if r.lt is Lifetime::LStatic { return false; };
+        return validBoundaryTypeInstantiationsMemo(Box::unbox(r.inner), structs, fnOutlives, depth +| 1, checked, budget);
+    };
+    if (*ty) is Type::TRef {
+        return validBoundaryTypeInstantiationsMemo(Box::unbox(((*ty) as Type::TRef).inner), structs, fnOutlives, depth +| 1, checked, budget);
+    };
+    if (*ty) is Type::TAddr {
+        return validBoundaryTypeInstantiationsMemo(Box::unbox(((*ty) as Type::TAddr).inner), structs, fnOutlives, depth +| 1, checked, budget);
+    };
+    if (*ty) is Type::TBlock {
+        return validBoundaryTypeInstantiationsMemo(Box::unbox(((*ty) as Type::TBlock).inner), structs, fnOutlives, depth +| 1, checked, budget);
+    };
+    if (*ty) is Type::TArray {
+        return validBoundaryTypeInstantiationsMemo(Box::unbox(((*ty) as Type::TArray).elem), structs, fnOutlives, depth +| 1, checked, budget);
+    };
+    if (*ty) is Type::TTuple {
+        for e in &((*ty) as Type::TTuple).elems {
+            if !validBoundaryTypeInstantiationsMemo(e, structs, fnOutlives, depth +| 1, checked, budget) { return false; };
+        };
+        return true;
+    };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        si = findBoundaryStruct(structs, &nt.base);
+        if si >= 0 && si < size(structs) {
+            st = &get(*structs, si);
+            ltArgs = namedLifetimeArgs(&nt.args);
+            if size(&ltArgs) != size(&(*st).lifetimeParams) { return false; };
+            key = namedStructMemoKey(&nt.base, &ltArgs);
+            if !checked.insert(key) { return true; };
+            for ol in &(*st).outlives {
+                subLhs = substBoundaryLifetime(&ol.lhs, &(*st).lifetimeParams, &ltArgs);
+                subRhs = substBoundaryLifetime(&ol.rhs, &(*st).lifetimeParams, &ltArgs);
+                if !lifetimeOutlives(&subLhs, &subRhs, fnOutlives) { return false; };
+            };
+            for f in &(*st).fields {
+                ft = substBoundaryLifetimes(&f.ty, &(*st).lifetimeParams, &ltArgs, 0);
+                if !validBoundaryTypeInstantiationsMemo(&ft, structs, fnOutlives, depth +| 1, checked, budget) { return false; };
+            };
+        };
+    };
+    return true;
+};
+
+fn validBoundaryTypeInstantiations(ty: &Type, structs: &List<BoundaryStruct>, fnOutlives: &List<LifetimeOutlives>) -> Bool ~ {
+    let checked: HashSet<String> = HashSet::new();
+    budget = 4096;
+    return validBoundaryTypeInstantiationsMemo(ty, structs, fnOutlives, 0, &mut checked, &mut budget);
+};
+
+fn sameIntSet(a: &List<Int>, b: &List<Int>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    let sa: HashSet<Int> = HashSet::new();
+    let sb: HashSet<Int> = HashSet::new();
+    for x in a {
+        if !sa.insert(x) { return false; };
+    };
+    for y in b {
+        if !sb.insert(y) { return false; };
+    };
+    for x in a {
+        if !sb.contains(x) { return false; };
+    };
+    return true;
+};
+
+fn sameStringSet(a: &List<String>, b: &List<String>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    let sa: HashSet<String> = HashSet::new();
+    let sb: HashSet<String> = HashSet::new();
+    for x in a {
+        if !sa.insert(clone(x)) { return false; };
+    };
+    for y in b {
+        if !sb.insert(clone(y)) { return false; };
+    };
+    for x in a {
+        if !sb.contains(x) { return false; };
+    };
+    return true;
+};
+
+// Pre-erasure structural boundary type equality: preserves exact ghost tuple positions,
+// ghost types, regions, and (when checkLifetimes = true) exact lifetime annotations.
+fn sameCheckedBoundaryType(a: &Type, b: &Type, checkLifetimes: Bool) -> Bool ~ {
+    if isSystemListIntType(a) && isSystemListIntType(b) { return true; };
+    if (*a) is Type::TAddr && (*b) is Type::TAddr {
+        return sameCheckedBoundaryType(Box::unbox(((*a) as Type::TAddr).inner), Box::unbox(((*b) as Type::TAddr).inner), checkLifetimes);
+    };
+    if (*a) is Type::TBlock && (*b) is Type::TBlock {
+        ba = (*a) as Type::TBlock;
+        bb = (*b) as Type::TBlock;
+        return ba.region = bb.region && sameCheckedBoundaryType(Box::unbox(ba.inner), Box::unbox(bb.inner), checkLifetimes);
+    };
+    if (*a) is Type::TRef && (*b) is Type::TRef {
+        ra = (*a) as Type::TRef;
+        rb = (*b) as Type::TRef;
+        return (!checkLifetimes || ra.lt = rb.lt) && sameCheckedBoundaryType(Box::unbox(ra.inner), Box::unbox(rb.inner), checkLifetimes);
+    };
+    if (*a) is Type::TMutRef && (*b) is Type::TMutRef {
+        ra = (*a) as Type::TMutRef;
+        rb = (*b) as Type::TMutRef;
+        return (!checkLifetimes || ra.lt = rb.lt) && sameCheckedBoundaryType(Box::unbox(ra.inner), Box::unbox(rb.inner), checkLifetimes);
+    };
+    if (*a) is Type::TTuple && (*b) is Type::TTuple {
+        ea = &((*a) as Type::TTuple).elems;
+        eb = &((*b) as Type::TTuple).elems;
+        if size(ea) != size(eb) { return false; };
+        for i in 0..size(ea) {
+            if !sameCheckedBoundaryType(&get(*ea, i), &get(*eb, i), checkLifetimes) { return false; };
+        };
+        return true;
+    };
+    if (*a) is Type::TArray && (*b) is Type::TArray {
+        aa = (*a) as Type::TArray;
+        ab = (*b) as Type::TArray;
+        return aa.size = ab.size && sameCheckedBoundaryType(Box::unbox(aa.elem), Box::unbox(ab.elem), checkLifetimes);
+    };
+    if (*a) is Type::TNamed && (*b) is Type::TNamed {
+        na = (*a) as Type::TNamed;
+        nb = (*b) as Type::TNamed;
+        if na.base != nb.base || size(&na.args) != size(&nb.args) { return false; };
+        for i in 0..size(&na.args) {
+            ga = &get(na.args, i);
+            gb = &get(nb.args, i);
+            if (*ga) is GenericArg::TypeArg && (*gb) is GenericArg::TypeArg {
+                if !sameCheckedBoundaryType(&((*ga) as GenericArg::TypeArg).ty, &((*gb) as GenericArg::TypeArg).ty, checkLifetimes) { return false; };
+            } else if (*ga) is GenericArg::LifetimeArg && (*gb) is GenericArg::LifetimeArg {
+                if checkLifetimes && ((*ga) as GenericArg::LifetimeArg).lt != ((*gb) as GenericArg::LifetimeArg).lt { return false; };
+            } else if *ga != *gb {
+                return false;
+            };
+        };
+        return true;
+    };
+    return *a = *b;
+};
+
+fn sameBoundaryType(a: &Type, b: &Type) -> Bool ~ {
+    return sameCheckedBoundaryType(a, b, true);
+};
+
+fn substBoundaryLifetime(lt: &Lifetime, ltParams: &List<String>, ltArgs: &List<Lifetime>) -> Lifetime ~ {
+    if (*lt) is Lifetime::LParam {
+        ln = &((*lt) as Lifetime::LParam).name;
+        n = size(ltParams);
+        for i in 0..n {
+            if i < size(ltArgs) && get(*ltParams, i) = *ln {
+                return clone(get(*ltArgs, i));
+            };
+        };
+    };
+    return clone(*lt);
+};
+
+fn substBoundaryLifetimes(ty: &Type, ltParams: &List<String>, ltArgs: &List<Lifetime>, depth: Int) -> Type ~ {
+    if depth > 32 || size(ltParams) = 0 { return clone(*ty); };
+    if (*ty) is Type::TRef {
+        r = (*ty) as Type::TRef;
+        return Type::TRef {
+            inner: Box::new(substBoundaryLifetimes(Box::unbox(r.inner), ltParams, ltArgs, depth +| 1)),
+            lt: substBoundaryLifetime(&r.lt, ltParams, ltArgs)
+        };
+    };
+    if (*ty) is Type::TMutRef {
+        r = (*ty) as Type::TMutRef;
+        return Type::TMutRef {
+            inner: Box::new(substBoundaryLifetimes(Box::unbox(r.inner), ltParams, ltArgs, depth +| 1)),
+            lt: substBoundaryLifetime(&r.lt, ltParams, ltArgs)
+        };
+    };
+    if (*ty) is Type::TAddr {
+        return Type::TAddr { inner: Box::new(substBoundaryLifetimes(Box::unbox(((*ty) as Type::TAddr).inner), ltParams, ltArgs, depth +| 1)) };
+    };
+    if (*ty) is Type::TBlock {
+        b = (*ty) as Type::TBlock;
+        return Type::TBlock { inner: Box::new(substBoundaryLifetimes(Box::unbox(b.inner), ltParams, ltArgs, depth +| 1)), region: clone(b.region) };
+    };
+    if (*ty) is Type::TArray {
+        arr = (*ty) as Type::TArray;
+        return Type::TArray { elem: Box::new(substBoundaryLifetimes(Box::unbox(arr.elem), ltParams, ltArgs, depth +| 1)), size: clone(arr.size) };
+    };
+    if (*ty) is Type::TTuple {
+        let out: List<Type> = [];
+        for e in &((*ty) as Type::TTuple).elems {
+            out.push(substBoundaryLifetimes(e, ltParams, ltArgs, depth +| 1));
+        };
+        return Type::TTuple { elems: out };
+    };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        let outArgs: List<GenericArg<Type>> = [];
+        for arg in &nt.args {
+            if arg is GenericArg::LifetimeArg {
+                outArgs.push(GenericArg::LifetimeArg { lt: substBoundaryLifetime(&(arg as GenericArg::LifetimeArg).lt, ltParams, ltArgs) });
+            } else if arg is GenericArg::TypeArg {
+                outArgs.push(GenericArg::TypeArg { ty: substBoundaryLifetimes(&(arg as GenericArg::TypeArg).ty, ltParams, ltArgs, depth +| 1) });
+            } else {
+                outArgs.push(clone(arg));
+            };
+        };
+        return Type::TNamed { defId: nt.defId, base: clone(nt.base), args: outArgs };
+    };
+    return clone(*ty);
+};
+
+fn namedLifetimeArgs(args: &List<GenericArg<Type>>) -> List<Lifetime> ~ {
+    let out: List<Lifetime> = [];
+    for arg in args {
+        if arg is GenericArg::LifetimeArg {
+            out.push(clone((arg as GenericArg::LifetimeArg).lt));
+        };
+    };
+    return out;
+};
+
+fn pushMemoAtom(out: &mut String, s: &String) -> Int writes(out) ~ {
+    nStr = String::fromInt(size(&(*s).bytes));
+    d0 = out.pushStr(&nStr);
+    d1 = out.pushByte(toByte(58));
+    return out.pushStr(s);
+};
+
+fn namedStructMemoKey(base: &String, ltArgs: &List<Lifetime>) -> String ~ {
+    out = String::new();
+    d0 = pushMemoAtom(&mut out, base);
+    d1 = out.pushByte(toByte(58));
+    cntStr = String::fromInt(size(ltArgs));
+    d2 = out.pushStr(&cntStr);
+    for lt in ltArgs {
+        d3 = out.pushByte(toByte(58));
+        if lt is Lifetime::LStatic {
+            d4 = out.pushStrView("1:s");
+        } else if lt is Lifetime::LParam {
+            d4 = out.pushStrView("1:p:");
+            d5 = pushMemoAtom(&mut out, &(lt as Lifetime::LParam).name);
+        } else {
+            d4 = out.pushStrView("1:_");
+        };
+    };
+    return out;
+};
+
+fn typeHasNonStaticRefMemo(ty: &Type, structs: &List<BoundaryStruct>, depth: Int, memo: &mut HashMap<String, Bool>, budget: &mut Int) -> Bool writes(memo, budget) ~ {
+    if depth > 32 || *budget <= 0 { return true; };
+    *budget = *budget -| 1;
+    if (*ty) is Type::TRef {
+        r = (*ty) as Type::TRef;
+        if !(r.lt is Lifetime::LStatic) { return true; };
+        return typeHasNonStaticRefMemo(Box::unbox(r.inner), structs, depth +| 1, memo, budget);
+    };
+    if (*ty) is Type::TMutRef { return true; };
+    if (*ty) is Type::TTuple {
+        for e in &((*ty) as Type::TTuple).elems {
+            if typeHasNonStaticRefMemo(e, structs, depth +| 1, memo, budget) { return true; };
+        };
+        return false;
+    };
+    if (*ty) is Type::TArray {
+        return typeHasNonStaticRefMemo(Box::unbox(((*ty) as Type::TArray).elem), structs, depth +| 1, memo, budget);
+    };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        si = findBoundaryStruct(structs, &nt.base);
+        if si >= 0 && si < size(structs) {
+            st = &get(*structs, si);
+            ltArgs = namedLifetimeArgs(&nt.args);
+            key = namedStructMemoKey(&nt.base, &ltArgs);
+            mi = memo.lookupIndex(&key);
+            if mi >= 0 { return *memo.valueRefAt(mi); };
+            res = false;
+            for f in &(*st).fields {
+                if !res {
+                    ft = substBoundaryLifetimes(&f.ty, &(*st).lifetimeParams, &ltArgs, 0);
+                    if typeHasNonStaticRefMemo(&ft, structs, depth +| 1, memo, budget) { res = true; };
+                };
+            };
+            memo.insert(key, res);
+            return res;
+        };
+    };
+    return false;
+};
+
+fn typeHasNonStaticRef(ty: &Type, structs: &List<BoundaryStruct>, depth: Int, budget: &mut Int) -> Bool writes(budget) ~ {
+    let memo: HashMap<String, Bool> = HashMap::new();
+    return typeHasNonStaticRefMemo(ty, structs, depth, &mut memo, budget);
+};
+
+fn lifetimeOutlives(lhs: &Lifetime, rhs: &Lifetime, outlives: &List<LifetimeOutlives>) -> Bool ~ {
+    if *lhs = *rhs { return true; };
+    if (*lhs) is Lifetime::LStatic { return true; };
+    if (*rhs) is Lifetime::LScoped { return true; };
+    if !((*lhs) is Lifetime::LParam) { return false; };
+    let reached: HashSet<String> = HashSet::new();
+    reached.insert(clone(((*lhs) as Lifetime::LParam).name));
+    steps = size(outlives) +| 1;
+    if steps < 0 { return false; };
+    for step in 0..steps {
+        changed = false;
+        for ol in outlives {
+            if (ol.lhs is Lifetime::LParam) && reached.contains(&(ol.lhs as Lifetime::LParam).name) {
+                if ol.rhs = *rhs || (ol.rhs is Lifetime::LStatic) { return true; };
+                if ol.rhs is Lifetime::LParam {
+                    if reached.insert(clone((ol.rhs as Lifetime::LParam).name)) { changed = true; };
+                };
+            };
+        };
+        if !changed { return false; };
+    };
+    return false;
+};
+
+fn typeSubtreeHeight(ty: &Type, structs: &List<BoundaryStruct>, depth: Int, heights: &mut HashMap<Int, Int>, budget: &mut Int) -> Int writes(heights, budget) ~ {
+    if depth > 32 || *budget <= 0 { return 0 - 1; };
+    *budget = *budget -| 1;
+    if (*ty) is Type::TRef {
+        h = typeSubtreeHeight(Box::unbox(((*ty) as Type::TRef).inner), structs, depth +| 1, heights, budget);
+        if h < 0 || depth +| 1 +| h > 32 { return 0 - 1; };
+        return h +| 1;
+    };
+    if (*ty) is Type::TMutRef {
+        h = typeSubtreeHeight(Box::unbox(((*ty) as Type::TMutRef).inner), structs, depth +| 1, heights, budget);
+        if h < 0 || depth +| 1 +| h > 32 { return 0 - 1; };
+        return h +| 1;
+    };
+    if (*ty) is Type::TAddr {
+        h = typeSubtreeHeight(Box::unbox(((*ty) as Type::TAddr).inner), structs, depth +| 1, heights, budget);
+        if h < 0 || depth +| 1 +| h > 32 { return 0 - 1; };
+        return h +| 1;
+    };
+    if (*ty) is Type::TBlock {
+        h = typeSubtreeHeight(Box::unbox(((*ty) as Type::TBlock).inner), structs, depth +| 1, heights, budget);
+        if h < 0 || depth +| 1 +| h > 32 { return 0 - 1; };
+        return h +| 1;
+    };
+    if (*ty) is Type::TArray {
+        h = typeSubtreeHeight(Box::unbox(((*ty) as Type::TArray).elem), structs, depth +| 1, heights, budget);
+        if h < 0 || depth +| 1 +| h > 32 { return 0 - 1; };
+        return h +| 1;
+    };
+    if (*ty) is Type::TTuple {
+        maxH = 0;
+        for e in &((*ty) as Type::TTuple).elems {
+            h = typeSubtreeHeight(e, structs, depth +| 1, heights, budget);
+            if h < 0 || depth +| 1 +| h > 32 { return 0 - 1; };
+            if h +| 1 > maxH { maxH = h +| 1; };
+        };
+        return maxH;
+    };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        si = findBoundaryStruct(structs, &nt.base);
+        if si >= 0 && si < size(structs) {
+            hi = heights.lookupIndex(si);
+            if hi >= 0 {
+                sh = *heights.valueRefAt(hi);
+                if sh < 0 || depth +| sh > 32 { return 0 - 1; };
+                return sh;
+            };
+            st = &get(*structs, si);
+            maxH = 0;
+            for f in &(*st).fields {
+                fh = typeSubtreeHeight(&f.ty, structs, 0, heights, budget);
+                if fh < 0 || fh +| 1 > 32 {
+                    heights.insert(si, 0 - 1);
+                    return 0 - 1;
+                };
+                if fh +| 1 > maxH { maxH = fh +| 1; };
+            };
+            heights.insert(si, maxH);
+            if depth +| maxH > 32 { return 0 - 1; };
+            return maxH;
+        };
+    };
+    return 0;
+};
+
+fn sourceProvidesReferentAtLifetime(
+    srcTy: &Type,
+    insideRef: Bool,
+    activeLt: &Lifetime,
+    activeMut: Bool,
+    want: &Type,
+    wantLt: &Lifetime,
+    wantMut: Bool,
+    outlives: &List<LifetimeOutlives>,
+    structs: &List<BoundaryStruct>,
+    depth: Int,
+    budget: &mut Int
+) -> Bool writes(budget) ~ {
+    if depth > 32 || *budget <= 0 { return false; };
+    *budget = *budget -| 1;
+    if insideRef && (!wantMut || activeMut) && lifetimeOutlives(activeLt, wantLt, outlives) && sameCheckedBoundaryType(srcTy, want, true) {
+        return true;
+    };
+    if (*srcTy) is Type::TRef {
+        r = (*srcTy) as Type::TRef;
+        return sourceProvidesReferentAtLifetime(Box::unbox(r.inner), true, &r.lt, false, want, wantLt, wantMut, outlives, structs, depth +| 1, budget);
+    };
+    if (*srcTy) is Type::TMutRef {
+        r = (*srcTy) as Type::TMutRef;
+        if insideRef && !lifetimeOutlives(activeLt, wantLt, outlives) { return false; };
+        nextMut = if insideRef { activeMut } else { true };
+        return sourceProvidesReferentAtLifetime(Box::unbox(r.inner), true, &r.lt, nextMut, want, wantLt, wantMut, outlives, structs, depth +| 1, budget);
+    };
+    if insideRef && isSystemListIntType(srcTy) {
+        return (!wantMut || activeMut) && lifetimeOutlives(activeLt, wantLt, outlives) && ((*want) is Type::TInt);
+    };
+    if (*srcTy) is Type::TArray {
+        return sourceProvidesReferentAtLifetime(Box::unbox(((*srcTy) as Type::TArray).elem), insideRef, activeLt, activeMut, want, wantLt, wantMut, outlives, structs, depth +| 1, budget);
+    };
+    if (*srcTy) is Type::TTuple {
+        for e in &((*srcTy) as Type::TTuple).elems {
+            if sourceProvidesReferentAtLifetime(e, insideRef, activeLt, activeMut, want, wantLt, wantMut, outlives, structs, depth +| 1, budget) { return true; };
+        };
+        return false;
+    };
+    if (*srcTy) is Type::TNamed {
+        snt = (*srcTy) as Type::TNamed;
+        si = findBoundaryStruct(structs, &snt.base);
+        if si >= 0 && si < size(structs) {
+            st = &get(*structs, si);
+            ltArgs = namedLifetimeArgs(&snt.args);
+            for f in &(*st).fields {
+                ft = substBoundaryLifetimes(&f.ty, &(*st).lifetimeParams, &ltArgs, 0);
+                if sourceProvidesReferentAtLifetime(&ft, insideRef, activeLt, activeMut, want, wantLt, wantMut, outlives, structs, depth +| 1, budget) { return true; };
+            };
+        };
+    };
+    return false;
+};
+
+fn paramSlotProvidesReferent(
+    slot: Int,
+    want: &Type,
+    wantLt: &Lifetime,
+    wantMut: Bool,
+    paramTys: &List<Type>,
+    paramModes: &List<NativeMode>,
+    paramLts: &List<Lifetime>,
+    outlives: &List<LifetimeOutlives>,
+    structs: &List<BoundaryStruct>,
+    budget: &mut Int
+) -> Bool writes(budget) ~ {
+    if slot < 0 || slot >= size(paramTys) || slot >= size(paramModes) || slot >= size(paramLts) { return false; };
+    pm = &get(*paramModes, slot);
+    pt = &get(*paramTys, slot);
+    pl = &get(*paramLts, slot);
+    if (*pm) is NativeMode::Update {
+        return sourceProvidesReferentAtLifetime(pt, true, pl, true, want, wantLt, wantMut, outlives, structs, 0, budget);
+    };
+    if (*pm) is NativeMode::Shared {
+        return sourceProvidesReferentAtLifetime(pt, true, pl, false, want, wantLt, wantMut, outlives, structs, 0, budget);
+    };
+    scopedLt = Lifetime::LScoped;
+    return sourceProvidesReferentAtLifetime(pt, false, &scopedLt, false, want, wantLt, wantMut, outlives, structs, 0, budget);
+};
+
+fn originProvidesReferent(
+    want: &Type,
+    wantLt: &Lifetime,
+    wantMut: Bool,
+    paramTys: &List<Type>,
+    paramModes: &List<NativeMode>,
+    paramLts: &List<Lifetime>,
+    origins: &List<Int>,
+    outlives: &List<LifetimeOutlives>,
+    structs: &List<BoundaryStruct>,
+    budget: &mut Int
+) -> Bool writes(budget) ~ {
+    for slot in origins {
+        if paramSlotProvidesReferent(slot, want, wantLt, wantMut, paramTys, paramModes, paramLts, outlives, structs, budget) {
+            return true;
+        };
+    };
+    return false;
+};
+
+fn validAggregateReferents(
+    ty: &Type,
+    paramTys: &List<Type>,
+    paramModes: &List<NativeMode>,
+    paramLts: &List<Lifetime>,
+    origins: &List<Int>,
+    outlives: &List<LifetimeOutlives>,
+    structs: &List<BoundaryStruct>,
+    depth: Int,
+    budget: &mut Int
+) -> Bool writes(budget) ~ {
+    if depth > 32 || *budget <= 0 { return false; };
+    *budget = *budget -| 1;
+    if (*ty) is Type::TRef {
+        r = (*ty) as Type::TRef;
+        inner = Box::unbox(r.inner);
+        if !(r.lt is Lifetime::LStatic) && !originProvidesReferent(inner, &r.lt, false, paramTys, paramModes, paramLts, origins, outlives, structs, budget) {
+            return false;
+        };
+        return validAggregateReferents(inner, paramTys, paramModes, paramLts, origins, outlives, structs, depth +| 1, budget);
+    };
+    if (*ty) is Type::TMutRef {
+        r = (*ty) as Type::TMutRef;
+        if r.lt is Lifetime::LStatic { return false; };
+        inner = Box::unbox(r.inner);
+        if !originProvidesReferent(inner, &r.lt, true, paramTys, paramModes, paramLts, origins, outlives, structs, budget) {
+            return false;
+        };
+        return validAggregateReferents(inner, paramTys, paramModes, paramLts, origins, outlives, structs, depth +| 1, budget);
+    };
+    if (*ty) is Type::TTuple {
+        for e in &((*ty) as Type::TTuple).elems {
+            if !validAggregateReferents(e, paramTys, paramModes, paramLts, origins, outlives, structs, depth +| 1, budget) { return false; };
+        };
+        return true;
+    };
+    if (*ty) is Type::TArray {
+        return validAggregateReferents(Box::unbox(((*ty) as Type::TArray).elem), paramTys, paramModes, paramLts, origins, outlives, structs, depth +| 1, budget);
+    };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        si = findBoundaryStruct(structs, &nt.base);
+        if si >= 0 && si < size(structs) {
+            st = &get(*structs, si);
+            ltArgs = namedLifetimeArgs(&nt.args);
+            for f in &(*st).fields {
+                ft = substBoundaryLifetimes(&f.ty, &(*st).lifetimeParams, &ltArgs, 0);
+                if !validAggregateReferents(&ft, paramTys, paramModes, paramLts, origins, outlives, structs, depth +| 1, budget) { return false; };
+            };
+        };
+    };
+    return true;
+};
+
+fn validBoundaryBorrowOrigins(
+    result: &Type,
+    paramTys: &List<Type>,
+    paramModes: &List<NativeMode>,
+    paramLts: &List<Lifetime>,
+    origins: &List<Int>,
+    outlives: &List<LifetimeOutlives>,
+    structs: &List<BoundaryStruct>
+) -> Bool ~ {
+    if !boundaryStructsAcyclic(structs) { return false; };
+    budget = 4096;
+    let heights: HashMap<Int, Int> = HashMap::new();
+    if typeSubtreeHeight(result, structs, 0, &mut heights, &mut budget) < 0 { return false; };
+    for pt in paramTys {
+        if typeSubtreeHeight(pt, structs, 0, &mut heights, &mut budget) < 0 { return false; };
+    };
+    let seen: HashSet<Int> = HashSet::new();
+    if (*result) is Type::TRef {
+        ref = (*result) as Type::TRef;
+        inner = Box::unbox(ref.inner);
+        if size(origins) = 0 {
+            if !(ref.lt is Lifetime::LStatic) { return false; };
+            return validAggregateReferents(inner, paramTys, paramModes, paramLts, origins, outlives, structs, 1, &mut budget);
+        };
+        for slot in origins {
+            if slot < 0 || slot >= size(paramTys) || slot >= size(paramModes) || slot >= size(paramLts) || !seen.insert(slot) { return false; };
+            if !paramSlotProvidesReferent(slot, inner, &ref.lt, false, paramTys, paramModes, paramLts, outlives, structs, &mut budget) {
+                return false;
+            };
+        };
+        return validAggregateReferents(inner, paramTys, paramModes, paramLts, origins, outlives, structs, 1, &mut budget);
+    };
+    if (*result) is Type::TMutRef {
+        ref = (*result) as Type::TMutRef;
+        if ref.lt is Lifetime::LStatic || size(origins) = 0 { return false; };
+        inner = Box::unbox(ref.inner);
+        for slot in origins {
+            if slot < 0 || slot >= size(paramTys) || slot >= size(paramModes) || slot >= size(paramLts) || !seen.insert(slot) { return false; };
+            if !paramSlotProvidesReferent(slot, inner, &ref.lt, true, paramTys, paramModes, paramLts, outlives, structs, &mut budget) {
+                return false;
+            };
+        };
+        return validAggregateReferents(inner, paramTys, paramModes, paramLts, origins, outlives, structs, 1, &mut budget);
+    };
+    if typeHoldsRef(result, structs, 0) {
+        if size(origins) = 0 {
+            return !typeHasNonStaticRef(result, structs, 0, &mut budget);
+        };
+        for slot in origins {
+            if slot < 0 || slot >= size(paramTys) || slot >= size(paramModes) || slot >= size(paramLts) || !seen.insert(slot) { return false; };
+            pm = &get(*paramModes, slot);
+            pt = &get(*paramTys, slot);
+            if !((*pm) is NativeMode::Shared) && !((*pm) is NativeMode::Update) && !typeHoldsRef(pt, structs, 0) {
+                return false;
+            };
+        };
+        return validAggregateReferents(result, paramTys, paramModes, paramLts, origins, outlives, structs, 0, &mut budget);
+    };
+    return size(origins) = 0;
+};
+
+fn typeMentionsGhostWithStructsMemo(ty: &Type, structs: &List<BoundaryStruct>, depth: Int, memo: &mut HashMap<Int, Bool>) -> Bool writes(memo) ~ {
+    if depth > 32 { return true; };
+    if (*ty) is Type::TBlock { return true; };
+    if (*ty) is Type::TRef { return typeMentionsGhostWithStructsMemo(Box::unbox(((*ty) as Type::TRef).inner), structs, depth +| 1, memo); };
+    if (*ty) is Type::TMutRef { return typeMentionsGhostWithStructsMemo(Box::unbox(((*ty) as Type::TMutRef).inner), structs, depth +| 1, memo); };
+    if (*ty) is Type::TAddr { return typeMentionsGhostWithStructsMemo(Box::unbox(((*ty) as Type::TAddr).inner), structs, depth +| 1, memo); };
+    if (*ty) is Type::TArray { return typeMentionsGhostWithStructsMemo(Box::unbox(((*ty) as Type::TArray).elem), structs, depth +| 1, memo); };
+    if (*ty) is Type::TTuple {
+        for e in &((*ty) as Type::TTuple).elems {
+            if typeMentionsGhostWithStructsMemo(e, structs, depth +| 1, memo) { return true; };
+        };
+        return false;
+    };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        si = findBoundaryStruct(structs, &nt.base);
+        if si >= 0 && si < size(structs) {
+            mi = memo.lookupIndex(si);
+            if mi >= 0 { return *memo.valueRefAt(mi); };
+            st = &get(*structs, si);
+            res = false;
+            for f in &(*st).fields {
+                if !res && typeMentionsGhostWithStructsMemo(&f.ty, structs, depth +| 1, memo) { res = true; };
+            };
+            memo.insert(si, res);
+            return res;
+        };
+    };
+    return false;
+};
+
+fn typeMentionsGhostWithStructs(ty: &Type, structs: &List<BoundaryStruct>, depth: Int) -> Bool ~ {
+    let memo: HashMap<Int, Bool> = HashMap::new();
+    return typeMentionsGhostWithStructsMemo(ty, structs, depth, &mut memo);
+};
+
+fn collectBoundaryStructRefsInType(ty: &Type, out: &mut List<String>, depth: Int, budget: &mut Int) -> Bool writes(out, budget) ~ {
+    if depth > 32 || *budget <= 0 { return false; };
+    *budget = *budget -| 1;
+    if (*ty) is Type::TRef { return collectBoundaryStructRefsInType(Box::unbox(((*ty) as Type::TRef).inner), out, depth +| 1, budget); };
+    if (*ty) is Type::TMutRef { return collectBoundaryStructRefsInType(Box::unbox(((*ty) as Type::TMutRef).inner), out, depth +| 1, budget); };
+    if (*ty) is Type::TAddr { return collectBoundaryStructRefsInType(Box::unbox(((*ty) as Type::TAddr).inner), out, depth +| 1, budget); };
+    if (*ty) is Type::TBlock { return collectBoundaryStructRefsInType(Box::unbox(((*ty) as Type::TBlock).inner), out, depth +| 1, budget); };
+    if (*ty) is Type::TArray { return collectBoundaryStructRefsInType(Box::unbox(((*ty) as Type::TArray).elem), out, depth +| 1, budget); };
+    if (*ty) is Type::TTuple {
+        for e in &((*ty) as Type::TTuple).elems {
+            if !collectBoundaryStructRefsInType(e, out, depth +| 1, budget) { return false; };
+        };
+        return true;
+    };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        if !isSystemListIntType(ty) { out.push(clone(nt.base)); };
+        for arg in &nt.args {
+            if arg is GenericArg::TypeArg {
+                if !collectBoundaryStructRefsInType(&(arg as GenericArg::TypeArg).ty, out, depth +| 1, budget) { return false; };
+            };
+        };
+    };
+    return true;
+};
+
+fn checkStructAcyclicDfs(
+    structs: &List<BoundaryStruct>,
+    idx: Int,
+    visiting: &mut HashSet<Int>,
+    visited: &mut HashSet<Int>,
+    budget: &mut Int
+) -> Bool writes(visiting, visited, budget) ~ {
+    if *budget <= 0 { return false; };
+    if visited.contains(idx) { return true; };
+    if visiting.contains(idx) { return false; };
+    if idx < 0 || idx >= size(structs) { return false; };
+    visiting.insert(idx);
+    st = &get(*structs, idx);
+    let deps: List<String> = [];
+    for f in &(*st).fields {
+        if !collectBoundaryStructRefsInType(&f.ty, &mut deps, 0, budget) { return false; };
+    };
+    for dep in &deps {
+        di = findBoundaryStruct(structs, dep);
+        if di >= 0 && !checkStructAcyclicDfs(structs, di, visiting, visited, budget) {
+            return false;
+        };
+    };
+    visiting.remove(idx);
+    visited.insert(idx);
+    return true;
+};
+
+fn boundaryStructsAcyclic(structs: &List<BoundaryStruct>) -> Bool ~ {
+    let visited: HashSet<Int> = HashSet::new();
+    let visiting: HashSet<Int> = HashSet::new();
+    budget = 4096;
+    for i in 0..size(structs) {
+        if !checkStructAcyclicDfs(structs, i, &mut visiting, &mut visited, &mut budget) {
+            return false;
+        };
+    };
+    return true;
+};
+
+fn canonicalSystemListIntDeclWithDefId(defId: Int) -> TypeDecl ~ {
+    return TypeDecl::DStruct {
+        defId: defId,
+        name: String::fromStr("std$core$types$List<Int>"),
+        fields: [
+            Field { name: String::fromStr("addr"), ty: Type::TAddr { inner: Box::new(Type::TInt) } },
+            Field { name: String::fromStr("len"), ty: Type::TInt },
+            Field { name: String::fromStr("cap"), ty: Type::TInt }
+        ]
+    };
+};
+
+fn boundaryTypesWithSystemList(types: &List<TypeDecl>) -> List<TypeDecl> ~ {
+    listKey = String::fromStr("std$core$types$List<Int>");
+    maxDef = 0;
+    for i in 0..size(types) {
+        td = &get(*types, i);
+        if declName(td) = listKey { return clone(*types); };
+        did = typeDeclDefId(td);
+        if did >= maxDef { maxDef = did +| 1; };
+    };
+    out = clone(*types);
+    out.push(canonicalSystemListIntDeclWithDefId(maxDef));
+    return out;
+};
+
+fn boundaryTypesWithStructs(types: &List<TypeDecl>, structs: &List<BoundaryStruct>) -> List<TypeDecl> ~ {
+    out = boundaryTypesWithSystemList(types);
+    maxDef = 0;
+    for i in 0..size(&out) {
+        did = typeDeclDefId(&get(out, i));
+        if did >= maxDef { maxDef = did +| 1; };
+    };
+    for s in structs {
+        exists = false;
+        for i in 0..size(&out) {
+            if declName(&get(out, i)) = s.name { exists = true; };
+        };
+        if !exists {
+            let fs: List<Field> = [];
+            for bf in &s.fields {
+                if !isGhostBoundaryType(&bf.ty) {
+                    fs.push(Field { name: clone(bf.name), ty: eraseBoundaryType(&bf.ty) });
+                };
+            };
+            out.push(TypeDecl::DStruct { defId: maxDef, name: clone(s.name), fields: fs });
+            maxDef = maxDef +| 1;
+        };
+    };
+    let resolved: List<TypeDecl> = List::withCapacity(size(&out));
+    for i in 0..size(&out) {
+        td = &get(out, i);
+        if (*td) is TypeDecl::DStruct {
+            ds = (*td) as TypeDecl::DStruct;
+            let rfs: List<Field> = [];
+            for f in &ds.fields {
+                rfs.push(Field { name: clone(f.name), ty: resolveBoundaryTypeDefIds(&out, &f.ty) });
+            };
+            resolved.push(TypeDecl::DStruct { defId: ds.defId, name: clone(ds.name), fields: rfs });
+        } else {
+            resolved.push(clone(*td));
+        };
+    };
+    return resolved;
+};
+
+fn erasedNativeParams(types: &List<TypeDecl>, params: &List<NativeParam>) -> List<NativeParam> ~ {
+    let out: List<NativeParam> = [];
+    for np in params {
+        if !isGhostBoundaryType(&np.ty) {
+            eTy = eraseBoundaryType(&np.ty);
+            out.push(NativeParam { ty: resolveBoundaryTypeDefIds(types, &eTy), mode: clone(np.mode) });
+        };
+    };
+    return out;
+};
+
+fn resolveBoundaryTypeDefIds(types: &List<TypeDecl>, ty: &Type) -> Type ~ {
+    if (*ty) is Type::TAddr {
+        return Type::TAddr { inner: Box::new(resolveBoundaryTypeDefIds(types, Box::unbox(((*ty) as Type::TAddr).inner))) };
+    };
+    if (*ty) is Type::TRef {
+        r = (*ty) as Type::TRef;
+        return Type::TRef { inner: Box::new(resolveBoundaryTypeDefIds(types, Box::unbox(r.inner))), lt: clone(r.lt) };
+    };
+    if (*ty) is Type::TMutRef {
+        r = (*ty) as Type::TMutRef;
+        return Type::TMutRef { inner: Box::new(resolveBoundaryTypeDefIds(types, Box::unbox(r.inner))), lt: clone(r.lt) };
+    };
+    if (*ty) is Type::TTuple {
+        let out: List<Type> = [];
+        for e in &((*ty) as Type::TTuple).elems { out.push(resolveBoundaryTypeDefIds(types, e)); };
+        return Type::TTuple { elems: out };
+    };
+    if (*ty) is Type::TArray {
+        arr = (*ty) as Type::TArray;
+        return Type::TArray { elem: Box::new(resolveBoundaryTypeDefIds(types, Box::unbox(arr.elem))), size: clone(arr.size) };
+    };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        key = typeNamedKey(ty);
+        resolvedId = nt.defId;
+        for i in 0..size(types) {
+            td = &get(*types, i);
+            if declName(td) = key { resolvedId = typeDeclDefId(td); };
+        };
+        let newArgs: List<GenericArg<Type>> = [];
+        for arg in &nt.args {
+            if arg is GenericArg::TypeArg {
+                newArgs.push(GenericArg::TypeArg { ty: resolveBoundaryTypeDefIds(types, &(arg as GenericArg::TypeArg).ty) });
+            } else {
+                newArgs.push(clone(arg));
+            };
+        };
+        return Type::TNamed { defId: resolvedId, base: clone(nt.base), args: newArgs };
+    };
+    return clone(*ty);
+};
+
+fn typeMentionsSystemListIntInDeclsMemo(types: &List<TypeDecl>, ty: &Type, depth: Int, memo: &mut HashMap<Int, Bool>) -> Bool writes(memo) ~ {
+    if depth > 32 { return true; };
+    if isSystemListIntType(ty) { return true; };
+    if (*ty) is Type::TRef { return typeMentionsSystemListIntInDeclsMemo(types, Box::unbox(((*ty) as Type::TRef).inner), depth +| 1, memo); };
+    if (*ty) is Type::TMutRef { return typeMentionsSystemListIntInDeclsMemo(types, Box::unbox(((*ty) as Type::TMutRef).inner), depth +| 1, memo); };
+    if (*ty) is Type::TAddr { return typeMentionsSystemListIntInDeclsMemo(types, Box::unbox(((*ty) as Type::TAddr).inner), depth +| 1, memo); };
+    if (*ty) is Type::TBlock { return typeMentionsSystemListIntInDeclsMemo(types, Box::unbox(((*ty) as Type::TBlock).inner), depth +| 1, memo); };
+    if (*ty) is Type::TArray { return typeMentionsSystemListIntInDeclsMemo(types, Box::unbox(((*ty) as Type::TArray).elem), depth +| 1, memo); };
+    if (*ty) is Type::TTuple {
+        for e in &((*ty) as Type::TTuple).elems {
+            if typeMentionsSystemListIntInDeclsMemo(types, e, depth +| 1, memo) { return true; };
+        };
+        return false;
+    };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        for i in 0..size(types) {
+            td = &get(*types, i);
+            if (*td) is TypeDecl::DStruct && declName(td) = nt.base {
+                mi = memo.lookupIndex(i);
+                if mi >= 0 { return *memo.valueRefAt(mi); };
+                ds = (*td) as TypeDecl::DStruct;
+                res = false;
+                for f in &ds.fields {
+                    if !res && typeMentionsSystemListIntInDeclsMemo(types, &f.ty, depth +| 1, memo) { res = true; };
+                };
+                memo.insert(i, res);
+                return res;
+            };
+        };
+    };
+    return false;
+};
+
+fn typeMentionsSystemListIntInDecls(types: &List<TypeDecl>, ty: &Type, depth: Int) -> Bool ~ {
+    let memo: HashMap<Int, Bool> = HashMap::new();
+    return typeMentionsSystemListIntInDeclsMemo(types, ty, depth, &mut memo);
+};
+
+fn typeMentionsSystemListInt(ty: &Type) -> Bool ~ {
+    let noDecls: List<TypeDecl> = [];
+    return typeMentionsSystemListIntInDecls(&noDecls, ty, 0);
+};
+
+fn supportEdgesForBoundary(
+    types: &List<TypeDecl>,
+    params: &List<NativeParam>,
+    result: &Option<Type>
+) -> Result<List<NativeSupportEdge>, String> ~ {
+    needsList = false;
+    for p in params {
+        if typeMentionsSystemListIntInDecls(types, &p.ty, 0) { needsList = true; };
+    };
+    if (*result) is Option::Some {
+        if typeMentionsSystemListIntInDecls(types, &((*result) as Option::Some).value, 0) { needsList = true; };
+    };
+    let edges: List<NativeSupportEdge> = [];
+    if needsList {
+        shapeTypes = boundaryTypesWithSystemList([]);
+        baseListTy = canonicalSystemListIntType();
+        listTy = resolveBoundaryTypeDefIds(&shapeTypes, &baseListTy);
+        ownedMode = NativeMode::Owned;
+        g = boundedLayoutGraph(&shapeTypes);
+        listShapeRes = nativeValueShape(&shapeTypes, &listTy, &ownedMode, &mut g);
+        if listShapeRes is Result::Err {
+            return Result::Err { error: (listShapeRes as Result::Err).error };
+        };
+        listShape = (listShapeRes as Result::Ok).value;
+        dropEdge = NativeSupportEdge {
+            ownerType: String::fromStr("std$core$types$List<Int>"),
+            role: NativeSupportRole::DropInPlace,
+            receiver: NativeSupportReceiver::InPlaceOwnedPtr,
+            resultPass: NativePass::Direct { llvm: String::fromStr("i64") },
+            linkage: NativeSupportLinkage::CoLocatedInternal
+        };
+        cloneEdge = NativeSupportEdge {
+            ownerType: String::fromStr("std$core$types$List<Int>"),
+            role: NativeSupportRole::CloneCall,
+            receiver: NativeSupportReceiver::SharedRefPtr,
+            resultPass: listShape.pass,
+            linkage: NativeSupportLinkage::CoLocatedInternal
+        };
+        chkDrop = validNativeSupportEdge(&dropEdge);
+        if chkDrop is Result::Err { return Result::Err { error: (chkDrop as Result::Err).error }; };
+        chkClone = validNativeSupportEdge(&cloneEdge);
+        if chkClone is Result::Err { return Result::Err { error: (chkClone as Result::Err).error }; };
+        edges.push(dropEdge);
+        edges.push(cloneEdge);
+    };
+    return Result::Ok { value: edges };
+};
+
+fn nativeShapeReturnsSret(shape: &NativeCallShape) -> Bool ~ {
+    if shape.result is Option::Some {
+        return (shape.result as Option::Some).value.pass is NativePass::Indirect;
+    };
+    return false;
+};
+
+fn nativeShapeLlvmReturnType(shape: &NativeCallShape) -> String ~ {
+    if shape.result is Option::None { return String::fromStr("void"); };
+    rv = &(shape.result as Option::Some).value;
+    if (*rv).pass is NativePass::Direct { return clone(((*rv).pass as NativePass::Direct).llvm); };
+    if (*rv).pass is NativePass::Indirect { return String::fromStr("void"); };
+    return String::fromStr("ptr");
+};
+
+fn nativeShapeParamLlvmType(vs: &NativeValueShape) -> String ~ {
+    if vs.pass is NativePass::Direct { return clone((vs.pass as NativePass::Direct).llvm); };
+    return String::fromStr("ptr");
+};
 
 fn nativeValueShape(types: &List<TypeDecl>, ty: &Type, mode: &NativeMode, graph: &mut LayoutGraph) -> Result<NativeValueShape, String> ~ {
     checked = checkNativeLayout(types, ty, &mut *graph);

@@ -6,9 +6,9 @@ import std::core::types { Option };
 import std::sync::channel { MpmcChannel, RecvResult };
 import std::sync::parallel { parallel };
 
-import data::ast::ast { AstProgram, printAst };
+import data::ast::ast { AstEntry, AstNode, AstProgram, printAst };
 import data::codec::codec { catStrS, catSStr, catStrings };
-import data::defs::defs { profileRelativePath };
+import data::defs::defs { DefKind, defKindTag, profileRelativePath };
 import data::prof::prof { profIsEnabled, profWorkerStart, profStart, profEnd };
 import data::reader::reader { parseAstLines };
 
@@ -61,6 +61,7 @@ import elaborate::load {
     stdCacheRestoreFromLs
 };
 import elaborate::rawtasksource { auditedRawTaskSource };
+import elaborate::records { listItems, nameText, nodeIn };
 import elaborate::resolve {
     Decl,
     Imp,
@@ -74,7 +75,17 @@ import elaborate::resolve {
     textAt,
     wordIs
 };
-import elaborate::snapshot { Snap, canonicalRoot, hasFile, joinPath, normalizePath, readSnapshot };
+import elaborate::snapshot {
+    Snap,
+    canonicalRoot,
+    findNativeModIndex,
+    findNativePkgIndex,
+    hasFile,
+    joinPath,
+    normalizePath,
+    readNativePackages,
+    readSnapshot
+};
 import elaborate::state { indexIn, cat3S };
 
 // A load request (AST_DATA.md, "Loading"): the snapshot is loaded, parsed in process and answered as a whole: either
@@ -103,6 +114,12 @@ fn answerLoadFromCached(snap: Snap, wire: Wire, ls: LS, seen: HashMap<String, As
         if !catalog.ok { return LoadOutcome { code: malformed(), seen: catalog.seen, std: std }; };
         next = readLine();
     };
+    if wordIs(&next, 0, "native-packages") {
+        npRead = readNativePackages(&next);
+        if !npRead.ok { return LoadOutcome { code: malformed(), seen: catalog.seen, std: std }; };
+        snap.nativePkgs = npRead.pkgs;
+        next = readLine();
+    };
     if worker {
         if !wordIs(&next, 0, "end-request") || size(next.words) != 1 { return LoadOutcome { code: malformed(), seen: catalog.seen, std: std }; };
     } else {
@@ -111,7 +128,7 @@ fn answerLoadFromCached(snap: Snap, wire: Wire, ls: LS, seen: HashMap<String, As
     if !snap.kind.eqStr("graph") && !snap.kind.eqStr("package") && !snap.kind.eqStr("library") && !snap.kind.eqStr("tests") && !snap.kind.startsWith("proof-test:") { return LoadOutcome { code: malformed(), seen: catalog.seen, std: std }; };
     // A package load over the exact installed std, entered outside it, may start from the std the last such request
     // parsed; everything else starts from an empty LS.
-    eligible = keepStdCache && !snap.kind.eqStr("graph") && !snap.kind.eqStr("library") && snap.hasStd && snap.std.eqStr("<std>") && !entryIsStdPackage(&snap);
+    eligible = keepStdCache && size(&snap.nativePkgs) = 0 && !snap.kind.eqStr("graph") && !snap.kind.eqStr("library") && snap.hasStd && snap.std.eqStr("<std>") && !entryIsStdPackage(&snap);
     hit = eligible && stdCacheMatches(&std, &snap);
     start = if hit { lsTakeFromStdCache(&mut std) } else { ls };
     loaded = loadEntry(start, &snap);
@@ -294,12 +311,41 @@ fn loadedProfilePath(snap: &Snap, path: &String) -> String ~ {
     } else { clone(path) };
     return profileRelativePath(&snap.profileCwd, &real);
 };
+fn nativeStructNamesInFile(snap: &Snap, id: &ModId, stem: &String) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    npIdx = findNativePkgIndex(snap, &id.pkg);
+    if npIdx < 0 || npIdx >= size(&snap.nativePkgs) { return out; };
+    np = &get(snap.nativePkgs, npIdx);
+    nmIdx = findNativeModIndex(np, id.has, &id.modu);
+    if nmIdx < 0 || nmIdx >= size(&(*np).modules) { return out; };
+    iface = &get((*np).modules, nmIdx).iface;
+    root = nodeIn(&(*iface).nodes, (*iface).root);
+    if !(root is AstNode::OwnershipInterface) { return out; };
+    baseNd = nodeIn(&(*iface).nodes, (root as AstNode::OwnershipInterface).base);
+    if !(baseNd is AstNode::Interface) { return out; };
+    iv = (baseNd as AstNode::Interface).value;
+    structTag = defKindTag(DefKind::Struct);
+    if iv.defs >= 0 {
+        for e in listItems(&(*iface).nodes, iv.defs) {
+            nd = nodeIn(&(*iface).nodes, e);
+            if nd is AstNode::Entry && (nd as AstNode::Entry).value is AstEntry::DefEntryNode {
+                de = (nd as AstNode::Entry).value as AstEntry::DefEntryNode;
+                if de.kind = structTag && nameText(&(*iface).nodes, de.fileStem) = *stem {
+                    out.insert(nameText(&(*iface).nodes, de.display));
+                };
+            };
+        };
+    };
+    return out;
+};
+
 fn ownedPackage(ls: &LS, entry: &ModId, entryPath: &String, cachedDecls: &HashMap<String, List<FileDecl>>, snap: &Snap) -> Pkg ~ {
     totalFiles = 0;
     totalDecls = 0;
     for oi0 in 0..size(&ls.order) {
         id0 = &get(ls.order, oi0);
         key0 = modKey(id0);
+        isNatPkg0 = findNativePkgIndex(snap, &(*id0).pkg) >= 0;
         pmIdx0 = ls.parsed.lookupIndex(&key0);
         if pmIdx0 >= 0 {
             pm0 = ls.parsed.valueRefAt(pmIdx0);
@@ -308,8 +354,12 @@ fn ownedPackage(ls: &LS, entry: &ModId, entryPath: &String, cachedDecls: &HashMa
             for pfi0 in 0..nPf0 {
                 if pfi0 < size(&(*pm0).files) {
                     f0 = &get((*pm0).files, pfi0);
-                    cdIdx0 = cachedDecls.lookupIndex(&(*f0).entry.path);
-                    if cdIdx0 >= 0 { totalDecls = totalDecls +| size(cachedDecls.valueRefAt(cdIdx0)); };
+                    if isNatPkg0 {
+                        totalDecls = totalDecls +| size(&(*f0).names);
+                    } else {
+                        cdIdx0 = cachedDecls.lookupIndex(&(*f0).entry.path);
+                        if cdIdx0 >= 0 { totalDecls = totalDecls +| size(cachedDecls.valueRefAt(cdIdx0)); };
+                    };
                 };
             };
         };
@@ -326,6 +376,7 @@ fn ownedPackage(ls: &LS, entry: &ModId, entryPath: &String, cachedDecls: &HashMa
     for oi in 0..size(&ls.order) {
         id = &get(ls.order, oi);
         key = modKey(id);
+        isNatPkg = findNativePkgIndex(snap, &(*id).pkg) >= 0;
         pmIdx = ls.parsed.lookupIndex(&key);
         if pmIdx >= 0 {
             pm = ls.parsed.valueRefAt(pmIdx);
@@ -333,6 +384,15 @@ fn ownedPackage(ls: &LS, entry: &ModId, entryPath: &String, cachedDecls: &HashMa
                 if pfi < size(&(*pm).files) {
                 f = &get((*pm).files, pfi);
                 if key = entryKey && (*f).entry.path = entryPath { entrySourceStem = sourceFileStem(&(*f).entry.name); };
+                if isNatPkg {
+                    natStructs = nativeStructNamesInFile(snap, id, &(*f).entry.stem);
+                    for ni in 0..size(&(*f).names) {
+                        fnName = &get((*f).names, ni);
+                        dk = if natStructs.contains(fnName) { 0 } else { 3 };
+                        decls.push(Decl { kind: dk, local: clone(*fnName), fns: [], file: fi, canonical: String::new(), key: clone(key), pkg: clone((*id).pkg), modu: clone((*id).modu), hasModu: (*id).has,
+                            stem: clone((*f).entry.stem), collapsed: false, owner: 0 - 1, isImpl: false, implOwner: String::new(), implTrait: String::new(), implMethod: String::new(), implCanonOwner: String::new(), isFnTrait: false });
+                    };
+                } else {
                 cdIdx = cachedDecls.lookupIndex(&(*f).entry.path);
                 if cdIdx >= 0 {
                     fds = cachedDecls.valueRefAt(cdIdx);
@@ -352,6 +412,7 @@ fn ownedPackage(ls: &LS, entry: &ModId, entryPath: &String, cachedDecls: &HashMa
                                 stem: clone((*f).entry.stem), collapsed: false, owner: 0 - 1, isImpl: d.isImpl, implOwner: clone(d.implOwner), implTrait: clone(d.implTrait), implMethod: clone(d.implMethod), implCanonOwner: String::new(), isFnTrait: d.isFnTrait });
                         };
                     };
+                };
                 };
                 imports = [];
                 rk = resolvedKey(id, &(*f).entry.name);
@@ -552,7 +613,10 @@ struct FeDag {
     pub depTargets: List<Int>,
     pub isCachedStd: List<Bool>,
     pub cacheIdx: List<Int>,
-    pub isTrustedStd: List<Bool>
+    pub isTrustedStd: List<Bool>,
+    pub isNativeMod: List<Bool>,
+    pub nativePkgIdx: List<Int>,
+    pub nativeModIdx: List<Int>
 };
 
 fn auditedRawTaskModule(snap: &Snap, pm: &PMod) -> Bool ~ {
@@ -579,6 +643,9 @@ fn fePrecomputeDag(ls: &LS, snap: &Snap, catalog: &Catalog, cachedStd: Bool) -> 
     let isCachedStd: List<Bool> = [];
     let cacheIdx: List<Int> = [];
     let isTrustedStd: List<Bool> = [];
+    let isNativeMod: List<Bool> = [];
+    let nativePkgIdx: List<Int> = [];
+    let nativeModIdx: List<Int> = [];
     for oi in 0..nOrd {
         inDegree.push(0);
         outCount.push(0);
@@ -606,8 +673,14 @@ fn fePrecomputeDag(ls: &LS, snap: &Snap, catalog: &Catalog, cachedStd: Bool) -> 
         ci = 0 - 1;
         if cachedStd && trusted && (*id).pkg.eqStr("std") && (*id).has { ci = libIndex(&catalog.libs, &(*id).modu); };
         isC = ci >= 0 && ci < size(catalog.libs);
-        isCachedStd.push(isC);
+        npIdx = findNativePkgIndex(snap, &(*id).pkg);
+        nmIdx = if npIdx >= 0 && npIdx < size(&snap.nativePkgs) { findNativeModIndex(&get(snap.nativePkgs, npIdx), (*id).has, &(*id).modu) } else { 0 - 1 };
+        isNat = npIdx >= 0 && nmIdx >= 0;
+        isCachedStd.push(isC || isNat);
         cacheIdx.push(ci);
+        isNativeMod.push(isNat);
+        nativePkgIdx.push(npIdx);
+        nativeModIdx.push(nmIdx);
         // Deduplicate intra-order dependency indices so inDegree matches unique reverse edges.
         seenEdge = BitSet::withCapacity(nOrd);
         deg = 0;
@@ -654,7 +727,7 @@ fn fePrecomputeDag(ls: &LS, snap: &Snap, catalog: &Catalog, cachedStd: Bool) -> 
             };
         };
     };
-    return FeDag { deps: deps, weights: weights, inDegree: inDegree, depOffsets: depOffsets, depTargets: depTargets, isCachedStd: isCachedStd, cacheIdx: cacheIdx, isTrustedStd: isTrustedStd };
+    return FeDag { deps: deps, weights: weights, inDegree: inDegree, depOffsets: depOffsets, depTargets: depTargets, isCachedStd: isCachedStd, cacheIdx: cacheIdx, isTrustedStd: isTrustedStd, isNativeMod: isNativeMod, nativePkgIdx: nativePkgIdx, nativeModIdx: nativeModIdx };
 };
 
 fn computeModDeps(compiled: &List<Comp>, compiledIdx: &HashMap<String, Int>, t: &Ifaces, deps: &List<ModId>) -> (List<String>, List<List<String>>) ~ {
@@ -843,6 +916,7 @@ fn feRecordOkModule(
 
 fn feDrainCachedStd(
     ls: &LS,
+    snap: &Snap,
     dag: &FeDag,
     catalog: &Catalog,
     t: &mut Ifaces,
@@ -861,19 +935,43 @@ fn feDrainCachedStd(
         oi = get(readyCached, lastPos);
         dPop = readyCached.pop();
         if oi >= 0 && oi < size(&ls.order) && oi < size(&dag.deps) && oi < size(&dag.cacheIdx) && !done.contains(oi) && !started.contains(oi) {
-            ci = get(&dag.cacheIdx, oi);
-            if ci >= 0 && ci < size(catalog.libs) {
-                id = &get(ls.order, oi);
+            id = &get(ls.order, oi);
+            mTag = modKey(id);
+            own = String::new();
+            haveOwn = false;
+            isNat = oi < size(&dag.isNativeMod) && get(&dag.isNativeMod, oi);
+            if isNat && oi < size(&dag.nativePkgIdx) && oi < size(&dag.nativeModIdx) {
+                pIdx = get(&dag.nativePkgIdx, oi);
+                mIdx = get(&dag.nativeModIdx, oi);
+                if pIdx >= 0 && pIdx < size(&snap.nativePkgs) {
+                    np = &get(snap.nativePkgs, pIdx);
+                    if mIdx >= 0 && mIdx < size(&(*np).modules) {
+                        own = catStrS("native:", clone(mTag));
+                        if !HashMap::contains(&t.programs, &own) {
+                            nm = &get((*np).modules, mIdx);
+                            t.programs.insert(clone(own), Arc::new(clone((*nm).iface)));
+                            t.ids.insert(clone(own), clone(*id));
+                        };
+                        haveOwn = true;
+                    };
+                };
+            } else {
+                ci = get(&dag.cacheIdx, oi);
+                if ci >= 0 && ci < size(catalog.libs) {
+                    lib = get(&catalog.libs, ci);
+                    own = clone(lib.key);
+                    if lib.cached && !HashMap::contains(&t.programs, &own) {
+                        csIdx = catalog.seen.lookupIndex(&own);
+                        prog = if csIdx >= 0 { clone(*catalog.seen.valueRefAt(csIdx)) } else { noProgram(String::fromStr("interface")) };
+                        t.programs.insert(clone(own), Arc::new(prog));
+                        t.ids.insert(clone(own), ModId { pkg: String::fromStr("std"), modu: clone(lib.name), has: true });
+                    };
+                    haveOwn = true;
+                };
+            };
+            if haveOwn {
                 deps = &get(dag.deps, oi);
                 (depKeys, defining) = computeModDeps(compiled, compiledIdx, t, deps);
-                lib = get(&catalog.libs, ci);
-                own = clone(lib.key);
-                if lib.cached && !HashMap::contains(&t.programs, &own) {
-                    csIdx = catalog.seen.lookupIndex(&own);
-                    prog = if csIdx >= 0 { clone(*catalog.seen.valueRefAt(csIdx)) } else { noProgram(String::fromStr("interface")) };
-                    t.programs.insert(clone(own), Arc::new(prog));
-                    t.ids.insert(clone(own), ModId { pkg: String::fromStr("std"), modu: clone(lib.name), has: true });
-                };
                 lowering = [];
                 for k in &depKeys { lowering.push(clone(k)); };
                 for ctx in &defining { for k in ctx { lowering.push(clone(k)); }; };
@@ -884,7 +982,7 @@ fn feDrainCachedStd(
                 for ctx in &defining { contexts.push(clone(ctx)); };
                 cIdx = size(compiled);
                 compiled.push(Comp { id: clone(*id), key: own, contexts: uniqueContexts(t, &contexts) });
-                compiledIdx.insert(modKey(id), cIdx);
+                compiledIdx.insert(mTag, cIdx);
                 started.insert(oi);
                 done.insert(oi);
                 if oi < size(savedStatus) { savedStatus.set(oi, 0); };
@@ -1120,6 +1218,7 @@ fn feFlushPreLowered(
 // Returns exit code (0 = normal, non-zero = malformed).
 fn feRunDagCoord(
     ls: &LS,
+    snap: &Snap,
     dag: &FeDag,
     catalog: &Catalog,
     wire: &Wire,
@@ -1157,7 +1256,7 @@ fn feRunDagCoord(
 
     going = !aborted && (remaining > 0 || inFlight > 0);
     while going ~ {
-        drained = feDrainCachedStd(ls, dag, catalog, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut started, &mut done, &mut savedStatus);
+        drained = feDrainCachedStd(ls, snap, dag, catalog, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut started, &mut done, &mut savedStatus);
         if drained > 0 {
             remaining = if remaining > drained { remaining -| drained } else { 0 };
         };
@@ -1240,6 +1339,7 @@ fn feRunDagCoord(
 
 fn feRunPool5(
     ls: &LS,
+    snap: &Snap,
     dag: &FeDag,
     catalog: &Catalog,
     wire: &Wire,
@@ -1270,7 +1370,7 @@ fn feRunPool5(
         fn(self) -> Int ~ => feWorker1(table, pkg, prof, w1, d1),
         fn(self) -> Int ~ => feWorker2(table, pkg, prof, w2, d2),
         fn(self) -> Int ~ => feWorker3(table, pkg, prof, w3, d3),
-        fn(self) -> Int ~ => feRunDagCoord(ls, dag, catalog, wire, t, compiled, compiledIdx, inDegree, readyCached, readyUncached, started, done, savedStatus, savedWave, printedUntil, remaining, workCh, doneCh)
+        fn(self) -> Int ~ => feRunDagCoord(ls, snap, dag, catalog, wire, t, compiled, compiledIdx, inDegree, readyCached, readyUncached, started, done, savedStatus, savedWave, printedUntil, remaining, workCh, doneCh)
     );
     return rcCoord;
 };
@@ -1397,7 +1497,7 @@ fn answerPackageReturningLs(loaded: Loaded, snap: &Snap, table: &AstProgram, tab
     remaining = nOrd;
 
     while remaining > 0 [{ affirm printedUntil >= 0; }] ~ {
-        drained = feDrainCachedStd(&ls, &dag, catalog, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut started, &mut done, &mut savedStatus);
+        drained = feDrainCachedStd(&ls, snap, &dag, catalog, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut started, &mut done, &mut savedStatus);
         if drained > 0 {
             remaining = if remaining > drained { remaining -| drained } else { 0 };
         };
@@ -1428,7 +1528,7 @@ fn answerPackageReturningLs(loaded: Loaded, snap: &Snap, table: &AstProgram, tab
             w0 = feElaborateOne(&ls, &dag, &compiled, &compiledIdx, &t, &catalog.seen, wire, table, &pkg, oi, prof, false);
             remaining = feApplyWaveResult(w0, &ls, &dag, &mut t, &mut compiled, &mut compiledIdx, &mut inDegree, &mut readyCached, &mut readyUncached, &mut done, &mut savedStatus, &mut savedWave, remaining);
         } else {
-            rcPool = feRunPool5(&ls, &dag, catalog, wire, table, &pkg, prof, t, compiled, compiledIdx, inDegree, readyCached, readyUncached, started, done, savedStatus, savedWave, printedUntil, remaining);
+            rcPool = feRunPool5(&ls, snap, &dag, catalog, wire, table, &pkg, prof, t, compiled, compiledIdx, inDegree, readyCached, readyUncached, started, done, savedStatus, savedWave, printedUntil, remaining);
             return (rcPool, ls);
         };
     };

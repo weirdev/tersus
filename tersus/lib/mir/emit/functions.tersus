@@ -4,6 +4,13 @@ import data::codec::codec { closureModeConsumes, Type, pushIntDigits };
 import data::intrinsics::intrinsics { MirIntrinsic, syscallArity, isSyncOrInteriorMutIntrinsic };
 import data::meta::meta { exportSymbolOfAttrs };
 
+import mir::abi::nativecalls {
+    NativeCallShape,
+    NativePass,
+    nativeShapeLlvmReturnType,
+    nativeShapeReturnsSret,
+    sameBoundaryType
+};
 import mir::emit::debug {
     DebugInfo,
     debugFunction,
@@ -314,6 +321,107 @@ fn callWithFree(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Fu
     ds = storeResult(g, cx, entry, f, dest, &value);
     return finishCall(g, freeEnv, false, next);
 };
+
+// Emit a native boundary call driven solely by one NativeCallShape (used for both consumer native imports
+// and provider-internal direct calls to native exports). Always stages indirect sret results into a fresh
+// non-aliasing temporary when arguments are present so caller destination slots may safely alias inputs.
+fn callBoundary(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, target: &String, shape: &NativeCallShape, args: &List<Operand>, dest: Int, next: Int) -> Int ~ {
+    if size(&shape.params) != size(args) {
+        return failG(g, "Native boundary call arity mismatch for ".thenString(target));
+    };
+    arguments = noStrings();
+    i = 0;
+    while i < size(&shape.params) && i < size(args)
+        [{ affirm i >= 0; affirm i <= size(shape.params); affirm i <= size(args); }] ~ {
+        vs = &get(shape.params, i);
+        wanted = &(*vs).ty;
+        argument = get(args, i);
+        given = operandLocalType(f, argument);
+        if (*vs).pass is NativePass::Shared || (*vs).pass is NativePass::Update {
+            argVal = String::new();
+            if given.ok && (given.ty is Type::TRef || given.ty is Type::TMutRef) {
+                argVal = operandValue(g, pool, cx, f, given.ty, argument);
+            } else if argument is Operand::Copy {
+                argVal = localAddress(g, (argument as Operand::Copy).local);
+            } else if argument is Operand::Move {
+                argVal = localAddress(g, (argument as Operand::Move).local);
+            } else {
+                v = operandValue(g, pool, cx, f, wanted, argument);
+                if isAggregate(wanted) {
+                    argVal = v;
+                } else {
+                    nSlots = if (*vs).layout.size > 0 { ((*vs).layout.size +| 7) / 8 } else { 1 };
+                    room = entryTemp(g, nSlots, (*vs).layout.align);
+                    text = typeText(g, wanted);
+                    ds = emit(g, llvmStoreText("store ", &text, &v, &room));
+                    argVal = room;
+                };
+            };
+            arguments.push("ptr ".thenString(&argVal));
+        } else if (*vs).pass is NativePass::Indirect {
+            argVal = if given.ok && (given.ty is Type::TRef || given.ty is Type::TMutRef) {
+                operandValue(g, pool, cx, f, given.ty, argument)
+            } else {
+                operandValue(g, pool, cx, f, wanted, argument)
+            };
+            arguments.push("ptr ".thenString(&argVal));
+        } else if (*vs).pass is NativePass::Direct {
+            dt = clone(((*vs).pass as NativePass::Direct).llvm);
+            refTgt = if given.ok && (given.ty is Type::TRef || given.ty is Type::TMutRef) { refTargetOf(given.ty) } else { Type::TInt };
+            argVal = String::new();
+            if given.ok && (given.ty is Type::TRef || given.ty is Type::TMutRef) && sameBoundaryType(&refTgt, wanted) {
+                addr = operandValue(g, pool, cx, f, given.ty, argument);
+                if !isAggregate(wanted) {
+                    argVal = loadAt(g, wanted, &addr);
+                } else {
+                    argVal = ins(g, "rv", llvmLoadText(&dt, &addr));
+                };
+            } else {
+                v = operandValue(g, pool, cx, f, wanted, argument);
+                if isAggregate(wanted) {
+                    argVal = ins(g, "rv", llvmLoadText(&dt, &v));
+                } else {
+                    argVal = v;
+                };
+            };
+            arguments.push(dt.thenStr(" ").then(&argVal));
+        };
+        i = i + 1;
+    };
+    if shape.result is Option::None {
+        d0 = emit(g, llvmCallText("void", target, &arguments));
+        return emit(g, "br label %".thenString(blockLabel(next)));
+    };
+    rv = &(shape.result as Option::Some).value;
+    if (*rv).pass is NativePass::Indirect {
+        if size(args) > 0 {
+            nSlots = if (*rv).layout.size > 0 { ((*rv).layout.size +| 7) / 8 } else { 1 };
+            room = entryTemp(g, nSlots, (*rv).layout.align);
+            all = noStrings();
+            all.push("ptr ".thenString(&room));
+            for a in &arguments { all.push(clone(a)); };
+            d0 = emit(g, llvmCallText("void", target, &all));
+            d1 = copyWords(g, slot(dest), &room, (*rv).layout.size);
+        } else {
+            all = noStrings();
+            all.push("ptr ".thenString(slot(dest)));
+            for a in &arguments { all.push(clone(a)); };
+            d0 = emit(g, llvmCallText("void", target, &all));
+        };
+        if entry && dest = 0 { d2 = emit(g, String::fromStr("store i1 true, ptr %returned")); };
+        return emit(g, "br label %".thenString(blockLabel(next)));
+    };
+    rt = nativeShapeLlvmReturnType(shape);
+    value = ins(g, "c", llvmCallText(rt.asStr(), target, &arguments));
+    if isAggregate(&(*rv).ty) {
+        d0 = emit(g, llvmStoreText("store ", &rt, &value, slot(dest)));
+        if entry && dest = 0 { d1 = emit(g, String::fromStr("store i1 true, ptr %returned")); };
+        return emit(g, "br label %".thenString(blockLabel(next)));
+    };
+    ds = storeResult(g, cx, entry, f, dest, &value);
+    return emit(g, "br label %".thenString(blockLabel(next)));
+};
+
 fn emitTerminator(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, t: &Terminator) -> Int ~ {
     if t is Terminator::Goto { return emit(g, "br label %".thenString(blockLabel((t as Terminator::Goto).block))); };
     if t is Terminator::Switch {
@@ -335,6 +443,10 @@ fn emitTerminator(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &
                 target = get(cx.sigs, i);
                 if !target.paramsOk { return failG(g, "Undeclared local of ".thenString(name)); };
                 if !target.hasReturn { return failG(g, "Function without a result: ".thenString(name)); };
+                if target.boundaryShape is Option::Some {
+                    bShape = (target.boundaryShape as Option::Some).value;
+                    return callBoundary(g, pool, cx, entry, f, functionSymbolIn(cx, name), &bShape, args, dest, next);
+                };
                 return call(g, pool, cx, entry, f, functionSymbolIn(cx, name), target.params, target.ptrs, target.returns, args, dest, next, String::new());
             };
         };
@@ -389,6 +501,25 @@ fn emitTerminator(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &
         return failG(g, String::fromStr("Call of something that is not a function"));
     };
     // Return
+    if !entry && cx.libraryMode && HashMap::contains(&cx.nativeExports, &f.name) {
+        siRet = sigIndex(cx, &f.name);
+        if siRet >= 0 && siRet < size(&cx.sigs) {
+            retSig = &get(cx.sigs, siRet);
+            if (*retSig).boundaryShape is Option::Some {
+                bShape = &((*retSig).boundaryShape as Option::Some).value;
+                if (*bShape).result is Option::None { return emit(g, String::fromStr("ret void")); };
+                rv = &((*bShape).result as Option::Some).value;
+                if (*rv).pass is NativePass::Indirect {
+                    if returnSlotDirect(entry, f) { return emit(g, String::fromStr("ret void")); };
+                    dc = copyWords(g, String::fromStr("%ret"), slot(0), (*rv).layout.size);
+                    return emit(g, String::fromStr("ret void"));
+                };
+                rt = nativeShapeLlvmReturnType(bShape);
+                v = ins(g, "v", llvmLoadText(&rt, slot(0)));
+                return emit(g, "ret ".thenString(&rt).concatStr(" ").then(&v));
+            };
+        };
+    };
     if !f.hasReturn { return emit(g, String::fromStr("ret void")); };
     ty = f.returns;
     if isAggregate(ty) {
@@ -426,13 +557,42 @@ fn emitLocatedStatement(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool
     };
     return emitStatement(g, pool, cx, entry, f, st);
 };
-fn emitBlock(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, b: &MirBlock, dbg: &mut DebugInfo, scope: Int, unknown: Int, loops: &LoopPlans) -> Int ~ {
+fn emitBlock(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, b: &MirBlock, dbg: &mut DebugInfo, scope: Int, unknown: Int, loops: &LoopPlans, skipLabel: Bool) -> Int ~ {
     g.debugLoc = unknown;
     ci = HashMap::lookup(&loops.edges, &b.id, -1);
     if ci >= 0 && ci < size(&loops.plans) { return emitCountedBlock(g, pool, cx, entry, f, &get(loops.plans, ci), b); };
-    dl = label(g, blockLabel(b.id));
+    if !skipLabel { dl = label(g, blockLabel(b.id)); };
     for st in &b.stmts { ds = emitLocatedStatement(g, pool, cx, entry, f, st, dbg, scope); };
     return emitTerminator(g, pool, cx, entry, f, &b.term);
+};
+fn isFallthroughBrTo(line: &String, id: Int) -> Bool ~ {
+    // Match exact `"    br label %bb<id>"` (no trailing `, !dbg` metadata) with zero allocation.
+    pfx = "    br label %bb";
+    plen = pfx.bytes.len;
+    n = size(&line.bytes);
+    if id < 0 || n <= plen { return false; };
+    if !line.sub(0, plen).same(pfx) { return false; };
+    // Parse exact canonical decimal digits of id without leading zeros.
+    i = plen;
+    acc = 0;
+    first = toInt(get(&line.bytes, i));
+    if first < 48 || first > 57 { return false; };
+    if first = 48 && n != plen + 1 { return false; };
+    while i < n [{ affirm i >= plen; affirm i <= n; }] shrinks n - i {
+        ch = toInt(get(&line.bytes, i));
+        if ch < 48 || ch > 57 { return false; };
+        if acc > 900000000000000000 { return false; };
+        acc = acc *| 10 +| (ch - 48);
+        i = i + 1;
+    };
+    return acc = id;
+};
+fn isLoopPlanBlock(loops: &LoopPlans, id: Int) -> Bool ~ {
+    if HashMap::lookup(&loops.edges, &id, 0 - 1) >= 0 { return true; };
+    for pl in &loops.plans {
+        if pl.header = id || pl.body = id || pl.exit = id || pl.latch = id || pl.update = id || pl.test = id { return true; };
+    };
+    return false;
 };
 fn blockPredCounts(f: &Function, bspan: Int) -> List<Int> [{ affirm bspan >= 1; }] [{}] ~ {
     preds = makeInts(bspan, 0);
@@ -844,6 +1004,18 @@ fn emitBodyWithDebug(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool, 
 
     for b in &f.blocks {
         if !boolAt(&absorbed, b.id) {
+            skipLabel = false;
+            nLines = size(&g.lines);
+            if (!cx.internalizeExports || cx.libraryMode)
+                && b.id > 0
+                && nLines > 0
+                && intAtDef(&preds, b.id, 0) = 1
+                && !isLoopPlanBlock(&loopEdges, b.id) {
+                if isFallthroughBrTo(&get(g.lines, nLines - 1), b.id) {
+                    dPop = g.lines.pop();
+                    skipLabel = true;
+                };
+            };
             emittedSwitch = false;
             el = intAtDef(&tagEnum, b.id, 0 - 1);
             if el >= 0 && !boolAt(&isMid, b.id) && b.term is Terminator::Switch && size(b.stmts) > 0 {
@@ -880,7 +1052,7 @@ fn emitBodyWithDebug(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool, 
                             } else { steps = 128; };
                         };
                         if size(armTags) >= 3 {
-                            dl = label(&mut g, blockLabel(b.id));
+                            if !skipLabel { dl = label(&mut g, blockLabel(b.id)); };
                             g.debugLoc = unknown;
                             for i in 0..(size(b.stmts) - 1) {
                                 ds = emitLocatedStatement(&mut g, pool, cx, entry, f, get(&b.stmts, i), dbg, scope);
@@ -902,7 +1074,7 @@ fn emitBodyWithDebug(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool, 
                     };
                 };
             };
-            if !emittedSwitch { db = emitBlock(&mut g, pool, cx, entry, f, b, dbg, scope, unknown, &loopEdges); };
+            if !emittedSwitch { db = emitBlock(&mut g, pool, cx, entry, f, b, dbg, scope, unknown, &loopEdges, skipLabel); };
         };
     };
     return g;
@@ -1124,12 +1296,36 @@ fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, p
         if r is Result::Err { return failedInFn(f, (r as Result::Err).error); };
         valueType = (r as Result::Ok).value;
     };
+    isNativeExport = cx.libraryMode && HashMap::contains(&cx.nativeExports, &f.name);
+    hasBoundaryShape = false;
+    boundaryShape = NativeCallShape { params: [], result: Option::None };
+    if isNativeExport {
+        siExp = sigIndex(cx, &f.name);
+        if siExp < 0 || siExp >= size(&cx.sigs) || !(get(&cx.sigs, siExp).boundaryShape is Option::Some) {
+            return failedInFn(f, String::fromStr("missing boundary NativeCallShape for native export"));
+        };
+        boundaryShape = clone((get(&cx.sigs, siExp).boundaryShape as Option::Some).value);
+        hasBoundaryShape = true;
+        if size(&boundaryShape.params) != size(&f.params) {
+            return failedInFn(f, String::fromStr("boundary NativeCallShape parameter count mismatch"));
+        };
+    };
     returnsAggregate = f.hasReturn && isAggregate(f.returns);
-    returnsRegAgg = !entry && returnsAggregate && isRegAggregate(&mut sg, cx, f.returns);
-    returnsSret = returnsAggregate && !returnsRegAgg;
+    returnsRegAgg = if hasBoundaryShape {
+        boundaryShape.result is Option::Some && ((boundaryShape.result as Option::Some).value.pass is NativePass::Direct) && returnsAggregate
+    } else {
+        !entry && returnsAggregate && isRegAggregate(&mut sg, cx, f.returns)
+    };
+    returnsSret = if hasBoundaryShape {
+        nativeShapeReturnsSret(&boundaryShape)
+    } else {
+        returnsAggregate && !returnsRegAgg
+    };
     // (small 8-byte-aligned 1..3-word aggregates return in registers as [N x i64]; larger aggregates use sret)
     returnType = valueType.toString();
-    if returnsRegAgg {
+    if hasBoundaryShape {
+        returnType = nativeShapeLlvmReturnType(&boundaryShape);
+    } else if returnsRegAgg {
         returnType = regAggregateText(&mut sg, cx, f.returns);
     } else if returnsSret {
         if entry { returnType = String::fromStr("i1"); } else { returnType = String::fromStr("void"); };
@@ -1159,7 +1355,32 @@ fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, p
         [{ affirm i >= 0; affirm i <= size(f.params); affirm i <= size(ptexts); }] ~ {
         p = get(f.params, i);
         lt = localTypeOf(f, p);
-        if hasInt(f.mutBorrowed, p) {
+        if hasBoundaryShape && i < size(&boundaryShape.params) {
+            vs = &get(boundaryShape.params, i);
+            if (*vs).pass is NativePass::Update {
+                if lt.ok { params.push(appendArgSlot(ptrParamAttrs(&mut sg, cx, lt.ty, "noalias"), " %l.", p)); }
+                else { params.push("ptr noalias nonnull ".thenString(slot(p))); };
+            } else if (*vs).pass is NativePass::Shared {
+                noReadonly = usesRefAddr || (lt.ok && isInteriorMutRefType(cx, &lt.ty));
+                extra = if noReadonly { "" } else { "readonly" };
+                if lt.ok { params.push(appendArgSlot(ptrParamAttrs(&mut sg, cx, lt.ty, extra), " %l.", p)); }
+                else if noReadonly { params.push("ptr nonnull ".thenString(slot(p))); }
+                else { params.push("ptr readonly nonnull ".thenString(slot(p))); };
+            } else if (*vs).pass is NativePass::Indirect {
+                if lt.ok { params.push(appendArgSlot(ptrParamAttrs(&mut sg, cx, lt.ty, "readonly"), " %p.", p)); }
+                else { params.push("ptr readonly nonnull %p.".thenString(showInt(p))); };
+            } else if (*vs).pass is NativePass::Direct {
+                dt = clone(((*vs).pass as NativePass::Direct).llvm);
+                if lt.ok && isAggregate(lt.ty) {
+                    params.push(appendArgSlot(dt, " %p.", p));
+                } else if lt.ok && (lt.ty is Type::TRef || lt.ty is Type::TMutRef) {
+                    extra = if lt.ty is Type::TMutRef { "noalias" } else if usesRefAddr || isInteriorMutRefType(cx, &lt.ty) { "" } else { "readonly" };
+                    params.push(appendArgSlot(ptrParamAttrs(&mut sg, cx, lt.ty, extra), " %p.", p));
+                } else {
+                    params.push(appendArgSlot(dt, " noundef %p.", p));
+                };
+            };
+        } else if hasInt(f.mutBorrowed, p) {
             if lt.ok { params.push(appendArgSlot(ptrParamAttrs(&mut sg, cx, lt.ty, "noalias"), " %l.", p)); }
             else { params.push("ptr noalias nonnull ".thenString(slot(p))); };
         } else if dropSelfInPlace(cx, f, p) {
@@ -1201,7 +1422,6 @@ fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, p
             else { hasInline = true; };
         };
     };
-    isNativeExport = cx.libraryMode && HashMap::contains(&cx.nativeExports, &f.name);
     if !entry && !isNativeExport && !returnsSret {
         pur = leafPurity(&mut sg, cx, f);
         if pur = 2 { fnAttrs = String::fromStr("nounwind memory(none)"); }
@@ -1259,7 +1479,17 @@ fn emitFunctionWithDebug(cx: &Ctx, entry: Bool, symbol: &String, f: &Function, p
         p = get(f.params, k);
         lt = localTypeOf(f, p);
         // (small 1..3-word aggregates arrive by value in registers; larger ones arrive by address)
-        if lt.ok {
+        if hasBoundaryShape && k < size(&boundaryShape.params) {
+            vs = &get(boundaryShape.params, k);
+            if (*vs).pass is NativePass::Direct {
+                dt = clone(((*vs).pass as NativePass::Direct).llvm);
+                lines.push(llvmParamStore(&dt, p));
+            } else if (*vs).pass is NativePass::Indirect {
+                if (*vs).layout.size > 0 {
+                    lines.push("    ".thenString(memcpyText(slot(p), "%p.".thenString(showInt(p)), (*vs).layout.size)));
+                };
+            };
+        } else if lt.ok {
             if !lentInline(cx, f, p) {
                 if isRegAggregate(&mut sg, cx, lt.ty) {
                     lines.push(llvmParamStore(regAggregateText(&mut sg, cx, lt.ty), p));

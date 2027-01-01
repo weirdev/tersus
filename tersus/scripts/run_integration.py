@@ -88,6 +88,7 @@ def manifest(compiler):
                 python('protected_payloads'),
                 native('protected_payload_units', ('data', 'mir'), entry_finish=True),
                 native('selected_imports', mir, checked=False, entry_finish=True),
+                native('native_consumer', mir, checked=False, entry_finish=True),
             ]),
         ]),
         Bucket('integration-heavy-b2', [
@@ -134,6 +135,8 @@ def manifest(compiler):
             Suite('impl-headers', ['bash', 'scripts/check-impl-header-integration.sh', compiler]),
             native('d2a_partition_stripe', mir, expect_marker='D2A_PARTITION_STRIPE_OK'),
             *both('native_threads'),
+            native('native_abi_widening', mir, checked=False, entry_finish=True),
+            native('native_rich_contracts', mir, checked=False, entry_finish=True),
         ])]),
         Bucket('integration-patterns-b1', [
             Lane(2, [

@@ -60,6 +60,7 @@ import mir::reader::reader {
     StorageRole,
     dropOf,
     derefAddrInner,
+    factAt,
     typeStorageRole,
     typeDeclDefId,
     programAt
@@ -72,7 +73,8 @@ import mir::support::support {
     variantsOf,
     runtimeTypeKey
 };
-import mir::verify::intrinsics { listElemOf, single, pairOf, listMutationWhy, listOpWhy };
+import mir::verify::intrinsics {
+    extendWhys, listElemOf, single, pairOf, listMutationWhy, listOpWhy };
 
 
 // ---- the emitter ----
@@ -1027,8 +1029,8 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
                 if intKindOf(d) is Option::None && floatKindOf(d) is Option::None {
                     out = one("arithmetic result must be an integer or float type, got ".concatString(renderType(d)));
                 } else {
-                    if !fits(p, funcs, f, locals, clone(d), a) { for w in expectedWhy(p, f, locals, clone(d), a) { out.push(clone(w)); }; };
-                    if !fits(p, funcs, f, locals, clone(d), b) { for w in expectedWhy(p, f, locals, clone(d), b) { out.push(clone(w)); }; };
+                    if !fits(p, funcs, f, locals, clone(d), a) { dW = extendWhys(&mut out, expectedWhy(p, f, locals, clone(d), a)); };
+                    if !fits(p, funcs, f, locals, clone(d), b) { dW = extendWhys(&mut out, expectedWhy(p, f, locals, clone(d), b)); };
                 };
             };
         },
@@ -1127,7 +1129,7 @@ fn rvalueWhy(p: &Program, funcs: &FunctionIndex, f: &Function, locals: &HashMap<
             if size(&owner.bytes) = 0 { out = one("there is no constructor ".concatString(name)); }
             else {
                 if !valueOf(p, funcs, f, locals, &owner, o) { out = one(renderOperand(p, f, locals, o).concatStr(" is not a ").concat(&owner)); };
-                for w in resultWhy(d, Type::TBool) { out.push(clone(w)); };
+                dW = extendWhys(&mut out, resultWhy(d, Type::TBool));
             };
         },
         Rvalue::AsVariant { o: o, name: name } => {
@@ -2452,6 +2454,86 @@ fn verifyProgramWithCaptureCheck(p: &Program, legacy: Bool, worker: Bool) -> Str
     let emptySel: List<SelectedBinding> = [];
     return verifyProgramWithSelected(p, &emptySel, legacy, worker);
 };
+fn fnNonDirectExportProblem(f: &Function, differingExports: &HashSet<String>) -> String ~ {
+    for b in &f.blocks {
+        for st in &b.stmts {
+            rvOps = [];
+            match st {
+                Statement::Assign { local: dl, rv: rv } => { rvOps = rvalueOperands(&rv); },
+                Statement::Peek { local: dl, rv: rv } => { rvOps = rvalueOperands(&rv); },
+                Statement::AssignRef { local: dl, steps: steps, rv: rv } => {
+                    rvOps = rvalueOperands(&rv);
+                    for so in refStepOperands(&steps) { rvOps.push(clone(so)); };
+                },
+                Statement::Drop { local: dl } => { },
+                Statement::Ghost => { },
+                Statement::Dissolve { local: dl } => { },
+                Statement::ScopeEnd { guard: sg, locals: sls } => { },
+                Statement::Source { loc: sloc } => { },
+            };
+            for o in &rvOps {
+                for n in operandFunctions(o) {
+                    if HashSet::contains(differingExports, &n) {
+                        m = blockProblemPrefix(&f.name, b.id);
+                        d0 = m.pushStrView("provider-internal non-direct use of native export with boundary/private ABI mismatch: ");
+                        d1 = m.pushStr(&n);
+                        return m;
+                    };
+                };
+            };
+        };
+        if b.term is Terminator::Call {
+            tc = b.term as Terminator::Call;
+            for ao in &tc.args {
+                for an in operandFunctions(ao) {
+                    if HashSet::contains(differingExports, &an) {
+                        m = blockProblemPrefix(&f.name, b.id);
+                        d0 = m.pushStrView("provider-internal non-direct use of native export with boundary/private ABI mismatch: ");
+                        d1 = m.pushStr(&an);
+                        return m;
+                    };
+                };
+            };
+        } else if b.term is Terminator::Switch {
+            sw = b.term as Terminator::Switch;
+            for cn in operandFunctions(&sw.cond) {
+                if HashSet::contains(differingExports, &cn) {
+                    m = blockProblemPrefix(&f.name, b.id);
+                    d0 = m.pushStrView("provider-internal non-direct use of native export with boundary/private ABI mismatch: ");
+                    d1 = m.pushStr(&cn);
+                    return m;
+                };
+            };
+        };
+    };
+    return String::new();
+};
+
+fn verifyProviderExportNonDirectUses(p: &Program, differingExports: &HashSet<String>) -> String ~ {
+    if differingExports.size() = 0 { return String::new(); };
+    eProb = fnNonDirectExportProblem(&p.entry, differingExports);
+    if size(&eProb.bytes) > 0 { return eProb; };
+    for fi in 0..size(&p.functions) {
+        prob = fnNonDirectExportProblem(&get(p.functions, fi), differingExports);
+        if size(&prob.bytes) > 0 { return prob; };
+    };
+    for row in &p.meta.owned {
+        df = factAt(&row.facts, 2);
+        if size(&df.bytes) > 0 && HashSet::contains(differingExports, &df) {
+            return "native export with boundary/private ABI mismatch cannot serve as Drop hook: ".concatString(&df);
+        };
+        cf = factAt(&row.facts, 4);
+        if size(&cf.bytes) > 0 && HashSet::contains(differingExports, &cf) {
+            return "native export with boundary/private ABI mismatch cannot serve as Clone hook: ".concatString(&cf);
+        };
+        rf = factAt(&row.facts, 6);
+        if size(&rf.bytes) > 0 && HashSet::contains(differingExports, &rf) {
+            return "native export with boundary/private ABI mismatch cannot serve as Deref hook: ".concatString(&rf);
+        };
+    };
+    return String::new();
+};
+
 fn verifyProgram(p: &Program) -> String ~ {
     return verifyProgramWithCaptureCheck(p, false, false);
 };

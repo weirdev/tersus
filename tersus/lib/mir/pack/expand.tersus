@@ -7,6 +7,7 @@ import data::codec::codec { Token, Parsed, indexOf };
 import data::defs::defs { DefEntry };
 
 import mir::full::full { FullBlock, FullFunction, FullRecord };
+import mir::full::read { noFunction };
 import mir::full::records {
     LexicalExit,
     loopHeader,
@@ -158,8 +159,13 @@ fn orderedRecords(records: List<FullRecord>) -> List<FullRecord> ~ {
     out = []; for i in keyOrder(&keys, true) { if i >= 0 && i < size(records) { out.push(clone(get(&records, i))); }; };
     return out;
 };
-fn orderedFunction(fun: FullFunction) -> FullFunction ~ {
-    return FullFunction { blocks: orderedBlocks(fun.blocks), loops: orderedRecords(fun.loops), locals: orderedRecords(fun.locals), ..fun };
+fn orderedFunction(funIn: FullFunction) -> FullFunction ~ {
+    fun = funIn;
+    bs = orderedBlocks(mem::replace(&mut fun.blocks, []));
+    lps = orderedRecords(mem::replace(&mut fun.loops, []));
+    locs = orderedRecords(mem::replace(&mut fun.locals, []));
+    fun.blocks = bs; fun.loops = lps; fun.locals = locs;
+    return fun;
 };
 fn blockTable(blocks: &List<FullBlock>) -> HashMap<Int, FullBlock> ~ {
     out = HashMap::new(); for b in blocks { out.insert(b.id, clone(b)); };
@@ -207,7 +213,8 @@ fn prune(fun: FullFunction, requireBody: Bool) -> FullFunction ~ {
             } else { specs.push(clone(row)); };
         };
     };
-    return FullFunction { blocks: bs, loops: specs, ..fun };
+    funOut = fun; funOut.blocks = bs; funOut.loops = specs;
+    return funOut;
 };
 fn foldGuards(fun: FullFunction, known: &HashMap<Int,List<Token>>) -> FullFunction ~ {
     bs = [];
@@ -223,7 +230,8 @@ fn foldGuards(fun: FullFunction, known: &HashMap<Int,List<Token>>) -> FullFuncti
         };
         bs.push(out);
     };
-    return FullFunction { blocks: bs, ..fun };
+    funOut = fun; funOut.blocks = bs;
+    return funOut;
 };
 fn inContext(inner: &HashMap<String, String>, outer: &HashMap<String, String>) -> Bool ~ {
     for e in outer.entryList() {
@@ -269,15 +277,17 @@ fn forgetEnv(row: List<Token>, gone: &HashSet<Int>) -> List<Token> ~ {
     if !changed { return row; };
     return replaceEnv(&row, &kept);
 };
-fn transformEnvs(fun: FullFunction, pack: Int, packName: &String, elements: &List<Int>, gone: &HashSet<Int>, spread: Bool) -> FullFunction ~ {
-    env = expEnv(fun.env, pack, packName, elements, gone, spread);
-    specs = []; for r in fun.loops { specs.push(FullRecord { name: clone(r.name), defId: 0 - 1, tokens: expEnv(clone(r.tokens), pack, packName, elements, gone, spread) }); };
+fn transformEnvs(funIn: FullFunction, pack: Int, packName: &String, elements: &List<Int>, gone: &HashSet<Int>, spread: Bool) -> FullFunction ~ {
+    fun = funIn;
+    env = expEnv(mem::replace(&mut fun.env, []), pack, packName, elements, gone, spread);
+    specs = []; for r in &fun.loops { specs.push(FullRecord { name: clone(r.name), defId: 0 - 1, tokens: expEnv(clone(r.tokens), pack, packName, elements, gone, spread) }); };
     bs = [];
-    for b in fun.blocks {
-        rows = []; for row in b.lines { rows.push(expEnv(clone(row), pack, packName, elements, gone, spread)); };
+    for b in &fun.blocks {
+        rows = []; for row in &b.lines { rows.push(expEnv(clone(row), pack, packName, elements, gone, spread)); };
         bs.push(FullBlock { id: b.id, lines: rows });
     };
-    return FullFunction { env: env, loops: specs, blocks: bs, ..fun };
+    fun.env = env; fun.loops = specs; fun.blocks = bs;
+    return fun;
 };
 fn expEnv(row: List<Token>, pack: Int, packName: &String, elements: &List<Int>, gone: &HashSet<Int>, spread: Bool) -> List<Token> ~ {
     if spread { return spreadEnv(row, pack, packName, elements); };
@@ -294,7 +304,8 @@ fn dropUnused(fun: FullFunction) -> FullFunction ~ {
     for r in &fun.loops { used = markUsed(used, &r.tokens); };
     for b in &fun.blocks { for row in &b.lines { used = markUsed(used, row); }; };
     kept = []; for r in fun.locals { if HashSet::contains(&used, packInt(&r.tokens, 1)) { kept.push(clone(r)); }; };
-    return FullFunction { locals: kept, ..fun };
+    funOut = fun; funOut.locals = kept;
+    return funOut;
 };
 fn mentionedParams(row: &List<Token>, at: Int) -> List<String> ~ {
     kind = textStrAt(row, at);
@@ -322,6 +333,18 @@ fn mentionedParams(row: &List<Token>, at: Int) -> List<String> ~ {
 fn packFailure(fun: FullFunction, arena: List<AstNode>, error: String) -> PackExpansion ~ {
     return PackExpansion { fun: fun, arena: arena, blocks: HashMap::new(), locals: HashMap::new(), spreads: HashMap::new(), error: error };
 };
+fn failExp(stIn: ExpansionState, msg: String) -> ExpansionState ~ {
+    st = stIn;
+    st.error = msg;
+    return st;
+};
+fn failExpArena(stIn: ExpansionState, msg: String, arena: List<AstNode>) -> ExpansionState ~ {
+    st = stIn;
+    st.error = msg;
+    st.arena = arena;
+    return st;
+};
+
 fn expandPack(defs: &List<DefEntry>, bounded: &FullRecord, packType: &String, count: Int, fun: FullFunction, arena: List<AstNode>) -> PackExpansion ~ {
     funName = textAt(&fun.header, 1); ice = String::fromStr("internal compiler error: ");
     params = packLoopIntList(&fun.header, 3); matches = 0; pack = 0; packName = String::fromStr("args"); nextLocal = 0; nextBlock = 0;
@@ -340,7 +363,7 @@ fn expandPack(defs: &List<DefEntry>, bounded: &FullRecord, packType: &String, co
         if bid0 > nextBlock { nextBlock = bid0; };
     };
     if hasEmptyBlock { return packFailure(fun, arena, ice.concatStr("a block has no terminator in a copy of ").concat(&funName)); };
-    nextLocal = nextLocal +| 1; nextBlock = nextBlock +| 1; es = []; ls = fun.locals;
+    nextLocal = nextLocal +| 1; nextBlock = nextBlock +| 1; es = []; ls = mem::replace(&mut fun.locals, []);
     if count > 0 {
         for k in 0..count {
             id = nextLocal +| k; es.push(id); ls.push(freshElement(id, k, &packName, packType));
@@ -353,7 +376,7 @@ fn expandPack(defs: &List<DefEntry>, bounded: &FullRecord, packType: &String, co
         for l in &loops { if l.header = id { keep = false; }; };
         if keep { specs.push(clone(r)); };
     };
-    fun = orderedFunction(FullFunction { header: header, locals: ls, loops: specs, ..fun });
+    fun.header = header; fun.locals = ls; fun.loops = specs; fun = orderedFunction(fun);
     st = unrollAll(ExpansionState { fun: fun, arena: arena, nextBlock: nextBlock, nextLocal: nextLocal +| count, blocks: HashMap::new(), locals: HashMap::new(), loops: loops, error: String::new() }, pack, &es);
     if !st.error.eqStr("") { return packFailure(st.fun, st.arena, st.error); };
     if !movesClosureCaptures(&st.fun) { return packFailure(st.fun, st.arena, String::fromStr("a boxed closure must move a capture local after pack expansion")); };
@@ -391,13 +414,14 @@ fn expandPack(defs: &List<DefEntry>, bounded: &FullRecord, packType: &String, co
     kept = HashMap::new(); decls = [];
     for r in fun.locals {
         l = packInt(&r.tokens, 1);
-        if HashSet::contains(&gone, l) { return packFailure(FullFunction { locals: [], ..fun }, pr.arena, ice.concatStr("a copy of ").concat(&funName).concatStr(" uses _").concat(String::fromInt(l)).concatStr(", of the type of an element no argument gives")); };
+        if HashSet::contains(&gone, l) { fun.locals = []; return packFailure(fun, pr.arena, ice.concatStr("a copy of ").concat(&funName).concatStr(" uses _").concat(String::fromInt(l)).concatStr(", of the type of an element no argument gives")); };
         // The local index map is taken before the pack declaration is dropped.
         li = locals.lookupIndex(&l);
         if li >= 0 { kept.insert(l, clone(*locals.valueRefAt(li))); };
         if l != pack { decls.push(clone(r)); };
     };
-    return PackExpansion { fun: FullFunction { locals: decls, ..fun }, arena: pr.arena, blocks: blocks, locals: kept, spreads: fw.spreads, error: String::new() };
+    fun.locals = decls;
+    return PackExpansion { fun: fun, arena: pr.arena, blocks: blocks, locals: kept, spreads: fw.spreads, error: String::new() };
 };
 fn intIndex(xs: &List<Int>, k: Int) -> Int ~ {
     p = 0; for x in xs { if x = k { return p; }; p = p +| 1; };
@@ -411,11 +435,11 @@ fn unrollAll(st: ExpansionState, pack: Int, elements: &List<Int>) -> ExpansionSt
     more = true;
     while more ~ {
         constants = constantsOf(&st.fun, pack, size(elements));
-        if !constants.error.eqStr("") { return ExpansionState { error: constants.error, ..st }; };
-        fnp = prune(foldGuards(st.fun, &constants.values), true);
+        if !constants.error.eqStr("") { return failExp(st, constants.error); };
+        fnp = prune(foldGuards(mem::replace(&mut st.fun, noFunction()), &constants.values), true);
         seen = reached(&fnp.blocks); ls = [];
-        for l in st.loops { if HashSet::contains(&seen, l.header) { ls.push(clone(l)); }; };
-        st = ExpansionState { fun: fnp, loops: ls, ..st };
+        for l in &st.loops { if HashSet::contains(&seen, l.header) { ls.push(clone(l)); }; };
+        st.fun = fnp; st.loops = ls;
         if size(st.loops) = 0 { return st; };
         chosen = -1;
         for p, l in &st.loops [{ affirm chosen < size(st.loops); }] {
@@ -423,7 +447,7 @@ fn unrollAll(st: ExpansionState, pack: Int, elements: &List<Int>) -> ExpansionSt
             for other in &st.loops { if other.header != l.header && intIndex(&other.blocks, l.header) >= 0 { nested = true; }; };
             if !nested && chosen < 0 { chosen = p; };
         };
-        if chosen < 0 { errMsg = String::fromStr("internal compiler error: the loops over the pack of ").concat(textAt(&st.fun.header, 1)).concatStr(" are not nested"); return ExpansionState { error: errMsg, ..st }; };
+        if chosen < 0 { errMsg = String::fromStr("internal compiler error: the loops over the pack of ").concat(textAt(&st.fun.header, 1)).concatStr(" are not nested"); return failExp(st, errMsg); };
         loop = clone(get(&st.loops, chosen));
         st = unrollOne(st, &loop, pack, elements);
         if !st.error.eqStr("") { more = false; };
@@ -613,13 +637,13 @@ fn omitUnrolledScopeLocals(row: &List<Token>, removed: &HashSet<Int>) -> List<To
 fn unrollOne(st: ExpansionState, loop: &PackLoop, pack: Int, elements: &List<Int>) -> ExpansionState ~ {
     count = size(elements);
     constants = constantsOf(&st.fun, pack, count);
-    if !constants.error.eqStr("") { return ExpansionState { error: constants.error, ..st }; };
+    if !constants.error.eqStr("") { return failExp(st, constants.error); };
     known = constants.values;
     loIdx = known.lookupIndex(&loop.lo);
     hiIdx = known.lookupIndex(&loop.hi);
     if loIdx < 0 || hiIdx < 0 || !wordIs(known.valueRefAt(loIdx), 1, "int") || !wordIs(known.valueRefAt(hiIdx), 1, "int") {
         errMsg = String::fromStr("internal compiler error: a bound of a loop over the pack of ").concat(textAt(&st.fun.header, 1)).concatStr(" is not fixed in a copy");
-        return ExpansionState { error: errMsg, ..st };
+        return failExp(st, errMsg);
     };
     vt = textAt(known.valueRefAt(loIdx), 2); end = textAt(known.valueRefAt(hiIdx), 2);
     table = blockTable(&st.fun.blocks); decls = localTable(&st.fun.locals);
@@ -652,7 +676,7 @@ fn unrollOne(st: ExpansionState, loop: &PackLoop, pack: Int, elements: &List<Int
     };
     proofNames = loopProofNames(loop, &table, &st.arena);
     shapeError = "internal compiler error: malformed loop over the pack of ".concatString(textAt(&st.fun.header, 1));
-    if !proofNames.ok { return ExpansionState { error: shapeError, ..st }; };
+    if !proofNames.ok { return failExp(st, shapeError); };
     nb = st.nextBlock; nl = st.nextLocal;
     off = intIndex(&loop.blocks, loop.body); entry = loop.exit;
     if decimalCmp(&vt, &end) < 0 { entry = nb +| off; };
@@ -662,7 +686,7 @@ fn unrollOne(st: ExpansionState, loop: &PackLoop, pack: Int, elements: &List<Int
     while decimalCmp(&vt, &end) < 0 ~ {
         bm = consecutiveMap(&loop.blocks, nb); lm = consecutiveMap(&ids, nl);
         nextValue = decimalAdd(&vt, String::fromStr("1"));
-        if nextValue.eqStr("") { return ExpansionState { error: decimalInvariantError(), arena: arena, ..st }; };
+        if nextValue.eqStr("") { return failExpArena(st, decimalInvariantError(), arena); };
         next = loop.exit;
         if decimalCmp(&nextValue, &end) < 0 { next = nb +| size(loop.blocks) +| off; };
         rowBlocks = clone(bm); rowBlocks.insert(loop.header, next);
@@ -685,7 +709,7 @@ fn unrollOne(st: ExpansionState, loop: &PackLoop, pack: Int, elements: &List<Int
             p5i191 = table.lookupIndex(id);
             if p5i191 >= 0 {
                 result = freshBlock(table.valueRefAt(p5i191), clone(arena), loop, &bm, &rowBlocks, &lm, &vt, inRange, &proofNames, &names);
-                if !result.ok { return ExpansionState { error: shapeError, arena: arena, ..st }; };
+                if !result.ok { return failExpArena(st, shapeError, arena); };
                 arena = result.arena; blocks.push(result.block);
             };
         };
@@ -699,7 +723,7 @@ fn unrollOne(st: ExpansionState, loop: &PackLoop, pack: Int, elements: &List<Int
                 p5i192 = decls.lookupIndex(id);
                 if p5i192 >= 0 {
                     r = decls.valueRefAt(p5i192);
-                    if size((*r).tokens) <= 1 { return ExpansionState { error: shapeError, arena: arena, ..st }; };
+                    if size((*r).tokens) <= 1 { return failExpArena(st, shapeError, arena); };
                     locals.push(freshLocal(r, to));
                 };
             };
@@ -708,10 +732,10 @@ fn unrollOne(st: ExpansionState, loop: &PackLoop, pack: Int, elements: &List<Int
             h = loopHeader(&r.tokens);
             if HashSet::contains(&body, h) {
                 uses = visibleNames(&proofNames, &names, h, 0);
-                if uses.out is Option::None { return ExpansionState { error: shapeError, ..st }; };
+                if uses.out is Option::None { return failExp(st, shapeError); };
                 uv = (uses.out as Option::Some).value;
 result = freshSpec(r, clone(arena), loop, &bm, &lm, &vt, &uv);
-                if !result.ok { return ExpansionState { error: shapeError, ..st }; };
+                if !result.ok { return failExp(st, shapeError); };
                 arena = result.arena; specs.push(result.spec);
             };
         };
@@ -722,7 +746,7 @@ result = freshSpec(r, clone(arena), loop, &bm, &lm, &vt, &uv);
     for b in st.fun.blocks {
         if b.id != loop.header && !HashSet::contains(&body, b.id) {
             rows = []; prefixSize = size(b.lines) - 1;
-            if prefixSize < 0 { return ExpansionState { error: shapeError, ..st }; };
+            if prefixSize < 0 { return failExp(st, shapeError); };
             term = lastRow(&b);
             for p in 0..prefixSize {
                 row = get(&b.lines, p);
@@ -748,6 +772,7 @@ result = freshSpec(r, clone(arena), loop, &bm, &lm, &vt, &uv);
     for l in st.loops { if l.header != loop.header && !HashSet::contains(&body, l.header) { loops.push(clone(l)); }; };
     for l in inner { loops.push(clone(l)); };
     stFun = st.fun;
-    return ExpansionState { fun: orderedFunction(FullFunction { blocks: blocks, locals: locals, loops: specs, ..stFun }), arena: arena,
+    stFun.blocks = blocks; stFun.locals = locals; stFun.loops = specs;
+    return ExpansionState { fun: orderedFunction(stFun), arena: arena,
         nextBlock: nb, nextLocal: nl, blocks: blockIndexes, locals: localIndexes, loops: loops, error: String::new() };
 };

@@ -3,10 +3,52 @@
 // contributions + attributed assumptions + toolchain/runtime/support/flags bindings into private
 // compiler-managed state without ever overwriting an existing immutable key or leaving partial state.
 import std::core::types { Option, Result };
+import std::map::map { HashMap };
 import std::process { id };
 import std::set::set { HashSet };
 
-import data::codec::codec { pushIntDigits };
+import data::ast::ast { AstNode };
+import data::codec::codec {
+    GenericArg,
+    Lifetime,
+    Region,
+    Size,
+    Type,
+    floatKindFromWire,
+    pushIntDigits,
+    wordKindFromWire
+};
+import data::defs::defs { canonicalModulePath };
+import data::reader::reader { nodeAt, tokenizeStrict };
+import mir::abi::nativecalls {
+    BoundaryField,
+    BoundaryStruct,
+    LifetimeOutlives,
+    NativeCallShape,
+    NativeMode,
+    NativePass,
+    NativeSupportEdge,
+    NativeSupportLinkage,
+    NativeSupportReceiver,
+    NativeSupportRole,
+    NativeValueShape,
+    WriteTarget,
+    canonicalSystemListIntType,
+    isSupportedFloatKind,
+    sameBoundaryStruct,
+    sameNativeSupportList,
+    validNativeSupportEdge
+};
+import mir::abi::selected { SelectedParam, SelectedParamBinding };
+import mir::nativeabi::records {
+    CheckedInterface,
+    ImportExpectation,
+    NativeInterface,
+    atom,
+    integer,
+    serializeCheckedExportFields
+};
+import mir::support::support { Layout };
 
 import compiler::elf::reloc {
     RelocAuditResult,
@@ -23,10 +65,13 @@ import compiler::handoff {
 import compiler::nativeabi::obligations {
     AttributedAssumption,
     GlobalContributions,
-    ObligationSummary
+    GlobalDepGen,
+    GlobalLangItem,
+    ObligationSummary,
+    serializeGlobalContributions
 };
 import compiler::os {
-    absPath, createDirExclusive, dirName, ensureDir, fsyncDir, isDir, isFile, joinPath, joinPathStr,
+    createDirExclusive, ensureDir, fsyncDir, isDir, isFile, joinPath, joinPathStr,
     nextUniqueSeq, readFileAll, removeTree, renamePath, sha256String, writeFileExclusiveSync
 };
 
@@ -58,51 +103,37 @@ fn nativeExportSymbol(decl: &String) -> String ~ {
     return out;
 };
 
-fn storeAtom<'a>(out: &mut String, text: Str<'a>) -> () writes(out) ~ {
-    d0 = pushIntDigits(out, text.bytes.len);
-    d1 = out.pushByte(toByte(58));
-    d2 = out.pushStrView(text);
-    return ();
-};
-
-fn storeInt(out: &mut String, value: Int) -> () writes(out) ~ {
-    text = String::new();
-    d = pushIntDigits(&mut text, value);
-    storeAtom(out, text.asStr());
-    return ();
-};
-
 fn serializeResolverFacts(inv: &ResolverInventory) -> String ~ {
     out = String { bytes: List::withCapacity(1024) };
-    storeAtom(&mut out, "tersus-resolver-facts-v1");
-    storeInt(&mut out, size(&inv.packages));
+    atom(&mut out, "tersus-resolver-facts-v1");
+    integer(&mut out, size(&inv.packages));
     for p in &inv.packages {
-        storeAtom(&mut out, p.name.asStr());
-        storeAtom(&mut out, if p.noPrelude { "no-prelude" } else { "with-prelude" });
-        storeInt(&mut out, size(&p.coreModules));
-        for cm in &p.coreModules { storeAtom(&mut out, cm.asStr()); };
-        storeInt(&mut out, size(&p.rootFiles));
-        for rf in &p.rootFiles { storeAtom(&mut out, rf.asStr()); };
-        storeInt(&mut out, size(&p.modNames));
-        for mn in &p.modNames { storeAtom(&mut out, mn.asStr()); };
-        storeInt(&mut out, size(&p.modules));
+        atom(&mut out, p.name.asStr());
+        atom(&mut out, if p.noPrelude { "no-prelude" } else { "with-prelude" });
+        integer(&mut out, size(&p.coreModules));
+        for cm in &p.coreModules { atom(&mut out, cm.asStr()); };
+        integer(&mut out, size(&p.rootFiles));
+        for rf in &p.rootFiles { atom(&mut out, rf.asStr()); };
+        integer(&mut out, size(&p.modNames));
+        for mn in &p.modNames { atom(&mut out, mn.asStr()); };
+        integer(&mut out, size(&p.modules));
         for m in &p.modules {
-            storeAtom(&mut out, m.pkg.asStr());
-            if m.hasMod { storeAtom(&mut out, m.modu.asStr()); } else { storeAtom(&mut out, ""); };
-            storeAtom(&mut out, if m.collapsed { "collapsed" } else { "expanded" });
-            storeAtom(&mut out, m.collapsedStem.asStr());
-            storeInt(&mut out, size(&m.files));
+            atom(&mut out, m.pkg.asStr());
+            if m.hasMod { atom(&mut out, m.modu.asStr()); } else { atom(&mut out, ""); };
+            atom(&mut out, if m.collapsed { "collapsed" } else { "expanded" });
+            atom(&mut out, m.collapsedStem.asStr());
+            integer(&mut out, size(&m.files));
             for f in &m.files {
-                storeAtom(&mut out, f.stem.asStr());
-                storeInt(&mut out, size(&f.decls));
-                for dn in &f.decls { storeAtom(&mut out, dn.asStr()); };
-                storeInt(&mut out, size(&f.reexports));
+                atom(&mut out, f.stem.asStr());
+                integer(&mut out, size(&f.decls));
+                for dn in &f.decls { atom(&mut out, dn.asStr()); };
+                integer(&mut out, size(&f.reexports));
                 for re in &f.reexports {
-                    storeAtom(&mut out, re.localName.asStr());
-                    storeAtom(&mut out, re.originPkg.asStr());
-                    if re.hasOriginMod { storeAtom(&mut out, re.originMod.asStr()); } else { storeAtom(&mut out, ""); };
-                    storeAtom(&mut out, re.originFile.asStr());
-                    storeAtom(&mut out, re.originName.asStr());
+                    atom(&mut out, re.localName.asStr());
+                    atom(&mut out, re.originPkg.asStr());
+                    if re.hasOriginMod { atom(&mut out, re.originMod.asStr()); } else { atom(&mut out, ""); };
+                    atom(&mut out, re.originFile.asStr());
+                    atom(&mut out, re.originName.asStr());
                 };
             };
         };
@@ -129,6 +160,7 @@ struct PublishInputs {
     pub definedGlobals: List<String>,
     pub undefinedSymbols: List<String>,
     pub exportLines: List<String>,
+    pub exportCheckedLines: List<String>,
     pub resolver: ResolverInventory,
     pub resolverDigest: String,
     pub contributions: GlobalContributions,
@@ -193,6 +225,12 @@ fn pushKvInt<'a>(out: &mut String, k: Str<'a>, v: Int) -> Int writes(out) ~ {
     return 0;
 };
 
+fn pushKvList<'a, 'b>(out: &mut String, countKey: Str<'a>, itemKey: Str<'b>, xs: &List<String>) -> Int writes(out) ~ {
+    d0 = pushKvInt(out, countKey, size(xs));
+    for x in xs { d1 = pushKvLine(out, itemKey, x); };
+    return 0;
+};
+
 fn renderArtifactManifest(inp: &PublishInputs) -> String ~ {
     out = String { bytes: List::withCapacity(4096) };
     d0 = out.pushStrView("tersus-native-lib-manifest-v1\n");
@@ -219,73 +257,83 @@ fn renderArtifactManifest(inp: &PublishInputs) -> String ~ {
     d20 = pushKvInt(&mut out, "obligation_bridges", inp.obligations.bridgeCount);
     d21 = pushKvInt(&mut out, "obligation_checked_frames", inp.obligations.checkedFrameCount);
 
-    d22 = pushKvInt(&mut out, "defined_globals_count", size(&inp.definedGlobals));
-    for sym in &inp.definedGlobals {
-        dS = pushKvLine(&mut out, "defined_global", sym);
-    };
-    d23 = pushKvInt(&mut out, "undefined_symbols_count", size(&inp.undefinedSymbols));
-    for sym in &inp.undefinedSymbols {
-        dU = pushKvLine(&mut out, "undefined_symbol", sym);
-    };
+    d22 = pushKvList(&mut out, "defined_globals_count", "defined_global", &inp.definedGlobals);
+    d23 = pushKvList(&mut out, "undefined_symbols_count", "undefined_symbol", &inp.undefinedSymbols);
 
-    d24 = pushKvInt(&mut out, "exports_count", size(&inp.exportLines));
-    for line in &inp.exportLines {
-        dE = pushKvLine(&mut out, "export", line);
-    };
+    sp = " ";
+    cc = "::";
+    d24 = pushKvList(&mut out, "exports_count", "export", &inp.exportLines);
 
     d25 = pushKvInt(&mut out, "lang_items_count", size(&inp.contributions.langItems));
     for li in &inp.contributions.langItems {
-        dL0 = out.pushStrView("lang_item=");
-        dL1 = pushEscapedKvValue(&mut out, &li.attr);
-        dL2 = out.pushByte(toByte(32));
-        dL3 = pushEscapedKvValue(&mut out, &li.canonicalName);
-        dL4 = out.pushByte(toByte(10));
+        v = clone(li.attr).concatStr(sp).concat(&li.canonicalName);
+        dL = pushKvLine(&mut out, "lang_item", &v);
     };
-    d26 = pushKvInt(&mut out, "types_count", size(&inp.contributions.types));
-    for t in &inp.contributions.types { dT = pushKvLine(&mut out, "type", t); };
-    d27 = pushKvInt(&mut out, "impls_count", size(&inp.contributions.impls));
-    for im in &inp.contributions.impls { dI = pushKvLine(&mut out, "impl", im); };
-    d28 = pushKvInt(&mut out, "ownership_count", size(&inp.contributions.ownership));
-    for ow in &inp.contributions.ownership { dO = pushKvLine(&mut out, "ownership", ow); };
-    d29 = pushKvInt(&mut out, "instances_count", size(&inp.contributions.instances));
-    for ins in &inp.contributions.instances { dIn = pushKvLine(&mut out, "instance", ins); };
-    d30 = pushKvInt(&mut out, "conversions_count", size(&inp.contributions.conversions));
-    for cv in &inp.contributions.conversions { dCv = pushKvLine(&mut out, "conversion", cv); };
-    d31 = pushKvInt(&mut out, "specializations_count", size(&inp.contributions.specializations));
-    for sp in &inp.contributions.specializations { dSp = pushKvLine(&mut out, "specialization", sp); };
+    d26 = pushKvList(&mut out, "types_count", "type", &inp.contributions.types);
+    d27 = pushKvList(&mut out, "impls_count", "impl", &inp.contributions.impls);
+    d28 = pushKvList(&mut out, "ownership_count", "ownership", &inp.contributions.ownership);
+    d29 = pushKvList(&mut out, "instances_count", "instance", &inp.contributions.instances);
+    d30 = pushKvList(&mut out, "conversions_count", "conversion", &inp.contributions.conversions);
+    d31 = pushKvList(&mut out, "specializations_count", "specialization", &inp.contributions.specializations);
     d32 = pushKvInt(&mut out, "dep_generations_count", size(&inp.contributions.depGenerations));
     for dg in &inp.contributions.depGenerations {
-        dDg0 = out.pushStrView("dep_generation=");
-        dDg1 = pushEscapedKvValue(&mut out, &dg.pkg);
-        dDg2 = out.pushStrView("::");
-        dDg3 = pushEscapedKvValue(&mut out, &dg.modu);
-        dDg4 = out.pushByte(toByte(32));
-        dDg5 = pushEscapedKvValue(&mut out, &dg.digest);
-        dDg6 = out.pushByte(toByte(10));
+        dv = clone(dg.pkg).concatStr(cc).concat(&dg.modu).concatStr(sp).concat(&dg.digest);
+        dDg = pushKvLine(&mut out, "dep_generation", &dv);
     };
 
     d33 = pushKvInt(&mut out, "assumptions_count", size(&inp.assumptions));
     for a in &inp.assumptions {
-        dA0 = out.pushStrView("assumption=");
-        dA1 = pushEscapedKvValue(&mut out, &a.unitPkg);
-        dA2 = out.pushStrView("::");
-        dA3 = pushEscapedKvValue(&mut out, &a.unitMod);
-        dA4 = out.pushByte(toByte(32));
-        dA5 = pushEscapedKvValue(&mut out, &a.fnName);
-        dA6 = out.pushByte(toByte(32));
-        dA7 = pushEscapedKvValue(&mut out, &a.kind);
-        dA8 = out.pushByte(toByte(32));
-        dA9 = pushIntDigits(&mut out, a.line);
-        dA10 = out.pushByte(toByte(58));
-        dA11 = pushIntDigits(&mut out, a.col);
-        dA12 = out.pushByte(toByte(32));
-        dA13 = pushEscapedKvValue(&mut out, &a.detail);
-        dA14 = out.pushByte(toByte(10));
+        av = clone(a.unitPkg)
+            .concatStr(cc)
+            .concat(&a.unitMod)
+            .concatStr(sp)
+            .concat(&a.fnName)
+            .concatStr(sp)
+            .concat(&a.kind)
+            .concatStr(sp)
+            .concat(String::fromInt(a.line))
+            .concatStr(":")
+            .concat(String::fromInt(a.col))
+            .concatStr(sp)
+            .concat(&a.detail);
+        dA = pushKvLine(&mut out, "assumption", &av);
     };
 
     // Embed full authenticated resolver inventory (module/file inventory, collapse, policy, re-export origins).
     resEncoded = serializeResolverFacts(&inp.resolver);
     d34 = pushKvLine(&mut out, "resolver_payload", &resEncoded);
+    // Embed exact length-prefixed composition contributions (SHA-256 == composition_digest) and attributed assumptions.
+    contribEncoded = serializeGlobalContributions(&inp.contributions);
+    d35 = pushKvLine(&mut out, "contributions_payload", &contribEncoded);
+    asmEncoded = serializeAssumptionsPayload(&inp.assumptions);
+    d36 = pushKvLine(&mut out, "assumptions_payload", &asmEncoded);
+    // Embed exact checked export records so source-free consumers can reload and re-verify every export.
+    for chkEncoded in &inp.exportCheckedLines {
+        d37 = pushKvLine(&mut out, "export_checked", chkEncoded);
+    };
+    return out;
+};
+
+fn parseNativeModeTag(s: &String) -> Option<NativeMode> ~ {
+    if s.eqStr("owned") { return Option::Some { value: NativeMode::Owned }; };
+    if s.eqStr("shared") { return Option::Some { value: NativeMode::Shared }; };
+    if s.eqStr("update") { return Option::Some { value: NativeMode::Update }; };
+    return Option::None;
+};
+
+fn serializeAssumptionsPayload(xs: &List<AttributedAssumption>) -> String ~ {
+    out = String { bytes: List::withCapacity(256) };
+    atom(&mut out, "tersus-assumptions-v1");
+    integer(&mut out, size(xs));
+    for a in xs {
+        atom(&mut out, a.unitPkg.asStr());
+        atom(&mut out, a.unitMod.asStr());
+        atom(&mut out, a.fnName.asStr());
+        atom(&mut out, a.kind.asStr());
+        integer(&mut out, a.line);
+        integer(&mut out, a.col);
+        atom(&mut out, a.detail.asStr());
+    };
     return out;
 };
 
@@ -319,36 +367,6 @@ fn verifyExistingImmutableRecord(
     };
 };
 
-// Ensure `path` exists and durably fsync every newly created directory plus its pre-existing parent.
-fn ensureDirDurable(path: &String) -> Bool ~ {
-    target = absPath(path);
-    let missing: List<String> = [];
-    cur = clone(target);
-    steps = 0;
-    while !isDir(&cur) && steps < 256
-        [{ affirm steps >= 0; affirm steps <= 256; }]
-        shrinks 256 - steps
-    {
-        missing.push(clone(cur));
-        parent = dirName(&cur);
-        if parent = cur {
-            steps = 256;
-        } else {
-            cur = parent;
-            steps = steps + 1;
-        };
-    };
-    if size(&missing) = 0 {
-        return isDir(&target);
-    };
-    if !ensureDir(&target) { return false; };
-    for i in 0..size(&missing) {
-        if !fsyncDir(&get(missing, i)) { return false; };
-    };
-    if isDir(&cur) && !fsyncDir(&cur) { return false; };
-    return true;
-};
-
 // Atomically publish an immutable library artifact record into `<storeRoot>/records/<artifactKey>/`.
 // Never overwrites an existing immutable key; stages exclusively, fsyncs both files + staging dir,
 // and publishes via atomic directory rename + parent dir fsync.
@@ -361,6 +379,15 @@ fn publishLibraryArtifact(
         return publishErr(String::fromStr("publish refused: object bytes do not match audited object SHA-256/size"));
     };
     manifestText = renderArtifactManifest(inp);
+    if size(&manifestText.bytes) > 16777216 {
+        return publishErr(String::fromStr("publish refused: rendered manifest exceeds 16 MiB reader limit"));
+    };
+    for chkEncoded in &inp.exportCheckedLines {
+        rtRes = parseCheckedExportRaw(chkEncoded, &inp.runtimeSha);
+        if rtRes is Result::Err {
+            return publishErr("publish refused: checked export failed reader round-trip verification: ".concatString(&(rtRes as Result::Err).error));
+        };
+    };
     artifactKey = sha256String(&manifestText);
     if size(&artifactKey.bytes) != 64 {
         return publishErr(String::fromStr("publish refused: could not compute artifact key digest"));
@@ -368,8 +395,8 @@ fn publishLibraryArtifact(
 
     recordsDir = joinPathStr(storeRoot, "records");
     stagingRoot = joinPathStr(storeRoot, "staging");
-    if !ensureDirDurable(storeRoot) || !ensureDirDurable(&recordsDir) || !ensureDirDurable(&stagingRoot) || !fsyncDir(storeRoot) {
-        return publishErr("publish refused: could not durably create private artifact store directories under ".concatString(storeRoot));
+    if !ensureDir(&recordsDir) || !ensureDir(&stagingRoot) {
+        return publishErr("publish refused: could not create private artifact store directories under ".concatString(storeRoot));
     };
 
     finalDir = joinPath(&recordsDir, &artifactKey);
@@ -408,9 +435,7 @@ fn publishLibraryArtifact(
         };
         return publishErr("publish refused: atomic rename failed for artifact key ".concatString(&artifactKey));
     };
-    if !fsyncDir(&recordsDir) {
-        return publishErr("publish refused: could not fsync records directory for artifact key ".concatString(&artifactKey));
-    };
+    dSyncParent = fsyncDir(&recordsDir);
 
     return PublishResult {
         ok: true,
@@ -490,4 +515,1264 @@ fn verifyPublishedArtifact(
     aud = auditRelocObjectPath(&objPath, expectedExportSyms, &allowedUndef);
     if !aud.ok { return Result::Err { error: aud.error }; };
     return Result::Ok { value: aud };
+};
+
+fn isLowerHex64(s: &String) -> Bool ~ {
+    if size(&s.bytes) != 64 { return false; };
+    for b in &s.bytes {
+        c = toInt(b);
+        isDig = c >= 48 && c <= 57;
+        isHex = c >= 97 && c <= 102;
+        if !isDig && !isHex { return false; };
+    };
+    return true;
+};
+
+fn unescapeKvValue<'a>(v: &Str<'a>) -> Result<String, String> ~ {
+    n = v.bytes.len;
+    out = String { bytes: List::withCapacity(n) };
+    i = 0;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = v.bytes.len; }] ~ {
+        b = toInt(v.get(i));
+        if b = 92 {
+            if i >= n - 1 {
+                return Result::Err { error: String::fromStr("manifest: truncated escape sequence") };
+            };
+            nxt = toInt(v.get(i + 1));
+            if nxt = 92 {
+                d0 = out.pushByte(toByte(92));
+            } else if nxt = 110 {
+                d1 = out.pushByte(toByte(10));
+            } else if nxt = 114 {
+                d2 = out.pushByte(toByte(13));
+            } else {
+                return Result::Err { error: String::fromStr("manifest: invalid escape sequence") };
+            };
+            i = i + 2;
+        } else {
+            d3 = out.pushByte(toByte(b));
+            i = i + 1;
+        };
+    };
+    return Result::Ok { value: out };
+};
+
+fn parseStrictIntStr<'a>(s: &Str<'a>) -> Option<Int> ~ {
+    n = s.bytes.len;
+    if n = 0 || n > 19 { return Option::None; };
+    neg = false;
+    start = 0;
+    if toInt(s.get(0)) = 45 {
+        neg = true;
+        start = 1;
+        if n = 1 { return Option::None; };
+    };
+    val = 0;
+    i = start;
+    while i < n [{ affirm i >= start; affirm i <= n; affirm n = s.bytes.len; affirm val >= 0; }] ~ {
+        c = toInt(s.get(i));
+        if c < 48 || c > 57 { return Option::None; };
+        if val > 922337203685477580 { return Option::None; };
+        d = c - 48;
+        if val = 922337203685477580 && d > 7 { return Option::None; };
+        val = val * 10 + d;
+        i = i + 1;
+    };
+    resVal = if neg { 0 - val } else { val };
+    return Option::Some { value: resVal };
+};
+
+fn parseStrictInt(s: &String) -> Option<Int> ~ {
+    sv = s.asStr();
+    return parseStrictIntStr(&sv);
+};
+
+struct RecordReader {
+    pub pos: Int,
+    pub steps: Int,
+    pub maxSteps: Int,
+    pub ok: Bool,
+    pub error: String
+};
+
+fn newRecordReader(maxSteps: Int) -> RecordReader ~ {
+    return RecordReader { pos: 0, steps: 0, maxSteps: maxSteps, ok: true, error: String::new() };
+};
+
+fn rrFail(r: &mut RecordReader, msg: Str<'static>) -> Int writes(r) ~ {
+    if (*r).ok {
+        (*r).ok = false;
+        (*r).error = msg.toString();
+    };
+    return 0;
+};
+
+fn rrFailStr(r: &mut RecordReader, msg: String) -> Int writes(r) ~ {
+    if (*r).ok {
+        (*r).ok = false;
+        (*r).error = msg;
+    };
+    return 0;
+};
+
+fn readAtom(r: &mut RecordReader, data: &String, maxLen: Int) -> String writes(r) ~ {
+    if !(*r).ok { return String::new(); };
+    if (*r).steps >= (*r).maxSteps {
+        d = rrFail(r, "native package reader: record step limit exceeded");
+        return String::new();
+    };
+    (*r).steps = (*r).steps +| 1;
+    n = size(&data.bytes);
+    if (*r).pos < 0 || (*r).pos >= n {
+        d = rrFail(r, "native package reader: unexpected end of record");
+        return String::new();
+    };
+    colon = data.find(toByte(58), (*r).pos);
+    if colon <= (*r).pos || colon >= n {
+        d = rrFail(r, "native package reader: malformed atom length prefix");
+        return String::new();
+    };
+    lenView = data.sub((*r).pos, colon);
+    lenOpt = parseStrictIntStr(&lenView);
+    if lenOpt is Option::None {
+        d = rrFail(r, "native package reader: invalid atom length");
+        return String::new();
+    };
+    aLen = (lenOpt as Option::Some).value;
+    start = colon + 1;
+    if aLen < 0 || aLen > maxLen || aLen > n - start {
+        d = rrFail(r, "native package reader: atom length out of bounds");
+        return String::new();
+    };
+    val = data.sub(start, start + aLen).toString();
+    (*r).pos = start + aLen;
+    return val;
+};
+
+fn readIntAtom(r: &mut RecordReader, data: &String) -> Int writes(r) ~ {
+    if !(*r).ok { return 0; };
+    aVal = readAtom(r, data, 32);
+    if !(*r).ok { return 0; };
+    vOpt = parseStrictInt(&aVal);
+    if vOpt is Option::None {
+        d = rrFail(r, "native package reader: malformed integer atom");
+        return 0;
+    };
+    return (vOpt as Option::Some).value;
+};
+
+fn readBoundedCount(r: &mut RecordReader, data: &String, maxCount: Int) -> Int writes(r)
+    [{}]
+    [{ affirm return >= 0; }] ~ {
+    if !(*r).ok { return 0; };
+    c = readIntAtom(r, data);
+    if !(*r).ok { return 0; };
+    if c < 0 || c > maxCount {
+        d = rrFail(r, "native package reader: count out of bounds");
+        return 0;
+    };
+    return c;
+};
+
+fn readAtomList(r: &mut RecordReader, data: &String, maxCount: Int, maxLen: Int) -> List<String> writes(r) ~ {
+    c = readBoundedCount(r, data, maxCount);
+    let out: List<String> = List::withCapacity(c);
+    for i in 0..c {
+        if !(*r).ok { return out; };
+        out.push(readAtom(r, data, maxLen));
+    };
+    return out;
+};
+
+fn readResolverReexport(r: &mut RecordReader, data: &String) -> ResolverReexport writes(r) ~ {
+    ln = readAtom(r, data, 512);
+    op = readAtom(r, data, 256);
+    om = readAtom(r, data, 512);
+    of = readAtom(r, data, 256);
+    on = readAtom(r, data, 512);
+    return ResolverReexport {
+        localName: ln,
+        originPkg: op,
+        hasOriginMod: size(&om.bytes) > 0,
+        originMod: om,
+        originFile: of,
+        originName: on
+    };
+};
+
+fn readResolverFile(r: &mut RecordReader, data: &String) -> ResolverFile writes(r) ~ {
+    fStem = readAtom(r, data, 256);
+    decls = readAtomList(r, data, 4096, 512);
+    nRe = readBoundedCount(r, data, 4096);
+    let rRes: List<ResolverReexport> = List::withCapacity(nRe);
+    for ri in 0..nRe {
+        if !(*r).ok { return ResolverFile { stem: fStem, decls: decls, reexports: rRes }; };
+        rRes.push(readResolverReexport(r, data));
+    };
+    return ResolverFile { stem: fStem, decls: decls, reexports: rRes };
+};
+
+fn readResolverModule(r: &mut RecordReader, data: &String) -> ResolverModule writes(r) ~ {
+    mPkg = readAtom(r, data, 256);
+    mMod = readAtom(r, data, 512);
+    colTag = readAtom(r, data, 32);
+    if (*r).ok && !colTag.eqStr("collapsed") && !colTag.eqStr("expanded") {
+        d = rrFail(r, "native package reader: invalid collapse tag");
+    };
+    colStem = readAtom(r, data, 256);
+    nFiles = readBoundedCount(r, data, 1024);
+    let rFiles: List<ResolverFile> = List::withCapacity(nFiles);
+    for fi in 0..nFiles {
+        if !(*r).ok {
+            return ResolverModule { pkg: mPkg, hasMod: size(&mMod.bytes) > 0, modu: mMod, collapsed: colTag.eqStr("collapsed"), collapsedStem: colStem, files: rFiles };
+        };
+        rFiles.push(readResolverFile(r, data));
+    };
+    return ResolverModule {
+        pkg: mPkg,
+        hasMod: size(&mMod.bytes) > 0,
+        modu: mMod,
+        collapsed: colTag.eqStr("collapsed"),
+        collapsedStem: colStem,
+        files: rFiles
+    };
+};
+
+fn readResolverPkg(r: &mut RecordReader, data: &String) -> ResolverPkg writes(r) ~ {
+    pName = readAtom(r, data, 256);
+    preTag = readAtom(r, data, 32);
+    if (*r).ok && !preTag.eqStr("no-prelude") && !preTag.eqStr("with-prelude") {
+        d = rrFail(r, "native package reader: invalid prelude policy tag");
+    };
+    cores = readAtomList(r, data, 1024, 256);
+    rfs = readAtomList(r, data, 1024, 256);
+    mns = readAtomList(r, data, 2048, 512);
+    nMods = readBoundedCount(r, data, 2048);
+    let mods: List<ResolverModule> = List::withCapacity(nMods);
+    for mi in 0..nMods {
+        if !(*r).ok {
+            return ResolverPkg { name: pName, root: String::new(), noPrelude: preTag.eqStr("no-prelude"), coreModules: cores, rootFiles: rfs, modNames: mns, modules: mods };
+        };
+        mods.push(readResolverModule(r, data));
+    };
+    return ResolverPkg {
+        name: pName,
+        root: String::new(),
+        noPrelude: preTag.eqStr("no-prelude"),
+        coreModules: cores,
+        rootFiles: rfs,
+        modNames: mns,
+        modules: mods
+    };
+};
+
+fn parseResolverFacts(data: &String) -> Result<ResolverInventory, String> ~ {
+    r = newRecordReader(262144);
+    tag = readAtom(&mut r, data, 64);
+    if !r.ok { return Result::Err { error: r.error }; };
+    if !tag.eqStr("tersus-resolver-facts-v1") {
+        return Result::Err { error: String::fromStr("native package reader: unsupported resolver facts version") };
+    };
+    nPkgs = readBoundedCount(&mut r, data, 1024);
+    let pkgs: List<ResolverPkg> = List::withCapacity(nPkgs);
+    for pi in 0..nPkgs {
+        if !r.ok { return Result::Err { error: r.error }; };
+        pkgs.push(readResolverPkg(&mut r, data));
+    };
+    if !r.ok { return Result::Err { error: r.error }; };
+    if r.pos != size(&data.bytes) {
+        return Result::Err { error: String::fromStr("native package reader: trailing bytes in resolver payload") };
+    };
+    return Result::Ok { value: ResolverInventory { packages: pkgs } };
+};
+
+fn parseGlobalContributions(data: &String, expectedDigest: &String) -> Result<GlobalContributions, String> ~ {
+    if sha256String(data) != *expectedDigest {
+        return Result::Err { error: String::fromStr("native package reader: contributions payload SHA-256 mismatch") };
+    };
+    r = newRecordReader(262144);
+    tag = readAtom(&mut r, data, 64);
+    if !r.ok { return Result::Err { error: r.error }; };
+    if !tag.eqStr("tersus-global-contributions-v1") {
+        return Result::Err { error: String::fromStr("native package reader: unsupported contributions payload version") };
+    };
+    nLang = readBoundedCount(&mut r, data, 4096);
+    let langItems: List<GlobalLangItem> = List::withCapacity(nLang);
+    for li in 0..nLang {
+        if !r.ok { return Result::Err { error: r.error }; };
+        a = readAtom(&mut r, data, 256);
+        c = readAtom(&mut r, data, 1024);
+        langItems.push(GlobalLangItem { attr: a, canonicalName: c });
+    };
+    types = readAtomList(&mut r, data, 16384, 2048);
+    impls = readAtomList(&mut r, data, 32768, 2048);
+    own = readAtomList(&mut r, data, 16384, 4096);
+    inst = readAtomList(&mut r, data, 32768, 4096);
+    conv = readAtomList(&mut r, data, 16384, 4096);
+    spec = readAtomList(&mut r, data, 32768, 2048);
+    nDep = readBoundedCount(&mut r, data, 4096);
+    let deps: List<GlobalDepGen> = List::withCapacity(nDep);
+    for di in 0..nDep {
+        if !r.ok { return Result::Err { error: r.error }; };
+        p = readAtom(&mut r, data, 256);
+        m = readAtom(&mut r, data, 512);
+        dg = readAtom(&mut r, data, 128);
+        deps.push(GlobalDepGen { pkg: p, modu: m, digest: dg });
+    };
+    if !r.ok { return Result::Err { error: r.error }; };
+    if r.pos != size(&data.bytes) {
+        return Result::Err { error: String::fromStr("native package reader: trailing bytes in contributions payload") };
+    };
+    return Result::Ok { value: GlobalContributions {
+        langItems: langItems,
+        types: types,
+        impls: impls,
+        ownership: own,
+        instances: inst,
+        conversions: conv,
+        specializations: spec,
+        depGenerations: deps,
+        digest: clone(*expectedDigest)
+    } };
+};
+
+fn parseAssumptionsPayload(data: &String) -> Result<List<AttributedAssumption>, String> ~ {
+    r = newRecordReader(65536);
+    tag = readAtom(&mut r, data, 64);
+    if !r.ok { return Result::Err { error: r.error }; };
+    if !tag.eqStr("tersus-assumptions-v1") {
+        return Result::Err { error: String::fromStr("native package reader: unsupported assumptions payload version") };
+    };
+    n = readBoundedCount(&mut r, data, 8192);
+    let out: List<AttributedAssumption> = List::withCapacity(n);
+    for i in 0..n {
+        if !r.ok { return Result::Err { error: r.error }; };
+        up = readAtom(&mut r, data, 256);
+        um = readAtom(&mut r, data, 512);
+        fnm = readAtom(&mut r, data, 1024);
+        k = readAtom(&mut r, data, 64);
+        ln = readIntAtom(&mut r, data);
+        cl = readIntAtom(&mut r, data);
+        dt = readAtom(&mut r, data, 8192);
+        out.push(AttributedAssumption {
+            unitPkg: up,
+            unitMod: um,
+            fnName: fnm,
+            kind: k,
+            detail: dt,
+            line: ln,
+            col: cl
+        });
+    };
+    if !r.ok { return Result::Err { error: r.error }; };
+    if r.pos != size(&data.bytes) {
+        return Result::Err { error: String::fromStr("native package reader: trailing bytes in assumptions payload") };
+    };
+    return Result::Ok { value: out };
+};
+
+struct LoadedNativeExport {
+    pub checked: CheckedInterface,
+    pub native: NativeInterface,
+    pub expectation: ImportExpectation
+};
+
+struct LoadedNativePackage {
+    pub packageName: String,
+    pub artifactKey: String,
+    pub objectPath: String,
+    pub objectSha: String,
+    pub objectBytes: String,
+    pub resolver: ResolverInventory,
+    pub contributions: GlobalContributions,
+    pub assumptions: List<AttributedAssumption>,
+    pub obligations: ObligationSummary,
+    pub exports: List<LoadedNativeExport>
+};
+
+fn readLifetime(r: &mut RecordReader, data: &String, decl: &String) -> Lifetime writes(r) ~ {
+    tag = readAtom(r, data, 32);
+    if !(*r).ok { return Lifetime::LScoped; };
+    if tag.eqStr("lscoped") { return Lifetime::LScoped; };
+    if tag.eqStr("lstatic") { return Lifetime::LStatic; };
+    if tag.eqStr("lparam") {
+        nm = readAtom(r, data, 128);
+        return Lifetime::LParam { name: nm };
+    };
+    d = rrFailStr(r, "native package reader: invalid lifetime tag in ".concatString(decl));
+    return Lifetime::LScoped;
+};
+
+fn readBoundaryType(r: &mut RecordReader, data: &String, decl: &String, depth: Int) -> Type writes(r) ~ {
+    if !(*r).ok { return Type::TInt; };
+    if depth > 32 {
+        d = rrFailStr(r, "native package reader: boundary type nesting limit exceeded in ".concatString(decl));
+        return Type::TInt;
+    };
+    tag = readAtom(r, data, 64);
+    if !(*r).ok { return Type::TInt; };
+    if tag.eqStr("int") { return Type::TInt; };
+    if tag.eqStr("bool") { return Type::TBool; };
+    if tag.eqStr("byte") { return Type::TByte; };
+    if tag.eqStr("word") {
+        wVal = readAtom(r, data, 32);
+        if !(*r).ok { return Type::TInt; };
+        wk = wordKindFromWire(&wVal);
+        if wk is Option::None {
+            d = rrFailStr(r, "native package reader: invalid word kind in ".concatString(decl));
+            return Type::TInt;
+        };
+        return Type::TWord { kind: (wk as Option::Some).value };
+    };
+    if tag.eqStr("float") {
+        fVal = readAtom(r, data, 32);
+        if !(*r).ok { return Type::TInt; };
+        fk = floatKindFromWire(&fVal);
+        if fk is Option::None || !isSupportedFloatKind((fk as Option::Some).value) {
+            d = rrFailStr(r, "native package reader: invalid float kind in ".concatString(decl));
+            return Type::TInt;
+        };
+        return Type::TFloat { kind: (fk as Option::Some).value };
+    };
+    if tag.eqStr("addr") {
+        inTy = readBoundaryType(r, data, decl, depth +| 1);
+        return Type::TAddr { inner: Box::new(inTy) };
+    };
+    if tag.eqStr("block-system") {
+        inTy = readBoundaryType(r, data, decl, depth +| 1);
+        return Type::TBlock { inner: Box::new(inTy), region: Region::RSystem };
+    };
+    if tag.eqStr("ref") {
+        lt = readLifetime(r, data, decl);
+        inTy = readBoundaryType(r, data, decl, depth +| 1);
+        return Type::TRef { inner: Box::new(inTy), lt: lt };
+    };
+    if tag.eqStr("mutref") {
+        lt = readLifetime(r, data, decl);
+        inTy = readBoundaryType(r, data, decl, depth +| 1);
+        return Type::TMutRef { inner: Box::new(inTy), lt: lt };
+    };
+    if tag.eqStr("tuple") {
+        n = readBoundedCount(r, data, 64);
+        let elems: List<Type> = List::withCapacity(n);
+        for i in 0..n {
+            if !(*r).ok { return Type::TTuple { elems: elems }; };
+            elems.push(readBoundaryType(r, data, decl, depth +| 1));
+        };
+        return Type::TTuple { elems: elems };
+    };
+    if tag.eqStr("array") {
+        lenVal = readIntAtom(r, data);
+        if !(*r).ok { return Type::TInt; };
+        if lenVal < 0 {
+            d = rrFailStr(r, "native package reader: negative array length in ".concatString(decl));
+            return Type::TInt;
+        };
+        elTy = readBoundaryType(r, data, decl, depth +| 1);
+        return Type::TArray { elem: Box::new(elTy), size: Size::SConst { n: lenVal } };
+    };
+    if tag.eqStr("list-int-system") {
+        return canonicalSystemListIntType();
+    };
+    if tag.eqStr("struct") {
+        base = readAtom(r, data, 512);
+        n = readBoundedCount(r, data, 64);
+        let args: List<GenericArg<Type>> = List::withCapacity(n);
+        for i in 0..n {
+            if !(*r).ok { return Type::TInt; };
+            lt = readLifetime(r, data, decl);
+            args.push(GenericArg::LifetimeArg { lt: lt });
+        };
+        return Type::TNamed { defId: 0 - 1, base: base, args: args };
+    };
+    d = rrFailStr(r, "native package reader: unsupported boundary type tag in ".concatString(decl));
+    return Type::TInt;
+};
+
+fn readOutlivesList(r: &mut RecordReader, data: &String, decl: &String) -> List<LifetimeOutlives> writes(r) ~ {
+    n = readBoundedCount(r, data, 256);
+    let out: List<LifetimeOutlives> = List::withCapacity(n);
+    for i in 0..n {
+        if !(*r).ok { return out; };
+        lhs = readLifetime(r, data, decl);
+        rhs = readLifetime(r, data, decl);
+        out.push(LifetimeOutlives { lhs: lhs, rhs: rhs });
+    };
+    return out;
+};
+
+fn readBoundaryStructs(r: &mut RecordReader, data: &String, decl: &String) -> List<BoundaryStruct> writes(r) ~ {
+    n = readBoundedCount(r, data, 256);
+    let out: List<BoundaryStruct> = List::withCapacity(n);
+    for i in 0..n {
+        if !(*r).ok { return out; };
+        nm = readAtom(r, data, 512);
+        dn = readAtom(r, data, 256);
+        pk = readAtom(r, data, 256);
+        md = readAtom(r, data, 512);
+        fs = readAtom(r, data, 256);
+        cpInt = readIntAtom(r, data);
+        if (*r).ok && cpInt != 0 && cpInt != 1 {
+            d = rrFailStr(r, "native package reader: invalid struct copy flag in ".concatString(decl));
+            return out;
+        };
+        lps = readAtomList(r, data, 64, 128);
+        ols = readOutlivesList(r, data, decl);
+        nf = readBoundedCount(r, data, 256);
+        let fields: List<BoundaryField> = List::withCapacity(nf);
+        for fi in 0..nf {
+            if !(*r).ok { return out; };
+            fnm = readAtom(r, data, 256);
+            pbInt = readIntAtom(r, data);
+            if (*r).ok && pbInt != 0 && pbInt != 1 {
+                d = rrFailStr(r, "native package reader: invalid field pub flag in ".concatString(decl));
+                return out;
+            };
+            fty = readBoundaryType(r, data, decl, 0);
+            fields.push(BoundaryField { name: fnm, ty: fty, isPub: pbInt = 1 });
+        };
+        out.push(BoundaryStruct {
+            name: nm,
+            displayName: dn,
+            pkg: pk,
+            modu: md,
+            fileStem: fs,
+            lifetimeParams: lps,
+            outlives: ols,
+            fields: fields,
+            isCopy: cpInt = 1
+        });
+    };
+    return out;
+};
+
+fn readWriteTargets(r: &mut RecordReader, data: &String) -> List<WriteTarget> writes(r) ~ {
+    n = readBoundedCount(r, data, 256);
+    let out: List<WriteTarget> = List::withCapacity(n);
+    for i in 0..n {
+        if !(*r).ok { return out; };
+        pSlot = readIntAtom(r, data);
+        fld = readAtom(r, data, 256);
+        out.push(WriteTarget { param: pSlot, field: fld });
+    };
+    return out;
+};
+
+fn readNativePass(r: &mut RecordReader, data: &String, decl: &String) -> NativePass writes(r) ~ {
+    tag = readAtom(r, data, 32);
+    if !(*r).ok { return NativePass::Indirect; };
+    if tag.eqStr("direct") {
+        lVal = readAtom(r, data, 128);
+        return NativePass::Direct { llvm: lVal };
+    };
+    if tag.eqStr("indirect") { return NativePass::Indirect; };
+    if tag.eqStr("shared") { return NativePass::Shared; };
+    if tag.eqStr("update") { return NativePass::Update; };
+    d = rrFailStr(r, "native package reader: invalid native pass tag in ".concatString(decl));
+    return NativePass::Indirect;
+};
+
+fn readSupportEdges(r: &mut RecordReader, data: &String, decl: &String) -> List<NativeSupportEdge> writes(r) ~ {
+    n = readBoundedCount(r, data, 256);
+    let out: List<NativeSupportEdge> = List::withCapacity(n);
+    for i in 0..n {
+        if !(*r).ok { return out; };
+        owner = readAtom(r, data, 512);
+        roleStr = readAtom(r, data, 64);
+        role = NativeSupportRole::DropInPlace;
+        if roleStr.eqStr("drop-in-place") { role = NativeSupportRole::DropInPlace; }
+        else if roleStr.eqStr("clone-call") { role = NativeSupportRole::CloneCall; }
+        else if roleStr.eqStr("deref-call") { role = NativeSupportRole::DerefCall; }
+        else {
+            d = rrFailStr(r, "native package reader: invalid support role in ".concatString(decl));
+            return out;
+        };
+        recStr = readAtom(r, data, 64);
+        recv = NativeSupportReceiver::InPlaceOwnedPtr;
+        if recStr.eqStr("in-place-owned-ptr") { recv = NativeSupportReceiver::InPlaceOwnedPtr; }
+        else if recStr.eqStr("shared-ref-ptr") { recv = NativeSupportReceiver::SharedRefPtr; }
+        else if recStr.eqStr("direct") {
+            dl = readAtom(r, data, 128);
+            recv = NativeSupportReceiver::DirectValue { llvm: dl };
+        } else {
+            d = rrFailStr(r, "native package reader: invalid support receiver in ".concatString(decl));
+            return out;
+        };
+        rp = readNativePass(r, data, decl);
+        linkStr = readAtom(r, data, 64);
+        if !(*r).ok { return out; };
+        if !linkStr.eqStr("co-located-internal") {
+            d = rrFailStr(r, "native package reader: unsupported cross-object support linkage in ".concatString(decl));
+            return out;
+        };
+        edge = NativeSupportEdge {
+            ownerType: owner,
+            role: role,
+            receiver: recv,
+            resultPass: rp,
+            linkage: NativeSupportLinkage::CoLocatedInternal
+        };
+        vEdge = validNativeSupportEdge(&edge);
+        if vEdge is Result::Err {
+            d = rrFailStr(r, (vEdge as Result::Err).error);
+            return out;
+        };
+        out.push(edge);
+    };
+    return out;
+};
+
+fn readCheckedExportParams(r: &mut RecordReader, data: &String, decl: &String) -> List<SelectedParam> writes(r) ~ {
+    nParams = readBoundedCount(r, data, 256);
+    let params: List<SelectedParam> = List::withCapacity(nParams);
+    for pi in 0..nParams {
+        if !(*r).ok { return params; };
+        loc = readIntAtom(r, data);
+        pn = readAtom(r, data, 256);
+        pTy = readBoundaryType(r, data, decl, 0);
+        pmStr = readAtom(r, data, 32);
+        if !(*r).ok { return params; };
+        mOpt = parseNativeModeTag(&pmStr);
+        if mOpt is Option::None {
+            d = rrFailStr(r, "native package reader: invalid parameter mode in ".concatString(decl));
+            return params;
+        };
+        pMode = (mOpt as Option::Some).value;
+        pLt = readLifetime(r, data, decl);
+        params.push(SelectedParam { local: loc, name: pn, ty: pTy, mode: pMode, lt: pLt });
+    };
+    return params;
+};
+
+fn readBoundedIntList(r: &mut RecordReader, data: &String, maxCount: Int) -> List<Int> writes(r) ~ {
+    n = readBoundedCount(r, data, maxCount);
+    let out: List<Int> = List::withCapacity(n);
+    for i in 0..n {
+        if !(*r).ok { return out; };
+        out.push(readIntAtom(r, data));
+    };
+    return out;
+};
+
+fn readCheckedExportBindings(r: &mut RecordReader, data: &String) -> List<SelectedParamBinding> writes(r) ~ {
+    nBind = readBoundedCount(r, data, 256);
+    let bindings: List<SelectedParamBinding> = List::withCapacity(nBind);
+    for bi in 0..nBind {
+        if !(*r).ok { return bindings; };
+        bn = readAtom(r, data, 256);
+        bp = readIntAtom(r, data);
+        bindings.push(SelectedParamBinding { name: bn, param: bp });
+    };
+    return bindings;
+};
+
+fn readCheckedExportArena(r: &mut RecordReader, data: &String, decl: &String) -> List<AstNode> writes(r) ~ {
+    nArena = readBoundedCount(r, data, 16384);
+    let arena: List<AstNode> = List::withCapacity(nArena);
+    for ai in 0..nArena {
+        if !(*r).ok { return arena; };
+        aLine = readAtom(r, data, 16384);
+        if !(*r).ok { return arena; };
+        toks = tokenizeStrict(&aLine);
+        if toks.out is Option::None {
+            d = rrFailStr(r, "native package reader: malformed AST node tokens in ".concatString(decl));
+            return arena;
+        };
+        ts = (toks.out as Option::Some).value;
+        nd = nodeAt(&ts, &arena);
+        if nd.out is Option::None {
+            d = rrFailStr(r, "native package reader: malformed AST node record in ".concatString(decl));
+            return arena;
+        };
+        arena.push((nd.out as Option::Some).value);
+    };
+    return arena;
+};
+
+fn readNativeValueShape(r: &mut RecordReader, data: &String, decl: &String) -> NativeValueShape writes(r) ~ {
+    sz = readIntAtom(r, data);
+    al = readIntAtom(r, data);
+    ps = readNativePass(r, data, decl);
+    return NativeValueShape { ty: Type::TInt, layout: Layout { size: sz, align: al }, pass: ps };
+};
+
+fn readSupportEdgesMachine(r: &mut RecordReader, data: &String, decl: &String) -> List<NativeSupportEdge> writes(r) ~ {
+    n = readBoundedCount(r, data, 256);
+    let out: List<NativeSupportEdge> = List::withCapacity(n);
+    for i in 0..n {
+        if !(*r).ok { return out; };
+        owner = readAtom(r, data, 512);
+        roleStr = readAtom(r, data, 64);
+        role = NativeSupportRole::DropInPlace;
+        if roleStr.eqStr("drop-in-place") { role = NativeSupportRole::DropInPlace; }
+        else if roleStr.eqStr("clone-call") { role = NativeSupportRole::CloneCall; }
+        else if roleStr.eqStr("deref-call") { role = NativeSupportRole::DerefCall; }
+        else {
+            d = rrFailStr(r, "native package reader: invalid support role in ".concatString(decl));
+            return out;
+        };
+        recStr = readAtom(r, data, 64);
+        recv = NativeSupportReceiver::InPlaceOwnedPtr;
+        if recStr.eqStr("in-place-owned-ptr") { recv = NativeSupportReceiver::InPlaceOwnedPtr; }
+        else if recStr.eqStr("shared-ref-ptr") { recv = NativeSupportReceiver::SharedRefPtr; }
+        else if recStr.eqStr("direct-receiver") || recStr.eqStr("direct") {
+            dl = readAtom(r, data, 128);
+            recv = NativeSupportReceiver::DirectValue { llvm: dl };
+        } else {
+            d = rrFailStr(r, "native package reader: invalid support receiver in ".concatString(decl));
+            return out;
+        };
+        rp = readNativePass(r, data, decl);
+        linkStr = readAtom(r, data, 64);
+        if !(*r).ok { return out; };
+        if !linkStr.eqStr("co-located-internal") {
+            d = rrFailStr(r, "native package reader: unsupported cross-object support linkage in ".concatString(decl));
+            return out;
+        };
+        out.push(NativeSupportEdge {
+            ownerType: owner,
+            role: role,
+            receiver: recv,
+            resultPass: rp,
+            linkage: NativeSupportLinkage::CoLocatedInternal
+        });
+    };
+    return out;
+};
+
+struct ParsedShapeSupport {
+    pub shape: NativeCallShape,
+    pub support: List<NativeSupportEdge>
+};
+
+fn parseShapeSupportWire(wire: &String, decl: &String) -> Result<ParsedShapeSupport, String> ~ {
+    r = newRecordReader(4096);
+    nParams = readBoundedCount(&mut r, wire, 256);
+    let params: List<NativeValueShape> = List::withCapacity(nParams);
+    for i in 0..nParams {
+        if r.ok { params.push(readNativeValueShape(&mut r, wire, decl)); };
+    };
+    hasRes = readIntAtom(&mut r, wire);
+    resOpt = Option::None;
+    if r.ok && hasRes = 1 {
+        resOpt = Option::Some { value: readNativeValueShape(&mut r, wire, decl) };
+    };
+    sup = readSupportEdgesMachine(&mut r, wire, decl);
+    if !r.ok { return Result::Err { error: r.error }; };
+    return Result::Ok { value: ParsedShapeSupport { shape: NativeCallShape { params: params, result: resOpt }, support: sup } };
+};
+
+fn parseCheckedExportRaw(data: &String, expectedRuntimeSha: &String) -> Result<Box<LoadedNativeExport>, String> ~ {
+    r = newRecordReader(65536);
+    tag = readAtom(&mut r, data, 64);
+    if r.ok && !tag.eqStr("tersus-checked-export-v3") {
+        d0 = rrFail(&mut r, "native package reader: unsupported checked export version");
+    };
+    decl = readAtom(&mut r, data, 1024);
+    sym = readAtom(&mut r, data, 2048);
+    cfp = readAtom(&mut r, data, 128);
+    nfp = readAtom(&mut r, data, 128);
+    rwInt = readIntAtom(&mut r, data);
+    riInt = readIntAtom(&mut r, data);
+    if r.ok && ((rwInt != 0 && rwInt != 1) || (riInt != 0 && riInt != 1)) {
+        d = rrFail(&mut r, "native package reader: invalid reader flag");
+    };
+    ltParams = readAtomList(&mut r, data, 64, 128);
+    outlives = readOutlivesList(&mut r, data, &decl);
+    structs = readBoundaryStructs(&mut r, data, &decl);
+    params = readCheckedExportParams(&mut r, data, &decl);
+    resTy = readBoundaryType(&mut r, data, &decl, 0);
+    fromList = readBoundedIntList(&mut r, data, 64);
+    writesList = readWriteTargets(&mut r, data);
+    bindings = readCheckedExportBindings(&mut r, data);
+    reqNode = readIntAtom(&mut r, data);
+    ensNode = readIntAtom(&mut r, data);
+    termNode = readIntAtom(&mut r, data);
+    arena = readCheckedExportArena(&mut r, data, &decl);
+    parsedSupport = readSupportEdges(&mut r, data, &decl);
+    if r.ok && r.pos != size(&data.bytes) {
+        d1 = rrFail(&mut r, "native package reader: trailing bytes in checked export record");
+    };
+    if r.ok && sym != nativeExportSymbol(&decl) {
+        d2 = rrFailStr(&mut r, "native package reader: export symbol does not match canonical declaration ".concatString(&decl));
+    };
+    if !r.ok { return Result::Err { error: r.error }; };
+
+    checked = CheckedInterface {
+        declaration: clone(decl),
+        lifetimeParams: ltParams,
+        outlives: outlives,
+        structs: structs,
+        params: params,
+        result: resTy,
+        from: fromList,
+        writes: writesList,
+        bindings: bindings,
+        arena: arena,
+        requiresNode: reqNode,
+        ensuresNode: ensNode,
+        terminationNode: termNode,
+        readsWorld: rwInt = 1,
+        readsInput: riInt = 1
+    };
+    native = NativeInterface {
+        declaration: clone(decl),
+        symbol: sym,
+        runtime: clone(*expectedRuntimeSha),
+        shape: NativeCallShape { params: [], result: Option::None },
+        support: parsedSupport
+    };
+    expectation = ImportExpectation {
+        declaration: decl,
+        contractFingerprint: cfp,
+        nativeFingerprint: nfp
+    };
+    return Result::Ok { value: Box::new(LoadedNativeExport { checked: checked, native: native, expectation: expectation }) };
+};
+
+fn verifyLoadedExportWithE0Bytes(
+    ex: &LoadedNativeExport,
+    checkedBytes: &String,
+    nativeBytes: &String,
+    shapeSupportWire: &String
+) -> Result<NativeCallShape, String> ~ {
+    decl = &(*ex).checked.declaration;
+    if sha256String(checkedBytes) != (*ex).expectation.contractFingerprint {
+        return Result::Err { error: "native package reader: checked contract fingerprint mismatch for ".concatString(decl) };
+    };
+    ssRes = parseShapeSupportWire(shapeSupportWire, decl);
+    if ssRes is Result::Err { return Result::Err { error: (ssRes as Result::Err).error }; };
+    ss = (ssRes as Result::Ok).value;
+    if !sameNativeSupportList(&(*ex).native.support, &ss.support) {
+        return Result::Err { error: "native package reader: support convention mismatch for ".concatString(decl) };
+    };
+    if sha256String(nativeBytes) != (*ex).expectation.nativeFingerprint {
+        return Result::Err { error: "native package reader: native ABI fingerprint mismatch for ".concatString(decl) };
+    };
+    return Result::Ok { value: ss.shape };
+};
+
+struct ManifestKvReader {
+    pub ok: Bool,
+    pub error: String
+};
+
+fn kvFail(st: &mut ManifestKvReader, msg: String) -> Int writes(st) ~ {
+    if (*st).ok {
+        (*st).ok = false;
+        (*st).error = msg;
+    };
+    return 0;
+};
+
+fn kvReq(st: &mut ManifestKvReader, singletons: &HashMap<String, String>, key: Str<'static>) -> String writes(st) ~ {
+    if !(*st).ok { return String::new(); };
+    ks = key.toString();
+    idx = singletons.lookupIndex(&ks);
+    if idx < 0 {
+        d = kvFail(st, "native package manifest missing required field: ".concatString(&ks));
+        return String::new();
+    };
+    return clone(*singletons.valueRefAt(idx));
+};
+
+fn kvReqInt(st: &mut ManifestKvReader, singletons: &HashMap<String, String>, key: Str<'static>) -> Int writes(st) ~ {
+    if !(*st).ok { return 0; };
+    sVal = kvReq(st, singletons, key);
+    if !(*st).ok { return 0; };
+    vOpt = parseStrictInt(&sVal);
+    if vOpt is Option::None {
+        d = kvFail(st, "native package manifest invalid integer field: ".concat(key));
+        return 0;
+    };
+    return (vOpt as Option::Some).value;
+};
+
+fn kvReqEq(st: &mut ManifestKvReader, singletons: &HashMap<String, String>, key: Str<'static>, expected: &String, errMsg: String) -> Int writes(st) ~ {
+    v = kvReq(st, singletons, key);
+    if (*st).ok && v != *expected { d = kvFail(st, errMsg); };
+    return 0;
+};
+
+struct ParsedManifest {
+    pub singletons: HashMap<String, String>,
+    pub exportSummaries: List<String>,
+    pub exportCheckedRaws: List<String>
+};
+
+fn parseManifestLines(man: &String) -> Result<ParsedManifest, String> ~ {
+    let singletons: HashMap<String, String> = HashMap::new();
+    let exportSummaries: List<String> = [];
+    let exportCheckedRaws: List<String> = [];
+    n = size(&man.bytes);
+    pos = 0;
+    lineIdx = 0;
+    headerOk = false;
+    while pos < n [{ affirm pos >= 0; affirm pos <= n; affirm n = size(man.bytes); }] ~ {
+        nl = man.find(toByte(10), pos);
+        line = man.sub(pos, nl);
+        if lineIdx = 0 {
+            if line.same("tersus-native-lib-manifest-v1") { headerOk = true; };
+        } else if !line.isEmpty() {
+            eq = line.find(toByte(61), 0);
+            if eq <= 0 || eq >= line.bytes.len {
+                return Result::Err { error: String::fromStr("native package manifest contains malformed line") };
+            };
+            kStr = line.sub(0, eq).toString();
+            vView = line.sub(eq + 1, line.bytes.len);
+            uRes = unescapeKvValue(&vView);
+            if uRes is Result::Err { return Result::Err { error: (uRes as Result::Err).error }; };
+            vVal = (uRes as Result::Ok).value;
+            if kStr.eqStr("export") {
+                exportSummaries.push(vVal);
+            } else if kStr.eqStr("export_checked") {
+                exportCheckedRaws.push(vVal);
+            } else if kStr.eqStr("defined_global") || kStr.eqStr("undefined_symbol")
+                || kStr.eqStr("lang_item") || kStr.eqStr("type") || kStr.eqStr("impl") || kStr.eqStr("ownership")
+                || kStr.eqStr("instance") || kStr.eqStr("conversion") || kStr.eqStr("specialization")
+                || kStr.eqStr("dep_generation") || kStr.eqStr("assumption")
+            {
+                // Multi-valued summary lines; canonical payloads and object symbols are authenticated separately.
+            } else {
+                if singletons.contains(&kStr) {
+                    return Result::Err { error: "native package manifest duplicate singleton field: ".concatString(&kStr) };
+                };
+                singletons.insert(kStr, vVal);
+            };
+        };
+        lineIdx = lineIdx +| 1;
+        pos = if nl < n { nl + 1 } else { n };
+    };
+    if !headerOk {
+        return Result::Err { error: String::fromStr("native package manifest missing version header") };
+    };
+    return Result::Ok { value: ParsedManifest {
+        singletons: singletons,
+        exportSummaries: exportSummaries,
+        exportCheckedRaws: exportCheckedRaws
+    } };
+};
+
+fn verifyManifestCompat(
+    singletons: &HashMap<String, String>,
+    expectedPkgName: &String,
+    artifactKey: &String,
+    expectedCompilerSha: &String,
+    expectedValidatorHash: &String,
+    expectedVerdictNs: &String,
+    expectedRuntimeSha: &String,
+    expectedClangSha: &String
+) -> String ~ {
+    st = ManifestKvReader { ok: true, error: String::new() };
+    targetVal = kvReq(&mut st, singletons, "target");
+    if st.ok && !targetVal.eqStr("linux-x86_64-elf") {
+        d0 = kvFail(&mut st, "native package target mismatch: ".concatString(&targetVal));
+    };
+    manPkg = kvReq(&mut st, singletons, "package");
+    if st.ok && manPkg != *expectedPkgName {
+        d1 = kvFail(&mut st, "native package name mismatch: requested ".concatString(expectedPkgName).concatStr(" but artifact ").concat(artifactKey).concatStr(" declares package ").concat(&manPkg));
+    };
+    d2 = kvReqEq(&mut st, singletons, "compiler_sha256", expectedCompilerSha, "native package compiler_sha256 mismatch for ".concatString(expectedPkgName));
+    d3 = kvReqEq(&mut st, singletons, "validator_hash", expectedValidatorHash, "native package validator_hash mismatch for ".concatString(expectedPkgName));
+    d4 = kvReqEq(&mut st, singletons, "verdict_ns", expectedVerdictNs, "native package verdict_ns mismatch for ".concatString(expectedPkgName));
+    d5 = kvReqEq(&mut st, singletons, "runtime_sha256", expectedRuntimeSha, "native package runtime_sha256 mismatch for ".concatString(expectedPkgName));
+    d6 = kvReqEq(&mut st, singletons, "clang_sha256", expectedClangSha, "native package clang_sha256 mismatch for ".concatString(expectedPkgName));
+    flagsVal = kvReq(&mut st, singletons, "compile_flags");
+    if st.ok && !flagsVal.eqStr("-O2 -fno-lto -ffreestanding -fno-builtin -Wno-override-module -c") {
+        d7 = kvFail(&mut st, "native package compile_flags mismatch for ".concatString(expectedPkgName).concatStr(": ").concat(&flagsVal));
+    };
+    return if st.ok { String::new() } else { st.error };
+};
+
+fn verifyManifestResolver(
+    singletons: &HashMap<String, String>,
+    expectedPkgName: &String
+) -> Result<(ResolverInventory, HashSet<String>), String> ~ {
+    st = ManifestKvReader { ok: true, error: String::new() };
+    resDig = kvReq(&mut st, singletons, "resolver_digest");
+    resPay = kvReq(&mut st, singletons, "resolver_payload");
+    if !st.ok { return Result::Err { error: st.error }; };
+    if sha256String(&resPay) != resDig {
+        return Result::Err { error: "native package resolver_payload SHA-256 mismatch for ".concatString(expectedPkgName) };
+    };
+    parsedRes = parseResolverFacts(&resPay);
+    if parsedRes is Result::Err { return Result::Err { error: (parsedRes as Result::Err).error }; };
+    resolver = (parsedRes as Result::Ok).value;
+    if resolverDigest(&resolver) != resDig {
+        return Result::Err { error: "native package resolver digest verification failed for ".concatString(expectedPkgName) };
+    };
+    let allowedPkgDecls: HashSet<String> = HashSet::new();
+    hasTargetPkgInRes = false;
+    for rp in &resolver.packages {
+        if rp.name = *expectedPkgName {
+            hasTargetPkgInRes = true;
+            for rm in &rp.modules {
+                if rm.pkg = *expectedPkgName {
+                    for rf in &rm.files {
+                        for dn in &rf.decls {
+                            canon = clone(*expectedPkgName);
+                            if rm.hasMod && size(&rm.modu.bytes) > 0 {
+                                cm = canonicalModulePath(&rm.modu);
+                                dC0 = canon.pushByte(toByte(36));
+                                dC1 = canon.pushStr(&cm);
+                            };
+                            dC2 = canon.pushByte(toByte(36));
+                            dC3 = canon.pushStr(&rf.stem);
+                            dC4 = canon.pushByte(toByte(36));
+                            dC5 = canon.pushStr(dn);
+                            allowedPkgDecls.insert(canon);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if !hasTargetPkgInRes {
+        return Result::Err { error: "native package resolver inventory missing package ".concatString(expectedPkgName) };
+    };
+    return Result::Ok { value: (resolver, allowedPkgDecls) };
+};
+
+fn parseManifestObligations(
+    singletons: &HashMap<String, String>,
+    expectedPkgName: &String,
+    nExportSummaries: Int,
+    nExportChecked: Int
+) -> Result<ObligationSummary, String> ~ {
+    st = ManifestKvReader { ok: true, error: String::new() };
+    obDig = kvReq(&mut st, singletons, "obligation_ledger_digest");
+    obExp = kvReqInt(&mut st, singletons, "obligation_exports");
+    obBod = kvReqInt(&mut st, singletons, "obligation_bodies");
+    obCov = kvReqInt(&mut st, singletons, "obligation_covered");
+    obGen = kvReqInt(&mut st, singletons, "obligation_generics");
+    obRul = kvReqInt(&mut st, singletons, "obligation_rules");
+    obWit = kvReqInt(&mut st, singletons, "obligation_witnesses");
+    obBri = kvReqInt(&mut st, singletons, "obligation_bridges");
+    obChk = kvReqInt(&mut st, singletons, "obligation_checked_frames");
+    expCount = kvReqInt(&mut st, singletons, "exports_count");
+    if !st.ok { return Result::Err { error: st.error }; };
+    if !isLowerHex64(&obDig) {
+        return Result::Err { error: String::fromStr("native package manifest invalid obligation_ledger_digest") };
+    };
+    if expCount <= 0 || expCount != nExportSummaries || expCount != nExportChecked || expCount != obExp {
+        return Result::Err { error: "native package manifest exports count mismatch for ".concatString(expectedPkgName) };
+    };
+    if obChk < expCount || obBod < 0 || obCov < 0 || obGen < 0 || obRul < 0 || obWit < 0 || obBri < 0 {
+        return Result::Err { error: "native package manifest invalid obligation ledger counts for ".concatString(expectedPkgName) };
+    };
+    return Result::Ok { value: ObligationSummary {
+        exportCount: obExp,
+        bodyCount: obBod,
+        coveredCount: obCov,
+        genericCount: obGen,
+        ruleCount: obRul,
+        witnessCount: obWit,
+        bridgeCount: obBri,
+        checkedFrameCount: obChk,
+        ledgerDigest: obDig
+    } };
+};
+
+fn expectedStructCanonical(pkg: &String, modu: &String, fileStem: &String, disp: &String) -> String ~ {
+    out = clone(*pkg);
+    if size(&modu.bytes) > 0 {
+        cm = canonicalModulePath(modu);
+        d0 = out.pushByte(toByte(36));
+        d1 = out.pushStr(&cm);
+    };
+    d2 = out.pushByte(toByte(36));
+    d3 = out.pushStr(fileStem);
+    d4 = out.pushByte(toByte(36));
+    d5 = out.pushStr(disp);
+    return out;
+};
+
+fn verifyManifestExports(
+    expectedPkgName: &String,
+    expectedRuntimeSha: &String,
+    exportSummaries: &List<String>,
+    exportCheckedRaws: &List<String>,
+    allowedPkgDecls: &HashSet<String>
+) -> Result<(List<LoadedNativeExport>, HashSet<String>), String> ~ {
+    pkgPrefix = clone(*expectedPkgName).concatStr("$");
+    let exports: List<LoadedNativeExport> = [];
+    let seenDecls: HashSet<String> = HashSet::new();
+    let expectedSymSet: HashSet<String> = HashSet::new();
+    let seenStructIdx: HashMap<String, Int> = HashMap::new();
+    let seenStructs: List<BoundaryStruct> = [];
+    nExp = size(exportCheckedRaws);
+    for ei in 0..nExp {
+        if ei < size(exportSummaries) {
+            exRes = parseCheckedExportRaw(&get(*exportCheckedRaws, ei), expectedRuntimeSha);
+            if exRes is Result::Err { return Result::Err { error: (exRes as Result::Err).error }; };
+            ex = Box::unbox((exRes as Result::Ok).value);
+            if !ex.checked.declaration.startsWith(pkgPrefix.asStr()) || !allowedPkgDecls.contains(&ex.checked.declaration) {
+                return Result::Err { error: "native package manifest export declaration does not belong to package ".concatString(expectedPkgName).concatStr(": ").concat(&ex.checked.declaration) };
+            };
+            for bs in &ex.checked.structs {
+                if bs.pkg != *expectedPkgName {
+                    return Result::Err { error: "native package manifest boundary struct does not belong to package ".concatString(expectedPkgName).concatStr(": ").concat(&bs.name) };
+                };
+                wantName = expectedStructCanonical(&bs.pkg, &bs.modu, &bs.fileStem, &bs.displayName);
+                if bs.name != wantName || !allowedPkgDecls.contains(&bs.name) {
+                    return Result::Err { error: "native package manifest boundary struct provenance does not match resolver for ".concatString(expectedPkgName).concatStr(": ").concat(&bs.name) };
+                };
+                prevIdx = seenStructIdx.lookupIndex(&bs.name);
+                if prevIdx >= 0 {
+                    si = *seenStructIdx.valueRefAt(prevIdx);
+                    if si >= 0 && si < size(&seenStructs) && !sameBoundaryStruct(&get(seenStructs, si), &bs) {
+                        return Result::Err { error: "native package manifest conflicting boundary struct definitions for ".concatString(&bs.name) };
+                    };
+                } else {
+                    seenStructIdx.insert(clone(bs.name), size(&seenStructs));
+                    seenStructs.push(clone(bs));
+                };
+            };
+            expectedSum = clone(ex.expectation.declaration)
+                .concatStr(" ")
+                .concat(&ex.native.symbol)
+                .concatStr(" ")
+                .concat(&ex.expectation.contractFingerprint)
+                .concatStr(" ")
+                .concat(&ex.expectation.nativeFingerprint)
+                .concatStr(" ")
+                .concatStr(if ex.checked.readsWorld { "1" } else { "0" })
+                .concatStr(" ")
+                .concatStr(if ex.checked.readsInput { "1" } else { "0" });
+            if get(*exportSummaries, ei) != expectedSum {
+                return Result::Err { error: "native package manifest export summary disagrees with checked export for ".concatString(&ex.expectation.declaration) };
+            };
+            if !seenDecls.insert(clone(ex.expectation.declaration)) {
+                return Result::Err { error: "native package manifest duplicate export declaration: ".concatString(&ex.expectation.declaration) };
+            };
+            if !expectedSymSet.insert(clone(ex.native.symbol)) {
+                return Result::Err { error: "native package manifest duplicate export symbol: ".concatString(&ex.native.symbol) };
+            };
+            exports.push(ex);
+        };
+    };
+    return Result::Ok { value: (exports, expectedSymSet) };
+};
+
+// Bounded, versioned native package reader: reloads an immutable published artifact from the
+// private compiler-managed store, re-verifies manifest SHA-256 == artifactKey, compiler/validator/
+// verdict_ns/runtime/clang compatibility, resolver & composition digests, every exported checked
+// and native interface fingerprint, object SHA-256 + length, and full ET_REL relocation audit.
+fn loadAndVerifyNativePackageBoxed(
+    storeRoot: &String,
+    expectedPkgName: &String,
+    artifactKey: &String,
+    expectedCompilerSha: &String,
+    expectedValidatorHash: &String,
+    expectedVerdictNs: &String,
+    expectedRuntimeSha: &String,
+    expectedClangSha: &String
+) -> Result<Box<LoadedNativePackage>, String> ~ {
+    if size(&expectedPkgName.bytes) = 0 {
+        return Result::Err { error: String::fromStr("native package name must not be empty") };
+    };
+    if !isLowerHex64(artifactKey) {
+        return Result::Err { error: "invalid --native-package artifact key (expected 64 lowercase hex chars): ".concatString(artifactKey) };
+    };
+    recordsDir = joinPathStr(storeRoot, "records");
+    finalDir = joinPath(&recordsDir, artifactKey);
+    manPath = joinPathStr(&finalDir, "manifest.rec");
+    objPath = joinPathStr(&finalDir, "object.o");
+    manRd = readFileAll(&manPath);
+    if !manRd.ok {
+        return Result::Err { error: "native package artifact not found in private store: ".concatString(expectedPkgName).concatStr("=").concat(artifactKey) };
+    };
+    man = manRd.value;
+    if size(&man.bytes) > 16777216 {
+        return Result::Err { error: String::fromStr("native package manifest exceeds 16 MiB size bound") };
+    };
+    if sha256String(&man) != *artifactKey {
+        return Result::Err { error: "native package manifest SHA-256 mismatch for key ".concatString(artifactKey) };
+    };
+
+    pmRes = parseManifestLines(&man);
+    if pmRes is Result::Err { return Result::Err { error: (pmRes as Result::Err).error }; };
+    pm = (pmRes as Result::Ok).value;
+
+    compatErr = verifyManifestCompat(
+        &pm.singletons, expectedPkgName, artifactKey,
+        expectedCompilerSha, expectedValidatorHash, expectedVerdictNs, expectedRuntimeSha, expectedClangSha
+    );
+    if size(&compatErr.bytes) > 0 { return Result::Err { error: compatErr }; };
+
+    st = ManifestKvReader { ok: true, error: String::new() };
+    objSha = kvReq(&mut st, &pm.singletons, "object_sha256");
+    expectedObjSize = kvReqInt(&mut st, &pm.singletons, "object_bytes");
+    compDig = kvReq(&mut st, &pm.singletons, "composition_digest");
+    compPayVal = kvReq(&mut st, &pm.singletons, "contributions_payload");
+    asmPayVal = kvReq(&mut st, &pm.singletons, "assumptions_payload");
+    asmCount = kvReqInt(&mut st, &pm.singletons, "assumptions_count");
+    if !st.ok { return Result::Err { error: st.error }; };
+
+    resOut = verifyManifestResolver(&pm.singletons, expectedPkgName);
+    if resOut is Result::Err { return Result::Err { error: (resOut as Result::Err).error }; };
+    (resolver, allowedPkgDecls) = (resOut as Result::Ok).value;
+
+    contribRes = parseGlobalContributions(&compPayVal, &compDig);
+    if contribRes is Result::Err { return Result::Err { error: (contribRes as Result::Err).error }; };
+    contributions = (contribRes as Result::Ok).value;
+
+    asmRes = parseAssumptionsPayload(&asmPayVal);
+    if asmRes is Result::Err { return Result::Err { error: (asmRes as Result::Err).error }; };
+    assumptions = (asmRes as Result::Ok).value;
+    if asmCount != size(&assumptions) {
+        return Result::Err { error: String::fromStr("native package manifest assumptions_count mismatch") };
+    };
+
+    obRes = parseManifestObligations(&pm.singletons, expectedPkgName, size(&pm.exportSummaries), size(&pm.exportCheckedRaws));
+    if obRes is Result::Err { return Result::Err { error: (obRes as Result::Err).error }; };
+    obligations = (obRes as Result::Ok).value;
+
+    expOut = verifyManifestExports(expectedPkgName, expectedRuntimeSha, &pm.exportSummaries, &pm.exportCheckedRaws, &allowedPkgDecls);
+    if expOut is Result::Err { return Result::Err { error: (expOut as Result::Err).error }; };
+    (exports, expectedSymSet) = (expOut as Result::Ok).value;
+
+    // Re-verify published artifact on disk (manifest SHA, object SHA/bytes, and full ET_REL audit).
+    verRes = verifyPublishedArtifact(storeRoot, artifactKey, &expectedSymSet);
+    if verRes is Result::Err { return Result::Err { error: (verRes as Result::Err).error }; };
+
+    objRd = readFileAll(&objPath);
+    if !objRd.ok {
+        return Result::Err { error: "native package could not read verified object.o: ".concatString(&objPath) };
+    };
+    objBytes = objRd.value;
+    if sha256String(&objBytes) != objSha || size(&objBytes.bytes) != expectedObjSize {
+        return Result::Err { error: String::fromStr("native package object.o changed during verification") };
+    };
+
+    return Result::Ok { value: Box::new(LoadedNativePackage {
+        packageName: clone(*expectedPkgName),
+        artifactKey: clone(*artifactKey),
+        objectPath: objPath,
+        objectSha: objSha,
+        objectBytes: objBytes,
+        resolver: resolver,
+        contributions: contributions,
+        assumptions: assumptions,
+        obligations: obligations,
+        exports: exports
+    }) };
+};
+
+fn loadAndVerifyNativePackage(
+    storeRoot: &String,
+    expectedPkgName: &String,
+    artifactKey: &String,
+    expectedCompilerSha: &String,
+    expectedValidatorHash: &String,
+    expectedVerdictNs: &String,
+    expectedRuntimeSha: &String,
+    expectedClangSha: &String
+) -> Result<LoadedNativePackage, String> ~ {
+    res = loadAndVerifyNativePackageBoxed(
+        storeRoot, expectedPkgName, artifactKey,
+        expectedCompilerSha, expectedValidatorHash, expectedVerdictNs, expectedRuntimeSha, expectedClangSha
+    );
+    if res is Result::Err { return Result::Err { error: (res as Result::Err).error }; };
+    return Result::Ok { value: Box::unbox((res as Result::Ok).value) };
 };

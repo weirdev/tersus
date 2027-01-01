@@ -2,15 +2,40 @@ import std::core::types { Option };
 import std::set::set { HashSet };
 
 import data::ast::ast { AstNode, AstOptTermination, AstStatement, AstTermination };
-import data::codec::codec { Lifetime, Token, Type, wordKindName };
+import data::codec::codec {
+    GenericArg,
+    Lifetime,
+    Size,
+    Token,
+    Type,
+    floatKindWire,
+    isLifetimeParamName,
+    wordKindWire
+};
 
-import mir::abi::nativecalls { NativeMode };
+import mir::abi::nativecalls {
+    BoundaryStruct,
+    LifetimeOutlives,
+    NativeMode,
+    WriteTarget,
+    boundaryStructsAcyclic,
+    eraseBoundaryReturnType,
+    eraseBoundaryType,
+    findBoundaryStruct,
+    isGhostBoundaryType,
+    isSupportedNativeBoundaryValueTypeWithStructs,
+    isSystemListIntType,
+    typeMentionsGhostWithStructs,
+    validBoundaryBorrowOrigins,
+    validBoundaryTypeInstantiations
+};
 
 struct SelectedParam {
     pub local: Int,
     pub name: String,
     pub ty: Type,
-    pub mode: NativeMode
+    pub mode: NativeMode,
+    pub lt: Lifetime
 };
 impl Clone for SelectedParam { };
 
@@ -23,10 +48,13 @@ impl Clone for SelectedParamBinding { };
 // Standalone selected-import record carrying its own compacted AST arena.
 struct SelectedImport {
     pub declaration: String,
+    pub lifetimeParams: List<String>,
+    pub outlives: List<LifetimeOutlives>,
+    pub structs: List<BoundaryStruct>,
     pub params: List<SelectedParam>,
     pub result: Type,
     pub from: List<Int>,
-    pub writes: List<Int>,
+    pub writes: List<WriteTarget>,
     pub bindings: List<SelectedParamBinding>,
     pub arena: List<AstNode>,
     pub requiresNode: Int,
@@ -40,10 +68,13 @@ impl Clone for SelectedImport { };
 // Program-bound selected import whose contract/termination AST roots live in FullProgram.arena.
 struct SelectedBinding {
     pub declaration: String,
+    pub lifetimeParams: List<String>,
+    pub outlives: List<LifetimeOutlives>,
+    pub structs: List<BoundaryStruct>,
     pub params: List<SelectedParam>,
     pub result: Type,
     pub from: List<Int>,
-    pub writes: List<Int>,
+    pub writes: List<WriteTarget>,
     pub bindings: List<SelectedParamBinding>,
     pub requiresNode: Int,
     pub ensuresNode: Int,
@@ -57,54 +88,148 @@ fn selWordTok(text: String) -> Token ~ {
     return Token { text: text, quoted: false };
 };
 
+fn selQuotedTok(text: String) -> Token ~ {
+    return Token { text: text, quoted: true };
+};
+
 fn sameNativeMode(a: &NativeMode, b: &NativeMode) -> Bool ~ {
     if (*a) is NativeMode::Owned { return (*b) is NativeMode::Owned; };
     if (*a) is NativeMode::Shared { return (*b) is NativeMode::Shared; };
     return (*b) is NativeMode::Update;
 };
 
-fn isSelectedScalarType(ty: &Type) -> Bool ~ {
-    return (*ty) is Type::TInt || (*ty) is Type::TBool || (*ty) is Type::TByte || (*ty) is Type::TWord;
+fn selectedLifetimeTokensInto(lt: &Lifetime, out: &mut List<Token>) -> Int writes(out) ~ {
+    if (*lt) is Lifetime::LStatic {
+        out.push(selWordTok(String::fromStr("lstatic")));
+        return 0;
+    };
+    if (*lt) is Lifetime::LParam {
+        out.push(selWordTok(String::fromStr("lparam")));
+        out.push(selQuotedTok(clone(((*lt) as Lifetime::LParam).name)));
+        return 0;
+    };
+    out.push(selWordTok(String::fromStr("lscoped")));
+    return 0;
+};
+
+fn selectedTypeTokensInto(ty: &Type, out: &mut List<Token>) -> Int writes(out) ~ {
+    if (*ty) is Type::TInt { out.push(selWordTok(String::fromStr("int"))); return 0; };
+    if (*ty) is Type::TBool { out.push(selWordTok(String::fromStr("bool"))); return 0; };
+    if (*ty) is Type::TByte { out.push(selWordTok(String::fromStr("byte"))); return 0; };
+    if (*ty) is Type::TWord {
+        out.push(selWordTok(wordKindWire(((*ty) as Type::TWord).kind).toString()));
+        return 0;
+    };
+    if (*ty) is Type::TFloat {
+        out.push(selWordTok(floatKindWire(((*ty) as Type::TFloat).kind).toString()));
+        return 0;
+    };
+    if (*ty) is Type::TAddr {
+        out.push(selWordTok(String::fromStr("addr")));
+        return selectedTypeTokensInto(Box::unbox(((*ty) as Type::TAddr).inner), out);
+    };
+    if (*ty) is Type::TBlock {
+        out.push(selWordTok(String::fromStr("block")));
+        return selectedTypeTokensInto(Box::unbox(((*ty) as Type::TBlock).inner), out);
+    };
+    if (*ty) is Type::TRef {
+        r = (*ty) as Type::TRef;
+        if r.lt is Lifetime::LStatic {
+            out.push(selWordTok(String::fromStr("sref")));
+        } else if r.lt is Lifetime::LParam {
+            out.push(selWordTok(String::fromStr("lref")));
+            out.push(selQuotedTok(clone((r.lt as Lifetime::LParam).name)));
+        } else {
+            out.push(selWordTok(String::fromStr("ref")));
+        };
+        return selectedTypeTokensInto(Box::unbox(r.inner), out);
+    };
+    if (*ty) is Type::TMutRef {
+        r = (*ty) as Type::TMutRef;
+        if r.lt is Lifetime::LParam {
+            out.push(selWordTok(String::fromStr("lmutref")));
+            out.push(selQuotedTok(clone((r.lt as Lifetime::LParam).name)));
+        } else {
+            out.push(selWordTok(String::fromStr("mutref")));
+        };
+        return selectedTypeTokensInto(Box::unbox(r.inner), out);
+    };
+    if (*ty) is Type::TTuple {
+        es = &((*ty) as Type::TTuple).elems;
+        out.push(selWordTok(String::fromStr("tuple")));
+        out.push(selWordTok(String::fromInt(size(es))));
+        for i in 0..size(es) {
+            d = selectedTypeTokensInto(&get(*es, i), out);
+        };
+        return 0;
+    };
+    if (*ty) is Type::TArray {
+        arr = (*ty) as Type::TArray;
+        if arr.size is Size::SConst {
+            out.push(selWordTok(String::fromStr("array")));
+            d = selectedTypeTokensInto(Box::unbox(arr.elem), out);
+            out.push(selWordTok(String::fromStr("c")));
+            out.push(selWordTok(String::fromInt((arr.size as Size::SConst).n)));
+        };
+        return 0;
+    };
+    if isSystemListIntType(ty) {
+        out.push(selWordTok(String::fromStr("named")));
+        out.push(selQuotedTok(String::fromStr("std$core$types$List")));
+        out.push(selWordTok(String::fromStr("2")));
+        out.push(selWordTok(String::fromStr("type")));
+        out.push(selWordTok(String::fromStr("int")));
+        out.push(selWordTok(String::fromStr("region")));
+        out.push(selWordTok(String::fromStr("rsys")));
+        return 0;
+    };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        out.push(selWordTok(String::fromStr("named")));
+        out.push(selQuotedTok(clone(nt.base)));
+        out.push(selWordTok(String::fromInt(size(&nt.args))));
+        for arg in &nt.args {
+            if arg is GenericArg::LifetimeArg {
+                out.push(selWordTok(String::fromStr("lifetime")));
+                dL = selectedLifetimeTokensInto(&(arg as GenericArg::LifetimeArg).lt, out);
+            } else if arg is GenericArg::TypeArg {
+                out.push(selWordTok(String::fromStr("type")));
+                dT = selectedTypeTokensInto(&(arg as GenericArg::TypeArg).ty, out);
+            };
+        };
+        return 0;
+    };
+    return 0;
 };
 
 fn selectedScalarTokens(ty: &Type) -> List<Token> ~ {
-    if (*ty) is Type::TInt { return [selWordTok(String::fromStr("int"))]; };
-    if (*ty) is Type::TBool { return [selWordTok(String::fromStr("bool"))]; };
-    if (*ty) is Type::TByte { return [selWordTok(String::fromStr("byte"))]; };
-    if (*ty) is Type::TWord {
-        return [selWordTok(wordKindName(((*ty) as Type::TWord).kind).toString())];
-    };
-    return [];
+    let out: List<Token> = [];
+    d = selectedTypeTokensInto(ty, &mut out);
+    return out;
 };
 
 fn selectedResultTokens(ty: &Type) -> List<Token> ~ {
-    if (*ty) is Type::TRef {
-        inner = Box::unbox(((*ty) as Type::TRef).inner);
-        out = [selWordTok(String::fromStr("ref"))];
-        for t in selectedScalarTokens(inner) { out.push(clone(t)); };
-        return out;
-    };
-    if (*ty) is Type::TMutRef {
-        inner = Box::unbox(((*ty) as Type::TMutRef).inner);
-        out = [selWordTok(String::fromStr("mutref"))];
-        for t in selectedScalarTokens(inner) { out.push(clone(t)); };
-        return out;
-    };
-    return selectedScalarTokens(ty);
+    let out: List<Token> = [];
+    d = selectedTypeTokensInto(ty, &mut out);
+    return out;
 };
 
+// Erased machine-level function type used by post-ghost-erasure MIR verification.
 fn selectedFnType(s: &SelectedBinding) -> Type ~ {
     let args: List<Type> = [];
     for p in &s.params {
-        if p.mode is NativeMode::Shared {
-            args.push(Type::TRef { inner: Box::new(clone(p.ty)), lt: Lifetime::LScoped });
-        } else if p.mode is NativeMode::Update {
-            args.push(Type::TMutRef { inner: Box::new(clone(p.ty)), lt: Lifetime::LScoped });
-        } else {
-            args.push(clone(p.ty));
+        if !isGhostBoundaryType(&p.ty) {
+            erased = eraseBoundaryType(&p.ty);
+            if p.mode is NativeMode::Shared {
+                args.push(Type::TRef { inner: Box::new(erased), lt: Lifetime::LScoped });
+            } else if p.mode is NativeMode::Update {
+                args.push(Type::TMutRef { inner: Box::new(erased), lt: Lifetime::LScoped });
+            } else {
+                args.push(erased);
+            };
         };
     };
-    return Type::TFn { args: args, ret: Box::new(clone(s.result)) };
+    return Type::TFn { args: args, ret: Box::new(eraseBoundaryReturnType(&s.result)) };
 };
 
 fn selectedMayDiverge(arena: &List<AstNode>, s: &SelectedBinding) -> Bool ~ {
@@ -129,25 +254,36 @@ fn selectedMayDiverge(arena: &List<AstNode>, s: &SelectedBinding) -> Bool ~ {
     return false;
 };
 
-fn validSelectedResult(params: &List<SelectedParam>, result: &Type, origins: &List<Int>) -> Bool ~ {
-    if !((*result) is Type::TRef) && !((*result) is Type::TMutRef) {
-        return isSelectedScalarType(result) && size(origins) = 0;
+fn validSelectedLifetime(lt: &Lifetime, declared: &HashSet<String>) -> Bool ~ {
+    if (*lt) is Lifetime::LScoped || (*lt) is Lifetime::LStatic { return true; };
+    if (*lt) is Lifetime::LParam { return HashSet::contains(declared, &((*lt) as Lifetime::LParam).name); };
+    return false;
+};
+
+fn validSelectedResult(params: &List<SelectedParam>, result: &Type, origins: &List<Int>, outlives: &List<LifetimeOutlives>, structs: &List<BoundaryStruct>) -> Bool ~ {
+    if !isSupportedNativeBoundaryValueTypeWithStructs(result, structs, 0) { return false; };
+    let pTys: List<Type> = List::withCapacity(size(params));
+    let pModes: List<NativeMode> = List::withCapacity(size(params));
+    let pLts: List<Lifetime> = List::withCapacity(size(params));
+    for p in params {
+        pTys.push(clone(p.ty));
+        m = if p.mode is NativeMode::Update { NativeMode::Update }
+            else if p.mode is NativeMode::Shared { NativeMode::Shared }
+            else { NativeMode::Owned };
+        pModes.push(m);
+        pLts.push(clone(p.lt));
     };
-    if size(origins) != 1 { return false; };
-    slot = get(origins, 0);
-    if slot < 0 || slot >= size(params) { return false; };
-    param = get(params, slot);
-    if (*result) is Type::TRef {
-        ref = (*result) as Type::TRef;
-        if !(ref.lt is Lifetime::LScoped) { return false; };
-        if !(param.mode is NativeMode::Shared) && !(param.mode is NativeMode::Update) { return false; };
-        return isSelectedScalarType(Box::unbox(ref.inner)) && Box::unbox(ref.inner) = param.ty;
-    };
-    if (*result) is Type::TMutRef {
-        ref = (*result) as Type::TMutRef;
-        if !(ref.lt is Lifetime::LScoped) { return false; };
-        if !(param.mode is NativeMode::Update) { return false; };
-        return isSelectedScalarType(Box::unbox(ref.inner)) && Box::unbox(ref.inner) = param.ty;
+    return validBoundaryBorrowOrigins(result, &pTys, &pModes, &pLts, origins, outlives, structs);
+};
+
+fn structHasField(structs: &List<BoundaryStruct>, ty: &Type, fieldName: &String) -> Bool ~ {
+    if !((*ty) is Type::TNamed) { return false; };
+    nt = (*ty) as Type::TNamed;
+    si = findBoundaryStruct(structs, &nt.base);
+    if si < 0 || si >= size(structs) { return false; };
+    st = &get(*structs, si);
+    for f in &(*st).fields {
+        if f.name = *fieldName { return true; };
     };
     return false;
 };
@@ -155,26 +291,56 @@ fn validSelectedResult(params: &List<SelectedParam>, result: &Type, origins: &Li
 fn validSelectedBindingShape(s: &SelectedBinding) -> Bool ~ {
     if size(&s.declaration.bytes) = 0 { return false; };
     if s.readsInput && !s.readsWorld { return false; };
+    if !boundaryStructsAcyclic(&s.structs) { return false; };
+    for st in &s.structs {
+        for f in &st.fields {
+            if typeMentionsGhostWithStructs(&f.ty, &s.structs, 0) { return false; };
+            if !validBoundaryTypeInstantiations(&f.ty, &s.structs, &st.outlives) { return false; };
+        };
+    };
+    let declLts: HashSet<String> = HashSet::new();
+    for lp in &s.lifetimeParams {
+        if !isLifetimeParamName(lp) || !declLts.insert(clone(lp)) { return false; };
+    };
+    for ol in &s.outlives {
+        if !validSelectedLifetime(&ol.lhs, &declLts) || !validSelectedLifetime(&ol.rhs, &declLts) { return false; };
+    };
     n = size(&s.params);
     let seenLocals: HashSet<Int> = HashSet::new();
     let seenNames: HashSet<String> = HashSet::new();
     for p in &s.params {
-        if p.local <= 0 || size(&p.name.bytes) = 0 || p.name.eqStr("return") || !isSelectedScalarType(&p.ty) { return false; };
-        if !seenLocals.insert(p.local) || !seenNames.insertBorrowed(&p.name) { return false; };
+        if p.local <= 0 || seenLocals.contains(&p.local) { return false; };
+        if size(&p.name.bytes) = 0 || p.name.eqStr("return") || seenNames.contains(&p.name) { return false; };
+        if !isSupportedNativeBoundaryValueTypeWithStructs(&p.ty, &s.structs, 0) { return false; };
+        if !validBoundaryTypeInstantiations(&p.ty, &s.structs, &s.outlives) { return false; };
+        if !validSelectedLifetime(&p.lt, &declLts) { return false; };
+        if (p.mode is NativeMode::Update) && (p.lt is Lifetime::LStatic) { return false; };
+        seenLocals.insert(p.local);
+        seenNames.insert(clone(p.name));
     };
-    if !validSelectedResult(&s.params, &s.result, &s.from) { return false; };
-    let seenWrites: HashSet<Int> = HashSet::new();
-    for slot in &s.writes {
-        if slot < 0 || slot >= n || !(get(&s.params, slot).mode is NativeMode::Update) || !seenWrites.insert(slot) {
+    if !validBoundaryTypeInstantiations(&s.result, &s.structs, &s.outlives) { return false; };
+    if !validSelectedResult(&s.params, &s.result, &s.from, &s.outlives, &s.structs) { return false; };
+    let seenWrites: HashSet<String> = HashSet::new();
+    for w in &s.writes {
+        if w.param < 0 || w.param >= n { return false; };
+        wp = &get(s.params, w.param);
+        if !((*wp).mode is NativeMode::Update) {
             return false;
         };
+        if size(&w.field.bytes) > 0 && !structHasField(&s.structs, &(*wp).ty, &w.field) {
+            return false;
+        };
+        wk = String::fromInt(w.param).concatStr(".").concat(&w.field);
+        if !seenWrites.insert(wk) { return false; };
     };
     if size(&s.bindings) != n { return false; };
     let seenSlots: HashSet<Int> = HashSet::new();
     let seenBNames: HashSet<String> = HashSet::new();
     for b in &s.bindings {
-        if b.param < 0 || b.param >= n || get(&s.params, b.param).name != b.name { return false; };
-        if !seenSlots.insert(b.param) || !seenBNames.insertBorrowed(&b.name) { return false; };
+        if b.param < 0 || b.param >= n || seenSlots.contains(&b.param) || seenBNames.contains(&b.name) { return false; };
+        if get(&s.params, b.param).name != b.name { return false; };
+        seenSlots.insert(b.param);
+        seenBNames.insert(clone(b.name));
     };
     return true;
 };
@@ -199,4 +365,32 @@ fn remapSelectedBinding(sIn: SelectedBinding, map: &List<Int>) -> SelectedBindin
     s.ensuresNode = remapSelectedId(s.ensuresNode, map);
     s.terminationNode = if s.terminationNode >= 0 { remapSelectedId(s.terminationNode, map) } else { 0 - 1 };
     return s;
+};
+
+fn selectedIntListHas(xs: &List<Int>, target: Int) -> Bool ~ {
+    for x in xs {
+        if x = target { return true; };
+    };
+    return false;
+};
+
+// Map SelectedBinding parameters and `from` origins to post-ghost-erasure runtime call positions.
+// Bitmask per runtime arg: 1 = borrowed (& or &mut), 2 = mutBorrowed (&mut), 4 = from origin, 8 = owned from origin.
+fn erasedSelectedRuntimeFlags(sel: &SelectedBinding) -> List<Int> ~ {
+    hasFrom = size(&(*sel).from) > 0;
+    let out: List<Int> = [];
+    for pi in 0..size(&(*sel).params) {
+        sp = &get((*sel).params, pi);
+        if !isGhostBoundaryType(&(*sp).ty) {
+            isUpd = (*sp).mode is NativeMode::Update;
+            isBor = isUpd || ((*sp).mode is NativeMode::Shared);
+            isF = if hasFrom { selectedIntListHas(&(*sel).from, pi) } else { isBor };
+            bits = (if isBor { 1 } else { 0 })
+                +| (if isUpd { 2 } else { 0 })
+                +| (if isF { 4 } else { 0 })
+                +| (if isF && !isBor { 8 } else { 0 });
+            out.push(bits);
+        };
+    };
+    return out;
 };
