@@ -161,6 +161,7 @@ def manifest(compiler):
                 native('native_interfaces', mir, checked=False, entry_finish=True),
                 native('selected_imports', mir, checked=False, entry_finish=True),
                 native('native_lib_build', mir, checked=False, entry_finish=True),
+                native('native_consumer', mir, checked=False, entry_finish=True),
             ]),
             Lane(2, [
                 Suite('check-alloc', ['python3', 'scripts/perf_guard.py', 'check-alloc', compiler]),
