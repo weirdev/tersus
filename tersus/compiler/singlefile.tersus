@@ -10,13 +10,24 @@ import mir::full::read { noFull };
 import mir::full::selected { bindSelectedImports };
 import mir::reachability::prune { programUsedSelectedNames };
 
-import compiler::bootstrap { Toolchain, buildAndRunIrWithNativeObjects, buildAndRunIrWithOpt };
+import compiler::bootstrap {
+    Toolchain,
+    buildAndRunIrWithNativeObjects,
+    buildAndRunIrWithOpt
+};
 import compiler::bootstrap::materialize {
+    compileConsumerIrToObjectBytes,
     materializeBuild,
     materializeExecutableWithNativeObjects
 };
 import compiler::bootstrap::toolchain { profileBuildEnabled };
-import compiler::capture { CaptureOpts, captureFileEntrySync, captureStdinSync, quoteWire };
+import compiler::capture {
+    CaptureOpts,
+    PkgRoot,
+    captureFileEntrySync,
+    captureStdinSync,
+    quoteWire
+};
 import compiler::cliargs { CliArgs };
 import compiler::clioutput { eprintLine, eprintStr, renderAssumptions, renderFunctionSig };
 import compiler::handoff { ElaboratedUnit, parsePackageReplyTextWithIface };
@@ -28,12 +39,17 @@ import compiler::nativeabi::consumer {
     collectConsumerNativeSelection,
     renderCombinedAssumptions
 };
-import compiler::nativeabi::interfaces { toSelectedBinding, toSelectedImport };
-import compiler::nativeabi::store {
-    LoadedNativePackage,
-    loadAndVerifyNativePackage,
-    verifyLoadedExportWithE0Bytes
+import compiler::nativeabi::groups {
+    GroupsCfg,
+    NativeGroupsTrace,
+    ProviderGroupsOut,
+    buildAndLoadProviderGroups,
+    emitNativeGroupsTrace,
+    lookupConsumerGroupCache,
+    saveConsumerGroupCache
 };
+import compiler::nativeabi::interfaces { toSelectedBinding, toSelectedImport };
+import compiler::nativeabi::store { LoadedNativePackage };
 import compiler::os {
     Worker,
     absPath,
@@ -67,9 +83,10 @@ import compiler::stdcache { emptyStdCache, emptyWorkerCache, selectCatalogFromCe
 import compiler::validate {
     ValInfo,
     extractConsumerConversionsE0,
+    loadAndVerifyNativePackagesWithE0,
     validateLinkedProgram,
     validateLinkedProgramDetailed,
-    verifyNativeExportsE0
+    verifyLoadedPackagesE0
 };
 
 fn parseExitCodeDigits(codeStr: &String) -> Int ~ {
@@ -104,98 +121,6 @@ fn withProfilePaths(request: String, cwd: &String, stdRoot: &String) -> String ~
     return out;
 };
 
-fn loadAndVerifyNativePackagesForCli(tc: &Toolchain, e0: &Worker, val: &ValInfo, cli: &CliArgs) -> Result<List<LoadedNativePackage>, String> ~ {
-    tErr = selectedTransportError(e0);
-    if size(&tErr.bytes) > 0 { return Result::Err { error: tErr }; };
-
-    // 1. Refuse competing or duplicate package roots BEFORE filesystem discovery.
-    let pkgRootNames: HashSet<String> = HashSet::new();
-    for pr in &(*cli).pkgRoots { pkgRootNames.insert(clone(pr.name)); };
-    let seenNative: HashSet<String> = HashSet::new();
-    for np in &(*cli).nativePkgs {
-        if np.name.eqStr("std") {
-            return Result::Err { error: String::fromStr("conflicting roots for package \"std\": --native-package cannot override std") };
-        };
-        if !seenNative.insert(clone(np.name)) {
-            return Result::Err { error: "duplicate --native-package for package \"".concatString(&np.name).concatStr("\"") };
-        };
-        if pkgRootNames.contains(&np.name) {
-            return Result::Err { error: "conflicting roots for package \"".concatString(&np.name).concatStr("\": both --package-root and --native-package specified") };
-        };
-    };
-
-    // 2. Load and re-verify every named native package artifact from the private compiler-managed store.
-    rtShaRes = sha256FileStd(&tc.runtimeObj);
-    if !rtShaRes.ok { return Result::Err { error: String::fromStr("native consumer: could not hash runtime object") }; };
-    compShaRes = e0.exeIdentity().digest;
-    if !compShaRes.ok { return Result::Err { error: String::fromStr("native consumer: could not hash active compiler binary") }; };
-    clangShaRes = sha256FileStd(&tc.clangPath);
-    if !clangShaRes.ok || size(&clangShaRes.value.bytes) != 64 {
-        return Result::Err { error: String::fromStr("native consumer: could not hash clang binary") };
-    };
-    storeRoot = joinPathStr(&tc.cacheDir, "native-artifacts-v1");
-    let loadedPkgs: List<LoadedNativePackage> = [];
-    for np in &(*cli).nativePkgs {
-        lRes = loadAndVerifyNativePackage(
-            &storeRoot,
-            &np.name,
-            &np.key,
-            &compShaRes.value,
-            &val.hash16,
-            &val.verdictNs,
-            &rtShaRes.value,
-            &clangShaRes.value
-        );
-        if lRes is Result::Err { return Result::Err { error: (lRes as Result::Err).error }; };
-        loadedPkgs.push((lRes as Result::Ok).value);
-    };
-
-    // 2b. Re-verify full D4b.2 checked contract digest, two-role encoding, native call shape,
-    // support conventions, and native ABI fingerprint for every loaded export via E0 op 12.
-    let verifyUnits: List<E0DirectUnit> = [];
-    let verifySyms: List<String> = [];
-    for lpi in 0..size(&loadedPkgs) {
-        lp = &get(loadedPkgs, lpi);
-        for exi in 0..size(&(*lp).exports) {
-            ex = &get((*lp).exports, exi);
-            cProg = noFull();
-            cProg.arena = clone((*ex).checked.arena);
-            cProg.selected = [toSelectedBinding(&(*ex).checked)];
-            verifyUnits.push(E0DirectUnit { pkg: String::new(), modu: String::new(), hasModule: false, program: cProg });
-            verifySyms.push(clone((*ex).native.symbol));
-        };
-    };
-    if size(&verifyUnits) > 0 {
-        e0Res = verifyNativeExportsE0(e0, verifyUnits, verifySyms, clone(rtShaRes.value));
-        if e0Res is Result::Err { return Result::Err { error: (e0Res as Result::Err).error }; };
-        entries = (e0Res as Result::Ok).value;
-        idx = 0;
-        nEnt = size(&entries);
-        nPkgs = size(&loadedPkgs);
-        for lpi in 0..nPkgs
-            [{ affirm idx >= 0; affirm nEnt = size(entries); affirm nPkgs = size(loadedPkgs); }]
-        {
-            lp = &get(loadedPkgs, lpi);
-            nEx = size(&(*lp).exports);
-            for exi in 0..nEx
-                [{
-                    affirm idx >= 0;
-                    affirm nEnt = size(entries);
-                    affirm nEx = size((*lp).exports);
-                }]
-            {
-                if nEnt < 3 || idx > nEnt - 3 {
-                    return Result::Err { error: String::fromStr("native consumer: malformed E0 export verification response") };
-                };
-                shRes = verifyLoadedExportWithE0Bytes(&get((*lp).exports, exi), &get(entries, idx).text, &get(entries, idx + 1).text, &get(entries, idx + 2).text);
-                if shRes is Result::Err { return Result::Err { error: (shRes as Result::Err).error }; };
-                idx = idx + 3;
-            };
-        };
-    };
-    return Result::Ok { value: loadedPkgs };
-};
-
 struct NativeConsumerElab {
     pub units: List<ElaboratedUnit>,
     pub linked: LinkOut,
@@ -206,6 +131,7 @@ fn elaborateAndLinkNativeConsumer(
     f0: &Worker,
     e0: &Worker,
     cli: &CliArgs,
+    pkgRoots: &List<PkgRoot>,
     stdRoot: String,
     loadedPkgs: &List<LoadedNativePackage>,
     selection: &ConsumerNativeSelection
@@ -221,7 +147,7 @@ fn elaborateAndLinkNativeConsumer(
     opts = CaptureOpts {
         noPrelude: cli.noPrelude,
         stdRoot: stdRoot,
-        pkgRoots: clone((*cli).pkgRoots),
+        pkgRoots: clone(*pkgRoots),
         catalog: String::new()
     };
     cap = if cli.target.eqStr("-") { captureStdinSync(&opts) } else { captureFileEntrySync(&opts, &cli.target) };
@@ -291,17 +217,41 @@ fn elaborateAndLinkNativeConsumer(
     return Result::Ok { value: Box::new(NativeConsumerElab { units: consumerOrigUnits, linked: linked, hasStd: cap.hasStd }) };
 };
 
-fn runSingleFileNativeConsumer(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, cli: &CliArgs, stdRoot: String) -> Int ~ {
-    e0 = e0In;
-    loadedRes = loadAndVerifyNativePackagesForCli(tc, &e0, val, cli);
-    if loadedRes is Result::Err {
-        dc1 = f0.close();
-        dc2 = e0.close();
-        d = eprintLine(&(loadedRes as Result::Err).error);
-        return 1;
+fn finishNativeConsumerBuildOrRun(
+    tc: &Toolchain,
+    cli: &CliArgs,
+    irOrObj: String,
+    prebuiltObj: Bool,
+    provObjBytes: &List<String>
+) -> Int ~ {
+    if cli.cmd.eqStr("build") {
+        outAbs = absPath(&cli.output);
+        lRes = materializeExecutableWithNativeObjects(tc, irOrObj, prebuiltObj, provObjBytes, outAbs, cli.checked, String::fromStr("-O2"));
+        if !lRes.ok { d = eprintLine(&lRes.error); return 1; };
+        return 0;
     };
-    loadedPkgs = (loadedRes as Result::Ok).value;
+    if cli.cmd.eqStr("run") {
+        ran = buildAndRunIrWithNativeObjects(tc, irOrObj, prebuiltObj, provObjBytes, clone((*cli).extraArgs), cli.checked);
+        if !ran.ok { d = eprintLine(&ran.error); return 1; };
+        return parseExitCodeDigits(&ran.value);
+    };
+    return 2;
+};
 
+fn executeLoadedNativeConsumer(
+    tc: &Toolchain,
+    f0: Worker,
+    e0In: Worker,
+    val: &ValInfo,
+    cli: &CliArgs,
+    pkgRoots: &List<PkgRoot>,
+    stdRoot: String,
+    loadedPkgs: List<LoadedNativePackage>,
+    allLinkObjs: List<String>,
+    groupCacheKey: &String
+) -> Int ~ {
+    e0 = e0In;
+    isGroup = size(&groupCacheKey.bytes) > 0;
     selRes = collectConsumerNativeSelection(&loadedPkgs);
     if selRes is Result::Err {
         dc1 = f0.close();
@@ -311,7 +261,7 @@ fn runSingleFileNativeConsumer(tc: &Toolchain, f0: Worker, e0In: Worker, val: &V
     };
     selection = (selRes as Result::Ok).value;
 
-    elabRes = elaborateAndLinkNativeConsumer(&f0, &e0, cli, stdRoot, &loadedPkgs, &selection);
+    elabRes = elaborateAndLinkNativeConsumer(&f0, &e0, cli, pkgRoots, stdRoot, &loadedPkgs, &selection);
     if elabRes is Result::Err {
         dc1 = f0.close();
         dc2 = e0.close();
@@ -319,11 +269,8 @@ fn runSingleFileNativeConsumer(tc: &Toolchain, f0: Worker, e0In: Worker, val: &V
         return 1;
     };
     NativeConsumerElab { units: consumerOrigUnits, linked: linked, hasStd: hasStd } = Box::unbox((elabRes as Result::Ok).value);
-
     usedSel = programUsedSelectedNames(&linked.linkedProg);
 
-    // Fresh uncached validation BEFORE check, build, run, OR assumptions
-    // (skipCache = true so warm cache can NEVER bypass invalid replacements).
     proved = validateLinkedProgramDetailed(&e0, val, &tc.cacheDir, &linked, true);
     if !proved.ok {
         dc2 = e0.close();
@@ -351,17 +298,27 @@ fn runSingleFileNativeConsumer(tc: &Toolchain, f0: Worker, e0In: Worker, val: &V
         ownChk = checkOwnershipVerifyDirectErased(&e0, linked.linkedProg);
         dcC = e0.close();
         if !ownChk.ok { d = eprintLine(&ownChk.error); return 1; };
+        if isGroup {
+            emptyObj = String::new();
+            dSv0 = saveConsumerGroupCache(&tc.cacheDir, groupCacheKey, false, &emptyObj);
+        };
         "OK\n".print();
         return 0;
     };
 
-    // Source-free consumer LLVM emission + static .o linking (LTO OFF) + final ET_EXEC audit.
     ir = lowerAndEmitConsumerNativeFused(&e0, linked.linkedProg, selection.importDecls, selection.importSyms, hasStd);
     dcE0Post = e0.close();
     if !ir.ok { d = eprintLine(&ir.error); return 1; };
     if ir.hosted {
         d = eprintStr("native consumer refused: Phase 1 static native imports require freestanding executable (no foreign extern fn)");
         return 1;
+    };
+
+    if isGroup {
+        objRes = compileConsumerIrToObjectBytes(tc, ir.ir, String::fromStr("-O2"));
+        if !objRes.ok { d = eprintLine(&objRes.error); return 1; };
+        dSv1 = saveConsumerGroupCache(&tc.cacheDir, groupCacheKey, true, &objRes.value);
+        return finishNativeConsumerBuildOrRun(tc, cli, objRes.value, true, &allLinkObjs);
     };
 
     let usedPkgNames: HashSet<String> = HashSet::new();
@@ -380,27 +337,102 @@ fn runSingleFileNativeConsumer(tc: &Toolchain, f0: Worker, e0In: Worker, val: &V
             usedObjBytes.push(clone((*pkg).objectBytes));
         };
     };
+    return finishNativeConsumerBuildOrRun(tc, cli, ir.ir, false, &usedObjBytes);
+};
 
-    if cli.cmd.eqStr("build") {
-        outAbs = absPath(&cli.output);
-        built = materializeExecutableWithNativeObjects(tc, ir.ir, &usedObjBytes, outAbs, cli.checked, String::fromStr("-O2"));
-        if !built.ok { d = eprintLine(&built.error); return 1; };
-        return 0;
+fn runSingleFileNativeConsumer(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, cli: &CliArgs, stdRoot: String) -> Int ~ {
+    loadedRes = loadAndVerifyNativePackagesWithE0(tc, &e0In, val, &(*cli).pkgRoots, &(*cli).nativePkgs);
+    if loadedRes is Result::Err {
+        dc1 = f0.close();
+        dc2 = e0In.close();
+        d = eprintLine(&(loadedRes as Result::Err).error);
+        return 1;
+    };
+    emptyKey = String::new();
+    return executeLoadedNativeConsumer(tc, f0, e0In, val, cli, &(*cli).pkgRoots, stdRoot, (loadedRes as Result::Ok).value, [], &emptyKey);
+};
+
+fn failNativeGroups(f0: Worker, e0: Worker, tr: &NativeGroupsTrace, err: &String) -> Int ~ {
+    dc1 = f0.close();
+    dc2 = e0.close();
+    dTr = emitNativeGroupsTrace(tr, err);
+    dE = eprintLine(err);
+    return 1;
+};
+
+fn runSingleFileNativeGroups(
+    tc: &Toolchain,
+    f0: Worker,
+    e0In: Worker,
+    val: &ValInfo,
+    diagPath: &String,
+    cli: &CliArgs,
+    stdRoot: String
+) -> Int ~ {
+    gCfg = GroupsCfg {
+        target: clone((*cli).target),
+        pkgRoots: clone((*cli).pkgRoots),
+        optLevel: clone((*cli).nativeBuild.optLevel),
+        checked: cli.checked,
+        noPrelude: cli.noPrelude,
+        jobs: cli.jobs,
+        strict: cli.nativeGroupsStrict,
+        valHash16: clone(val.hash16),
+        valVerdictNs: clone(val.verdictNs)
+    };
+    grp = Box::unbox(buildAndLoadProviderGroups(tc, &e0In, &gCfg, &stdRoot));
+    if !grp.ok {
+        if grp.fallback {
+            dTr = emitNativeGroupsTrace(&grp.trace, &grp.reason);
+            return runSingleFileWholeProgram(tc, f0, e0In, val, diagPath, cli, stdRoot);
+        };
+        return failNativeGroups(f0, e0In, &grp.trace, &grp.error);
+    };
+    ProviderGroupsOut {
+        ok: dGok, fallback: dGfb, reason: dGr, error: dGe,
+        trace: tr, runtimeSha: rtSha, consumerCacheKey: consKey,
+        loadedPkgs: loadedPkgs, linkObjBytes: linkObjBytes
+    } = grp;
+    emptyReason = String::new();
+    tErrG = selectedTransportError(&e0In);
+    if size(&tErrG.bytes) > 0 { return failNativeGroups(f0, e0In, &tr, &tErrG); };
+    vAll = verifyLoadedPackagesE0(&e0In, &loadedPkgs, &rtSha);
+    if vAll is Result::Err { return failNativeGroups(f0, e0In, &tr, &(vAll as Result::Err).error); };
+
+    wantObj = cli.cmd.eqStr("build") || cli.cmd.eqStr("run");
+    cached = lookupConsumerGroupCache(&tc.cacheDir, &consKey, wantObj);
+    if cached.proofHit && (!wantObj || cached.objHit) {
+        dc1 = f0.close();
+        dc2 = e0In.close();
+        tr.consumerProofReused = true;
+        tr.consumerObjReused = wantObj;
+        dTrO = emitNativeGroupsTrace(&tr, &emptyReason);
+        if !wantObj { "OK\n".print(); return 0; };
+        return finishNativeConsumerBuildOrRun(tc, cli, cached.objBytes, true, &linkObjBytes);
     };
 
-    if cli.cmd.eqStr("run") {
-        ran = buildAndRunIrWithNativeObjects(tc, ir.ir, &usedObjBytes, clone((*cli).extraArgs), cli.checked);
-        if !ran.ok { d = eprintLine(&ran.error); return 1; };
-        return parseExitCodeDigits(&ran.value);
+    let loadedNames: HashSet<String> = HashSet::new();
+    for lp in &loadedPkgs { loadedNames.insert(clone(lp.packageName)); };
+    let keptRoots: List<PkgRoot> = [];
+    for pr in &(*cli).pkgRoots {
+        if !loadedNames.contains(&pr.name) { keptRoots.push(clone(pr)); };
     };
-
-    return 2;
+    rc = executeLoadedNativeConsumer(tc, f0, e0In, val, cli, &keptRoots, stdRoot, loadedPkgs, linkObjBytes, &consKey);
+    dTrFin = emitNativeGroupsTrace(&tr, &emptyReason);
+    return rc;
 };
 
 fn runSingleFileCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, diagPath: &String, cli: &CliArgs, stdRoot: String) -> Int ~ {
     if size(&cli.nativePkgs) > 0 {
         return runSingleFileNativeConsumer(tc, f0, e0In, val, cli, stdRoot);
     };
+    if cli.experimentalNativeGroups {
+        return runSingleFileNativeGroups(tc, f0, e0In, val, diagPath, cli, stdRoot);
+    };
+    return runSingleFileWholeProgram(tc, f0, e0In, val, diagPath, cli, stdRoot);
+};
+
+fn runSingleFileWholeProgram(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, diagPath: &String, cli: &CliArgs, stdRoot: String) -> Int ~ {
     e0 = e0In;
     profile = (cli.cmd.eqStr("build") || cli.cmd.eqStr("llvm")) && profileBuildEnabled();
     sc = RefCell::new(if profile { emptyStdCache() } else { ensureStdCache(tc, &tc.e0Path, &f0, &e0, false) });

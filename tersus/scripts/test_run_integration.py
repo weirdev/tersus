@@ -122,8 +122,8 @@ class ManifestTest(unittest.TestCase):
             ['cache_and_seed_refusal:checked', 'failure_workers:checked'],
             ['failure_stages', 'direct_loop_guards', 'clone_elision', 'worker_wire'],
         ])
-        self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-6:]],
-                         ['native_interfaces:fast', 'selected_imports:fast', 'native_lib_build:fast', 'native_consumer:fast', 'native_abi_widening:fast', 'native_rich_contracts:fast'])
+        self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-7:]],
+                         ['native_interfaces:fast', 'selected_imports:fast', 'native_lib_build:fast', 'native_consumer:fast', 'native_abi_widening:fast', 'native_rich_contracts:fast', 'native_groups:fast'])
         self.assertEqual(runtime_b.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])
         self.assertEqual([s.name for s in runtime_b.lanes[1].suites[-2:]],
                          ['validator_observation_launcher', 'loop_observation'])
@@ -143,10 +143,10 @@ class ManifestTest(unittest.TestCase):
             'process_freestanding', 'timers_freestanding', 'env_time_freestanding',
             'os_threads', 'io_pool_teardown_posix', 'native_threads',
         })
-        self.assertEqual(fast - checked, {'native_interfaces', 'selected_imports', 'native_lib_build', 'native_consumer', 'native_abi_widening', 'native_rich_contracts', 'os_threads_posix'})
+        self.assertEqual(fast - checked, {'native_interfaces', 'selected_imports', 'native_lib_build', 'native_consumer', 'native_abi_widening', 'native_rich_contracts', 'native_groups', 'os_threads_posix'})
         for suite in native:
             self.assertEqual('-O1' in suite.argv,
-                             suite.name.endswith(':checked') or suite.name in ('native_interfaces:fast', 'selected_imports:fast', 'native_lib_build:fast', 'native_consumer:fast', 'native_abi_widening:fast', 'native_rich_contracts:fast'))
+                             suite.name.endswith(':checked') or suite.name in ('native_interfaces:fast', 'selected_imports:fast', 'native_lib_build:fast', 'native_consumer:fast', 'native_abi_widening:fast', 'native_rich_contracts:fast', 'native_groups:fast'))
 
     def test_result_contract_matches_each_fixture_entry(self):
         for suite in self.suites:

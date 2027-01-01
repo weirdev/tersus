@@ -16,6 +16,7 @@ import mir::abi::selected { SelectedBinding, SelectedImport };
 import mir::full::full { FullProgram, fnIndex };
 import mir::full::handoff { E0DirectUnit };
 import mir::full::read { noFull };
+import mir::full::selected { bindSelectedImports };
 import mir::full::tokens { textAt };
 
 import compiler::bootstrap { Toolchain };
@@ -30,6 +31,13 @@ import compiler::handoff {
     ResolverModule,
     ResolverPkg,
     parseLibraryReplyText
+};
+import compiler::nativeabi::consumer {
+    ConsumerNativeSelection,
+    buildNativePackageWire,
+    checkDependencyGenerationOverlap,
+    checkGlobalCoherenceWithConversions,
+    collectConsumerNativeSelection
 };
 import compiler::nativeabi::interfaces {
     ImportExpectation,
@@ -49,7 +57,7 @@ import compiler::nativeabi::obligations {
     parseExpectedObligationsFromE0, reconcileAndFilterObligations
 };
 import compiler::nativeabi::store {
-    PublishInputs, nativeExportSymbol, parseShapeSupportWire, publishLibraryArtifact, resolverDigest
+    LoadedNativePackage, PublishInputs, nativeExportSymbol, parseShapeSupportWire, publishLibraryArtifact, resolverDigest
 };
 import compiler::os {
     Worker, absPath, baseName, callF0Worker, joinPathStr, readFileAll, removeTree,
@@ -63,8 +71,8 @@ import compiler::pipeline {
 import compiler::proof { EncodedFrame, extractModelStorage, prepareProofView };
 import compiler::stdcache { emptyStdCache, emptyWorkerCache };
 import compiler::validate {
-    PreparedLibVal, ValInfo, encodeProgramFrames, prepareLibValidation, runValidatorFramesDetailed,
-    verifyNativeExportsE0
+    PreparedLibVal, ValInfo, encodeProgramFrames, extractConsumerConversionsE0, loadAndVerifyNativePackagesWithE0,
+    prepareLibValidation, runValidatorFramesDetailed, verifyNativeExportsE0
 };
 
 struct LibBuildCfg {
@@ -316,10 +324,37 @@ struct LibBuildElabOut {
     pub projected: List<ProjectedInterface>,
     pub exportSyms: List<String>,
     pub expectedSymSet: HashSet<String>,
-    pub exportRootSet: HashSet<String>
+    pub exportRootSet: HashSet<String>,
+    pub deps: LibBuildDepsOut
+};
+
+fn emptyConsumerSelection() -> ConsumerNativeSelection ~ {
+    return ConsumerNativeSelection { imports: [], importDecls: [], importSyms: [], declToPkg: HashMap::new() };
+};
+
+struct LibBuildDepsOut {
+    pub loadedDeps: List<LoadedNativePackage>,
+    pub depSelection: ConsumerNativeSelection,
+    pub natWire: String
+};
+
+fn loadLibBuildDeps(tc: &Toolchain, e0: &Worker, val: &ValInfo, cli: &CliArgs) -> Result<Box<LibBuildDepsOut>, String> ~ {
+    if size(&(*cli).nativePkgs) = 0 {
+        return Result::Ok { value: Box::new(LibBuildDepsOut { loadedDeps: [], depSelection: emptyConsumerSelection(), natWire: String::new() }) };
+    };
+    lRes = loadAndVerifyNativePackagesWithE0(tc, e0, val, &(*cli).pkgRoots, &(*cli).nativePkgs);
+    if lRes is Result::Err { return Result::Err { error: (lRes as Result::Err).error }; };
+    loadedDeps = (lRes as Result::Ok).value;
+    sRes = collectConsumerNativeSelection(&loadedDeps);
+    if sRes is Result::Err { return Result::Err { error: (sRes as Result::Err).error }; };
+    wRes = buildNativePackageWire(&loadedDeps);
+    if wRes is Result::Err { return Result::Err { error: (wRes as Result::Err).error }; };
+    return Result::Ok { value: Box::new(LibBuildDepsOut { loadedDeps: loadedDeps, depSelection: (sRes as Result::Ok).value, natWire: (wRes as Result::Ok).value }) };
 };
 
 fn libBuildElaborateAndProject(
+    tc: &Toolchain,
+    val: &ValInfo,
     f0: Worker,
     e0: &Worker,
     cfg: &LibBuildCfg,
@@ -327,18 +362,25 @@ fn libBuildElaborateAndProject(
     stdRoot: String,
     runtimeSha: &String
 ) -> Result<Box<LibBuildElabOut>, String> ~ {
+    depsRes = loadLibBuildDeps(tc, e0, val, cli);
+    if depsRes is Result::Err {
+        dc0 = f0.close();
+        return Result::Err { error: (depsRes as Result::Err).error };
+    };
+    deps = Box::unbox((depsRes as Result::Ok).value);
     capOpts = CaptureOpts {
         noPrelude: false,
         stdRoot: stdRoot,
         pkgRoots: clone((*cli).pkgRoots),
         catalog: String::new()
     };
-    cap = captureLibraryPackageSync(&capOpts, &cfg.pkgDir, &cfg.pkgName);
+    cap = captureLibraryPackageSync(&capOpts, &cfg.pkgDir, &cfg.pkgName, size(&deps.loadedDeps) = 0);
     if !cap.ok {
         dc1 = f0.close();
         return Result::Err { error: cap.error };
     };
-    f0Res = callF0Worker(&f0, &cap.request);
+    fullReq = if size(&deps.natWire.bytes) > 0 { cap.request.concat(&deps.natWire) } else { cap.request };
+    f0Res = callF0Worker(&f0, &fullReq);
     dcF0 = f0.close();
     if !f0Res.ok || (f0Res.code != 0 && size(&f0Res.stdout.bytes) = 0) {
         err = if size(&f0Res.stderr.bytes) > 0 { f0Res.stderr } else { String::fromStr("elaborator failed during lib-build") };
@@ -346,6 +388,10 @@ fn libBuildElaborateAndProject(
     };
     parsed = parseLibraryReplyText(&f0Res.stdout);
     if !parsed.ok { return Result::Err { error: parsed.error }; };
+    if size(&deps.loadedDeps) > 0 {
+        depChk = checkDependencyGenerationOverlap(&deps.loadedDeps, &parsed.units);
+        if depChk is Result::Err { return Result::Err { error: (depChk as Result::Err).error }; };
+    };
     carrierChk = verifyCarrierUnit(&parsed.units);
     if carrierChk is Result::Err { return Result::Err { error: (carrierChk as Result::Err).error }; };
     rpOpt = findResolverPkg(&parsed.resolver, &cfg.pkgName);
@@ -366,9 +412,8 @@ fn libBuildElaborateAndProject(
     };
     dSortEx = sortStringsInPlace(&mut resolvedDecls);
     assumptions = collectAttributedAssumptionsFromUnits(&parsed.units);
-    let emptySel: List<SelectedImport> = [];
-    worldReaders = computeUnitGraphReaders(&parsed.units, &emptySel, true);
-    inputReaders = computeUnitGraphReaders(&parsed.units, &emptySel, false);
+    worldReaders = computeUnitGraphReaders(&parsed.units, &deps.depSelection.imports, true);
+    inputReaders = computeUnitGraphReaders(&parsed.units, &deps.depSelection.imports, false);
     let projected: List<ProjectedInterface> = [];
     let exportSyms: List<String> = [];
     let expectedSymSet: HashSet<String> = HashSet::new();
@@ -460,7 +505,8 @@ fn libBuildElaborateAndProject(
             projected: projected,
             exportSyms: exportSyms,
             expectedSymSet: expectedSymSet,
-            exportRootSet: exportRootSet
+            exportRootSet: exportRootSet,
+            deps: deps
         })
     };
 };
@@ -476,9 +522,21 @@ fn libBuildLinkUnits(
     pkgName: &String,
     hasStd: Bool,
     units: &List<ElaboratedUnit>,
-    resolvedDecls: &List<String>
+    resolvedDecls: &List<String>,
+    loadedDeps: &List<LoadedNativePackage>,
+    depSel: &ConsumerNativeSelection
 ) -> Result<Box<LinkOut>, String> ~ {
-    let workUnits: List<ElaboratedUnit> = clone(*units);
+    let workUnits: List<ElaboratedUnit> = [];
+    for u in units {
+        uCopy = clone(u);
+        if !uCopy.pkg.eqStr("std") && !uCopy.pkg.eqStr("<native-lib-carrier>") && size(&depSel.imports) > 0 {
+            prog0 = mem::replace(&mut uCopy.program, noFull());
+            boundRes = bindSelectedImports(prog0, &depSel.imports);
+            if boundRes is Result::Err { return Result::Err { error: (boundRes as Result::Err).error }; };
+            uCopy.program = (boundRes as Result::Ok).value;
+        };
+        workUnits.push(uCopy);
+    };
     finAll = if size(&workUnits) < 4 {
         finishUnitsSeq(e0, &mut workUnits, false)
     } else {
@@ -524,6 +582,12 @@ fn libBuildLinkUnits(
         &ws, true, false, linkRoots
     );
     if !linked.ok { return Result::Err { error: linked.error }; };
+    if size(loadedDeps) > 0 {
+        convRes = extractConsumerConversionsE0(e0, &mut linked.linkedProg);
+        if convRes is Result::Err { return Result::Err { error: (convRes as Result::Err).error }; };
+        cohChk = checkGlobalCoherenceWithConversions(loadedDeps, units, &linked.linkedProg, &(convRes as Result::Ok).value);
+        if cohChk is Result::Err { return Result::Err { error: (cohChk as Result::Err).error }; };
+    };
     return Result::Ok { value: Box::new(linked) };
 };
 
@@ -534,7 +598,7 @@ fn libBuildValidateProgram(
     pkgName: &String,
     elab: &LibBuildElabOut
 ) -> Result<Box<LibBuildValidatedOut>, String> ~ {
-    linkRes = libBuildLinkUnits(e0, pkgName, elab.hasStd, &elab.units, &elab.resolvedDecls);
+    linkRes = libBuildLinkUnits(e0, pkgName, elab.hasStd, &elab.units, &elab.resolvedDecls, &elab.deps.loadedDeps, &elab.deps.depSelection);
     if linkRes is Result::Err { return Result::Err { error: (linkRes as Result::Err).error }; };
     LinkOut {
         ok: dLkOk,
@@ -617,10 +681,12 @@ fn libBuildEmitAndPublish(
         return 1;
     };
     LibBuildElabOut {
-        hasStd: dStd, units: dUnits, resolver: resolver, resDigest: resDigest,
+        hasStd: hasStd, units: dUnits, resolver: resolver, resDigest: resDigest,
         resolvedDecls: resolvedDecls, assumptions: assumptions, projected: projected,
-        exportSyms: exportSyms, expectedSymSet: expectedSymSet, exportRootSet: exportRootSet
+        exportSyms: exportSyms, expectedSymSet: expectedSymSet, exportRootSet: exportRootSet,
+        deps: depsVal
     } = elab;
+    LibBuildDepsOut { loadedDeps: dLoadedDeps, depSelection: depSel, natWire: dNatWire } = depsVal;
     LibBuildValidatedOut {
         linkedProg: linkedProg, contributions: contributions, obligations: obligations
     } = validated;
@@ -630,7 +696,10 @@ fn libBuildEmitAndPublish(
     pHeadLen = if size(&prefixHash.bytes) >= 16 { 16 } else { size(&prefixHash.bytes) };
     prefixHead = prefixHash.sub(0, pHeadLen).toString();
     libPrefix = "lib_".concatString(&prefixHead).concatStr("_");
-    irOut = lowerAndEmitLibraryFused(&e0, linkedProg, &exportRootSet, libPrefix, resolvedDecls, exportSyms);
+    irOut = lowerAndEmitLibraryFused(
+        &e0, linkedProg, &exportRootSet, libPrefix, resolvedDecls, exportSyms,
+        depSel.importDecls, clone(depSel.importSyms), hasStd
+    );
     dcE0Post = e0.close();
     if !irOut.ok { d = eprintLine(&irOut.error); return 1; };
     if irOut.hosted {
@@ -651,6 +720,7 @@ fn libBuildEmitAndPublish(
     objTmp = objStaged.objectPath;
     stageSub = objStaged.stageDir;
     allowedUndef = defaultAllowedRuntimeUndefined();
+    for iSym in &depSel.importSyms { allowedUndef.insert(clone(iSym)); };
     aud = auditRelocObjectPath(&objTmp, &expectedSymSet, &allowedUndef);
     if !aud.ok {
         dRm = removeTree(&stageSub, 4);
@@ -737,7 +807,7 @@ fn runLibBuildCommand(tc: &Toolchain, f0: Worker, e0In: Worker, val: &ValInfo, c
     runtimeSha = rtShaRes.value;
     compilerSha = compShaRes.value;
 
-    elabRes = libBuildElaborateAndProject(f0, &e0In, &cfg, cli, stdRoot, &runtimeSha);
+    elabRes = libBuildElaborateAndProject(tc, val, f0, &e0In, &cfg, cli, stdRoot, &runtimeSha);
     if elabRes is Result::Err {
         dc2 = e0In.close();
         err = (elabRes as Result::Err).error;

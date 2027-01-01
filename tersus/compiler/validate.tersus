@@ -33,7 +33,14 @@ import compiler::capture {
     captureFileEntryWithRoots,
     captureSourceTextFromSnap
 };
+import compiler::cliargs { NativePkgArg };
 import compiler::elf { auditElfPath };
+import compiler::nativeabi::interfaces { toSelectedBinding };
+import compiler::nativeabi::store {
+    LoadedNativePackage,
+    loadAndVerifyNativePackage,
+    verifyLoadedExportWithE0Bytes
+};
 import compiler::os {
     Worker,
     countNewlines,
@@ -1900,4 +1907,94 @@ fn ensureValidatorEntry(tc: &Toolchain, f0: &Worker, e0: &Worker, forceFresh: Bo
         return valErr(String::fromStr("could not write validator certificate"));
     };
     return makeValInfo(valBin, &candSha.value, e0H.value);
+};
+
+fn verifyLoadedPackagesE0(e0: &Worker, loadedPkgs: &List<LoadedNativePackage>, rtSha: &String) -> Result<(), String> ~ {
+    let verifyUnits: List<E0DirectUnit> = [];
+    let verifySyms: List<String> = [];
+    for lpi in 0..size(loadedPkgs) {
+        lp = &get(*loadedPkgs, lpi);
+        for exi in 0..size(&(*lp).exports) {
+            ex = &get((*lp).exports, exi);
+            cProg = noFull();
+            cProg.arena = clone((*ex).checked.arena);
+            cProg.selected = [toSelectedBinding(&(*ex).checked)];
+            verifyUnits.push(E0DirectUnit { pkg: String::new(), modu: String::new(), hasModule: false, program: cProg });
+            verifySyms.push(clone((*ex).native.symbol));
+        };
+    };
+    if size(&verifyUnits) > 0 {
+        e0Res = verifyNativeExportsE0(e0, verifyUnits, verifySyms, clone(*rtSha));
+        if e0Res is Result::Err { return Result::Err { error: (e0Res as Result::Err).error }; };
+        entries = (e0Res as Result::Ok).value;
+        idx = 0;
+        nEnt = size(&entries);
+        nPkgs = size(loadedPkgs);
+        for lpi in 0..nPkgs
+            [{ affirm idx >= 0; affirm nEnt = size(entries); affirm nPkgs = size(loadedPkgs); }]
+        {
+            lp = &get(*loadedPkgs, lpi);
+            nEx = size(&(*lp).exports);
+            for exi in 0..nEx
+                [{
+                    affirm idx >= 0;
+                    affirm nEnt = size(entries);
+                    affirm nEx = size((*lp).exports);
+                }]
+            {
+                if nEnt < 3 || idx > nEnt - 3 {
+                    return Result::Err { error: String::fromStr("native consumer: malformed E0 export verification response") };
+                };
+                shRes = verifyLoadedExportWithE0Bytes(&get((*lp).exports, exi), &get(entries, idx).text, &get(entries, idx + 1).text, &get(entries, idx + 2).text);
+                if shRes is Result::Err { return Result::Err { error: (shRes as Result::Err).error }; };
+                idx = idx + 3;
+            };
+        };
+    };
+    return Result::Ok { value: () };
+};
+
+fn loadAndVerifyNativePackagesWithE0(
+    tc: &Toolchain,
+    e0: &Worker,
+    val: &ValInfo,
+    pkgRoots: &List<PkgRoot>,
+    nativePkgs: &List<NativePkgArg>
+) -> Result<List<LoadedNativePackage>, String> ~ {
+    tErr = selectedTransportError(e0);
+    if size(&tErr.bytes) > 0 { return Result::Err { error: tErr }; };
+    rtShaRes = sha256FileStd(&tc.runtimeObj);
+    compShaRes = e0.exeIdentity().digest;
+    clangShaRes = sha256FileStd(&tc.clangPath);
+    if !rtShaRes.ok || !compShaRes.ok || !clangShaRes.ok || size(&clangShaRes.value.bytes) != 64 {
+        return Result::Err { error: String::fromStr("native consumer: could not hash active toolchain artifacts") };
+    };
+    let pkgRootNames: HashSet<String> = HashSet::new();
+    for pr in pkgRoots { pkgRootNames.insert(clone(pr.name)); };
+    let seenNative: HashSet<String> = HashSet::new();
+    storeRoot = joinPathStr(&tc.cacheDir, "native-artifacts-v1");
+    let loadedPkgs: List<LoadedNativePackage> = [];
+    err = String::new();
+    for np in nativePkgs {
+        if size(&err.bytes) = 0 {
+            if np.name.eqStr("std") {
+                err = String::fromStr("conflicting roots for package \"std\": --native-package cannot override std");
+            } else if !seenNative.insert(clone(np.name)) {
+                err = "duplicate --native-package for package \"".concatString(&np.name).concatStr("\"");
+            } else if pkgRootNames.contains(&np.name) {
+                err = "conflicting roots for package \"".concatString(&np.name).concatStr("\": both --package-root and --native-package specified");
+            } else {
+                lRes = loadAndVerifyNativePackage(
+                    &storeRoot, &np.name, &np.key,
+                    &compShaRes.value, &val.hash16, &val.verdictNs, &rtShaRes.value, &clangShaRes.value
+                );
+                if lRes is Result::Err { err = (lRes as Result::Err).error; }
+                else { loadedPkgs.push((lRes as Result::Ok).value); };
+            };
+        };
+    };
+    if size(&err.bytes) > 0 { return Result::Err { error: err }; };
+    vRes = verifyLoadedPackagesE0(e0, &loadedPkgs, &rtShaRes.value);
+    if vRes is Result::Err { return Result::Err { error: (vRes as Result::Err).error }; };
+    return Result::Ok { value: loadedPkgs };
 };
