@@ -214,8 +214,9 @@ fn pushFileBody(out: &mut String, body: &String) -> Int writes(out) ~ {
     out.pushByte(toByte(10));
     return 0;
 };
-fn serializeRequest(
+fn serializeRequestWithKind<'a>(
     opts: &CaptureOpts,
+    loadKind: Str<'a>,
     hasStd: Bool,
     entryPath: &String,
     fromSource: Bool,
@@ -239,7 +240,9 @@ fn serializeRequest(
     };
     if est < 0 { est = 0; };
     out = String { bytes: List::withCapacity(est) };
-    out.pushStrView("tersus-elaborate 2\nload package\nprotocols 0\n");
+    out.pushStrView("tersus-elaborate 2\nload ");
+    out.pushStrView(loadKind);
+    out.pushStrView("\nprotocols 0\n");
     if opts.noPrelude { out.pushStrView("noPrelude true\n"); } else { out.pushStrView("noPrelude false\n"); };
     out.pushStrView("reserving false\n");
 
@@ -364,6 +367,21 @@ fn serializeRequest(
         out.pushStr(&opts.catalog);
     };
     return CaptureOut { ok: true, error: String::new(), request: out, hasStd: hasStd };
+};
+
+fn serializeRequest(
+    opts: &CaptureOpts,
+    hasStd: Bool,
+    entryPath: &String,
+    fromSource: Bool,
+    canonKeys: &List<String>,
+    canonVals: &List<String>,
+    baseDirs: &HashMap<String, DirNode>,
+    baseFiles: &HashMap<String, String>,
+    dirs: &HashMap<String, DirNode>,
+    files: &HashMap<String, String>
+) -> CaptureOut ~ {
+    return serializeRequestWithKind(opts, "package", hasStd, entryPath, fromSource, canonKeys, canonVals, baseDirs, baseFiles, dirs, files);
 };
 
 struct CaptureEntry {
@@ -886,6 +904,145 @@ fn captureStdinSync(opts: &CaptureOpts) -> CaptureOut ~ {
     rd = readStdinBlocking(16777216);
     if !rd.ok { return captureErr(String::fromStr("could not read source from standard input")); };
     return captureSourceTextSync(opts, rd.value);
+};
+
+fn discoverPackageModules(dirs: &HashMap<String, DirNode>, pkgRoot: &String) -> List<String> ~ {
+    let out: List<String> = [];
+    prefix = pkgRoot.clone().concatStr("/");
+    pLen = size(&prefix.bytes);
+    for di in 0..dirs.size() {
+        if di < dirs.size() {
+            ent = dirs.entryRef(di);
+            k = &(*ent).key;
+            node = &(*ent).value;
+            if *k = *pkgRoot {
+                hasRootSrc = false;
+                for f in &(*node).files {
+                    if !f.eqStr("package.tersus") && f.endsWith(".tersus") { hasRootSrc = true; };
+                };
+                if hasRootSrc { out.push(String::new()); };
+            } else if (*k).startsWith(prefix.asStr()) && size(&(*k).bytes) > pLen {
+                hasSrc = false;
+                for f in &(*node).files {
+                    if f.endsWith(".tersus") { hasSrc = true; };
+                };
+                if hasSrc {
+                    rel = (*k).slice(pLen, size(&(*k).bytes));
+                    modName = String::new();
+                    for b in &rel.bytes {
+                        if toInt(b) = 47 {
+                            d0 = modName.pushStrView("::");
+                        } else {
+                            d1 = modName.pushByte(b);
+                        };
+                    };
+                    out.push(modName);
+                };
+            };
+        };
+    };
+    return sortStrings(out);
+};
+
+// Capture a library package for dependency-role elaboration via a synthetic internal validation carrier
+// (`<native-lib-carrier>`). Every library file is elaborated as an ordinary dependency (package-qualified
+// identities, package.tersus dependency policy, declarations-only enforcement).
+fn captureLibraryPackageSync(opts: &CaptureOpts, pkgDir: &String, pkgName: &String) -> CaptureOut ~ {
+    if size(&pkgName.bytes) = 0 {
+        return captureErr(String::fromStr("library package name must not be empty"));
+    };
+    pkgAbs = absPath(pkgDir);
+    if !isDir(&pkgAbs) {
+        return captureErr("library package directory not found: ".concatString(pkgDir));
+    };
+    marker = joinPathStr(&pkgAbs, "package.tersus");
+    if !isFile(&marker) {
+        return captureErr("library package missing package.tersus: ".concatString(&pkgAbs));
+    };
+
+    let mergedRoots: List<PkgRoot> = [];
+    seenPkg = false;
+    for pr in &(*opts).pkgRoots {
+        prAbs = absPath(&pr.path);
+        if pr.name = *pkgName {
+            if prAbs != pkgAbs {
+                return captureErr("conflicting --package-root for library package ".concatString(pkgName));
+            };
+            seenPkg = true;
+        };
+        mergedRoots.push(PkgRoot { name: clone(pr.name), path: prAbs });
+    };
+    if !seenPkg {
+        mergedRoots.push(PkgRoot { name: clone(*pkgName), path: clone(pkgAbs) });
+    };
+
+    stdAbs = absPath(&opts.stdRoot);
+    parentDir0 = dirName(&pkgAbs);
+    userStdDir = joinPathStr(&parentDir0, "std");
+    userStdMarker = joinPathStr(&userStdDir, "package.tersus");
+    hasUserStd = userStdDir != stdAbs && isFile(&userStdMarker);
+
+    acc = TreeAccum { ok: true, error: String::new(), dirs: HashMap::new(), files: HashMap::new() };
+    let cKeys: List<String> = [];
+    let cVals: List<String> = [];
+    if !hasUserStd {
+        acc = mountStd(acc, clone(stdAbs));
+        if !acc.ok { return captureErr(acc.error); };
+        cKeys.push(stdAbs.clone()); cKeys.push(String::fromStr("<std>"));
+        cVals.push(String::fromStr("<std>")); cVals.push(String::fromStr("<std>"));
+    } else {
+        acc.dirs.insert(String::fromStr("/"), DirNode { subdirs: [], files: [] });
+    };
+
+    col = collectFileEntryOverlay(
+        acc,
+        clone(mergedRoots),
+        hasUserStd,
+        stdAbs,
+        clone(marker),
+        clone(pkgAbs),
+        MaybeString { ok: true, value: clone(pkgAbs) },
+        true,
+        cKeys,
+        cVals
+    );
+    acc = col.acc;
+    cKeys = col.cKeys;
+    cVals = col.cVals;
+    if !acc.ok { return captureErr(acc.error); };
+
+    mods = discoverPackageModules(&acc.dirs, &pkgAbs);
+    if size(&mods) = 0 {
+        return captureErr("library package contains no .tersus source modules: ".concatString(&pkgAbs));
+    };
+
+    carrierRoot = String::fromStr("<native-lib-carrier>");
+    carrierEntry = joinPathStr(&carrierRoot, "carrier.tersus");
+    acc.files.insert(joinPathStr(&carrierRoot, "package.tersus"), String::fromStr("noPrelude = true;\n"));
+    acc.files.insert(carrierEntry.clone(), String::fromStr("return 0;\n"));
+    let carrierFiles: List<String> = [String::fromStr("package.tersus"), String::fromStr("carrier.tersus")];
+    for mi in 0..size(&mods) {
+        m = &get(mods, mi);
+        fName = "load".concatString(String::fromInt(mi)).concatStr(".tersus");
+        impText = if size(&(*m).bytes) = 0 {
+            "import ".concatString(pkgName).concatStr(";\n")
+        } else {
+            "import ".concatString(pkgName).concatStr("::").concat(m).concatStr(";\n")
+        };
+        acc.files.insert(joinPath(&carrierRoot, &fName), impText);
+        carrierFiles.push(fName);
+    };
+    acc.dirs.insert(carrierRoot.clone(), DirNode { subdirs: [], files: carrierFiles });
+
+    libOpts = CaptureOpts {
+        noPrelude: true,
+        stdRoot: clone(opts.stdRoot),
+        pkgRoots: mergedRoots,
+        catalog: clone(opts.catalog)
+    };
+    let emptyDirs: HashMap<String, DirNode> = HashMap::new();
+    let emptyFiles: HashMap<String, String> = HashMap::new();
+    return serializeRequestWithKind(&libOpts, "library", !hasUserStd, &carrierEntry, false, &cKeys, &cVals, &emptyDirs, &emptyFiles, &acc.dirs, &acc.files);
 };
 
 async fn captureStdin(opts: CaptureOpts) -> CaptureOut ~ {

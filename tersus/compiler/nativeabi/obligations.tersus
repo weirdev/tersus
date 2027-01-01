@@ -1,0 +1,1063 @@
+// Complete pre-filtering obligation ledger, physical-bridge correspondence verification,
+// pre-merge attributed assumption collection, and global composition contribution extraction for D3.
+import std::core::types { Option, Result };
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+
+import data::arena::arena { compactArenaRoots };
+import data::ast::ast {
+    AstNode,
+    AstStatement,
+    AstStatements,
+    AstValidation,
+    AstValidations,
+    pushNode
+};
+import data::codec::codec { Token, isLifetimeParamName, isRegionParamName, pushIntDigits };
+import data::defs::defs { DefEntry, DefKind, langItemAttrName };
+import data::meta::meta { FnKind, mirModelAttr };
+import mir::full::full { FullFunction, FullProgram };
+import mir::full::records { payloadSlots };
+import mir::full::tokens { intToken, integerAt, textAt, textStrAt, tokenLine, wordIs };
+import mir::reader::reader { headerAt };
+
+import compiler::handoff { ElaboratedUnit };
+import compiler::nativeabi::records { atom, integer };
+import compiler::os { sha256String };
+import compiler::proof { EncodedFrame };
+
+struct ExpectedObligations {
+    pub exports: List<String>,
+    pub bodiesAndSupport: List<String>,
+    pub coveredCopies: List<String>,
+    pub generics: List<String>,
+    pub rules: List<String>,
+    pub conversionWitnesses: List<String>,
+    pub conversionCount: Int
+};
+impl Clone for ExpectedObligations { };
+
+struct VerifiedBridgeEntry {
+    pub canonicalName: String,
+    pub modelTag: String,
+    pub specDigest: String,
+    pub verifiedFrameNames: List<String>
+};
+impl Clone for VerifiedBridgeEntry { };
+
+struct ObligationSummary {
+    pub exportCount: Int,
+    pub bodyCount: Int,
+    pub coveredCount: Int,
+    pub genericCount: Int,
+    pub ruleCount: Int,
+    pub witnessCount: Int,
+    pub bridgeCount: Int,
+    pub checkedFrameCount: Int,
+    pub ledgerDigest: String
+};
+impl Clone for ObligationSummary { };
+
+struct ReconciledFrames {
+    pub ok: Bool,
+    pub error: String,
+    pub framesToCheck: List<EncodedFrame>,
+    pub summary: ObligationSummary
+};
+impl Clone for ReconciledFrames { };
+
+struct AttributedAssumption {
+    pub unitPkg: String,
+    pub unitMod: String,
+    pub fnName: String,
+    pub kind: String,
+    pub detail: String,
+    pub line: Int,
+    pub col: Int
+};
+impl Clone for AttributedAssumption { };
+
+struct GlobalLangItem {
+    pub attr: String,
+    pub canonicalName: String
+};
+impl Clone for GlobalLangItem { };
+
+struct GlobalDepGen {
+    pub pkg: String,
+    pub modu: String,
+    pub digest: String
+};
+impl Clone for GlobalDepGen { };
+
+struct GlobalContributions {
+    pub langItems: List<GlobalLangItem>,
+    pub types: List<String>,
+    pub impls: List<String>,
+    pub ownership: List<String>,
+    pub instances: List<String>,
+    pub conversions: List<String>,
+    pub specializations: List<String>,
+    pub depGenerations: List<GlobalDepGen>,
+    pub digest: String
+};
+impl Clone for GlobalContributions { };
+
+fn emptyObligationSummary() -> ObligationSummary ~ {
+    return ObligationSummary {
+        exportCount: 0,
+        bodyCount: 0,
+        coveredCount: 0,
+        genericCount: 0,
+        ruleCount: 0,
+        witnessCount: 0,
+        bridgeCount: 0,
+        checkedFrameCount: 0,
+        ledgerDigest: String::new()
+    };
+};
+
+fn reconcileErr(msg: String) -> ReconciledFrames ~ {
+    return ReconciledFrames {
+        ok: false,
+        error: msg,
+        framesToCheck: [],
+        summary: emptyObligationSummary()
+    };
+};
+
+fn bridgeBaseName(fname: &String) -> String ~ {
+    ltAt = fname.find(toByte(60), 0);
+    if ltAt >= 0 && ltAt < size(&fname.bytes) {
+        return fname.sub(0, ltAt).toString();
+    };
+    return clone(*fname);
+};
+
+fn copyOriginBaseName(fname: &String) -> String ~ {
+    n = size(&fname.bytes);
+    cut = n;
+    ltAt = fname.find(toByte(60), 0);
+    if ltAt >= 0 && ltAt < cut { cut = ltAt; };
+    lbAt = fname.find(toByte(91), 0);
+    if lbAt >= 0 && lbAt < cut { cut = lbAt; };
+    if cut < n {
+        return fname.sub(0, cut).toString();
+    };
+    return clone(*fname);
+};
+
+fn isRealGenericParams(typeParams: &List<String>, sizeParams: &List<String>) -> Bool ~ {
+    if size(typeParams) != 0 { return true; };
+    for s in sizeParams {
+        if !isRegionParamName(s) && !isLifetimeParamName(s) {
+            return true;
+        };
+    };
+    return false;
+};
+
+fn collectPayloadIdsFromRow(row: &List<Token>, roots: &mut List<Int>) -> Int writes(roots) ~ {
+    slots = payloadSlots(row);
+    for slot in &slots {
+        idOpt = integerAt(row, slot);
+        if idOpt is Option::Some {
+            roots.push((idOpt as Option::Some).value);
+        };
+    };
+    return 0;
+};
+
+fn canonicalizeRowPayloads(row: &List<Token>, map: &List<Int>) -> String ~ {
+    slots = payloadSlots(row);
+    if size(&slots) = 0 {
+        return tokenLine(row);
+    };
+    out = clone(*row);
+    for slot in &slots {
+        if slot >= 0 && slot < size(&out) {
+            idOpt = integerAt(&out, slot);
+            if idOpt is Option::Some {
+                oldId = (idOpt as Option::Some).value;
+                mapped = if oldId >= 0 && oldId < size(map) { get(map, oldId) } else { oldId };
+                out.set(slot, intToken(mapped));
+            };
+        };
+    };
+    return tokenLine(&out);
+};
+
+// Hash a bridge function's header, env, spec, locals, loops, blocks, and CANONICALIZED AST payloads
+// (compacted via compactArenaRoots and serialized via pushNode — zero raw arena node IDs) to prove
+// exact semantic bridge correspondence between corePrep (physical validation) and linkedProg.
+fn bridgeFunctionSpecDigest(f: &FullFunction, arena: &List<AstNode>) -> String ~ {
+    let roots: List<Int> = [];
+    dR0 = collectPayloadIdsFromRow(&f.spec, &mut roots);
+    for lp in &f.loops {
+        dRl = collectPayloadIdsFromRow(&lp.tokens, &mut roots);
+    };
+    for blk in &f.blocks {
+        for row in &blk.lines {
+            dRb = collectPayloadIdsFromRow(row, &mut roots);
+        };
+    };
+    reord = compactArenaRoots(arena, &roots);
+
+    buf = String { bytes: List::withCapacity(1024) };
+    atom(&mut buf, "tersus-bridge-spec-v2");
+    mtag = mirModelAttr(&f.meta.attrs);
+    atom(&mut buf, mtag.asStr());
+    hl = tokenLine(&f.header);
+    atom(&mut buf, hl.asStr());
+    el = tokenLine(&f.env);
+    atom(&mut buf, el.asStr());
+    sl = canonicalizeRowPayloads(&f.spec, &reord.map);
+    atom(&mut buf, sl.asStr());
+    integer(&mut buf, size(&f.locals));
+    for loc in &f.locals {
+        ll = tokenLine(&loc.tokens);
+        atom(&mut buf, ll.asStr());
+    };
+    integer(&mut buf, size(&f.loops));
+    for lp in &f.loops {
+        lpl = canonicalizeRowPayloads(&lp.tokens, &reord.map);
+        atom(&mut buf, lpl.asStr());
+    };
+    integer(&mut buf, size(&f.blocks));
+    for blk in &f.blocks {
+        integer(&mut buf, blk.id);
+        integer(&mut buf, size(&blk.lines));
+        for row in &blk.lines {
+            rl = canonicalizeRowPayloads(row, &reord.map);
+            atom(&mut buf, rl.asStr());
+        };
+    };
+    integer(&mut buf, size(&reord.program.nodes));
+    for nd in &reord.program.nodes {
+        nb = String::new();
+        dN = pushNode(&mut nb, nd);
+        atom(&mut buf, nb.asStr());
+    };
+    return sha256String(&buf);
+};
+
+fn isStdPkgOwner(defs: &List<DefEntry>, defId: Int, expectedName: &String) -> Bool ~ {
+    if defId >= 0 {
+        if defId < size(defs) {
+            d0 = &get(*defs, defId);
+            if (*d0).id = defId {
+                return (*d0).pkg.eqStr("std") && (*d0).canonicalName = *expectedName;
+            };
+        };
+        for i in 0..size(defs) {
+            d = &get(*defs, i);
+            if (*d).id = defId {
+                return (*d).pkg.eqStr("std") && (*d).canonicalName = *expectedName;
+            };
+        };
+        return false;
+    };
+    for i in 0..size(defs) {
+        d = &get(*defs, i);
+        if (*d).canonicalName = *expectedName {
+            return (*d).pkg.eqStr("std");
+        };
+    };
+    return false;
+};
+
+fn fnIsRealGeneric(f: &FullFunction) -> Bool ~ {
+    if f.meta.isGeneric { return true; };
+    hr = headerAt(&f.header);
+    if hr.out is Option::None { return false; };
+    h = (hr.out as Option::Some).value;
+    return isRealGenericParams(&h.typeParams, &h.sizeParams);
+};
+
+fn collectConcreteReferencedNames(prog: &FullProgram) -> HashSet<String> ~ {
+    let refs: HashSet<String> = HashSet::new();
+    for b in &prog.entry.blocks {
+        for row in &b.lines {
+            if !(wordIs(row, 0, "ghost") && wordIs(row, 1, "function")) {
+                for t in row {
+                    if t.quoted { refs.insert(clone(t.text)); };
+                };
+            };
+        };
+    };
+    for f in &prog.functions {
+        if !fnIsRealGeneric(f) {
+            for b in &f.blocks {
+                for row in &b.lines {
+                    if !(wordIs(row, 0, "ghost") && wordIs(row, 1, "function")) {
+                        for t in row {
+                            if t.quoted { refs.insert(clone(t.text)); };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return refs;
+};
+
+fn isStdCoreStorageOwner(defs: &List<DefEntry>, defId: Int, expectedName: &String) -> Bool ~ {
+    if defId >= 0 {
+        if defId < size(defs) {
+            d0 = &get(*defs, defId);
+            if (*d0).id = defId {
+                return (*d0).pkg.eqStr("std") && (*d0).modu.eqStr("core") && (*d0).fileStem.eqStr("storage") && (*d0).canonicalName = *expectedName;
+            };
+        };
+        for i in 0..size(defs) {
+            d = &get(*defs, i);
+            if (*d).id = defId {
+                return (*d).pkg.eqStr("std") && (*d).modu.eqStr("core") && (*d).fileStem.eqStr("storage") && (*d).canonicalName = *expectedName;
+            };
+        };
+        return false;
+    };
+    for i in 0..size(defs) {
+        d = &get(*defs, i);
+        if (*d).kind = DefKind::Fn && (*d).canonicalName = *expectedName {
+            return (*d).pkg.eqStr("std") && (*d).modu.eqStr("core") && (*d).fileStem.eqStr("storage");
+        };
+    };
+    return false;
+};
+
+// Build verified physical-bridge evidence from corePrep.view + ACTUAL validated physical frames (sFrames).
+fn buildVerifiedPhysicalBridges(
+    coreView: &FullProgram,
+    validatedPhysFrameNames: &List<String>
+) -> Result<HashMap<String, VerifiedBridgeEntry>, String> ~ {
+    let byBase: HashMap<String, List<String>> = HashMap::new();
+    for fnm in validatedPhysFrameNames {
+        base = bridgeBaseName(fnm);
+        cur = byBase.lookup(&base, []);
+        cur.push(clone(fnm));
+        byBase.insert(base, cur);
+    };
+
+    let out: HashMap<String, VerifiedBridgeEntry> = HashMap::new();
+    for f in &coreView.functions {
+        mtag = mirModelAttr(&f.meta.attrs);
+        if mtag.eqStr("physicalBridge") || mtag.eqStr("sliceFromSeq") {
+            fnm = textAt(&f.header, 1);
+            if !isStdCoreStorageOwner(&coreView.defs, f.defId, &fnm) {
+                return Result::Err { error: "physical bridge not owned by std::core::storage: ".concatString(&fnm) };
+            };
+            fNames = byBase.lookup(&fnm, []);
+            dS = sortStringsInPlace(&mut fNames);
+            out.insert(clone(fnm), VerifiedBridgeEntry {
+                canonicalName: fnm,
+                modelTag: mtag,
+                specDigest: bridgeFunctionSpecDigest(f, &coreView.arena),
+                verifiedFrameNames: fNames
+            });
+        };
+    };
+    return Result::Ok { value: out };
+};
+
+struct ParsedLibObligations {
+    pub expected: ExpectedObligations,
+    pub linkedConversions: List<String>
+};
+
+// Parse expected validation obligations + linked conversions returned by E0 op 12 (`enumerateLibObligationsDirect`).
+fn parseExpectedObligationsFromE0(text: &String) -> ParsedLibObligations ~ {
+    let exports: List<String> = [];
+    let bodies: List<String> = [];
+    let covered: List<String> = [];
+    let generics: List<String> = [];
+    let rules: List<String> = [];
+    let witnesses: List<String> = [];
+    let linkedConvs: List<String> = [];
+    tv = text.asStr();
+    n = tv.bytes.len;
+    ls = Lines::new();
+    while ls.pos < n [{ affirm ls.pos >= 0; affirm ls.pos <= n; affirm n = tv.bytes.len; }] ~ {
+        line = ls.nextLine(tv);
+        if line.bytes.len >= 2 && toInt(line.get(1)) = 32 {
+            tag = toInt(line.get(0));
+            rest = line.sub(2, line.bytes.len).toString();
+            if tag = 69 { exports.push(rest); }
+            else if tag = 66 { bodies.push(rest); }
+            else if tag = 67 { covered.push(rest); }
+            else if tag = 71 { generics.push(rest); }
+            else if tag = 82 { rules.push(rest); }
+            else if tag = 87 { witnesses.push(rest); }
+            else if tag = 75 { linkedConvs.push(rest); };
+        };
+    };
+    wCount = size(&witnesses);
+    return ParsedLibObligations {
+        expected: ExpectedObligations {
+            exports: exports,
+            bodiesAndSupport: bodies,
+            coveredCopies: covered,
+            generics: generics,
+            rules: rules,
+            conversionWitnesses: witnesses,
+            conversionCount: wCount
+        },
+        linkedConversions: linkedConvs
+    };
+};
+
+// Verify complete pre-filtering obligation ledger, enforce strict physical-bridge correspondence
+// (never dropping by name alone!), verify generated-copy and removed-generic correspondence, and
+// return the exact frames to validate plus the ledger summary.
+fn reconcileAndFilterObligations(
+    prog: &FullProgram,
+    expected: &ExpectedObligations,
+    rawFrames: List<EncodedFrame>,
+    verifiedBridges: &HashMap<String, VerifiedBridgeEntry>,
+    hasCore: Bool
+) -> ReconciledFrames ~ {
+    let rawFrameSet: HashSet<String> = HashSet::new();
+    let rawBaseSet: HashSet<String> = HashSet::new();
+    for fr in &rawFrames {
+        rawFrameSet.insert(clone(fr.name));
+        rawBaseSet.insert(bridgeBaseName(&fr.name));
+    };
+
+    // Index functions in prog by name for exact DefEntry / bridge spec verification.
+    let progFnByName: HashMap<String, Int> = HashMap::withCapacity(size(&prog.functions));
+    for fi in 0..size(&prog.functions) {
+        f = &get(prog.functions, fi);
+        if size(&(*f).header) > 1 {
+            progFnByName.insert(textAt(&(*f).header, 1), fi);
+        };
+    };
+
+    // 1. Every selected export MUST have an encoded frame in rawFrames (exports can never be skipped as bridges).
+    for ex in &expected.exports {
+        if !rawFrameSet.contains(ex) {
+            return reconcileErr("obligation ledger: missing encoded frame for export ".concatString(ex));
+        };
+    };
+
+    // 2. Every non-generic body/support function MUST appear in rawFrames (unless it is a verified physical bridge).
+    for bn in &expected.bodiesAndSupport {
+        if !rawFrameSet.contains(bn) && !verifiedBridges.contains(bn) {
+            return reconcileErr("obligation ledger: missing encoded frame for body/support ".concatString(bn));
+        };
+    };
+
+    // 3. Every reachable non-axiom proof rule MUST appear in rawFrames.
+    for rn in &expected.rules {
+        if !rawFrameSet.contains(rn) {
+            return reconcileErr("obligation ledger: missing encoded proof rule frame ".concatString(rn));
+        };
+    };
+
+    // 4. Every function-conversion witness MUST appear in rawFrames (even when never called!).
+    for wn in &expected.conversionWitnesses {
+        if !rawFrameSet.contains(wn) {
+            return reconcileErr("obligation ledger: missing function conversion witness ".concatString(wn));
+        };
+    };
+
+    // 5. Generated-copy coverage: every covered copy MUST trace back to an ACTUAL validated covering
+    //    frame in rawFrames (or a verified physical bridge) — never merely a function entry in prog!
+    for cov in &expected.coveredCopies {
+        base = copyOriginBaseName(cov);
+        hasOrigin = rawFrameSet.contains(&base) || rawBaseSet.contains(&base) || verifiedBridges.contains(&base);
+        if !hasOrigin {
+            return reconcileErr("obligation ledger: covered generated copy lacks validated covering frame: ".concatString(cov));
+        };
+    };
+
+    // 5b. Explicit reconciliation of every validated non-@model generic:
+    //     every generic MUST either:
+    //       - be a verified std::core::storage physical bridge with matching canonical AST evidence, OR
+    //       - have a validated frame / concrete monomorphised frame(s) in rawFrames, OR
+    //       - be an unreferenced std-owned prelude generic with zero occurrences in any concrete body.
+    //     Any uncalled/dropped non-std generic (or any referenced std generic without frames) is REJECTED!
+    concreteRefs = collectConcreteReferencedNames(prog);
+    let unusedStdGenerics: List<String> = [];
+    for genName in &expected.generics {
+        if verifiedBridges.contains(genName) {
+            if !hasCore {
+                return reconcileErr("obligation ledger: physical bridge generic without core physical validation: ".concatString(genName));
+            };
+            gvbIdx = verifiedBridges.lookupIndex(genName);
+            if gvbIdx < 0 {
+                return reconcileErr("obligation ledger: missing verified physical bridge entry for generic: ".concatString(genName));
+            };
+            gvb = verifiedBridges.valueRefAt(gvbIdx);
+            if size(&(*gvb).verifiedFrameNames) = 0 {
+                return reconcileErr("obligation ledger: physical bridge generic has zero validated physical frames: ".concatString(genName));
+            };
+            gfi = progFnByName.lookup(genName, 0 - 1);
+            if gfi < 0 || gfi >= size(&prog.functions) {
+                return reconcileErr("obligation ledger: generic physical bridge missing from linked program: ".concatString(genName));
+            };
+            gf = &get(prog.functions, gfi);
+            if !isStdCoreStorageOwner(&prog.defs, (*gf).defId, genName) {
+                return reconcileErr("obligation ledger: generic physical bridge owner mismatch for ".concatString(genName));
+            };
+            if mirModelAttr(&(*gf).meta.attrs) != (*gvb).modelTag {
+                return reconcileErr("obligation ledger: generic physical bridge @model tag mismatch for ".concatString(genName));
+            };
+            if bridgeFunctionSpecDigest(gf, &prog.arena) != (*gvb).specDigest {
+                return reconcileErr("obligation ledger: mismatched physical bridge evidence for generic ".concatString(genName));
+            };
+        } else if !rawFrameSet.contains(genName) && !rawBaseSet.contains(genName) {
+            gfi2 = progFnByName.lookup(genName, 0 - 1);
+            gDefId = if gfi2 >= 0 && gfi2 < size(&prog.functions) { (*(&get(prog.functions, gfi2))).defId } else { 0 - 1 };
+            if isStdPkgOwner(&prog.defs, gDefId, genName) && !concreteRefs.contains(genName) {
+                unusedStdGenerics.push(clone(genName));
+            } else {
+                return reconcileErr("obligation ledger: removed generic lacks validated frame or verified correspondence: ".concatString(genName));
+            };
+        };
+    };
+
+    // 6. Filter physical bridges ONLY with strict verified correspondence:
+    //    - requires hasCore and verified physical frame in sFrames
+    //    - requires std::core::storage DefEntry ownership
+    //    - requires matching @model tag AND matching canonical AST bridgeFunctionSpecDigest!
+    let framesToCheck: List<EncodedFrame> = [];
+    let removedBridges: List<String> = [];
+    let exportSet: HashSet<String> = HashSet::new();
+    for ex in &expected.exports { exportSet.insert(clone(ex)); };
+
+    for fr in &rawFrames {
+        fbase = bridgeBaseName(&fr.name);
+        if verifiedBridges.contains(&fbase) {
+            if exportSet.contains(&fr.name) || exportSet.contains(&fbase) {
+                return reconcileErr("obligation ledger: native export cannot be filtered as a physical bridge: ".concatString(&fr.name));
+            };
+            if !hasCore {
+                return reconcileErr("obligation ledger: physical bridge removal without core physical validation: ".concatString(&fr.name));
+            };
+            vbIdx = verifiedBridges.lookupIndex(&fbase);
+            if vbIdx < 0 {
+                return reconcileErr("obligation ledger: missing verified physical bridge entry: ".concatString(&fr.name));
+            };
+            vb = verifiedBridges.valueRefAt(vbIdx);
+            if size(&(*vb).verifiedFrameNames) = 0 {
+                return reconcileErr("obligation ledger: physical bridge has zero validated physical frames: ".concatString(&fr.name));
+            };
+            pfi = progFnByName.lookup(&fbase, 0 - 1);
+            if pfi < 0 || pfi >= size(&prog.functions) {
+                return reconcileErr("obligation ledger: removed physical bridge missing from linked program: ".concatString(&fr.name));
+            };
+            pf = &get(prog.functions, pfi);
+            if !isStdCoreStorageOwner(&prog.defs, (*pf).defId, &fbase) {
+                return reconcileErr("obligation ledger: physical bridge owner mismatch for ".concatString(&fr.name));
+            };
+            pfModel = mirModelAttr(&(*pf).meta.attrs);
+            if pfModel != (*vb).modelTag {
+                return reconcileErr("obligation ledger: physical bridge @model tag mismatch for ".concatString(&fr.name));
+            };
+            pfDigest = bridgeFunctionSpecDigest(pf, &prog.arena);
+            if pfDigest != (*vb).specDigest {
+                return reconcileErr("obligation ledger: mismatched physical bridge evidence for ".concatString(&fr.name));
+            };
+            removedBridges.push(clone(fr.name));
+        } else {
+            // Also verify no non-std function tries to masquerade as @model(physicalBridge) / @model(sliceFromSeq) without being verified.
+            pfi2 = progFnByName.lookup(&fbase, 0 - 1);
+            if pfi2 >= 0 && pfi2 < size(&prog.functions) {
+                pf2 = &get(prog.functions, pfi2);
+                m2 = mirModelAttr(&(*pf2).meta.attrs);
+                if (m2.eqStr("physicalBridge") || m2.eqStr("sliceFromSeq")) && !isStdCoreStorageOwner(&prog.defs, (*pf2).defId, &fbase) {
+                    return reconcileErr("obligation ledger: non-std physical bridge rejected: ".concatString(&fr.name));
+                };
+            };
+            framesToCheck.push(clone(fr));
+        };
+    };
+
+    // Verify no witness or rule or export was accidentally removed by filtering.
+    let keptSet: HashSet<String> = HashSet::new();
+    for kfr in &framesToCheck { keptSet.insert(clone(kfr.name)); };
+    for ex in &expected.exports {
+        if !keptSet.contains(ex) {
+            return reconcileErr("obligation ledger: export dropped during frame filtering: ".concatString(ex));
+        };
+    };
+    for rn in &expected.rules {
+        if !keptSet.contains(rn) {
+            return reconcileErr("obligation ledger: proof rule dropped during frame filtering: ".concatString(rn));
+        };
+    };
+    for wn in &expected.conversionWitnesses {
+        if !keptSet.contains(wn) {
+            return reconcileErr("obligation ledger: conversion witness dropped during frame filtering: ".concatString(wn));
+        };
+    };
+
+    // 7. Build deterministic digest of the complete obligation ledger.
+    dRb = sortStringsInPlace(&mut removedBridges);
+    buf = String { bytes: List::withCapacity(1024) };
+    atom(&mut buf, "tersus-obligation-ledger-v1");
+    integer(&mut buf, size(&expected.exports));
+    for s in &expected.exports { atom(&mut buf, s.asStr()); };
+    integer(&mut buf, size(&expected.bodiesAndSupport));
+    for s in &expected.bodiesAndSupport { atom(&mut buf, s.asStr()); };
+    integer(&mut buf, size(&expected.coveredCopies));
+    for s in &expected.coveredCopies { atom(&mut buf, s.asStr()); };
+    integer(&mut buf, size(&expected.generics));
+    for s in &expected.generics { atom(&mut buf, s.asStr()); };
+    integer(&mut buf, size(&expected.rules));
+    for s in &expected.rules { atom(&mut buf, s.asStr()); };
+    integer(&mut buf, size(&expected.conversionWitnesses));
+    for s in &expected.conversionWitnesses { atom(&mut buf, s.asStr()); };
+    integer(&mut buf, size(&removedBridges));
+    for s in &removedBridges { atom(&mut buf, s.asStr()); };
+    dUsg = sortStringsInPlace(&mut unusedStdGenerics);
+    integer(&mut buf, size(&unusedStdGenerics));
+    for s in &unusedStdGenerics { atom(&mut buf, s.asStr()); };
+
+    summary = ObligationSummary {
+        exportCount: size(&expected.exports),
+        bodyCount: size(&expected.bodiesAndSupport),
+        coveredCount: size(&expected.coveredCopies),
+        genericCount: size(&expected.generics),
+        ruleCount: size(&expected.rules),
+        witnessCount: size(&expected.conversionWitnesses),
+        bridgeCount: size(&removedBridges),
+        checkedFrameCount: size(&framesToCheck),
+        ledgerDigest: sha256String(&buf)
+    };
+    return ReconciledFrames {
+        ok: true,
+        error: String::new(),
+        framesToCheck: framesToCheck,
+        summary: summary
+    };
+};
+
+fn assumptionSortKey(a: &AttributedAssumption) -> String ~ {
+    out = String::new();
+    atom(&mut out, a.unitPkg.asStr());
+    atom(&mut out, a.unitMod.asStr());
+    atom(&mut out, a.fnName.asStr());
+    atom(&mut out, a.kind.asStr());
+    integer(&mut out, a.line);
+    integer(&mut out, a.col);
+    atom(&mut out, a.detail.asStr());
+    return out;
+};
+
+// Iterative, unbounded AST walk for AstValidation::Assume across all statement/validation containers.
+fn astNodeHasAssume(arena: &List<AstNode>, rootId: Int) -> Bool ~ {
+    let stack: List<Int> = [rootId];
+    let visited: HashSet<Int> = HashSet::new();
+    while size(&stack) > 0 [{ affirm size(stack) >= 0; }] ~ {
+        topIdx = size(&stack) - 1;
+        nodeId = get(&stack, topIdx);
+        dPop = stack.pop();
+        if nodeId >= 0 && nodeId < size(arena) && visited.insert(nodeId) {
+            nd = &get(*arena, nodeId);
+            if (*nd) is AstNode::Validation {
+                v = ((*nd) as AstNode::Validation).value;
+                if v is AstValidation::Assume { return true; };
+            } else if (*nd) is AstNode::Validations {
+                vs = ((*nd) as AstNode::Validations).value;
+                if vs is AstValidations::Cons {
+                    c = vs as AstValidations::Cons;
+                    stack.push(c.tail);
+                    stack.push(c.head);
+                };
+            } else if (*nd) is AstNode::Statements {
+                ss = ((*nd) as AstNode::Statements).value;
+                if ss is AstStatements::Cons {
+                    c = ss as AstStatements::Cons;
+                    stack.push(c.tail);
+                    stack.push(c.head);
+                };
+            } else if (*nd) is AstNode::Statement {
+                st = ((*nd) as AstNode::Statement).value;
+                if st is AstStatement::ValidationStatement {
+                    stack.push((st as AstStatement::ValidationStatement).v);
+                } else if st is AstStatement::Block {
+                    stack.push((st as AstStatement::Block).xs);
+                } else if st is AstStatement::If {
+                    sIf = st as AstStatement::If;
+                    stack.push(sIf.b);
+                    stack.push(sIf.a);
+                } else if st is AstStatement::While {
+                    sWh = st as AstStatement::While;
+                    stack.push(sWh.xs);
+                    stack.push(sWh.vs);
+                } else if st is AstStatement::PackLoop {
+                    sPl = st as AstStatement::PackLoop;
+                    stack.push(sPl.xs);
+                    stack.push(sPl.inv);
+                } else if st is AstStatement::ProofDef {
+                    sPd = st as AstStatement::ProofDef;
+                    stack.push(sPd.body);
+                    stack.push(sPd.outs);
+                    stack.push(sPd.ins);
+                } else if st is AstStatement::AxiomDef {
+                    sAx = st as AstStatement::AxiomDef;
+                    stack.push(sAx.outs);
+                    stack.push(sAx.ins);
+                } else if st is AstStatement::With {
+                    stack.push((st as AstStatement::With).xs);
+                } else if st is AstStatement::AttrDef {
+                    stack.push((st as AstStatement::AttrDef).s);
+                } else if st is AstStatement::BoundedDef {
+                    stack.push((st as AstStatement::BoundedDef).s);
+                } else if st is AstStatement::WhereDef {
+                    stack.push((st as AstStatement::WhereDef).s);
+                } else if st is AstStatement::ImplDef {
+                    stack.push((st as AstStatement::ImplDef).xs);
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn rowPayloadHasAssume(arena: &List<AstNode>, row: &List<Token>) -> Bool ~ {
+    if wordIs(row, 0, "assumes") {
+        cntOpt = integerAt(row, 1);
+        return (cntOpt is Option::Some) && (cntOpt as Option::Some).value > 0;
+    };
+    slots = payloadSlots(row);
+    for slot in &slots {
+        pidOpt = integerAt(row, slot);
+        if pidOpt is Option::Some {
+            if astNodeHasAssume(arena, (pidOpt as Option::Some).value) {
+                return true;
+            };
+        };
+    };
+    return false;
+};
+
+fn collectFnAssumptions(
+    arena: &List<AstNode>,
+    uPkg: &String,
+    uMod: &String,
+    f: &FullFunction,
+    fnLabel: &String,
+    raw: &mut List<AttributedAssumption>
+) -> Int writes(raw) ~ {
+    spLine = if f.meta.spanLine > 0 { f.meta.spanLine } else { 1 };
+    spCol = if f.meta.spanCol > 0 { f.meta.spanCol } else { 1 };
+    if f.meta.kind = FnKind::ExternFn {
+        raw.push(AttributedAssumption {
+            unitPkg: clone(*uPkg),
+            unitMod: clone(*uMod),
+            fnName: clone(*fnLabel),
+            kind: String::fromStr("extern_fn"),
+            detail: clone(f.meta.externSymbol),
+            line: spLine,
+            col: spCol
+        });
+    };
+    if size(&f.spec) > 0 && rowPayloadHasAssume(arena, &f.spec) {
+        raw.push(AttributedAssumption {
+            unitPkg: clone(*uPkg),
+            unitMod: clone(*uMod),
+            fnName: clone(*fnLabel),
+            kind: String::fromStr("assume"),
+            detail: tokenLine(&f.spec),
+            line: spLine,
+            col: spCol
+        });
+    };
+    for lp in &f.loops {
+        if rowPayloadHasAssume(arena, &lp.tokens) {
+            raw.push(AttributedAssumption {
+                unitPkg: clone(*uPkg),
+                unitMod: clone(*uMod),
+                fnName: clone(*fnLabel),
+                kind: String::fromStr("assume"),
+                detail: tokenLine(&lp.tokens),
+                line: spLine,
+                col: spCol
+            });
+        };
+    };
+    for b in &f.blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "ghost") && wordIs(row, 1, "axiom") {
+                raw.push(AttributedAssumption {
+                    unitPkg: clone(*uPkg),
+                    unitMod: clone(*uMod),
+                    fnName: clone(*fnLabel),
+                    kind: String::fromStr("axiom"),
+                    detail: tokenLine(row),
+                    line: spLine,
+                    col: spCol
+                });
+            };
+            if rowPayloadHasAssume(arena, row) {
+                raw.push(AttributedAssumption {
+                    unitPkg: clone(*uPkg),
+                    unitMod: clone(*uMod),
+                    fnName: clone(*fnLabel),
+                    kind: String::fromStr("assume"),
+                    detail: tokenLine(row),
+                    line: spLine,
+                    col: spCol
+                });
+            };
+        };
+    };
+    return 0;
+};
+
+// Collect attributed assumptions (assume, axiom, extern fn) from EVERY location in each
+// ORIGINAL elaborated unit BEFORE merge (f.spec, f.loops, f.blocks, entry, invariants, ghost proof, trailer).
+fn collectAttributedAssumptionsFromUnits(units: &List<ElaboratedUnit>) -> List<AttributedAssumption> ~ {
+    let raw: List<AttributedAssumption> = [];
+    for u in units {
+        if !u.pkg.eqStr("<native-lib-carrier>") {
+            p = &u.program;
+            for f in &(*p).functions {
+                fname = if size(&f.header) > 1 { textAt(&f.header, 1) } else { String::new() };
+                dF = collectFnAssumptions(&(*p).arena, &u.pkg, &u.sub, f, &fname, &mut raw);
+            };
+            modLabel = String::fromStr("<module>");
+            dE = collectFnAssumptions(&(*p).arena, &u.pkg, &u.sub, &(*p).entry, &modLabel, &mut raw);
+            for inv in &(*p).invariants {
+                if rowPayloadHasAssume(&(*p).arena, &inv.tokens) {
+                    invLabel = if size(&inv.tokens) > 1 { textAt(&inv.tokens, 1) } else { String::fromStr("<invariant>") };
+                    raw.push(AttributedAssumption {
+                        unitPkg: clone(u.pkg),
+                        unitMod: clone(u.sub),
+                        fnName: invLabel,
+                        kind: String::fromStr("assume"),
+                        detail: tokenLine(&inv.tokens),
+                        line: 1,
+                        col: 1
+                    });
+                };
+            };
+            // Always scan trailer `assumes` rows unconditionally (covers Block::assumeRaw/assumeShared too).
+            for trow in &(*p).trailer {
+                if wordIs(trow, 0, "assumes") {
+                    cntOpt = integerAt(trow, 1);
+                    if cntOpt is Option::Some && (cntOpt as Option::Some).value > 0 {
+                        raw.push(AttributedAssumption {
+                            unitPkg: clone(u.pkg),
+                            unitMod: clone(u.sub),
+                            fnName: String::fromStr("<trailer>"),
+                            kind: String::fromStr("assume"),
+                            detail: tokenLine(trow),
+                            line: 1,
+                            col: 1
+                        });
+                    };
+                };
+            };
+        };
+    };
+
+    // Deterministically sort and deduplicate by assumptionSortKey.
+    let byKey: HashMap<String, Int> = HashMap::new();
+    let keys: List<String> = [];
+    for i in 0..size(&raw) {
+        k = assumptionSortKey(&get(raw, i));
+        if !byKey.contains(&k) {
+            byKey.insert(clone(k), i);
+            keys.push(k);
+        };
+    };
+    dSk = sortStringsInPlace(&mut keys);
+    let out: List<AttributedAssumption> = [];
+    for k in &keys {
+        idx = byKey.lookup(k, 0 - 1);
+        if idx >= 0 && idx < size(&raw) {
+            out.push(clone(*(&get(raw, idx))));
+        };
+    };
+    return out;
+};
+
+fn unitGenerationDigest(u: &ElaboratedUnit) -> String ~ {
+    buf = String { bytes: List::withCapacity(1024) };
+    atom(&mut buf, "tersus-unit-gen-v1");
+    atom(&mut buf, u.pkg.asStr());
+    atom(&mut buf, u.sub.asStr());
+    integer(&mut buf, size(&u.ifaceLines));
+    for l in &u.ifaceLines { atom(&mut buf, l.asStr()); };
+    integer(&mut buf, size(&u.program.defs));
+    for d in &u.program.defs {
+        atom(&mut buf, d.canonicalName.asStr());
+        atom(&mut buf, d.pkg.asStr());
+        atom(&mut buf, d.modu.asStr());
+    };
+    integer(&mut buf, size(&u.program.functions));
+    for f in &u.program.functions {
+        hl = tokenLine(&f.header);
+        atom(&mut buf, hl.asStr());
+        sl = tokenLine(&f.spec);
+        atom(&mut buf, sl.asStr());
+        integer(&mut buf, size(&f.blocks));
+        for b in &f.blocks {
+            integer(&mut buf, b.id);
+            for row in &b.lines {
+                rl = tokenLine(row);
+                atom(&mut buf, rl.asStr());
+            };
+        };
+    };
+    return sha256String(&buf);
+};
+
+// Collect global composition contributions (@lang items, types, impls, ownership, instances,
+// conversions, specializations, and logical dependency generations).
+fn collectGlobalContributions(
+    units: &List<ElaboratedUnit>,
+    linkedProg: &FullProgram,
+    linkedConversions: &List<String>,
+    targetPkg: &String
+) -> GlobalContributions ~ {
+    let langMap: HashMap<String, String> = HashMap::new();
+    let typeSet: HashSet<String> = HashSet::new();
+    let implSet: HashSet<String> = HashSet::new();
+    let ownSet: HashSet<String> = HashSet::new();
+    let instSet: HashSet<String> = HashSet::new();
+    let convSet: HashSet<String> = HashSet::new();
+    let specSet: HashSet<String> = HashSet::new();
+    let depGens: List<GlobalDepGen> = [];
+    let seenDeps: HashSet<String> = HashSet::new();
+
+    for u in units {
+        if !u.pkg.eqStr("<native-lib-carrier>") {
+            p = &u.program;
+            for d in &(*p).defs {
+                if d.originDef < 0 && d.langItem is Option::Some {
+                    aname = langItemAttrName((d.langItem as Option::Some).value).toString();
+                    key = clone(aname).concatStr("=").concat(&d.canonicalName);
+                    langMap.insert(key, clone(aname));
+                };
+                if d.kind = DefKind::Struct || d.kind = DefKind::Enum || d.kind = DefKind::Trait {
+                    typeSet.insert(clone(d.pkg).concatStr("::").concat(&d.modu).concatStr("::").concat(&d.canonicalName));
+                };
+                if d.kind = DefKind::TraitImpl || d.kind = DefKind::TraitCheck || d.kind = DefKind::TraitMethod {
+                    implSet.insert(clone(d.pkg).concatStr("::").concat(&d.modu).concatStr("::").concat(&d.canonicalName));
+                };
+            };
+            for rec in &(*p).instances {
+                instSet.insert(tokenLine(&rec.tokens));
+            };
+            if u.pkg != *targetPkg {
+                dk = clone(u.pkg).concatStr("::").concat(&u.sub);
+                if seenDeps.insert(dk) {
+                    depGens.push(GlobalDepGen {
+                        pkg: clone(u.pkg),
+                        modu: clone(u.sub),
+                        digest: unitGenerationDigest(u)
+                    });
+                };
+            };
+        };
+    };
+
+    for d in &linkedProg.defs {
+        if d.originDef < 0 && d.langItem is Option::Some {
+            aname = langItemAttrName((d.langItem as Option::Some).value).toString();
+            key = clone(aname).concatStr("=").concat(&d.canonicalName);
+            langMap.insert(key, clone(aname));
+        };
+    };
+    for rec in &linkedProg.ownership {
+        ownSet.insert(tokenLine(&rec.tokens));
+    };
+    for rec in &linkedProg.instances {
+        instSet.insert(tokenLine(&rec.tokens));
+    };
+    for rec in &linkedProg.types {
+        if rec.name.contains("<") { specSet.insert("type:".concatString(&rec.name)); };
+    };
+    for f in &linkedProg.functions {
+        fnm = if size(&f.header) > 1 { textAt(&f.header, 1) } else { String::new() };
+        if fnm.contains("<") || f.meta.isMono {
+            specSet.insert("fn:".concatString(&fnm));
+        };
+    };
+    for ck in linkedConversions {
+        convSet.insert(clone(ck));
+    };
+
+    langKeys = langMap.keys();
+    dSl = sortStringsInPlace(&mut langKeys);
+    let langItems: List<GlobalLangItem> = [];
+    for lk in &langKeys {
+        eq = lk.find(toByte(61), 0);
+        if eq > 0 && eq + 1 < size(&lk.bytes) {
+            langItems.push(GlobalLangItem {
+                attr: lk.sub(0, eq).toString(),
+                canonicalName: lk.sub(eq + 1, size(&lk.bytes)).toString()
+            });
+        };
+    };
+
+    types = typeSet.elements();
+    dSt = sortStringsInPlace(&mut types);
+    impls = implSet.elements();
+    dSi = sortStringsInPlace(&mut impls);
+    ownership = ownSet.elements();
+    dSo = sortStringsInPlace(&mut ownership);
+    instances = instSet.elements();
+    dSn = sortStringsInPlace(&mut instances);
+    conversions = convSet.elements();
+    dSc = sortStringsInPlace(&mut conversions);
+    specializations = specSet.elements();
+    dSp = sortStringsInPlace(&mut specializations);
+
+    // Sort depGenerations deterministically by (pkg, modu).
+    let depKeys: List<String> = [];
+    let depByKey: HashMap<String, Int> = HashMap::new();
+    for di in 0..size(&depGens) {
+        dg = &get(depGens, di);
+        dk = clone((*dg).pkg).concatStr("::").concat(&(*dg).modu);
+        depByKey.insert(clone(dk), di);
+        depKeys.push(dk);
+    };
+    dSd = sortStringsInPlace(&mut depKeys);
+    let sortedDeps: List<GlobalDepGen> = [];
+    for dk in &depKeys {
+        idx = depByKey.lookup(dk, 0 - 1);
+        if idx >= 0 && idx < size(&depGens) {
+            sortedDeps.push(clone(*(&get(depGens, idx))));
+        };
+    };
+
+    buf = String { bytes: List::withCapacity(1024) };
+    atom(&mut buf, "tersus-global-contributions-v1");
+    integer(&mut buf, size(&langItems));
+    for li in &langItems { atom(&mut buf, li.attr.asStr()); atom(&mut buf, li.canonicalName.asStr()); };
+    integer(&mut buf, size(&types));
+    for s in &types { atom(&mut buf, s.asStr()); };
+    integer(&mut buf, size(&impls));
+    for s in &impls { atom(&mut buf, s.asStr()); };
+    integer(&mut buf, size(&ownership));
+    for s in &ownership { atom(&mut buf, s.asStr()); };
+    integer(&mut buf, size(&instances));
+    for s in &instances { atom(&mut buf, s.asStr()); };
+    integer(&mut buf, size(&conversions));
+    for s in &conversions { atom(&mut buf, s.asStr()); };
+    integer(&mut buf, size(&specializations));
+    for s in &specializations { atom(&mut buf, s.asStr()); };
+    integer(&mut buf, size(&sortedDeps));
+    for dg in &sortedDeps {
+        atom(&mut buf, dg.pkg.asStr());
+        atom(&mut buf, dg.modu.asStr());
+        atom(&mut buf, dg.digest.asStr());
+    };
+
+    return GlobalContributions {
+        langItems: langItems,
+        types: types,
+        impls: impls,
+        ownership: ownership,
+        instances: instances,
+        conversions: conversions,
+        specializations: specializations,
+        depGenerations: sortedDeps,
+        digest: sha256String(&buf)
+    };
+};

@@ -1,0 +1,127 @@
+// Two-role contract encoding verification (provider + caller) delegating to shared mir::encode::nativeabi.
+// Kept in a dedicated submodule so `compiler` CLI units never import `mir::encode::*`.
+import std::core::types { Option, Result };
+
+import data::ast::ast { AstNode, AstValidation };
+import mir::abi::nativecalls { NativeMode };
+import mir::abi::selected { SelectedParam };
+import mir::encode::nativeabi {
+    checkNativeCallerContractEncoding, checkNativeContractEncodingWithExpected, checkNativeProviderContractEncoding
+};
+
+import compiler::nativeabi::contract { strictBlockClauses, strictNameValue };
+import compiler::nativeabi::interfaces {
+    CheckedInterface, NativeProjectionUnit, ProjectedInterface, checkedContractData,
+    projectNativeInterfaceWithoutEncode
+};
+import compiler::os { sha256String };
+
+fn verifyErr<T>(msg: &Str<'static>) -> Result<T, String> ~ {
+    return Result::Err { error: "native interface: ".concat(*msg) };
+};
+
+fn cloneVerifyMode(m: &NativeMode) -> NativeMode ~ {
+    if (*m) is NativeMode::Shared { return NativeMode::Shared; };
+    if (*m) is NativeMode::Update { return NativeMode::Update; };
+    return NativeMode::Owned;
+};
+
+fn checkedToSelectedParams(c: &CheckedInterface) -> List<SelectedParam> ~ {
+    let ps: List<SelectedParam> = [];
+    for p in &c.params {
+        ps.push(SelectedParam { local: p.local, name: clone(p.name), ty: clone(p.ty), mode: cloneVerifyMode(&p.mode) });
+    };
+    return ps;
+};
+
+fn checkProviderContractEncoding(
+    c: &CheckedInterface,
+    expectedReqDefs: &List<String>,
+    expectedEnsDefs: &List<String>
+) -> Result<(), String> ~ {
+    ps = checkedToSelectedParams(c);
+    return checkNativeProviderContractEncoding(&c.arena, &ps, c.requiresNode, c.ensuresNode, expectedReqDefs, expectedEnsDefs);
+};
+
+fn checkCallerContractEncoding(
+    c: &CheckedInterface,
+    expectedReqDefs: &List<String>,
+    expectedEnsDefs: &List<String>
+) -> Result<(), String> ~ {
+    ps = checkedToSelectedParams(c);
+    return checkNativeCallerContractEncoding(&c.arena, &ps, c.requiresNode, c.ensuresNode, expectedReqDefs, expectedEnsDefs);
+};
+
+fn checkContractEncodingWithExpected(
+    c: &CheckedInterface,
+    expectedReqDefs: &List<String>,
+    expectedEnsDefs: &List<String>
+) -> Result<(), String> ~ {
+    ps = checkedToSelectedParams(c);
+    return checkNativeContractEncodingWithExpected(&c.arena, &ps, c.requiresNode, c.ensuresNode, expectedReqDefs, expectedEnsDefs);
+};
+
+fn collectClauseDefNames(arena: &List<AstNode>, clauseIds: &List<Int>) -> Result<List<String>, String> ~ {
+    out = [];
+    for cid in clauseIds {
+        if cid < 0 || cid >= size(arena) || !(get(arena, cid) is AstNode::Validation) {
+            return verifyErr("invalid clause node");
+        };
+        v = (get(arena, cid) as AstNode::Validation).value;
+        if v is AstValidation::AssignProofVar {
+            nm = strictNameValue(arena, (v as AstValidation::AssignProofVar).n);
+            if nm is Result::Err { return Result::Err { error: (nm as Result::Err).error }; };
+            out.push((nm as Result::Ok).value);
+        };
+    };
+    return Result::Ok { value: out };
+};
+
+fn checkContractEncoding(c: &CheckedInterface) -> Result<(), String> ~ {
+    reqClauses = strictBlockClauses(&c.arena, c.requiresNode);
+    if reqClauses is Result::Err { return Result::Err { error: (reqClauses as Result::Err).error }; };
+    ensClauses = strictBlockClauses(&c.arena, c.ensuresNode);
+    if ensClauses is Result::Err { return Result::Err { error: (ensClauses as Result::Err).error }; };
+    reqIds = (reqClauses as Result::Ok).value;
+    ensIds = (ensClauses as Result::Ok).value;
+    reqDefs = collectClauseDefNames(&c.arena, &reqIds);
+    if reqDefs is Result::Err { return Result::Err { error: (reqDefs as Result::Err).error }; };
+    ensDefs = collectClauseDefNames(&c.arena, &ensIds);
+    if ensDefs is Result::Err { return Result::Err { error: (ensDefs as Result::Err).error }; };
+    reqDefNames = (reqDefs as Result::Ok).value;
+    ensDefNames = (ensDefs as Result::Ok).value;
+    return checkContractEncodingWithExpected(c, &reqDefNames, &ensDefNames);
+};
+
+fn checkedDigest(c: &CheckedInterface) -> Result<String, String> ~ {
+    dataRes = checkedContractData(c);
+    if dataRes is Result::Err { return Result::Err { error: (dataRes as Result::Err).error }; };
+    data = (dataRes as Result::Ok).value;
+    encRes = checkContractEncodingWithExpected(c, &data.reqDefs, &data.ensDefs);
+    if encRes is Result::Err { return Result::Err { error: (encRes as Result::Err).error }; };
+    full = data.headerBytes;
+    d = full.pushStr(&data.contractBytes);
+    digest = sha256String(&full);
+    if size(&digest.bytes) != 64 { return verifyErr("could not hash checked interface"); };
+    return Result::Ok { value: digest };
+};
+
+fn checkedFingerprint(c: &CheckedInterface) -> Option<String> ~ {
+    r = checkedDigest(c);
+    if r is Result::Ok { return Option::Some { value: (r as Result::Ok).value }; };
+    return Option::None;
+};
+
+fn projectNativeInterface(
+    input: &NativeProjectionUnit,
+    declaration: &String,
+    symbol: &String,
+    runtime: &String
+) -> Result<ProjectedInterface, String> ~ {
+    res = projectNativeInterfaceWithoutEncode(input, declaration, symbol, runtime);
+    if res is Result::Err { return res; };
+    proj = (res as Result::Ok).value;
+    enc = checkContractEncoding(&proj.checked);
+    if enc is Result::Err { return Result::Err { error: (enc as Result::Err).error }; };
+    return Result::Ok { value: proj };
+};
