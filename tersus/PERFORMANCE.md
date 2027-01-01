@@ -88,6 +88,27 @@ CI enforces **deterministic** ceilings from `bootstrap/perf_budgets.json` (zero 
    python3 scripts/perf_guard.py ab --base-bin /path/to/master-tersus --head-bin ./tersus --bootstrap
    ```
 
+### Native Groups Benchmark & Release Gate (`scripts/bench_native_groups.py`)
+
+`scripts/bench_native_groups.py` benchmarks `--experimental-native-groups` against whole-program builds on a deterministic multi-package DAG (`leaf0..leaf{W-1} -> mid0, mid1 -> app`) under matched hardware and worker budgets (`TERSUS_VAL_WORKERS`, `TERSUS_FINISH_WORKERS`, `TERSUS_THINLTO_JOBS`, `--jobs`, scrubbed ambient profiler/override env vars, and `taskset -c` CPU pinning). When `--cpu-list` is omitted and `taskset` is available, both modes are auto-pinned to the same `min(jobs, available)` CPUs from `os.sched_getaffinity(0)` so nested `lib-build` workers share the exact same hardware CPU budget.
+
+```sh
+python3 -B scripts/bench_native_groups.py --gate --width 4 --jobs 4 --runs 2 --tersus-bin ./tersus
+python3 -B scripts/bench_native_groups.py --gate --width 4 --jobs 4 --runs 2 --cpu-list 0-3 --json-out bench.json
+```
+
+Key flags: `--width <W>` (leaf package count, default `4`, yielding `W + 2` provider groups), `--runs <N>` (trials per scenario, default `2`), `--jobs <J>` (matched worker budget `1..8`, default `4`), `--cpu-list <spec>`, `--build-timeout <sec>` (default `600`, kills the full session process group on expiry), `--json-out <path>`, `--gate`, `--tersus-bin <path>`, `--seed <path>`, `--runtime-seed <path>`, and `--cache-dir <dir>` (default `$TERSUS_CACHE_DIR` or `$XDG_CACHE_HOME/tersus-native` / `~/.cache/tersus-native`).
+
+- **Scenarios:** (1) cold wide build (fresh per-run cache seeded only with prebuilt validator/std-cache/runtime objects), (2) provider body-only edit on `leaf0` preserving contract/effects/ABI, (3) warm no-op rebuild, and (4, under `--gate`) transitive inferred-effect edit where `leaf0`'s private helper starts reading `argCount()` plus a positive control removing `affirm a1 = a2;` from `app`.
+- **RSS reporting:** Reports both whole-build simultaneous process-tree peak RSS (`whole_tree_peak_rss_kb`, walking `/proc/<pid>/task/*/children` with `/proc` scan fallback on a 20 ms poll cadence and skipping zombies) and single-process max RSS (`single_proc_peak_rss_kb` via `/usr/bin/time -v`), explicitly labeled in both table and JSON output. Note that 20 ms polling can miss shorter transient spikes and summing per-process `VmRSS` double-counts shared read-only mappings across concurrent worker processes.
+- **Release-gate invariants (`--gate`, verified via `TERSUS_NATIVE_GROUPS_TRACE=1` and binary execution):**
+  - Default builds (without `--experimental-native-groups`) emit zero `native_groups:` trace lines and maintain exact runtime parity (`stdout`, `stderr`, exit code) across cold, body-only edit, and warm builds.
+  - Cold wide build: `fallback=0`, `built == groups`, `cached=0`, `consumer_proof_reused=0`, `consumer_obj_reused=0`, `max_inflight >= 2` and `parallel_levels >= 1` when `--jobs >= 2` and `--width >= 2` (else `max_inflight >= 1`).
+  - Body-only edit rebuild: `fallback=0`, `built=1`, `cached == groups - 1`, `consumer_proof_reused=1`, `consumer_obj_reused=1`, and the edited binary produces the updated output.
+  - Warm no-op rebuild: `fallback=0`, `built=0`, `cached == groups`, `consumer_proof_reused=1`, `consumer_obj_reused=1`.
+  - Transitive inferred-effect edit: both modes fail with `rc=1` and `"Validation failed:"` naming `main` (no executor/crash errors), `fallback=0`, exact `built == (3 if width == 1 else 2)`, `cached == groups - built`, `consumer_proof_reused=0`, `consumer_obj_reused=0`; the positive control without `affirm a1 = a2;` builds with `built=0`, `cached == groups`, and exact runtime parity.
+- **Unit tests:** `python3 -B scripts/test_bench_native_groups.py` (also wired into `scripts/run_integration.py` under `integration-runtime-b`).
+
 ### F0 unit lowering
 
 `lowerUnit` returns System-owned MIR to a worker. `lowerUnitAndPrint` formats and reorders in the caller's Arena, prints the whole frame, then resets it. Both consume the joined System node list. When changing this path, check both writer and `reorderArena` specializations in emitted frontend IR and the System list drop in each writer. An empty Arena after reset alone cannot detect a switch to System formatting.

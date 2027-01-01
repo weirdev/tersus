@@ -122,8 +122,9 @@ class ManifestTest(unittest.TestCase):
             ['cache_and_seed_refusal:checked', 'failure_workers:checked'],
             ['failure_stages', 'direct_loop_guards', 'clone_elision', 'worker_wire'],
         ])
-        self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-7:]],
-                         ['native_interfaces:fast', 'selected_imports:fast', 'native_lib_build:fast', 'native_consumer:fast', 'native_abi_widening:fast', 'native_rich_contracts:fast', 'native_groups:fast'])
+        self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-8:]],
+                         ['native_interfaces:fast', 'selected_imports:fast', 'native_lib_build:fast', 'native_consumer:fast', 'native_abi_widening:fast', 'native_rich_contracts:fast', 'native_groups:fast', 'bench_native_groups_unit'])
+        self.assertEqual(runtime_b.lanes[0].suites[-1].argv, ['python3', '-B', 'scripts/test_bench_native_groups.py'])
         self.assertEqual(runtime_b.lanes[1].suites[0].argv[1:3], ['scripts/perf_guard.py', 'check-alloc'])
         self.assertEqual([s.name for s in runtime_b.lanes[1].suites[-2:]],
                          ['validator_observation_launcher', 'loop_observation'])

@@ -165,6 +165,7 @@ def manifest(compiler):
                 native('native_abi_widening', mir, checked=False, entry_finish=True),
                 native('native_rich_contracts', mir, checked=False, entry_finish=True),
                 native('native_groups', mir, checked=False, entry_finish=True),
+                Suite('bench_native_groups_unit', ['python3', '-B', 'scripts/test_bench_native_groups.py']),
             ]),
             Lane(2, [
                 Suite('check-alloc', ['python3', 'scripts/perf_guard.py', 'check-alloc', compiler]),
