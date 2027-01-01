@@ -9,7 +9,7 @@ import data::reader::reader { tokenizeMirStr };
 import data::validator::validator { LimitHints, ValidationOutcome };
 import data::validator::verdict { parseVerdictInts };
 import mir::full::full { FullFunction, FullProgram };
-import mir::full::handoff { E0EncodedEntry, e0ReqEncode };
+import mir::full::handoff { E0DirectUnit, E0EncodedEntry, e0ReqEncode, e0ReqPrepareLibValidation };
 import mir::full::read { noFull };
 import mir::full::tokens { integerAt, quotedAt, textAt, textStrAt, wordIs };
 import mir::full::write { compactProgramArena };
@@ -1636,6 +1636,74 @@ fn validateLinkedProgramDetailed(e0: &Worker, val: &ValInfo, cacheDir: &String, 
     };
 
     return ProofDetailedOut { ok: true, refused: false, error: String::new(), uncachedFrames: 0, usedPool: false, noteReplayed: false };
+};
+
+struct PreparedLibVal {
+    pub program: FullProgram,
+    pub obligationsText: String
+};
+
+fn prepareLibValidation(
+    e0: &Worker,
+    view: FullProgram,
+    linked: FullProgram,
+    mono: Bool,
+    selectedExports: List<String>,
+    contractUnits: List<E0DirectUnit>
+) -> Result<PreparedLibVal, String> ~ {
+    if !e0.directE0 {
+        return Result::Err { error: String::fromStr("library validation preparation requires direct in-process E0 worker") };
+    };
+    pResp = callE0Direct(e0ReqPrepareLibValidation(compactProgramArena(view), linked, mono, selectedExports, contractUnits));
+    if !pResp.ok {
+        return Result::Err { error: pResp.error };
+    };
+    return Result::Ok { value: PreparedLibVal { program: pResp.program, obligationsText: pResp.text } };
+};
+
+fn encodeProgramFrames(e0: &Worker, view: FullProgram, mono: Bool, physical: Bool) -> Result<List<EncodedFrame>, String> ~ {
+    if e0.directE0 {
+        eResp = callE0Direct(e0ReqEncode(compactProgramArena(view), mono, physical));
+        if !eResp.ok {
+            eMsg = if size(&eResp.error.bytes) > 0 {
+                String::fromStr("Validation failed: the program uses a feature the Tersus validator does not model yet: ").concat(&eResp.error)
+            } else {
+                String::fromStr("Validation failed: emitter worker failed during validation-encode")
+            };
+            return Result::Err { error: eMsg };
+        };
+        if size(&eResp.entries) = 0 {
+            return Result::Err { error: String::fromStr("malformed validation encoder OK header") };
+        };
+        return Result::Ok { value: directEntriesToFrames(eResp.entries) };
+    };
+    mirRes = captureFullMir(&view);
+    if !mirRes.ok { return Result::Err { error: mirRes.error }; };
+    vN = size(&mirRes.value.bytes);
+    vCap = if vN <= 9223372036854775730 { vN + 64 } else { vN };
+    encReq = String { bytes: List::withCapacity(vCap) };
+    passHdr = if physical {
+        "pass validation-mono-encode physical\nprogram "
+    } else if mono {
+        "pass validation-mono-encode\nprogram "
+    } else {
+        "pass validation-encode\nprogram "
+    };
+    dV0 = encReq.pushStrView(passHdr);
+    dV1 = pushIntDigits(&mut encReq, countNewlines(&mirRes.value));
+    dV2 = encReq.pushByte(toByte(10));
+    dV3 = encReq.pushStr(&mirRes.value);
+    enc = runE0(e0, &encReq, "validation-encode");
+    if !enc.ok { return Result::Err { error: "Validation failed: ".concatString(&enc.error) }; };
+    encV = enc.value.asStr();
+    batch = parseEncodedFrames(encV);
+    if !batch.ok { return Result::Err { error: batch.error }; };
+    let outFrames: List<EncodedFrame> = List::withCapacity(size(&batch.spans));
+    for sp in &batch.spans {
+        fv = sp.view(encV);
+        outFrames.push(EncodedFrame { name: fv.name.toString(), payload: fv.payload.toString() });
+    };
+    return Result::Ok { value: outFrames };
 };
 
 fn validateLinkedProgram(e0: &Worker, val: &ValInfo, cacheDir: &String, linked: &LinkOut, skipCache: Bool) -> ProofOut ~ {

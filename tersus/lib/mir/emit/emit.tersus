@@ -24,14 +24,18 @@ import mir::emit::fused {
     prepareCheckOwnershipDirect,
     prepareFusedEmit,
     prepareFusedEmitDirect,
+    prepareFusedEmitDirectWithRoots,
     isPackOriginReplayRequest,
     runPackOriginReplay,
     replayPackOrigins
 };
+import mir::encode::nativeabi { checkSelectedContractEncoding };
 import mir::encode::request {
     isValidationEncodeRequest,
     runValidationEncode,
-    encodeValidationDirect
+    encodeValidationDirect,
+    enumerateLibObligationsDirect,
+    prepareValidationProgDirect
 };
 import mir::erase::erase { isEraseRequest, runErase };
 import mir::erase::receipt { checkErasure };
@@ -47,7 +51,7 @@ import mir::full::handoff {
     emptyE0DirectResp
 };
 import mir::full::write { compactProgramArena, outputFull };
-import mir::link::fused { runFusedUnitsDirect };
+import mir::link::fused { runFusedUnitsDirect, runFusedUnitsDirectWithRoots };
 import mir::link::link {
     isLinkRequest,
     runLink,
@@ -65,7 +69,7 @@ import mir::ownership::fused { FusedEmit, isPruneExpandRequest, runPruneExpand }
 import mir::ownership::mono { isMonoOwnershipRequest, ownershipRows, runMonoOwnership };
 import mir::ownership::ownership { isOwnershipRequest, runOwnership };
 import mir::ownership::refwrites { expandRefWrites };
-import mir::reachability::prune { pruneProgram };
+import mir::reachability::prune { pruneProgramWithRoots };
 import mir::reader::reader { Program, ghostProgramAt, programAt, readLines };
 import mir::support::support { showInt };
 import mir::validationmono::request { isValidationMonoRequest, runValidationMono };
@@ -139,6 +143,15 @@ fn parseEmitWireOpts(header: &List<Token>, start: Int) -> EmitWireOpts ~ {
             if size(&source.bytes) = 0 || source.startsWith("/") { return EmitWireOpts { ok: false, error: String::fromStr("profile-source must be relative"), emitOpts: opts, withMeta: withMeta }; };
             opts.profileSource = source;
             i = i + 2;
+        } else if isWord(header, i, "library-mode") {
+            opts.libraryMode = true;
+            i = i + 1;
+        } else if isWord(header, i, "lib-export") {
+            if i + 2 >= n { return EmitWireOpts { ok: false, error: String::fromStr("missing values for lib-export"), emitOpts: opts, withMeta: withMeta }; };
+            opts.libraryMode = true;
+            opts.nativeExportDecls.push(clone(get(header, i + 1).text));
+            opts.nativeExportSyms.push(clone(get(header, i + 2).text));
+            i = i + 3;
         } else if isWord(header, i, "with-meta") {
             withMeta = true;
             i = i + 1;
@@ -321,7 +334,9 @@ fn runE0DirectDispatch(reqIn: E0DirectReq) -> E0DirectResp ~ {
             unitRefs.push(LinkUnitRef { pkg: du2.pkg, modu: du2.modu, hasModule: du2.hasModule, fromCache: false, cacheKey: String::new(), slot: slot });
         };
         let emptyCache: HashMap<String, FullProgram> = HashMap::new();
-        lRes = runFusedUnitsDirect(&emptyCache, &ephemeral, &unitRefs, req.modeInt, req.flagA, req.flagB);
+        let extraRoots: HashSet<String> = HashSet::new();
+        for er in &req.strsA { extraRoots.insert(clone(er)); };
+        lRes = runFusedUnitsDirectWithRoots(&emptyCache, &ephemeral, &unitRefs, req.modeInt, req.flagA, req.flagB, &extraRoots);
         if !lRes.ok {
             resp.ok = false;
             resp.code = 1;
@@ -360,7 +375,14 @@ fn runE0DirectDispatch(reqIn: E0DirectReq) -> E0DirectResp ~ {
         return resp;
     };
     if op = 6 {
-        prepared = prepareFusedEmitDirect(req.program, req.modeInt, req.flagA);
+        isLib = size(&req.strsA) > 0;
+        prepared = if isLib {
+            let exRoots: HashSet<String> = HashSet::new();
+            for er in &req.strsA { exRoots.insert(clone(er)); };
+            prepareFusedEmitDirectWithRoots(req.program, req.modeInt, req.flagA, &exRoots, false)
+        } else {
+            prepareFusedEmitDirect(req.program, req.modeInt, req.flagA)
+        };
         if prepared.status != 0 {
             resp.ok = false;
             resp.code = prepared.status;
@@ -374,7 +396,10 @@ fn runE0DirectDispatch(reqIn: E0DirectReq) -> E0DirectResp ~ {
             omitDecls: req.flagC,
             runtimeUnit: req.flagD,
             trustedStd: req.flagE,
-            profileSource: String::new()
+            profileSource: String::new(),
+            libraryMode: isLib,
+            nativeExportDecls: req.strsA,
+            nativeExportSyms: req.strsB
         };
         result = irWithOpts(&prepared.program, &emitOpts);
         if !result.ok {
@@ -446,9 +471,48 @@ fn runE0DirectDispatch(reqIn: E0DirectReq) -> E0DirectResp ~ {
         return resp;
     };
     if op = 11 {
-        resp.program = pruneProgram(req.program);
+        let extraRoots: HashSet<String> = HashSet::new();
+        for root in &req.strsA { extraRoots.insertBorrowed(root); };
+        let emptyTys: HashSet<String> = HashSet::new();
+        resp.program = pruneProgramWithRoots(req.program, &extraRoots, &emptyTys, req.flagA);
         resp.ok = true;
         resp.code = 0;
+        return resp;
+    };
+    if op = 12 {
+        for du in &req.units {
+            for sel in &du.program.selected {
+                cRes = checkSelectedContractEncoding(&du.program.arena, sel);
+                if cRes is Result::Err {
+                    resp.ok = false;
+                    resp.code = 1;
+                    resp.error = (cRes as Result::Err).error;
+                    return resp;
+                };
+            };
+        };
+        preparedOut = prepareValidationProgDirect(req.program, req.flagA);
+        if size(&preparedOut.error.bytes) > 0 {
+            resp.ok = false;
+            resp.code = 1;
+            resp.error = preparedOut.error;
+            return resp;
+        };
+        prepared = preparedOut.program;
+        if let Option::Some { value: linkedBox } = req.packOriginSource {
+            linked = Box::unbox(linkedBox);
+            obRes = enumerateLibObligationsDirect(&linked, &prepared, &req.strsA);
+            if obRes is Result::Err {
+                resp.ok = false;
+                resp.code = 1;
+                resp.error = (obRes as Result::Err).error;
+                return resp;
+            };
+            resp.text = (obRes as Result::Ok).value;
+        };
+        resp.ok = true;
+        resp.code = 0;
+        resp.program = prepared;
         return resp;
     };
     resp.ok = false;

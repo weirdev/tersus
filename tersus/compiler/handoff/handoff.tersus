@@ -715,23 +715,11 @@ fn parsePackageReplyNextBatch(text: &String, pos: Int, keepIface: Bool) -> Reply
 fn parsePackageReplyText(text: &String) -> ReplyParseResult ~ {
     return parsePackageReplyTextWithIface(text, false);
 };
-fn parsePackageReplyTextWithIface(text: &String, keepIface: Bool) -> ReplyParseResult ~ {
+fn parsePackageUnitsFromPos(text: &String, startPos: Int, keepIface: Bool) -> ReplyParseResult ~ {
     tv = text.asStr();
     n = tv.bytes.len;
     ls = Lines::new();
-    if ls.pos >= n {
-        return replyErr(String::fromStr("elaborator returned empty reply"));
-    };
-    firstLine = ls.nextLine(tv);
-    if ls.pos >= n {
-        if !firstLine.same("tersus-elaborated 1") {
-            return replyErr("elaborator error: ".concat(firstLine));
-        };
-        return replyErr(String::fromStr("elaborator returned empty reply"));
-    };
-    if !firstLine.same("tersus-elaborated 1") {
-        return replyErr("elaborator error: ".concat(firstLine));
-    };
+    if startPos >= 0 && startPos <= n { ls.pos = startPos; };
     let units: List<ElaboratedUnit> = [];
     while ls.pos < n ~ {
         let frames: List<ReplyFrame> = [];
@@ -760,4 +748,257 @@ fn parsePackageReplyTextWithIface(text: &String, keepIface: Bool) -> ReplyParseR
         if (status as Result::Ok).value { return ReplyParseResult { refused: false, ok: true, error: String::new(), units: units }; };
     };
     return replyErr(String::fromStr("ownership handoff: package reply missing end"));
+};
+
+fn parsePackageReplyTextWithIface(text: &String, keepIface: Bool) -> ReplyParseResult ~ {
+    (hdrOk, pos, hdrErr) = parsePackageReplyHeader(text);
+    if !hdrOk { return replyErr(hdrErr); };
+    return parsePackageUnitsFromPos(text, pos, keepIface);
+};
+
+struct ResolverReexport {
+    pub localName: String,
+    pub originPkg: String,
+    pub hasOriginMod: Bool,
+    pub originMod: String,
+    pub originFile: String,
+    pub originName: String
+};
+impl Clone for ResolverReexport { };
+
+struct ResolverFile {
+    pub stem: String,
+    pub decls: List<String>,
+    pub reexports: List<ResolverReexport>
+};
+impl Clone for ResolverFile { };
+
+struct ResolverModule {
+    pub pkg: String,
+    pub hasMod: Bool,
+    pub modu: String,
+    pub collapsed: Bool,
+    pub collapsedStem: String,
+    pub files: List<ResolverFile>
+};
+impl Clone for ResolverModule { };
+
+struct ResolverPkg {
+    pub name: String,
+    pub root: String,
+    pub noPrelude: Bool,
+    pub coreModules: List<String>,
+    pub rootFiles: List<String>,
+    pub modNames: List<String>,
+    pub modules: List<ResolverModule>
+};
+impl Clone for ResolverPkg { };
+
+struct ResolverInventory {
+    pub packages: List<ResolverPkg>
+};
+impl Clone for ResolverInventory { };
+
+struct LibraryReplyParseResult {
+    pub ok: Bool,
+    pub error: String,
+    pub resolver: ResolverInventory,
+    pub units: List<ElaboratedUnit>
+};
+impl Clone for LibraryReplyParseResult { };
+
+fn libReplyErr(msg: String) -> LibraryReplyParseResult ~ {
+    return LibraryReplyParseResult {
+        ok: false,
+        error: msg,
+        resolver: ResolverInventory { packages: [] },
+        units: []
+    };
+};
+
+fn readQuotedList(ts: &List<Token>, pos: Int, count: Int) -> Option<List<String>> ~ {
+    if count < 0 || pos < 0 || pos > size(ts) || count > size(ts) - pos { return Option::None; };
+    let out: List<String> = [];
+    for i in 0..count {
+        if !quotedAt(ts, pos + i) { return Option::None; };
+        out.push(textAt(ts, pos + i));
+    };
+    return Option::Some { value: out };
+};
+
+struct ParsedResFile { pub ok: Bool, pub error: String, pub nextPos: Int, pub file: ResolverFile };
+fn resFileErr(msg: &Str<'static>, pos: Int) -> ParsedResFile ~ {
+    return ParsedResFile { ok: false, error: msg.toString(), nextPos: pos, file: ResolverFile { stem: String::new(), decls: [], reexports: [] } };
+};
+fn parseResolverFile(startPos: Int, text: &String) -> ParsedResFile ~ {
+    tv = text.asStr();
+    n = tv.bytes.len;
+    ls = Lines::new();
+    if startPos >= 0 && startPos <= n { ls.pos = startPos; };
+    if ls.pos >= n { return resFileErr("library handoff: truncated resolver file", ls.pos); };
+    fLine = ls.nextLine(tv);
+    fTok = tokenizeMirStr(fLine);
+    if fTok.out is Option::None { return resFileErr("library handoff: malformed resolver file line", ls.pos); };
+    fts = (fTok.out as Option::Some).value;
+    if size(&fts) < 4 || !wordIs(&fts, 0, "file") || !quotedAt(&fts, 1) {
+        return resFileErr("library handoff: malformed resolver file header", ls.pos);
+    };
+    fStem = textAt(&fts, 1);
+    nDeclOpt = integerAt(&fts, 2);
+    if nDeclOpt is Option::None { return resFileErr("library handoff: malformed decl count", ls.pos); };
+    nDecl = (nDeclOpt as Option::Some).value;
+    if nDecl < 0 || nDecl != size(&fts) - 4 {
+        return resFileErr("library handoff: malformed decl count", ls.pos);
+    };
+    declsOpt = readQuotedList(&fts, 3, nDecl);
+    if declsOpt is Option::None { return resFileErr("library handoff: malformed decl list", ls.pos); };
+    nReOpt = integerAt(&fts, 3 + nDecl);
+    if nReOpt is Option::None {
+        return resFileErr("library handoff: malformed reexport count", ls.pos);
+    };
+    nRe = (nReOpt as Option::Some).value;
+    if nRe < 0 { return resFileErr("library handoff: negative reexport count", ls.pos); };
+    let rRes: List<ResolverReexport> = [];
+    for ri in 0..nRe {
+        if ls.pos >= n { return resFileErr("library handoff: truncated resolver reexport", ls.pos); };
+        rLine = ls.nextLine(tv);
+        rTok = tokenizeMirStr(rLine);
+        if rTok.out is Option::None { return resFileErr("library handoff: malformed reexport line", ls.pos); };
+        rts = (rTok.out as Option::Some).value;
+        if size(&rts) != 6 || !wordIs(&rts, 0, "reexport") || !quotedAt(&rts, 1) || !quotedAt(&rts, 2) || !quotedAt(&rts, 4) || !quotedAt(&rts, 5) {
+            return resFileErr("library handoff: malformed reexport record", ls.pos);
+        };
+        oHas = quotedAt(&rts, 3);
+        oMod = if oHas { textAt(&rts, 3) } else { String::new() };
+        if !oHas && !wordIs(&rts, 3, "none") { return resFileErr("library handoff: malformed reexport origin mod", ls.pos); };
+        rRes.push(ResolverReexport {
+            localName: textAt(&rts, 1),
+            originPkg: textAt(&rts, 2),
+            hasOriginMod: oHas,
+            originMod: oMod,
+            originFile: textAt(&rts, 4),
+            originName: textAt(&rts, 5)
+        });
+    };
+    return ParsedResFile {
+        ok: true,
+        error: String::new(),
+        nextPos: ls.pos,
+        file: ResolverFile { stem: fStem, decls: (declsOpt as Option::Some).value, reexports: rRes }
+    };
+};
+
+fn parseLibraryReplyText(text: &String) -> LibraryReplyParseResult ~ {
+    tv = text.asStr();
+    n = tv.bytes.len;
+    ls = Lines::new();
+    if ls.pos >= n { return libReplyErr(String::fromStr("elaborator returned empty library reply")); };
+    firstLine = ls.nextLine(tv);
+    if !firstLine.same("tersus-elaborated 1") {
+        return libReplyErr("elaborator error: ".concat(firstLine));
+    };
+    if ls.pos >= n { return libReplyErr(String::fromStr("elaborator returned truncated library reply")); };
+    resHdr = ls.nextLine(tv);
+    if resHdr.startsWith("notLoaded ") || resHdr.startsWith("refused ") || resHdr.startsWith("unmodelled ") {
+        refFlag = false;
+        return libReplyErr(readRefusal(resHdr, &mut refFlag));
+    };
+    rhTok = tokenizeMirStr(resHdr);
+    if rhTok.out is Option::None { return libReplyErr(String::fromStr("library handoff: malformed resolver header")); };
+    rh = (rhTok.out as Option::Some).value;
+    nPkgsOpt = integerAt(&rh, 1);
+    if size(&rh) != 2 || !wordIs(&rh, 0, "resolver") || nPkgsOpt is Option::None {
+        return libReplyErr(String::fromStr("library handoff: expected resolver header"));
+    };
+    nPkgs = (nPkgsOpt as Option::Some).value;
+    if nPkgs < 0 { return libReplyErr(String::fromStr("library handoff: negative resolver package count")); };
+
+    let pkgs: List<ResolverPkg> = [];
+    while ls.pos < n [{ affirm n = tv.bytes.len; }] ~ {
+        line = ls.nextLine(tv);
+        if line.same("end-resolver") {
+            if size(&pkgs) != nPkgs { return libReplyErr(String::fromStr("library handoff: resolver package count mismatch")); };
+            parsedUnits = parsePackageUnitsFromPos(text, ls.pos, true);
+            if !parsedUnits.ok { return libReplyErr(parsedUnits.error); };
+            return LibraryReplyParseResult {
+                ok: true,
+                error: String::new(),
+                resolver: ResolverInventory { packages: pkgs },
+                units: parsedUnits.units
+            };
+        };
+        tok = tokenizeMirStr(line);
+        if tok.out is Option::None { return libReplyErr(String::fromStr("library handoff: malformed resolver line")); };
+        ts = (tok.out as Option::Some).value;
+        if wordIs(&ts, 0, "pkg") {
+            if size(&ts) < 7 || !quotedAt(&ts, 1) || !quotedAt(&ts, 2) || !(wordIs(&ts, 3, "true") || wordIs(&ts, 3, "false")) {
+                return libReplyErr(String::fromStr("library handoff: malformed resolver pkg line"));
+            };
+            pName = textAt(&ts, 1);
+            pRoot = textAt(&ts, 2);
+            pNoPre = wordIs(&ts, 3, "true");
+            nCoreOpt = integerAt(&ts, 4);
+            if nCoreOpt is Option::None { return libReplyErr(String::fromStr("library handoff: malformed core count")); };
+            nCore = (nCoreOpt as Option::Some).value;
+            if nCore < 0 || nCore > size(&ts) - 7 { return libReplyErr(String::fromStr("library handoff: malformed core list")); };
+            coresOpt = readQuotedList(&ts, 5, nCore);
+            if coresOpt is Option::None { return libReplyErr(String::fromStr("library handoff: malformed core list")); };
+            at1 = 5 + nCore;
+            nRfOpt = integerAt(&ts, at1);
+            if nRfOpt is Option::None { return libReplyErr(String::fromStr("library handoff: malformed rootFiles count")); };
+            nRf = (nRfOpt as Option::Some).value;
+            if nRf < 0 || nRf > size(&ts) - at1 - 2 { return libReplyErr(String::fromStr("library handoff: malformed rootFiles list")); };
+            rfsOpt = readQuotedList(&ts, at1 + 1, nRf);
+            if rfsOpt is Option::None { return libReplyErr(String::fromStr("library handoff: malformed rootFiles list")); };
+            at2 = at1 + 1 + nRf;
+            nModOpt = integerAt(&ts, at2);
+            if nModOpt is Option::None { return libReplyErr(String::fromStr("library handoff: malformed modNames count")); };
+            nMod = (nModOpt as Option::Some).value;
+            if nMod < 0 || nMod != size(&ts) - at2 - 1 { return libReplyErr(String::fromStr("library handoff: malformed modNames list")); };
+            modsOpt = readQuotedList(&ts, at2 + 1, nMod);
+            if modsOpt is Option::None {
+                return libReplyErr(String::fromStr("library handoff: malformed modNames list"));
+            };
+            pkgs.push(ResolverPkg {
+                name: pName,
+                root: pRoot,
+                noPrelude: pNoPre,
+                coreModules: (coresOpt as Option::Some).value,
+                rootFiles: (rfsOpt as Option::Some).value,
+                modNames: (modsOpt as Option::Some).value,
+                modules: []
+            });
+        } else if wordIs(&ts, 0, "mod") {
+            if size(&pkgs) = 0 || size(&ts) != 6 || !quotedAt(&ts, 1) || !(wordIs(&ts, 3, "true") || wordIs(&ts, 3, "false")) {
+                return libReplyErr(String::fromStr("library handoff: malformed resolver mod line"));
+            };
+            mPkg = textAt(&ts, 1);
+            mHas = quotedAt(&ts, 2);
+            mSub = if mHas { textAt(&ts, 2) } else { String::new() };
+            if !mHas && !wordIs(&ts, 2, "none") { return libReplyErr(String::fromStr("library handoff: malformed mod id")); };
+            mCol = wordIs(&ts, 3, "true");
+            mColStem = if quotedAt(&ts, 4) { textAt(&ts, 4) } else { String::new() };
+            if !quotedAt(&ts, 4) && !wordIs(&ts, 4, "none") { return libReplyErr(String::fromStr("library handoff: malformed collapsed stem")); };
+            nFilesOpt = integerAt(&ts, 5);
+            if nFilesOpt is Option::None { return libReplyErr(String::fromStr("library handoff: malformed file count")); };
+            nFiles = (nFilesOpt as Option::Some).value;
+            if nFiles < 0 { return libReplyErr(String::fromStr("library handoff: negative file count")); };
+            let rFiles: List<ResolverFile> = [];
+            for fi in 0..nFiles {
+                rf = parseResolverFile(ls.pos, text);
+                if rf.nextPos >= 0 { ls.pos = rf.nextPos; };
+                if !rf.ok { return libReplyErr(rf.error); };
+                rFiles.push(rf.file);
+            };
+            pLast = size(&pkgs) - 1;
+            if pLast >= 0 && pLast < size(&pkgs) {
+                pkgVal = clone(get(&pkgs, pLast));
+                pkgVal.modules.push(ResolverModule { pkg: mPkg, hasMod: mHas, modu: mSub, collapsed: mCol, collapsedStem: mColStem, files: rFiles });
+                pkgs.set(pLast, pkgVal);
+            };
+        } else {
+            return libReplyErr(String::fromStr("library handoff: unexpected resolver line"));
+        };
+    };
+    return libReplyErr(String::fromStr("library handoff: missing end-resolver"));
 };
