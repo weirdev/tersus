@@ -85,6 +85,7 @@ class ManifestTest(unittest.TestCase):
             'hrtb_elaborate_pr1.tersus',  # check-hrtb-pr1.sh --with-elaborate (compiles full lib/elaborate)
             'hrtb_proof_engine_pr2.tersus',  # check-hrtb-pr2.sh --with-elaborate (compiles full lib/elaborate)
             'handoff_spawn_failure.py',  # strace/prlimit on an already-built MIR fixture
+            'drop_producer.tersus', 'drop_producer_handoff.tersus',  # check_drop_producer.py
             # check-formatter-integration.sh (offline unit fixtures; CI keeps formatter_cli.py)
             'formatter_trivia.tersus', 'formatter_imports.tersus', 'formatter_contracts.tersus',
             'formatter_headers.tersus', 'formatter_lists.tersus', 'formatter_conditionals.tersus',
