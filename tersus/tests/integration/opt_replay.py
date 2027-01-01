@@ -80,24 +80,59 @@ def check_borrow_work(stderr, expected):
         assert lines == [prefix + fields], (expected, lines)
 
 
-def exercise(tersus, clang, root, *, extra_cases=()):
+def exercise(tersus, clang, root, *, extra_cases=(), variants=(), check_variant=None):
+    """For extra_cases, call check_variant(options, ir, plain, default_optimized)."""
+    variants = tuple(variants)
+    if check_variant is not None and not variants:
+        raise ValueError('check_variant requires variants')
     env = os.environ.copy()
     env.pop('TERSUS_DUMP_PASS_DIR', None)
     env.pop('TERSUS_INPROC_WORKERS', None)
     runtime = Path(env.get('TERSUS_RUNTIME_SEED_FILE', REPO / 'bootstrap/runtime.ll')).resolve()
     expected = (REPO / 'bootstrap/runtime.sha256').read_text().split()[0]
     assert hashlib.sha256(runtime.read_bytes()).hexdigest() == expected, 'wrong runtime seed'
-    rt_obj, entry_obj, checked_obj = (root / (name + '.o') for name in ('runtime', 'entry', 'checked'))
+    splitter = root / 'split'
+    succeed([tersus, '--package-root', f'compiler={REPO / "compiler"}', 'build',
+             REPO / 'tests/integration/replay_split.tersus', '-o', splitter], env=env, timeout=600)
     checked = root / 'checked.ll'
     checked.write_text('@tersus_entry_checked_flag = dso_local global i64 1\n')
-    for source, obj in ((runtime, rt_obj), (REPO / 'bootstrap/entry_fast.ll', entry_obj), (checked, checked_obj)):
-        succeed([clang, '-O2', *FLAGS, '-c', source, '-o', obj])
+    support = {False: [], True: []}
+    for thin, objects in support.items():
+        for source in (runtime, REPO / 'bootstrap/entry_fast.ll', checked):
+            # A .bc input can make the driver recompile it without FLAGS at link time.
+            obj = root / (source.stem + ('.thin.o' if thin else '.o'))
+            flags = ['-flto=thin'] if thin else []
+            succeed([clang, '-O2', *flags, *FLAGS, '-c', source, '-o', obj])
+            if thin:
+                assert obj.read_bytes()[:4] == b'BC\xc0\xde', f'{obj}: expected LLVM bitcode'
+            objects.append(obj)
 
-    def observe(ir, directory, mode, nonreturn):
-        file, obj, exe = (directory / (mode + ext) for ext in ('.ll', '.o', '.exe'))
+    def observe(ir, directory, mode, lane, nonreturn):
+        base = directory / f'{mode}-{lane}'
+        file, exe = base.with_suffix('.ll'), base.with_suffix('.exe')
         file.write_bytes(ir)
-        succeed([clang, '-O0', *FLAGS, '-c', file, '-o', obj])
-        succeed([clang, '-nostdlib', '-static', '-o', exe, obj, rt_obj, entry_obj, checked_obj])
+        thin = lane == 'thin'
+        if thin:
+            sources = [base.with_suffix(f'.{i}.ll') for i in range(2)]
+            succeed([splitter, file, *sources])
+            # Never count the runtime or entry as a second program module.
+            for i, path in enumerate(sources):
+                chunk = path.read_bytes()
+                assert chunk.startswith(f'source_filename = "tersus_chunk_{i}.ll"'.encode()), path
+                assert b'\ndefine ' in chunk, f'{path}: empty program chunk'
+            compile_flags = ['-O2', '-flto=thin']
+            link_flags = ['-O2', '-flto=thin', '-fuse-ld=lld', '-Wl,--lto-O2,--thinlto-jobs=2',
+                          '-Wl,-u,tersus_entry_thunk', f'-Wl,--thinlto-cache-dir={root / "lto"}']
+        else:
+            sources, compile_flags, link_flags = [file], ['-' + lane], []
+        objects = []
+        for source in sources:
+            obj = source.with_suffix('.o')
+            succeed([clang, *compile_flags, *FLAGS, '-c', source, '-o', obj])
+            if thin:
+                assert obj.read_bytes()[:4] == b'BC\xc0\xde', f'{obj}: expected LLVM bitcode'
+            objects.append(obj)
+        succeed([clang, *link_flags, '-nostdlib', '-static', '-o', exe, *objects, *support[thin]])
         try:
             proc = command([exe], timeout=1 if nonreturn else 10)
             return proc.returncode, proc.stdout, proc.stderr
@@ -106,7 +141,8 @@ def exercise(tersus, clang, root, *, extra_cases=()):
                 raise
             return None, exc.stdout or b'', exc.stderr or b''
 
-    def compare(name, source, expected, *, pack=False, changed=False, nonreturn=False, trap=False, borrow_work=None, trap_stdout=b'', check_ir=None):
+    def compare(name, source, expected, *, pack=False, changed=False, nonreturn=False, trap=False,
+                borrow_work=None, trap_stdout=b'', check_ir=None, variants=variants, check_variant=None):
         directory = root / name
         directory.mkdir()
         file = directory / 'input.tersus'
@@ -121,9 +157,10 @@ def exercise(tersus, clang, root, *, extra_cases=()):
         assert words[:3] == [b'pass', b'mono-ownership-emit', b'verify-pack-pruned' if pack else b'verify-pruned'], header
         assert len(words) == 4 and nl
 
-        def replay(mode, *, framed=False):
+        def replay(mode, *, framed=False, options=()):
             replay_req = directory / (mode + '.req')
-            replay_req.write_bytes(b' '.join([*words[:3], mode.encode(), words[3]]) + nl + body)
+            tokens = [*words[:3], mode.encode(), *(option.encode() for option in options), words[3]]
+            replay_req.write_bytes(b' '.join(tokens) + nl + body)
             replay_env = env | {'TERSUS_INPROC_WORKERS': '0'} if framed else env
             args = [tersus, 'replay-pass', 'em', replay_req, '-o', '-']
             if borrow_work is None:
@@ -166,21 +203,37 @@ def exercise(tersus, clang, root, *, extra_cases=()):
                 bad.write_bytes(invalid + nl + body)
                 proc = command([tersus, 'replay-pass', 'em', bad, '-o', '-'], env=env)
                 assert proc.returncode and not proc.stdout and b'unknown emit option: replay-no-opt' in proc.stderr, proc.stderr
-        a = observe(optimized, directory, 'optimized', nonreturn)
-        b = observe(plain, directory, 'plain', nonreturn)
-        assert a == b, f'{name}: optimized {a!r} differs from unoptimized {b!r}'
-        if trap:
-            assert a[0] not in (None, 0) and a[1] == trap_stdout and expected in a[2], (name, a)
-        else:
-            assert a == (None if nonreturn else 0, expected, b''), (name, a)
-        print(f'{name}: replay and behavior agree', flush=True)
+        candidates = [((), optimized)]
+        if check_variant is not None and not variants:
+            raise ValueError('check_variant requires variants')
+        for options in variants:
+            if not isinstance(options, tuple) or not options:
+                raise ValueError('each variant must be a nonempty tuple of emit options')
+            variant = replay('replay-check-opt', options=options)
+            if check_variant is not None:
+                check_variant(options, variant, plain, optimized)
+            candidates.append((options, variant))
+        reference = None
+        for lane in ('O0', 'O2', 'thin'):
+            baseline = observe(plain, directory, 'plain', lane, nonreturn)
+            if reference is None:
+                reference = baseline
+            assert baseline == reference, (name, lane, 'plain', baseline, reference)
+            if trap:
+                assert baseline == (3, trap_stdout, expected), (name, lane, baseline)
+            else:
+                assert baseline == (None if nonreturn else 0, expected, b''), (name, lane, baseline)
+            for i, (options, ir) in enumerate(candidates):
+                actual = observe(ir, directory, f'optimized-{i}', lane, nonreturn)
+                assert actual == baseline, (name, lane, options, actual, baseline)
+        print(f'{name}: replay and behavior agree (O0, O2, split ThinLTO)', flush=True)
         return optimized, plain
 
     kind, expected, source = corpus_case('copies.tests', 'testCopies / peeks / immutable borrow of projection across owner overwrite stays sound')
     assert kind == b'KIND run-eq'
     compare('alias', source, expected)
     for name, source, expected in extra_cases:
-        compare('extra-' + name, source, expected)
+        compare('extra-' + name, source, expected, check_variant=check_variant)
     compare('clone', PURE.encode(), b'3\n', changed=True)
     compare('effects', EFFECT.encode(), b'CBAA3\n')
     compare('pack', PACK.encode(), b'41\n', pack=True)

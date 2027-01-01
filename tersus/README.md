@@ -183,6 +183,23 @@ Use `--suite optimizer`,
 `--suite backends` or `--suite codec` to run just one comparison. The optimizer
 suite runs the production request replay in `tests/integration/opt_replay.py`,
 including its real-rewrite check, traps and intentional nontermination cases.
+It compares optimized and unoptimized emission at `-O0`, `-O2` and split
+ThinLTO (requires LLD). The split lane models explicit `-O2 --lto=thin`:
+it calls the production splitter directly for two program units, not the
+2 MiB automatic split policy. The [GEMM harness](tests/benchmarks/gemm/README.md)
+checks generated code and kernel results separately from compiler performance.
+
+`opt_replay.exercise(..., extra_cases=..., variants=..., check_variant=...)`
+accepts tuples of emit options for `replay-check-opt` only. For each extra
+case, `check_variant(options, ir, plain, default_optimized)` receives each
+requested variant, the same `replay-no-opt` IR and the optimized default.
+A callback requires at least one nonempty tuple of options. Test a
+pair of passes with the default, each alone and both together, checking the
+expected IR changes and exclusions in the callback. Each compiler switch
+belongs with the pass it actually controls: disjoint list parameters first,
+loop prechecks second. The harness doesn't register placeholder switches or
+send the new options to the unoptimized build.
+
 The backend suite needs a hosted C toolchain. It compares checked static and
 hosted builds of deterministic programs against the same byte-exact oracle,
 using a live `labs` call to select hosting and checking the ELF interpreter.

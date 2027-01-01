@@ -158,6 +158,7 @@ def manifest(compiler):
                 python('test_supervisor'),
                 Suite('differential_backends', ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'backends']),
                 Suite('differential_codec', ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'codec']),
+                Suite('gemm_smoke', ['python3', '-B', 'tests/benchmarks/gemm/test_gemm.py', compiler]),
             ]),
             Lane(2, [
                 python('failure_stages'),

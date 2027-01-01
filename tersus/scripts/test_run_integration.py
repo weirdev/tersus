@@ -73,7 +73,7 @@ class ManifestTest(unittest.TestCase):
         helpers = {
             'alloc_attribution.tersus', 'inspect_direct_guard.tersus',
             'proofedit_overlay.tersus', 'loop_exit_readback.tersus', 'counted_loops.tersus',
-            'validation_state_local_laws.tersus',
+            'validation_state_local_laws.tersus', 'replay_split.tersus',
         }
         manual = {
             'f0_lower_arena.tersus', 'f0_lower_arena.expected.mir',  # check-f0-lower-arena.sh
@@ -152,7 +152,7 @@ class ManifestTest(unittest.TestCase):
             ['flat-patterns-b2b'], ['check_max_flow_certificate', 'source_fixtures'],
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
-            ['test_supervisor', 'differential_backends', 'differential_codec'],
+            ['test_supervisor', 'differential_backends', 'differential_codec', 'gemm_smoke'],
             ['failure_stages', 'unit', 'test_reports', 'test_schedule:checked',
              'test_weights', 'test_integration_worker', 'test_ir_coverage', 'test_mutations',
              'mutation_baselines'],
@@ -249,11 +249,12 @@ class ManifestTest(unittest.TestCase):
     def test_unit_and_testing_commands_use_requested_compiler(self):
         compiler = '/tmp/alternate compiler'
         names = ['unit', 'test_ir_coverage', 'test_mutations', 'mutation_baselines',
-                 'differential_backends', 'differential_codec']
+                 'differential_backends', 'differential_codec', 'gemm_smoke']
         bucket, = runner.select(runner.manifest(compiler), 'integration-runtime-a', names)
         self.assertEqual([s.argv for lane in bucket.lanes for s in lane.suites], [
             ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'backends'],
             ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'codec'],
+            ['python3', '-B', 'tests/benchmarks/gemm/test_gemm.py', compiler],
             ['env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler, '--freestanding-checked', 'test', '--unit'],
             ['env', f'TERSUS_BIN={compiler}', 'python3', '-B', 'scripts/testing/test_ir_coverage.py'],
             ['python3', '-B', 'scripts/testing/test_mutations.py'],
