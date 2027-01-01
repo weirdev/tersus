@@ -1,5 +1,6 @@
 import std::core::types { Option };
 
+import data::arena::arena { chainOf, isListNode, nodeChildren };
 import data::ast::ast {
     AstArgs,
     AstAssocConstraints,
@@ -16,19 +17,22 @@ import data::ast::ast {
     AstProof,
     AstSignature,
     AstStatement,
+    AstTermination,
     AstValidation,
     AstValue
 };
 import data::codec::codec { catStrS, catSStr, catStrings };
 import data::defs::defs { fnTraitKindRank };
-import data::intrinsics::intrinsics { AstPrim };
+import data::intrinsics::intrinsics { AstPrim, AstRel };
+import data::meta::meta { stripLocalPrefix };
 
 import elaborate::builtins {
     substituteIn,
     builtinAt,
     builtinOfValue,
     substitute,
-    primBuiltinValue
+    primBuiltinValue,
+    relBuiltinValue
 };
 import elaborate::calls { head, scopeIsDefine, scopeLookup };
 import elaborate::check { checkItem, fnSigOf, stmtOf };
@@ -44,7 +48,10 @@ import elaborate::expr {
 };
 import elaborate::out {
     emitCall,
+    emitIn,
     emitName,
+    emitNameIn,
+    emitRelCall,
     emitNames,
     emitProofs,
     emitStatements,
@@ -57,6 +64,7 @@ import elaborate::out {
     emitVarS,
     emitNameS
 };
+import elaborate::patterns { forInEmitRangeWhile, forInStmtsAssignVar };
 import elaborate::records {
     childRefs,
     exprOf,
@@ -199,11 +207,30 @@ fn closureParent(st: &St, ids: &List<Int>, id: Int) -> Int ~ {
     };
     return 0 - 1;
 };
+fn closureForInRangeCounter(st: &St, stmt: &AstStatement) -> (Int, String) ~ {
+    s = *stmt;
+    if !(s is AstStatement::ForIn) { return (0 - 1, String::new()); };
+    fi = s as AstStatement::ForIn;
+    idxTxt = nameText(&st.nodes, fi.idx);
+    if size(&idxTxt.bytes) > 0 { return (0 - 1, String::new()); };
+    srcNd = nodeIn(&st.nodes, fi.source);
+    if !(srcNd is AstNode::Expression) || !((srcNd as AstNode::Expression).value is AstExpression::Range) {
+        return (0 - 1, String::new());
+    };
+    patNd = nodeIn(&st.nodes, fi.pat);
+    if !(patNd is AstNode::PatBind) { return (0 - 1, String::new()); };
+    return (fi.pat, nameText(&st.nodes, (patNd as AstNode::PatBind).name));
+};
 fn closureNodeName(st: &St, id: Int) -> String ~ {
     node = nodeIn(&st.nodes, id);
     if node is AstNode::Expression {
         ex = (node as AstNode::Expression).value;
         if ex is AstExpression::Var { return nameText(&st.nodes, (ex as AstExpression::Var).n); };
+    };
+    if node is AstNode::Statement {
+        stmt = (node as AstNode::Statement).value;
+        (patId, cnm) = closureForInRangeCounter(st, &stmt);
+        if patId >= 0 && scopeLookup(st, &cnm) >= 0 { return cnm; };
     };
     if node is AstNode::Proof {
         pr = (node as AstNode::Proof).value;
@@ -228,8 +255,87 @@ fn closureHasVar(st: &St, ids: &List<Int>, name: &String) -> Bool ~ {
     return false;
 };
 
+fn closureFreshenForInIdx(st: St, ids: &List<Int>) -> St ~ {
+    idxTr = protocolStr(&st, "IndexedIterator");
+    if idxTr.bytes.len = 0 { return st; };
+    for fid in ids {
+        if fid >= 0 && fid < size(st.nodes) {
+            fnd = nodeIn(&st.nodes, fid);
+            if fnd is AstNode::Statement {
+                fsv = (fnd as AstNode::Statement).value;
+                if fsv is AstStatement::ForIn {
+                    fi = fsv as AstStatement::ForIn;
+                    idxTxt = nameText(&st.nodes, fi.idx);
+                    if size(&idxTxt.bytes) > 0 && !idxTxt.startsWith("$local ") && scopeLookup(&st, &idxTxt) >= 0 {
+                        freshIdx = catStrings(catSStr(catStrS("$local ", intText(st.next)), " "), clone(idxTxt));
+                        st.next = st.next +| 1;
+                        freshNm = emitNameIn(&mut st, freshIdx);
+                        if fid >= 0 && fid < size(st.nodes) {
+                            st.nodes.set(fid, AstNode::Statement { value: AstStatement::ForIn { idx: freshNm, pat: fi.pat, source: fi.source, vs: fi.vs, xs: fi.xs } });
+                        };
+                        let seen: HashSet<Int> = HashSet::new();
+                        let work: List<Int> = [fi.vs, fi.xs];
+                        wi = 0;
+                        while wi < size(&work) [{ affirm wi >= 0; }] ~ {
+                            sid = nth(&work, wi);
+                            if wi < 9223372036854775807 { wi = wi + 1; };
+                            if sid >= 0 && sid < size(st.nodes) && !seen.contains(sid) {
+                                seen.insert(sid);
+                                snd = nodeIn(&st.nodes, sid);
+                                skipBody = false;
+                                if snd is AstNode::Statement {
+                                    ssv = (snd as AstNode::Statement).value;
+                                    if ssv is AstStatement::ForIn {
+                                        sfi = ssv as AstStatement::ForIn;
+                                        if nameText(&st.nodes, sfi.idx) = idxTxt {
+                                            work.push(sfi.source);
+                                            skipBody = true;
+                                        };
+                                    } else if ssv is AstStatement::Assign {
+                                        sa = ssv as AstStatement::Assign;
+                                        if nameText(&st.nodes, sa.n) = idxTxt {
+                                            st.nodes.set(sid, AstNode::Statement { value: AstStatement::Assign { n: freshNm, e: sa.e } });
+                                        };
+                                    };
+                                } else if snd is AstNode::Expression {
+                                    sev = (snd as AstNode::Expression).value;
+                                    if sev is AstExpression::Var && nameText(&st.nodes, (sev as AstExpression::Var).n) = idxTxt {
+                                        st.nodes.set(sid, AstNode::Expression { value: AstExpression::Var { n: freshNm } });
+                                    };
+                                } else if snd is AstNode::Proof {
+                                    spv = (snd as AstNode::Proof).value;
+                                    if spv is AstProof::ATerm && nameText(&st.nodes, (spv as AstProof::ATerm).n) = idxTxt {
+                                        st.nodes.set(sid, AstNode::Proof { value: AstProof::ATerm { n: freshNm } });
+                                    };
+                                };
+                                if !skipBody {
+                                    if isListNode(&snd) {
+                                        for ch in chainOf(&st.nodes, sid) { work.push(ch); };
+                                    } else {
+                                        for ch in nodeChildren(&snd) { work.push(ch); };
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return st;
+};
+
 // The names a body binds itself: its lets, its new locals, its loops and its nested functions
 fn closureBoundNames(st: &St, ids: &List<Int>, params: &List<String>) -> List<String> ~ {
+    let reusedRangePats: List<Int> = [];
+    for rid in ids {
+        rnode = nodeIn(&st.nodes, rid);
+        if rnode is AstNode::Statement {
+            rstmt = (rnode as AstNode::Statement).value;
+            (rpat, rnm) = closureForInRangeCounter(st, &rstmt);
+            if rpat >= 0 && scopeLookup(st, &rnm) >= 0 { reusedRangePats.push(rpat); };
+        };
+    };
     out = clone(params);
     for id in ids {
         node = nodeIn(&st.nodes, id);
@@ -238,8 +344,12 @@ fn closureBoundNames(st: &St, ids: &List<Int>, params: &List<String>) -> List<St
             if indexIn(&out, &nm) < 0 { out.push(nm); };
         };
         if node is AstNode::PatBind {
-            nm = nameText(&st.nodes, (node as AstNode::PatBind).name);
-            if nm.startsWith("$local ") && indexIn(&out, &nm) < 0 { out.push(nm); };
+            isReused = false;
+            for rp in &reusedRangePats { if rp = id { isReused = true; }; };
+            if !isReused {
+                nm = nameText(&st.nodes, (node as AstNode::PatBind).name);
+                if nm.startsWith("$local ") && indexIn(&out, &nm) < 0 { out.push(nm); };
+            };
         };
         if node is AstNode::PatAt {
             nm = nameText(&st.nodes, (node as AstNode::PatAt).name);
@@ -268,6 +378,14 @@ fn closureBoundNames(st: &St, ids: &List<Int>, params: &List<String>) -> List<St
                 nm = nameText(&st.nodes, pl.i); if indexIn(&out, &nm) < 0 { out.push(nm); };
                 nm2 = nameText(&st.nodes, pl.a); if indexIn(&out, &nm2) < 0 { out.push(nm2); };
             };
+            if stmt is AstStatement::ForIn {
+                fi = stmt as AstStatement::ForIn;
+                nm = nameText(&st.nodes, fi.idx);
+                idxTr = protocolStr(st, "IndexedIterator");
+                if size(&nm.bytes) > 0 && (idxTr.bytes.len > 0 || scopeLookup(st, &nm) < 0) && indexIn(&out, &nm) < 0 { out.push(nm); };
+                (fpat, fnm) = closureForInRangeCounter(st, &stmt);
+                if fpat >= 0 && scopeLookup(st, &fnm) < 0 && indexIn(&out, &fnm) < 0 { out.push(fnm); };
+            };
         };
         if node is AstNode::Proof {
             pr = (node as AstNode::Proof).value;
@@ -290,6 +408,13 @@ fn closureCapUpdated(st: &St, ids: &List<Int>, name: &String) -> Bool ~ {
                 if nameText(&st.nodes, a.n) = clone(name) {
                     if nativeFn(&st.nodes, closureValueOf(st, a.e)).ok && !isClosureValue(st, closureValueOf(st, a.e)) { } else { return true; };
                 };
+            };
+            if stmt is AstStatement::ForIn {
+                (fpat, fnm) = closureForInRangeCounter(st, &stmt);
+                if fpat >= 0 && fnm = clone(name) { return true; };
+                fi = stmt as AstStatement::ForIn;
+                idxTr = protocolStr(st, "IndexedIterator");
+                if idxTr.bytes.len = 0 && nameText(&st.nodes, fi.idx) = clone(name) { return true; };
             };
             if stmt is AstStatement::AssignDeref {
                 d = stmt as AstStatement::AssignDeref;
@@ -320,6 +445,7 @@ fn closurePatternSubject(node: &AstNode) -> Int ~ {
         if s is AstStatement::LetPattern { return (s as AstStatement::LetPattern).subject; };
         if s is AstStatement::LetElse { return (s as AstStatement::LetElse).subject; };
         if s is AstStatement::WhileLet { return (s as AstStatement::WhileLet).subject; };
+        if s is AstStatement::ForIn { return (s as AstStatement::ForIn).source; };
     };
     if node is AstNode::Expression {
         e = (node as AstNode::Expression).value;
@@ -486,9 +612,112 @@ fn closureCaptureProof(st: St, cap: &ClosureCap, structName: &String) -> St ~ {
     return st;
 };
 
+fn closureExpandForInRange(st: St, fid: Int, fnm: String, loExpr: Int, hiExpr: Int, vs: Int, xs: Int) -> St ~ {
+    loName = catStrS("$lo ", clone(fnm));
+    hiName = catStrS("$hi ", clone(fnm));
+    capName = catStrS("$forCap ", clone(fnm));
+    loNm = emitNameIn(&mut st, clone(loName));
+    a1 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: loNm, e: loExpr } });
+    hiNm = emitNameIn(&mut st, clone(hiName));
+    a2 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: hiNm, e: hiExpr } });
+    dLoV0 = emitVar(&mut st, clone(loName));
+    loVar0 = st.nid;
+    capNm0 = emitNameIn(&mut st, clone(capName));
+    a3 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: capNm0, e: loVar0 } });
+    dLoV1 = emitVar(&mut st, clone(loName));
+    loVar1 = st.nid;
+    varNm1 = emitNameIn(&mut st, clone(fnm));
+    a4 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: varNm1, e: loVar1 } });
+    dC3 = emitVar(&mut st, clone(capName));
+    c3 = st.nid;
+    varNm2 = emitNameIn(&mut st, clone(fnm));
+    stepVar = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: varNm2, e: c3 } });
+    scopedBody = emitIn(&mut st, AstNode::Statement { value: AstStatement::Block { xs: xs } });
+    wStmt = forInEmitRangeWhile(&mut st, &capName, &loName, &hiName, vs, scopedBody, stepVar);
+    blkStmts = [a1, a2, a3, a4, wStmt];
+    dBlk = emitStatements(&mut st, &blkStmts);
+    blkId = st.nid;
+    if fid >= 0 && fid < size(st.nodes) { st.nodes.set(fid, AstNode::Statement { value: AstStatement::Block { xs: blkId } }); };
+    st.nid = blkId;
+    return st;
+};
+
 // Rewrite the captures of a body in place: a read of a capture is a field of self, an assignment to one is through it
 fn closureRewrite(st: St, roots: &List<Int>, caps: &List<ClosureCap>, structName: &String, structArgs: &List<Int>, recvKind: TyKind) -> St ~ {
     ids = closureNodes(&st, roots);
+    let extraRoots: List<Int> = [];
+    for fid in &ids {
+        if fid >= 0 && fid < size(st.nodes) {
+            fnode = nodeIn(&st.nodes, fid);
+            if fnode is AstNode::Statement {
+                fstmt = (fnode as AstNode::Statement).value;
+                if fstmt is AstStatement::ForIn {
+                    fi = fstmt as AstStatement::ForIn;
+                    idxTxt = nameText(&st.nodes, fi.idx);
+                    if size(&idxTxt.bytes) = 0 {
+                        srcNd = nodeIn(&st.nodes, fi.source);
+                        patNd = nodeIn(&st.nodes, fi.pat);
+                        if srcNd is AstNode::Expression && patNd is AstNode::PatBind {
+                            srcEx = (srcNd as AstNode::Expression).value;
+                            if srcEx is AstExpression::Range {
+                                rg = srcEx as AstExpression::Range;
+                                fnm = nameText(&st.nodes, (patNd as AstNode::PatBind).name);
+                                fci = 0 - 1;
+                                fi0 = 0;
+                                for c in caps { if c.name = fnm { fci = fi0; }; fi0 = fi0 +| 1; };
+                                if fci >= 0 {
+                                    fBodyItems = listItems(&st.nodes, fi.xs);
+                                    if forInStmtsAssignVar(&st.nodes, &fBodyItems, &fnm) {
+                                        return typeError(st, catStrS("The body of a for loop cannot assign its loop variable ", stripLocalPrefix(&fnm)));
+                                    };
+                                    st = closureExpandForInRange(st, fid, fnm, rg.start, rg.end, fi.vs, fi.xs);
+                                    extraRoots.push(st.nid);
+                                };
+                            };
+                        };
+                    } else {
+                        idxTr = protocolStr(&st, "IndexedIterator");
+                        if idxTr.bytes.len = 0 {
+                            fci = 0 - 1;
+                            fi0 = 0;
+                            for c in caps { if c.name = idxTxt { fci = fi0; }; fi0 = fi0 +| 1; };
+                            if fci >= 0 {
+                                fBodyItems = listItems(&st.nodes, fi.xs);
+                                if forInStmtsAssignVar(&st.nodes, &fBodyItems, &idxTxt) {
+                                    return typeError(st, catStrS("The body of a for loop cannot assign its loop variable ", stripLocalPrefix(&idxTxt)));
+                                };
+                                capName = catStrS("$forCap ", clone(idxTxt));
+                                capNm = emitNameIn(&mut st, clone(capName));
+                                dCV1 = emitVar(&mut st, clone(capName));
+                                cv1 = st.nid;
+                                varNm1 = emitNameIn(&mut st, clone(idxTxt));
+                                syncIter = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: varNm1, e: cv1 } });
+                                newBody = [syncIter];
+                                for bi in &fBodyItems { newBody.push(bi); };
+                                dNB = emitStatements(&mut st, &newBody);
+                                nbId = st.nid;
+                                newFor = emitIn(&mut st, AstNode::Statement { value: AstStatement::ForIn { idx: capNm, pat: fi.pat, source: fi.source, vs: fi.vs, xs: nbId } });
+                                dCV2 = emitVar(&mut st, clone(capName));
+                                cv2 = st.nid;
+                                varNm2 = emitNameIn(&mut st, clone(idxTxt));
+                                syncEnd = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: varNm2, e: cv2 } });
+                                blkStmts = [newFor, syncEnd];
+                                dBlk = emitStatements(&mut st, &blkStmts);
+                                blkId = st.nid;
+                                if fid >= 0 && fid < size(st.nodes) { st.nodes.set(fid, AstNode::Statement { value: AstStatement::Block { xs: blkId } }); };
+                                extraRoots.push(blkId);
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if size(&extraRoots) > 0 {
+        allRoots = clone(*roots);
+        for er in &extraRoots { allRoots.push(er); };
+        ids = closureNodes(&st, &allRoots);
+    };
     for id in ids {
     if id >= 0 && id < size(st.nodes) {
             node = nodeIn(&st.nodes, id);
@@ -1168,6 +1397,7 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
     for r in &insRoots { allRoots.push(r); };
     for r in &outsRoots { allRoots.push(r); };
     ids = closureNodes(&st, &allRoots);
+    st = closureFreshenForInIdx(st, &ids);
     boundNames = closureBoundNames(&st, &ids, &fs.params);
     capNames = [];
     for id in ids {
@@ -1183,6 +1413,12 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
                 a = stmt as AstStatement::Assign;
                 nm = nameText(&st.nodes, a.n);
                 if indexIn(&boundNames, &nm) < 0 && indexIn(&capNames, &nm) < 0 && scopeLookup(&st, &nm) >= 0 { capNames.push(nm); };
+            };
+            if stmt is AstStatement::ForIn {
+                fi = stmt as AstStatement::ForIn;
+                nm = nameText(&st.nodes, fi.idx);
+                idxTr = protocolStr(&st, "IndexedIterator");
+                if size(&nm.bytes) > 0 && idxTr.bytes.len = 0 && indexIn(&boundNames, &nm) < 0 && indexIn(&capNames, &nm) < 0 && scopeLookup(&st, &nm) >= 0 { capNames.push(nm); };
             };
         };
     };

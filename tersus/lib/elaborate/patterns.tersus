@@ -1,14 +1,31 @@
 import std::bitset::bitset { BitSet };
 
-import data::ast::ast { AstExpression, AstNode, AstStatement, AstValue };
-import data::codec::codec { catStrS, catStrings };
-import data::intrinsics::intrinsics { AstPrim };
+import data::arena::arena { isListNode, nodeChildren };
+import data::ast::ast {
+    AstBody,
+    AstBuiltin,
+    AstOptName,
+    AstOptTermination,
+    AstProof,
+    AstTermination,
+    AstValidation,
+    AstValue,
+    AstExpression,
+    AstNode,
+    AstStatement
+};
+import data::codec::codec { Type, catSStr, catStrS, catStrings };
+import data::intrinsics::intrinsics { AstPrim, AstRel };
+import data::meta::meta { stripLocalPrefix };
 import data::patternkeys::patternkeys { structuralCoverageIdentity };
 
+import elaborate::builtins { relBuiltinValue };
 import elaborate::calls {
     pushScopeIn,
     popScopeIn,
+    bindInner,
     coerce,
+    head,
     lookupVar,
     popScope,
     pushScope,
@@ -20,6 +37,7 @@ import elaborate::check {
     FlatSubjectResult,
     bindCheckedLet,
     checkLoopBody,
+    checkStatement,
     checkStatements,
     checkValidations,
     freshMatchName,
@@ -34,12 +52,24 @@ import elaborate::core { tupleType };
 import elaborate::expr {
     branchType,
     implementsMarker,
+    implementsMarkerStr,
     inferBorrowCall,
     inferExpected,
-    inferExpr,
-    implementsMarkerStr
+    inferExpr
 };
-import elaborate::out { emitExpressions, emitIn, emitStatements, emitPrimCall };
+import elaborate::out {
+    emitCall,
+    emitExpressions,
+    emitIn,
+    emitNameIn,
+    emitProofs,
+    emitRelCall,
+    emitStatements,
+    emitVal,
+    emitValidations,
+    emitVar,
+    emitPrimCall
+};
 import elaborate::patbase {
     DagBuild,
     DagRow,
@@ -81,7 +111,9 @@ import elaborate::records {
     nodeRef,
     patFields,
     patItems,
+    codecTypeAt,
     patternLineCol,
+    signatureOf,
     varName
 };
 import elaborate::refs {
@@ -104,10 +136,16 @@ import elaborate::state {
     resolve,
     typeErrorIn,
     takeTE,
-    typeErrorStr,
+    expectStr,
     typeErrorInStr,
-    expectStr
+    isListTy,
+    isModelSliceStruct,
+    protocolStr,
+    tyAt,
+    typeError,
+    typeErrorStr
 };
+import elaborate::traitresolve { traitArgumentsMatching };
 
 fn isFlatPatternNode(st: &St, pat: Int) -> Bool ~ {
     nd = nodeIn(&st.nodes, pat);
@@ -997,7 +1035,9 @@ fn buildWhileLetDag(st: St, patNode: Int, subject: Int, setupLets: &mut List<Int
     subjTy = st.ty; decomposed = st.ok;
     *afterInitRefs = refsOf(&st);
     if st.status != 0 { return st; };
-    return compileTwoArmPatDag(st, patNode, subjTy, &rootSlots, decomposed, db);
+    st = compileTwoArmPatDag(st, patNode, subjTy, &rootSlots, decomposed, db);
+    st.ty = subjTy;
+    return st;
 };
 fn runWhileLetTrialRound(working: St, patNode: Int, subject: Int, body: &List<Int>, known: &Refs) -> St ~ {
     let setupLets: List<Int> = [];
@@ -1021,6 +1061,9 @@ fn runWhileLetTrialRound(working: St, patNode: Int, subject: Int, body: &List<In
 // checks invariant and measure at the pre-EXPR cutpoint in outer scope, evaluates EXPR once per attempt,
 // binds pattern names only in body scope, and derives post-loop ref state from the mismatch/break exits.
 fn checkWhileLetStatement(st: St, patNode: Int, subject: Int, vs: Int, t: Int, xs: Int) -> St ~ {
+    return checkWhileLetStatementEx(st, patNode, subject, vs, t, xs, 0 - 1);
+};
+fn checkWhileLetStatementEx(st: St, patNode: Int, subject: Int, vs: Int, t: Int, xs: Int, forInnerPat: Int) -> St ~ {
     if st.inLocalOpen {
         return typeErrorStr(st, "loops are not allowed inside a local(...) invariant block");
     };
@@ -1048,6 +1091,21 @@ fn checkWhileLetStatement(st: St, patNode: Int, subject: Int, vs: Int, t: Int, x
     let afterInitRefs: Refs = refsOf(&st);
     let db = emptyDagBuild();
     st = buildWhileLetDag(st, patNode, subject, &mut setupLets, &mut setupTypes, &mut afterInitRefs, &mut db);
+    if forInnerPat >= 0 && st.status = 0 {
+        optX = tyAt(&st, resolve(&st, st.ty));
+        if optX.kind != TyKind::Named || size(&optX.args) < 1 {
+            st.lifetimeOutlives = savedWhLtOut;
+            st.typeOutlives = savedWhTyOut;
+            return typeError(st, String::fromStr("for-loop iterator next()/step() must return Option<Item>"));
+        };
+        itemTy = resolve(&st, nth(&optX.args, 0));
+        st = forInCheckIrrefutablePat(st, forInnerPat, itemTy);
+        if st.status != 0 {
+            st.lifetimeOutlives = savedWhLtOut;
+            st.typeOutlives = savedWhTyOut;
+            return st;
+        };
+    };
     let planTypes: List<Int> = [];
     planNode = -1;
     if st.status = 0 {
@@ -1095,4 +1153,817 @@ fn checkWhileLetStatement(st: St, patNode: Int, subject: Int, vs: Int, t: Int, x
     st.outs = [st.nid];
     st.te = TE { node: st.nid, types: totalTypes };
     return st;
+};
+
+fn forInTypeImplementsTrait(st: St, trName: &String, ty: Int) -> (St, Bool) ~ {
+    if size(&trName.bytes) = 0 { return (st, false); };
+    savedOk = st.ok;
+    savedStatus = st.status;
+    savedMsg = clone(st.msg);
+    savedTe = takeTE(&mut st);
+    savedNames = mem::replace(&mut st.names, []);
+    let emptyW: List<Int> = [];
+    st = traitArgumentsMatching(st, clone(*trName), ty, &emptyW);
+    found = st.status = 0 && st.ok;
+    st.names = savedNames;
+    st.ok = savedOk;
+    st.status = savedStatus;
+    st.msg = savedMsg;
+    st.te = savedTe;
+    return (st, found);
+};
+
+fn forInPatBindsName(nodes: &List<AstNode>, patId: Int, var: &String) -> Bool ~ {
+    nd = nodeIn(nodes, patId);
+    if nd is AstNode::PatBind { return nameText(nodes, (nd as AstNode::PatBind).name) = *var; };
+    if nd is AstNode::FlatBinding { return nameText(nodes, (nd as AstNode::FlatBinding).binder) = *var; };
+    if nd is AstNode::PatAt {
+        pa = nd as AstNode::PatAt;
+        return nameText(nodes, pa.name) = *var || forInPatBindsName(nodes, pa.pattern, var);
+    };
+    if nd is AstNode::OptName {
+        ov = (nd as AstNode::OptName).value;
+        return ov is AstOptName::SomeName && nameText(nodes, (ov as AstOptName::SomeName).n) = *var;
+    };
+    if nd is AstNode::PatCtor { return forInPatBindsName(nodes, (nd as AstNode::PatCtor).fields, var); };
+    if nd is AstNode::FlatPattern { return forInPatBindsName(nodes, (nd as AstNode::FlatPattern).bindings, var); };
+    if isListNode(&nd) {
+        for ch in listItems(nodes, patId) { if forInPatBindsName(nodes, ch, var) { return true; }; };
+        return false;
+    };
+    for ch in nodeChildren(&nd) { if forInPatBindsName(nodes, ch, var) { return true; }; };
+    return false;
+};
+
+fn forInStmtsNodeAssignVar(nodes: &List<AstNode>, xsNode: Int, var: &String) -> Bool ~ {
+    xs = listItems(nodes, xsNode);
+    return forInStmtsAssignVar(nodes, &xs, var);
+};
+
+pub fn forInStmtsAssignVar(nodes: &List<AstNode>, stmts: &List<Int>, var: &String) -> Bool ~ {
+    for sid in stmts {
+        nd = nodeIn(nodes, sid);
+        if nd is AstNode::Statement {
+            sv = (nd as AstNode::Statement).value;
+            if sv is AstStatement::Let {
+                lt = sv as AstStatement::Let;
+                if forInExprAssignsVar(nodes, lt.e, var) { return true; };
+                if nameText(nodes, lt.n) = *var { return false; };
+            } else if sv is AstStatement::LetPattern {
+                lp = sv as AstStatement::LetPattern;
+                if forInExprAssignsVar(nodes, lp.subject, var) { return true; };
+                if forInPatBindsName(nodes, lp.pattern, var) { return false; };
+            } else if sv is AstStatement::LetElse {
+                le = sv as AstStatement::LetElse;
+                if forInExprAssignsVar(nodes, le.subject, var) || forInStmtsNodeAssignVar(nodes, le.otherwise, var) { return true; };
+                if forInPatBindsName(nodes, le.pattern, var) { return false; };
+            } else if sv is AstStatement::Assign {
+                asg = sv as AstStatement::Assign;
+                if nameText(nodes, asg.n) = *var || forInExprAssignsVar(nodes, asg.e, var) { return true; };
+            } else if sv is AstStatement::Block {
+                if forInStmtsNodeAssignVar(nodes, (sv as AstStatement::Block).xs, var) { return true; };
+            } else if sv is AstStatement::With {
+                if forInStmtsNodeAssignVar(nodes, (sv as AstStatement::With).xs, var) { return true; };
+            } else if sv is AstStatement::If {
+                ia = sv as AstStatement::If;
+                if forInExprAssignsVar(nodes, ia.e, var)
+                    || forInStmtsNodeAssignVar(nodes, ia.a, var)
+                    || forInStmtsNodeAssignVar(nodes, ia.b, var) { return true; };
+            } else if sv is AstStatement::While {
+                wa = sv as AstStatement::While;
+                if forInExprAssignsVar(nodes, wa.e, var) || forInStmtsNodeAssignVar(nodes, wa.xs, var) { return true; };
+            } else if sv is AstStatement::WhileLet {
+                wl = sv as AstStatement::WhileLet;
+                if forInExprAssignsVar(nodes, wl.subject, var) { return true; };
+                if !forInPatBindsName(nodes, wl.pattern, var) && forInStmtsNodeAssignVar(nodes, wl.xs, var) { return true; };
+            } else if sv is AstStatement::ForIn {
+                fi = sv as AstStatement::ForIn;
+                if forInExprAssignsVar(nodes, fi.source, var) { return true; };
+                idxNm = nameText(nodes, fi.idx);
+                if size(&idxNm.bytes) > 0 && idxNm = *var { return true; };
+                // A nested syntactic `for var in lo..hi` assigns the enclosing counting loop's counter `var`;
+                // nested sequence/iterator element loops (`for i in [10, 20]`) shadow `i` in their own scope, while
+                // nested typed `Range` loops (`for i in r2`) are caught via the scoped `$forCounter` marker in `forInBuildCountingLoop`.
+                srcNd = nodeIn(nodes, fi.source);
+                if size(&idxNm.bytes) = 0 && srcNd is AstNode::Expression && (srcNd as AstNode::Expression).value is AstExpression::Range {
+                    if forInPatBindsName(nodes, fi.pat, var) { return true; };
+                };
+                if !forInPatBindsName(nodes, fi.pat, var) && forInStmtsNodeAssignVar(nodes, fi.xs, var) { return true; };
+            } else if sv is AstStatement::IfLet {
+                il = sv as AstStatement::IfLet;
+                if forInExprAssignsVar(nodes, il.subject, var) || forInStmtsNodeAssignVar(nodes, il.no, var) { return true; };
+                if !forInPatBindsName(nodes, il.pattern, var) && forInStmtsNodeAssignVar(nodes, il.yes, var) { return true; };
+            } else if sv is AstStatement::Match {
+                ms = sv as AstStatement::Match;
+                if forInExprAssignsVar(nodes, ms.subject, var) { return true; };
+                curA = ms.arms;
+                while curA >= 0 ~ {
+                    an = nodeIn(nodes, curA);
+                    if an is AstNode::FlatStmtArm {
+                        fa = an as AstNode::FlatStmtArm;
+                        if !forInPatBindsName(nodes, fa.pattern, var) && forInStmtsNodeAssignVar(nodes, fa.body, var) { return true; };
+                        curA = fa.tail;
+                    } else if an is AstNode::GuardedStmtArm {
+                        ga = an as AstNode::GuardedStmtArm;
+                        if !forInPatBindsName(nodes, ga.pattern, var) && (forInExprAssignsVar(nodes, ga.guard, var) || forInStmtsNodeAssignVar(nodes, ga.body, var)) { return true; };
+                        curA = ga.tail;
+                    } else { curA = -1; };
+                };
+            } else if sv is AstStatement::PackLoop {
+                pl = sv as AstStatement::PackLoop;
+                if nameText(nodes, pl.i) = *var { return true; };
+                if forInExprAssignsVar(nodes, pl.lo, var) || forInExprAssignsVar(nodes, pl.hi, var) { return true; };
+                if nameText(nodes, pl.a) != *var && forInStmtsNodeAssignVar(nodes, pl.xs, var) { return true; };
+            } else if sv is AstStatement::Return || sv is AstStatement::AssignDeref {
+                for ch in nodeChildren(&nd) { if forInAnyAssignsVar(nodes, ch, var) { return true; }; };
+            } else if sv is AstStatement::LoopStep {
+                lsItems = [(sv as AstStatement::LoopStep).s];
+                if forInStmtsAssignVar(nodes, &lsItems, var) { return true; };
+            };
+        };
+    };
+    return false;
+};
+
+fn forInAnyAssignsVar(nodes: &List<AstNode>, id: Int, var: &String) -> Bool ~ {
+    nd = nodeIn(nodes, id);
+    if nd is AstNode::Expression { return forInExprAssignsVar(nodes, id, var); };
+    if nd is AstNode::Value && (nd as AstNode::Value).value is AstValue::VFunct { return false; };
+    if isListNode(&nd) {
+        for ch in listItems(nodes, id) { if forInAnyAssignsVar(nodes, ch, var) { return true; }; };
+        return false;
+    };
+    for ch in nodeChildren(&nd) { if forInAnyAssignsVar(nodes, ch, var) { return true; }; };
+    return false;
+};
+
+fn forInExprAssignsVar(nodes: &List<AstNode>, eid: Int, var: &String) -> Bool ~ {
+    nd = nodeIn(nodes, eid);
+    if !(nd is AstNode::Expression) { return false; };
+    ex = (nd as AstNode::Expression).value;
+    if ex is AstExpression::F {
+        call = ex as AstExpression::F;
+        hnd = nodeIn(nodes, call.f);
+        if hnd is AstNode::Expression && (hnd as AstNode::Expression).value is AstExpression::Val {
+            vn = nodeIn(nodes, ((hnd as AstNode::Expression).value as AstExpression::Val).v);
+            if vn is AstNode::Value && (vn as AstNode::Value).value is AstValue::VFunct {
+                bdn = nodeIn(nodes, ((vn as AstNode::Value).value as AstValue::VFunct).body);
+                if bdn is AstNode::Body && (bdn as AstNode::Body).value is AstBody::BuiltinFunct {
+                    bn = nodeIn(nodes, ((bdn as AstNode::Body).value as AstBody::BuiltinFunct).b);
+                    if bn is AstNode::Builtin && (bn as AstNode::Builtin).value is AstBuiltin::Primitive {
+                        if ((bn as AstNode::Builtin).value as AstBuiltin::Primitive).op is AstPrim::BorrowMutOf {
+                            args = listItems(nodes, call.xs);
+                            if size(&args) = 1 {
+                                a0 = nodeIn(nodes, get(&args, 0));
+                                if a0 is AstNode::Expression && (a0 as AstNode::Expression).value is AstExpression::Var && nameText(nodes, ((a0 as AstNode::Expression).value as AstExpression::Var).n) = *var {
+                                    return true;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    } else if ex is AstExpression::BlockExpr {
+        be = ex as AstExpression::BlockExpr;
+        bStmts = listItems(nodes, be.xs);
+        if forInStmtsAssignVar(nodes, &bStmts, var) { return true; };
+        for s0 in &bStmts {
+            sn0 = nodeIn(nodes, s0);
+            if sn0 is AstNode::Statement && (sn0 as AstNode::Statement).value is AstStatement::Let && nameText(nodes, ((sn0 as AstNode::Statement).value as AstStatement::Let).n) = *var {
+                return false;
+            };
+        };
+        return forInExprAssignsVar(nodes, be.e, var);
+    } else if ex is AstExpression::MatchExpr {
+        me = ex as AstExpression::MatchExpr;
+        if forInExprAssignsVar(nodes, me.subject, var) { return true; };
+        curA = me.arms;
+        while curA >= 0 ~ {
+            an = nodeIn(nodes, curA);
+            if an is AstNode::FlatExprArm {
+                fa = an as AstNode::FlatExprArm;
+                if !forInPatBindsName(nodes, fa.pattern, var) && forInExprAssignsVar(nodes, fa.body, var) { return true; };
+                curA = fa.tail;
+            } else if an is AstNode::GuardedExprArm {
+                ga = an as AstNode::GuardedExprArm;
+                if !forInPatBindsName(nodes, ga.pattern, var) && (forInExprAssignsVar(nodes, ga.guard, var) || forInExprAssignsVar(nodes, ga.body, var)) { return true; };
+                curA = ga.tail;
+            } else { curA = -1; };
+        };
+        return false;
+    } else if ex is AstExpression::IfLetExpr {
+        ile = ex as AstExpression::IfLetExpr;
+        if forInExprAssignsVar(nodes, ile.subject, var) || forInExprAssignsVar(nodes, ile.no, var) { return true; };
+        an = nodeIn(nodes, ile.arm);
+        if an is AstNode::FlatExprArm {
+            fa = an as AstNode::FlatExprArm;
+            if !forInPatBindsName(nodes, fa.pattern, var) && forInExprAssignsVar(nodes, fa.body, var) { return true; };
+        };
+        return false;
+    } else if ex is AstExpression::InvOpen {
+        io = ex as AstExpression::InvOpen;
+        if forInExprAssignsVar(nodes, io.target, var) { return true; };
+        for bId in listItems(nodes, io.binders) { if nameText(nodes, bId) = *var { return false; }; };
+        return forInExprAssignsVar(nodes, io.body, var);
+    };
+    for ch in nodeChildren(&nd) { if forInAnyAssignsVar(nodes, ch, var) { return true; }; };
+    return false;
+};
+
+fn forInEmitIntLit(st: &mut St, n: Int) -> Int writes(st) ~ {
+    nm = emitNameIn(st, intText(n));
+    v = emitIn(st, AstNode::Value { value: AstValue::VInt { n: nm } });
+    return emitIn(st, AstNode::Expression { value: AstExpression::Val { v: v } });
+};
+
+fn forInEmitRelProof(st: &mut St, rel: AstRel, lhsVar: &String, rhsVar: &String) -> Int writes(st) ~ {
+    bv = relBuiltinValue(st, rel);
+    ct = emitIn(st, AstNode::Proof { value: AstProof::CTerm { v: bv } });
+    ln = emitNameIn(st, clone(*lhsVar));
+    lp = emitIn(st, AstNode::Proof { value: AstProof::ATerm { n: ln } });
+    rn = emitNameIn(st, clone(*rhsVar));
+    rp = emitIn(st, AstNode::Proof { value: AstProof::ATerm { n: rn } });
+    ps = [lp, rp];
+    dPs = emitProofs(st, &ps);
+    psId = (*st).nid;
+    pApp = emitIn(st, AstNode::Proof { value: AstProof::FApp { f: ct, xs: psId } });
+    return emitIn(st, AstNode::Validation { value: AstValidation::ProofAssert { p: pApp } });
+};
+
+fn forInCheckMultiStmts(st: St, rawStmts: &List<Int>) -> St ~ {
+    let allOuts: List<Int> = [];
+    let allTypes: List<Int> = [];
+    for s in rawStmts {
+        st = checkStatement(st, false, s);
+        if st.status != 0 { return st; };
+        allOuts.push(st.te.node);
+        for t in &st.te.types { allTypes.push(t); };
+    };
+    nOut = size(&allOuts);
+    lastOut = if nOut > 0 { get(&allOuts, nOut - 1) } else { 0 - 1 };
+    st.outs = allOuts;
+    st.te = TE { node: lastOut, types: allTypes };
+    return st;
+};
+
+pub fn forInEmitRangeWhile(st: &mut St, curName: &String, loName: &String, hiName: &String, vs: Int, bodyBlock: Int, extraStep: Int) -> Int writes(st) ~ {
+    geV = forInEmitRelProof(st, AstRel::GtEq, curName, loName);
+    leV = forInEmitRelProof(st, AstRel::LtEq, curName, hiName);
+    allInv = [geV, leV];
+    for uv in listItems(&(*st).nodes, vs) { allInv.push(uv); };
+    dVs = emitValidations(st, &allInv);
+    vsNode = (*st).nid;
+
+    dC1 = emitVar(st, clone(*curName));
+    c1 = (*st).nid;
+    dC2 = emitVar(st, clone(*hiName));
+    c2 = (*st).nid;
+    condArgs = [c1, c2];
+    condNode = emitRelCall(st, AstRel::Lt, &condArgs);
+
+    dT1 = emitVar(st, clone(*hiName));
+    t1 = (*st).nid;
+    dT2 = emitVar(st, clone(*curName));
+    t2 = (*st).nid;
+    remArgs = [t1, t2];
+    remNode = emitPrimCall(st, AstPrim::Minus, &remArgs);
+    tNode = emitIn(st, AstNode::Termination { value: AstTermination::Shrinks { e: remNode } });
+    optTerm = emitIn(st, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: tNode } });
+
+    dSv = emitVar(st, clone(*curName));
+    sv = (*st).nid;
+    one = forInEmitIntLit(st, 1);
+    plusArgs = [sv, one];
+    plus = emitPrimCall(st, AstPrim::Plus, &plusArgs);
+    varNm2 = emitNameIn(st, clone(*curName));
+    stepInc = emitIn(st, AstNode::Statement { value: AstStatement::Assign { n: varNm2, e: plus } });
+    stepStmt = if extraStep >= 0 {
+        sl = [stepInc, extraStep];
+        dSl = emitStatements(st, &sl);
+        slId = (*st).nid;
+        emitIn(st, AstNode::Statement { value: AstStatement::Block { xs: slId } })
+    } else {
+        stepInc
+    };
+    latch = emitIn(st, AstNode::Statement { value: AstStatement::LoopStep { s: stepStmt } });
+    loopBody = [bodyBlock, latch];
+    dLB = emitStatements(st, &loopBody);
+    lbId = (*st).nid;
+    return emitIn(st, AstNode::Statement { value: AstStatement::While { e: condNode, vs: vsNode, t: optTerm, xs: lbId } });
+};
+
+fn forInBuildCountingLoop(st: St, varName: String, loExpr: Int, hiExpr: Int, vs: Int, bodyItems: &List<Int>, preStmts: &List<Int>) -> St ~ {
+    counterKey = catStrS("$forCounter ", clone(varName));
+    if scopeLookup(&st, &counterKey) >= 0 || forInStmtsAssignVar(&st.nodes, bodyItems, &varName) {
+        return typeError(st, catStrS("The body of a for loop cannot assign its loop variable ", stripLocalPrefix(&varName)));
+    };
+    loName = catStrS("$lo ", clone(varName));
+    hiName = catStrS("$hi ", clone(varName));
+    loNmId = emitNameIn(&mut st, clone(loName));
+    a1 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: loNmId, e: loExpr } });
+    hiNmId = emitNameIn(&mut st, clone(hiName));
+    a2 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: hiNmId, e: hiExpr } });
+    varNmId = emitNameIn(&mut st, clone(varName));
+    dLv = emitVar(&mut st, clone(loName));
+    lvId = st.nid;
+    a3 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: varNmId, e: lvId } });
+
+    dUB = emitStatements(&mut st, bodyItems);
+    ubId = st.nid;
+    scopedBody = emitIn(&mut st, AstNode::Statement { value: AstStatement::Block { xs: ubId } });
+    wStmt = forInEmitRangeWhile(&mut st, &varName, &loName, &hiName, vs, scopedBody, 0 - 1);
+
+    let preAll: List<Int> = [];
+    for ps0 in preStmts { preAll.push(ps0); };
+    preAll.push(a1);
+    preAll.push(a2);
+    preAll.push(a3);
+    st = forInCheckMultiStmts(st, &preAll);
+    if st.status != 0 { return st; };
+    allOuts = clone(st.outs);
+    allTypes = clone(st.te.types);
+    st = pushScope(st);
+    st = bindInner(st, &counterKey, 0);
+    st = checkStatement(st, false, wStmt);
+    st = popScope(st);
+    if st.status != 0 { return st; };
+    allOuts.push(st.te.node);
+    for t in &st.te.types { allTypes.push(t); };
+    nOut = size(&allOuts);
+    lastOut = if nOut > 0 { get(&allOuts, nOut - 1) } else { 0 - 1 };
+    st.outs = allOuts;
+    st.te = TE { node: lastOut, types: allTypes };
+    return st;
+};
+
+fn forInCheckRangeLoop(st: St, idxStr: &String, patNode: Int, loExpr: Int, hiExpr: Int, vs: Int, xs: Int, preStmts: &List<Int>) -> St ~ {
+    if size(&idxStr.bytes) > 0 {
+        return typeError(st, String::fromStr("A for loop over a range has one variable, as in for i in 0..n"));
+    };
+    bodyItems = listItems(&st.nodes, xs);
+    patNd = nodeIn(&st.nodes, patNode);
+    if patNd is AstNode::PatBind {
+        varName = nameText(&st.nodes, (patNd as AstNode::PatBind).name);
+        return forInBuildCountingLoop(st, varName, loExpr, hiExpr, vs, &bodyItems, preStmts);
+    };
+    // General irrefutable pattern over a range (e.g. `for _ in 0..n`)
+    counterName = catStrS("$foridx ", intText(st.next));
+    st.next = st.next +| 1;
+    dCv = emitVar(&mut st, clone(counterName));
+    cvId = st.nid;
+    letPatStmt = emitIn(&mut st, AstNode::Statement { value: AstStatement::LetPattern { pattern: patNode, subject: cvId } });
+    innerBody = [letPatStmt];
+    for bi in &bodyItems { innerBody.push(bi); };
+    return forInBuildCountingLoop(st, counterName, loExpr, hiExpr, vs, &innerBody, preStmts);
+};
+
+fn forInCheckSequenceOnVar(st: St, idxStr: &String, patNode: Int, listName: String, srcOut: Int, srcTypes: &List<Int>, vs: Int, xs: Int) -> St ~ {
+    tag = intText(st.next);
+    st.next = st.next +| 1;
+    indexName = if size(&idxStr.bytes) > 0 { clone(*idxStr) } else { catStrS("$index ", clone(tag)) };
+    dLv1 = emitVar(&mut st, clone(listName));
+    szArgs = [st.nid];
+    sizeE = emitPrimCall(&mut st, AstPrim::Size, &szArgs);
+    dLv2 = emitVar(&mut st, clone(listName));
+    lv2 = st.nid;
+    dIv = emitVar(&mut st, clone(indexName));
+    iv = st.nid;
+    getArgs = [lv2, iv];
+    getE = emitPrimCall(&mut st, AstPrim::Get, &getArgs);
+
+    patNd = nodeIn(&st.nodes, patNode);
+    isConstPat = false;
+    if patNd is AstNode::PatBind {
+        pbNm = nameText(&st.nodes, (patNd as AstNode::PatBind).name);
+        isConstPat = st.consts.contains(&pbNm);
+    };
+    elemBindStmt = if patNd is AstNode::PatBind && !isConstPat {
+        emitIn(&mut st, AstNode::Statement { value: AstStatement::Let { n: (patNd as AstNode::PatBind).name, e: getE } })
+    } else {
+        emitIn(&mut st, AstNode::Statement { value: AstStatement::LetPattern { pattern: patNode, subject: getE } })
+    };
+    innerBody = [elemBindStmt];
+    for bi in listItems(&st.nodes, xs) { innerBody.push(bi); };
+    zero = forInEmitIntLit(&mut st, 0);
+    let noPre: List<Int> = [];
+    st = forInBuildCountingLoop(st, indexName, zero, sizeE, vs, &innerBody, &noPre);
+    if st.status != 0 { return st; };
+    allOuts = [srcOut];
+    for o in &st.outs { allOuts.push(o); };
+    allTypes = clone(*srcTypes);
+    for t in &st.te.types { allTypes.push(t); };
+    nOut = size(&allOuts);
+    lastOut = if nOut > 0 { get(&allOuts, nOut - 1) } else { 0 - 1 };
+    st.outs = allOuts;
+    st.te = TE { node: lastOut, types: allTypes };
+    return st;
+};
+
+fn forInCheckIrrefutablePat(st: St, patNode: Int, itemTy: Int) -> St ~ {
+    inGhostFn = size(&st.current.bytes) > 0 && isGhostFnInSt(&st, &st.current);
+    subjGhost = isGhostTy(&st, resolve(&st, itemTy));
+    let pool: List<TPat> = [];
+    seenBinders = HashSet::new();
+    let noModes: List<Int> = [];
+    st = elaboratePat(st, &mut pool, patNode, itemTy, subjGhost, 0, &noModes, inGhostFn, &mut seenBinders);
+    if st.status != 0 { return st; };
+    pid = st.nid;
+    onePat = [pid];
+    dV = validateColumnPats(&mut st, &pool, &onePat);
+    if st.status != 0 { return st; };
+    dI = checkIrrefutableLetCoverage(&mut st, &mut pool, pid, patNode, itemTy);
+    return st;
+};
+
+fn forInOptionTypeName(st: &St, traitName: &String, methodName: Str<'static>) -> String ~ {
+    tfIdx = st.traitFns.lookupIndex(traitName);
+    if tfIdx >= 0 {
+        fns = st.traitFns.valueRefAt(tfIdx);
+        for fi in 0..size(fns) {
+            if fi < size(fns) {
+                fnode = nodeIn(&st.nodes, get(*fns, fi));
+                if fnode is AstNode::TraitFn {
+                    tf = (fnode as AstNode::TraitFn).value;
+                    if nameText(&st.nodes, tf.n).eqStr(methodName) {
+                        sig = signatureOf(&st.nodes, tf.sig);
+                        retc = codecTypeAt(&st.nodes, sig.ret);
+                        if retc is Type::TNamed { return clone((retc as Type::TNamed).base); };
+                        return String::new();
+                    };
+                };
+            };
+        };
+    };
+    return String::new();
+};
+
+fn forInWrapSomePat(st: &mut St, patNode: Int, optOwnerName: String) -> Int writes(st) ~ {
+    (pl, pc) = patternLineCol(&(*st).nodes, patNode);
+    ctorNm = emitNameIn(st, catSStr(optOwnerName, "::Some"));
+    valNm = emitNameIn(st, String::fromStr("value"));
+    fEnd = emitIn(st, AstNode::PatFieldEnd);
+    fOne = emitIn(st, AstNode::PatField { field: valNm, pattern: patNode, tail: fEnd, line: pl, col: pc });
+    return emitIn(st, AstNode::PatCtor { ctor: ctorNm, fields: fOne, hasRest: false, line: pl, col: pc });
+};
+
+fn forInRewriteIdxProof(st: &mut St, pid: Int, idxStr: &String, replProof: Int) -> Int writes(st) ~ {
+    nd = nodeIn(&(*st).nodes, pid);
+    if !(nd is AstNode::Proof) { return pid; };
+    pr = (nd as AstNode::Proof).value;
+    if pr is AstProof::ATerm {
+        if nameText(&(*st).nodes, (pr as AstProof::ATerm).n) = *idxStr { return replProof; };
+        return pid;
+    };
+    if pr is AstProof::FApp {
+        fa = pr as AstProof::FApp;
+        nf = forInRewriteIdxProof(st, fa.f, idxStr, replProof);
+        changed = nf != fa.f;
+        let outArgs: List<Int> = [];
+        for a in listItems(&(*st).nodes, fa.xs) {
+            na = forInRewriteIdxProof(st, a, idxStr, replProof);
+            if na != a { changed = true; };
+            outArgs.push(na);
+        };
+        if !changed { return pid; };
+        dAs = emitProofs(st, &outArgs);
+        asId = (*st).nid;
+        return emitIn(st, AstNode::Proof { value: AstProof::FApp { f: nf, xs: asId } });
+    };
+    if pr is AstProof::Implies {
+        im = pr as AstProof::Implies;
+        nl = forInRewriteIdxProof(st, im.lhs, idxStr, replProof);
+        nr = forInRewriteIdxProof(st, im.rhs, idxStr, replProof);
+        if nl = im.lhs && nr = im.rhs { return pid; };
+        return emitIn(st, AstNode::Proof { value: AstProof::Implies { lhs: nl, rhs: nr } });
+    };
+    if pr is AstProof::Forall {
+        fo = pr as AstProof::Forall;
+        if nameText(&(*st).nodes, fo.n) = *idxStr { return pid; };
+        changed = false;
+        let outGs: List<Int> = [];
+        for g in listItems(&(*st).nodes, fo.gs) {
+            ng = forInRewriteIdxProof(st, g, idxStr, replProof);
+            if ng != g { changed = true; };
+            outGs.push(ng);
+        };
+        nb = forInRewriteIdxProof(st, fo.b, idxStr, replProof);
+        if !changed && nb = fo.b { return pid; };
+        dGs = emitProofs(st, &outGs);
+        gsId = (*st).nid;
+        return emitIn(st, AstNode::Proof { value: AstProof::Forall { n: fo.n, gs: gsId, b: nb } });
+    };
+    if pr is AstProof::TupleIndex {
+        ti = pr as AstProof::TupleIndex;
+        nt = forInRewriteIdxProof(st, ti.target, idxStr, replProof);
+        if nt = ti.target { return pid; };
+        return emitIn(st, AstNode::Proof { value: AstProof::TupleIndex { target: nt, index: ti.index } });
+    };
+    return pid;
+};
+
+fn forInRewriteIdxValidations(st: &mut St, vsNode: Int, idxStr: &String, itName: &String, idxTr: &String) -> Int writes(st) ~ {
+    vItems = listItems(&(*st).nodes, vsNode);
+    if size(&vItems) = 0 { return vsNode; };
+    fnNm = emitNameIn(st, catSStr(clone(*idxTr), "::currentIndex"));
+    fnP = emitIn(st, AstNode::Proof { value: AstProof::ATerm { n: fnNm } });
+    itNm = emitNameIn(st, clone(*itName));
+    itP = emitIn(st, AstNode::Proof { value: AstProof::ATerm { n: itNm } });
+    itArgs = [itP];
+    dItA = emitProofs(st, &itArgs);
+    itArgsId = (*st).nid;
+    replProof = emitIn(st, AstNode::Proof { value: AstProof::FApp { f: fnP, xs: itArgsId } });
+    changed = false;
+    let outVs: List<Int> = [];
+    for vid in &vItems {
+        vn = nodeIn(&(*st).nodes, vid);
+        if vn is AstNode::Validation {
+            vv = (vn as AstNode::Validation).value;
+            if vv is AstValidation::ProofAssert {
+                p0 = (vv as AstValidation::ProofAssert).p;
+                p1 = forInRewriteIdxProof(st, p0, idxStr, replProof);
+                if p1 != p0 {
+                    changed = true;
+                    outVs.push(emitIn(st, AstNode::Validation { value: AstValidation::ProofAssert { p: p1 } }));
+                } else { outVs.push(vid); };
+            } else if vv is AstValidation::Assume {
+                p0 = (vv as AstValidation::Assume).p;
+                p1 = forInRewriteIdxProof(st, p0, idxStr, replProof);
+                if p1 != p0 {
+                    changed = true;
+                    outVs.push(emitIn(st, AstNode::Validation { value: AstValidation::Assume { p: p1 } }));
+                } else { outVs.push(vid); };
+            } else { outVs.push(vid); };
+        } else { outVs.push(vid); };
+    };
+    if !changed { return vsNode; };
+    dVs = emitValidations(st, &outVs);
+    return (*st).nid;
+};
+
+fn forInPrependIdxLet(st: &mut St, itName: &String, idxTr: &String, idxStr: &String, bodyItems: &List<Int>) -> Int writes(st) ~ {
+    dItRef = emitVar(st, clone(*itName));
+    refArgs = [(*st).nid];
+    refIt = emitPrimCall(st, AstPrim::BorrowOf, &refArgs);
+    dCurHead = emitVar(st, catSStr(clone(*idxTr), "::curIdx"));
+    curHead = (*st).nid;
+    curArgs = [refIt];
+    dCurCall = emitCall(st, curHead, &curArgs);
+    curVal = (*st).nid;
+    oneLit = forInEmitIntLit(st, 1);
+    subArgs = [curVal, oneLit];
+    idxExpr = emitPrimCall(st, AstPrim::Minus, &subArgs);
+    idxNmId = emitNameIn(st, clone(*idxStr));
+    idxLet = emitIn(st, AstNode::Statement { value: AstStatement::Let { n: idxNmId, e: idxExpr } });
+    newBody = [idxLet];
+    for bi in bodyItems { newBody.push(bi); };
+    dNB = emitStatements(st, &newBody);
+    return (*st).nid;
+};
+
+fn forInPrependInit(st: St, preOut: Int, preTypes: &List<Int>) -> St ~ {
+    allOuts = [preOut];
+    for o in &st.outs { allOuts.push(o); };
+    allTypes = clone(*preTypes);
+    for t in &st.te.types { allTypes.push(t); };
+    nOut = size(&allOuts);
+    lastOut = if nOut > 0 { get(&allOuts, nOut - 1) } else { 0 - 1 };
+    st.outs = allOuts;
+    st.te = TE { node: lastOut, types: allTypes };
+    return st;
+};
+
+fn forInRunWhileLetOnVar(
+    st: St,
+    idxStr: &String,
+    patNode: Int,
+    itName: String,
+    initOuts: List<Int>,
+    initTypes: List<Int>,
+    iterTr: &String,
+    idxTr: &String,
+    lendingTr: &String,
+    isIndexed: Bool,
+    isLending: Bool,
+    vs: Int,
+    xs: Int
+) -> St ~ {
+    hasIdx = size(&idxStr.bytes) > 0;
+    if hasIdx && !isIndexed {
+        return typeError(st, String::fromStr("two-variable for loop requires an IndexedIterator (use .enumerate() for general iterators)"));
+    };
+    bodyItems = listItems(&st.nodes, xs);
+    if hasIdx && forInStmtsAssignVar(&st.nodes, &bodyItems, idxStr) {
+        return typeError(st, catStrS("The body of a for loop cannot assign its loop variable ", stripLocalPrefix(idxStr)));
+    };
+
+    dItVar = emitVar(&mut st, clone(itName));
+    mutArgs = [st.nid];
+    mutIt = emitPrimCall(&mut st, AstPrim::BorrowMutOf, &mutArgs);
+    stepFnName = if isIndexed {
+        catSStr(clone(*idxTr), "::step")
+    } else if isLending {
+        catSStr(clone(*lendingTr), "::next")
+    } else {
+        catSStr(clone(*iterTr), "::next")
+    };
+    dStepHead = emitVar(&mut st, stepFnName);
+    stepHead = st.nid;
+    stepArgs = [mutIt];
+    dStepCall = emitCall(&mut st, stepHead, &stepArgs);
+    stepSubject = st.nid;
+
+    optOwnerName = if isIndexed {
+        forInOptionTypeName(&st, idxTr, "step")
+    } else if isLending {
+        forInOptionTypeName(&st, lendingTr, "next")
+    } else {
+        forInOptionTypeName(&st, iterTr, "next")
+    };
+    if size(&optOwnerName.bytes) = 0 {
+        return typeError(st, String::fromStr("for-loop iterator next()/step() must return Option<Item>"));
+    };
+    somePat = forInWrapSomePat(&mut st, patNode, optOwnerName);
+
+    boundFnName = if isLending {
+        catSStr(clone(*lendingTr), "::remainingBound")
+    } else {
+        catSStr(clone(*iterTr), "::remainingBound")
+    };
+    dBHead = emitVar(&mut st, boundFnName);
+    bHead = st.nid;
+    dBArg = emitVar(&mut st, clone(itName));
+    bArgs = [st.nid];
+    dBCall = emitCall(&mut st, bHead, &bArgs);
+    bCallId = st.nid;
+    tNode = emitIn(&mut st, AstNode::Termination { value: AstTermination::Shrinks { e: bCallId } });
+    optTerm = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: tNode } });
+
+    loopVsNode = if hasIdx { forInRewriteIdxValidations(&mut st, vs, idxStr, &itName, idxTr) } else { vs };
+    loopXsNode = if hasIdx { forInPrependIdxLet(&mut st, &itName, idxTr, idxStr, &bodyItems) } else { xs };
+
+    st = checkWhileLetStatementEx(st, somePat, stepSubject, loopVsNode, optTerm, loopXsNode, patNode);
+    if st.status != 0 { return st; };
+    for o in &st.outs { initOuts.push(o); };
+    for t in &st.te.types { initTypes.push(t); };
+    nOut = size(&initOuts);
+    lastOut = if nOut > 0 { get(&initOuts, nOut - 1) } else { 0 - 1 };
+    st.outs = initOuts;
+    st.te = TE { node: lastOut, types: initTypes };
+    return st;
+};
+
+fn forInRunConvWhileLet(
+    st: St,
+    idxStr: &String,
+    patNode: Int,
+    initExpr: Int,
+    srcOut: Int,
+    srcTypes: &List<Int>,
+    iterTr: &String,
+    idxTr: &String,
+    lendingTr: &String,
+    vs: Int,
+    xs: Int
+) -> St ~ {
+    itName = catStrS("$forit ", intText(st.next));
+    st.next = st.next +| 1;
+    itNmId = emitNameIn(&mut st, clone(itName));
+    initStmt = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: itNmId, e: initExpr } });
+    st = checkStatement(st, false, initStmt);
+    if st.status != 0 { return st; };
+    initOuts = [srcOut, st.te.node];
+    initTypes = clone(*srcTypes);
+    for t in &st.te.types { initTypes.push(t); };
+    itTy0 = scopeLookup(&st, &itName);
+    iterTy = resolve(&st, itTy0);
+    (st, isIdx) = forInTypeImplementsTrait(st, idxTr, iterTy);
+    isFin = isIdx;
+    if !isFin { (st, isFin) = forInTypeImplementsTrait(st, iterTr, iterTy); };
+    isLend = false;
+    if !isFin { (st, isLend) = forInTypeImplementsTrait(st, lendingTr, iterTy); };
+    if !isFin && !isLend {
+        return typeError(st, catSStr(catStrS("for loop iterator of type ", render(&st, iterTy)), " does not implement FiniteIterator or LendingFiniteIterator"));
+    };
+    return forInRunWhileLetOnVar(st, idxStr, patNode, itName, initOuts, initTypes, iterTr, idxTr, lendingTr, isIdx, isLend, vs, xs);
+};
+
+fn checkForInStatement(st: St, idxNode: Int, patNode: Int, source: Int, vs: Int, xs: Int) -> St ~ {
+    if st.inLocalOpen {
+        return typeError(st, String::fromStr("loops are not allowed inside a local(...) invariant block"));
+    };
+    idxStr = nameText(&st.nodes, idxNode);
+
+    // Route A1: Syntactic `for pat in lo..hi` (works everywhere, including `--no-prelude` and `lib/validation`)
+    srcNd = nodeIn(&st.nodes, source);
+    if srcNd is AstNode::Expression && (srcNd as AstNode::Expression).value is AstExpression::Range {
+        rg = (srcNd as AstNode::Expression).value as AstExpression::Range;
+        let noPre: List<Int> = [];
+        return forInCheckRangeLoop(st, &idxStr, patNode, rg.start, rg.end, vs, xs, &noPre);
+    };
+
+    // Check once whether any @lang iterator trait is in scope (zero cost when std::iter is not imported).
+    iterTr = protocolStr(&st, "FiniteIterator").toString();
+    idxTr = protocolStr(&st, "IndexedIterator").toString();
+    intoTr = protocolStr(&st, "IntoIterator").toString();
+    iterableTr = protocolStr(&st, "Iterable").toString();
+    lendingTr = protocolStr(&st, "LendingFiniteIterator").toString();
+    hasIterTraits = size(&iterTr.bytes) > 0 || size(&idxTr.bytes) > 0 || size(&intoTr.bytes) > 0 || size(&iterableTr.bytes) > 0 || size(&lendingTr.bytes) > 0;
+
+    // Single elaboration of `source` (zero copyState overhead, zero double-elaboration!).
+    // Use `$list ` (SyntheticLocalTag::List view) for legacy Sequence loops when std::iter is not imported;
+    // use ordinary `$forsrc ` for pure Rust owned/borrowed semantics when iterator traits are active.
+    srcName = if hasIterTraits { catStrS("$forsrc ", intText(st.next)) } else { catStrS("$list ", intText(st.next)) };
+    st.next = st.next +| 1;
+    srcNmId = emitNameIn(&mut st, clone(srcName));
+    assignSrc = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: srcNmId, e: source } });
+    st = checkStatement(st, false, assignSrc);
+    if st.status != 0 { return st; };
+    srcOut = st.te.node;
+    srcTypes = clone(st.te.types);
+    srcTy = resolve(&st, scopeLookup(&st, &srcName));
+
+    // Route A2: Value of `@lang("range")` (`r = 2..6; for i in r { ... }`)
+    rangeProv = protocolStr(&st, "Range").toString();
+    sx = tyAt(&st, srcTy);
+    if size(&rangeProv.bytes) > 0 && sx.kind = TyKind::Named && sx.name = rangeProv {
+        st = emitFieldValue(st, clone(rangeProv), String::fromStr("start"));
+        sfValId = st.nid;
+        dSf = emitVal(&mut st, sfValId);
+        sfHead = st.nid;
+        dRv1 = emitVar(&mut st, clone(srcName));
+        sArgs = [st.nid];
+        dSC = emitCall(&mut st, sfHead, &sArgs);
+        loExpr = st.nid;
+        st = emitFieldValue(st, clone(rangeProv), String::fromStr("end"));
+        efValId = st.nid;
+        dEf = emitVal(&mut st, efValId);
+        efHead = st.nid;
+        dRv2 = emitVar(&mut st, clone(srcName));
+        eArgs = [st.nid];
+        dEC = emitCall(&mut st, efHead, &eArgs);
+        hiExpr = st.nid;
+        let noPreR: List<Int> = [];
+        st = forInCheckRangeLoop(st, &idxStr, patNode, loExpr, hiExpr, vs, xs, &noPreR);
+        if st.status != 0 { return st; };
+        return forInPrependInit(st, srcOut, &srcTypes);
+    };
+
+    // Route B: `@lang` iterator traits (`Iterable`, `IntoIterator`, `IndexedIterator`, `FiniteIterator`, `LendingFiniteIterator`)
+
+    // B1: `&T` where `T: Iterable` -> `Iterable::borrowIter($forsrc)`
+    if sx.kind = TyKind::Ref && size(&sx.args) > 0 && size(&iterableTr.bytes) > 0 {
+        innerTy = resolve(&st, nth(&sx.args, 0));
+        (st, isIterable) = forInTypeImplementsTrait(st, &iterableTr, innerTy);
+        if isIterable {
+            dBh = emitVar(&mut st, catSStr(clone(iterableTr), "::borrowIter"));
+            bh = st.nid;
+            dSv1 = emitVar(&mut st, clone(srcName));
+            bArgs = [st.nid];
+            dBc = emitCall(&mut st, bh, &bArgs);
+            return forInRunConvWhileLet(st, &idxStr, patNode, st.nid, srcOut, &srcTypes, &iterTr, &idxTr, &lendingTr, vs, xs);
+        };
+    };
+
+    // B2: `S: IntoIterator` -> `IntoIterator::intoIterator($forsrc)`
+    (st, isIntoIter) = forInTypeImplementsTrait(st, &intoTr, srcTy);
+    if isIntoIter {
+        dIh = emitVar(&mut st, catSStr(clone(intoTr), "::intoIterator"));
+        ih = st.nid;
+        dSv2 = emitVar(&mut st, clone(srcName));
+        iArgs = [st.nid];
+        dIc = emitCall(&mut st, ih, &iArgs);
+        return forInRunConvWhileLet(st, &idxStr, patNode, st.nid, srcOut, &srcTypes, &iterTr, &idxTr, &lendingTr, vs, xs);
+    };
+
+    // B3: Direct `IndexedIterator` / `FiniteIterator` (reuse `$forsrc` directly — zero extra copy!)
+    (st, isDirectIdx) = forInTypeImplementsTrait(st, &idxTr, srcTy);
+    isDirectFin = isDirectIdx;
+    if !isDirectFin { (st, isDirectFin) = forInTypeImplementsTrait(st, &iterTr, srcTy); };
+    if isDirectFin {
+        return forInRunWhileLetOnVar(st, &idxStr, patNode, srcName, [srcOut], srcTypes, &iterTr, &idxTr, &lendingTr, isDirectIdx, false, vs, xs);
+    };
+
+    // B4: Direct `LendingFiniteIterator` (reuse `$forsrc` directly — zero extra copy!)
+    (st, isDirectLend) = forInTypeImplementsTrait(st, &lendingTr, srcTy);
+    if isDirectLend {
+        return forInRunWhileLetOnVar(st, &idxStr, patNode, srcName, [srcOut], srcTypes, &iterTr, &idxTr, &lendingTr, false, true, vs, xs);
+    };
+
+    // Route C: Sequence fallback when `std::iter` is not imported (`List`, `Slice`, `Array`, unresolved `?`, or `Sequence`)
+    seqTy = if sx.kind = TyKind::Ref && size(&sx.args) > 0 { resolve(&st, nth(&sx.args, 0)) } else { srcTy };
+    seqX = tyAt(&st, seqTy);
+    isSeq = seqX.kind = TyKind::Array
+        || (!hasIterTraits && seqX.kind = TyKind::Var)
+        || isListTy(&st, seqTy)
+        || (seqX.kind = TyKind::Named && isModelSliceStruct(&st, &seqX.name));
+    if !isSeq {
+        seqTr = protocolStr(&st, "Sequence").toString();
+        (st, isSeq) = forInTypeImplementsTrait(st, &seqTr, seqTy);
+    };
+    if isSeq {
+        return forInCheckSequenceOnVar(st, &idxStr, patNode, srcName, srcOut, &srcTypes, vs, xs);
+    };
+
+    return typeError(st, catSStr(catStrS("for loop source of type ", render(&st, srcTy)), " is not iterable (import std::iter for FiniteIterator / IntoIterator / Iterable)"));
 };
