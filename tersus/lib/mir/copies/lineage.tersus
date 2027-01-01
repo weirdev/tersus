@@ -1,0 +1,147 @@
+import std::core::types { Option };
+
+import data::codec::codec { Token };
+import data::defs::defs { DefEntry, defFnIndexMap };
+
+import mir::copies::keys {
+    CopyInput,
+    CopyKey,
+    CopyMade,
+    CopyRegionSlot,
+    CopyUse,
+    copyKeyId,
+    sameCopyType,
+    stripRegionsInKeyTy
+};
+import mir::full::full { FullFunction, FullProgram };
+import mir::full::tokens { argEnd, numberAt, quotedAt, sameTokens, textAt, wordIs };
+import mir::mono::functions { monoSection };
+
+// One copy reached from another function. `formal` is the region the target copy added for `typeArg`.
+// `source` is the caller's own formal, only when the checked argument names it directly. A projection
+// keeps its input alone: normalization and the associated-type table do not preserve the result's region.
+struct CopyLineage {
+    pub callerDef: Int, pub block: Int, pub row: List<Token>,
+    pub templateDef: Int, pub targetDef: Int,
+    pub typeArg: Int, pub regionArg: Int, pub formal: String,
+    pub input: List<Token>, pub source: Option<String>
+};
+struct LineageTarget { pub name: String, pub keyId: String, pub slots: List<CopyRegionSlot> };
+struct LineageSink { pub wanted: Bool, pub uses: List<CopyUse>, pub targets: List<LineageTarget> };
+fn lineageSink(wanted: Bool) -> LineageSink ~ { return LineageSink { wanted: wanted, uses: [], targets: [] }; };
+fn keepLineage(sink: &mut LineageSink, roots: &List<CopyUse>, made: &List<CopyMade>) -> Int ~ {
+    if !(*sink).wanted { return 0; };
+    for u in roots { (*sink).uses.push(clone(u)); };
+    for m in made {
+        for u in &m.uses { (*sink).uses.push(clone(u)); };
+        (*sink).targets.push(LineageTarget { name: textAt(&m.fun.header, 1), keyId: clone(m.keyId), slots: clone(m.regionSlots) });
+    };
+    return 0;
+};
+fn uniqueIndex(m: HashMap<String, Int>, n: String, at: Int) -> HashMap<String, Int> ~ {
+    if m.contains(&n) { m.insert(n, 0 - 1); } else { m.insert(n, at); };
+    return m;
+};
+fn lineageDef(defs: &List<DefEntry>, idx: &HashMap<String, Int>, n: &String) -> Int ~ {
+    id = HashMap::lookup(idx, n, 0 - 1);
+    if id < 0 || id >= size(defs) || get(defs, id).canonicalName != n { return 0 - 1; };
+    return id;
+};
+fn declaresRegionOnce(f: &FullFunction, formal: &String) -> Bool ~ {
+    declared = "@".concatString(formal); count = 0;
+    for p in monoSection(&f.header, "sizeparams") { if p = declared { count = count +| 1; }; };
+    return count = 1;
+};
+// The block holding `row`, when no other row of the function equals it.
+fn soleRowBlock(f: &FullFunction, row: &List<Token>) -> Int ~ {
+    block = 0 - 1; count = 0;
+    for b in &f.blocks {
+        for r in &b.lines { if sameTokens(r, row) { block = b.id; count = count +| 1; }; };
+    };
+    return if count = 1 { block } else { 0 - 1 };
+};
+fn isProjected(ts: &List<Token>) -> Bool ~ {
+    for i in 0..size(ts) { if !quotedAt(ts, i) && (wordIs(ts, i, "proj") || wordIs(ts, i, "sassoc")) { return true; }; };
+    return false;
+};
+// `named N ... region rparam F`, where F is the only region or lifetime the type mentions.
+fn directFormal(ty: &List<Token>, regionArg: Int) -> Option<String> ~ {
+    n = numberAt(ty, 2); regions = 0; at = 3;
+    if !wordIs(ty, 0, "named") || isProjected(ty) || regionArg < 0 || n <= 0 || n > size(ty) || regionArg != n - 1 { return Option::None; };
+    for i in 0..size(ty) {
+        if !quotedAt(ty, i) && (wordIs(ty, i, "region") || wordIs(ty, i, "lifetime") || wordIs(ty, i, "blockr") || wordIs(ty, i, "lref") || wordIs(ty, i, "lmutref")) { regions = regions +| 1; };
+    };
+    for i in 0..regionArg {
+        end = argEnd(ty, at);
+        if end <= at { return Option::None; };
+        at = end;
+    };
+    if regions != 1 || !wordIs(ty, at, "region") || !wordIs(ty, at +| 1, "rparam") || argEnd(ty, at) != size(ty) { return Option::None; };
+    return Option::Some { value: textAt(ty, at +| 2) };
+};
+fn lineageCallee(row: &List<Token>) -> String ~ {
+    if wordIs(row, 0, "call") { return textAt(row, 3); };
+    return textAt(row, size(row) - 1);
+};
+fn regionSlotOf(slots: &List<CopyRegionSlot>, typeArg: Int) -> Int ~ {
+    for i in 0..size(slots) { if get(slots, i).typeArg = typeArg { return i; }; };
+    return 0 - 1;
+};
+fn inputSource(caller: &FullFunction, need: &CopyKey, input: &CopyInput, regionArg: Int) -> Option<String> ~ {
+    direct = directFormal(&input.tokens, regionArg);
+    if direct is Option::None || input.typeArg < 0 || input.typeArg >= size(&need.types) { return Option::None; };
+    formal = (direct as Option::Some).value;
+    if !sameCopyType(stripRegionsInKeyTy(&input.tokens), get(&need.types, input.typeArg)) || !declaresRegionOnce(caller, &formal) { return Option::None; };
+    return Option::Some { value: formal };
+};
+// The caller must hold the row once, and the target must be the copy the use chose.
+fn pushLineage(out: &mut List<CopyLineage>, defs: &List<DefEntry>, defIdx: &HashMap<String, Int>, caller: &FullFunction, u: &CopyUse, target: &LineageTarget, fun: &FullFunction) -> Int ~ {
+    callerDef = lineageDef(defs, defIdx, &u.caller);
+    templateDef = lineageDef(defs, defIdx, &u.need.function);
+    targetDef = lineageDef(defs, defIdx, &target.name);
+    if callerDef < 0 || templateDef < 0 || templateDef != u.need.defId || targetDef < 0 || targetDef >= size(defs) { return 0; };
+    if !fun.meta.isCopy || fun.defId != targetDef || get(defs, targetDef).originDef != templateDef || target.keyId != copyKeyId(&u.need) { return 0; };
+    block = soleRowBlock(caller, &u.row);
+    if block < 0 { return 0; };
+    for input in &u.inputs {
+        si = regionSlotOf(&target.slots, input.typeArg);
+        if si >= 0 && si < size(&target.slots) {
+            slot = get(&target.slots, si);
+            source = inputSource(caller, &u.need, input, slot.regionArg);
+            if declaresRegionOnce(fun, &slot.formal) && (source is Option::Some || isProjected(&input.tokens)) {
+                (*out).push(CopyLineage {
+                    callerDef: callerDef, block: block, row: clone(u.row), templateDef: templateDef, targetDef: targetDef,
+                    typeArg: input.typeArg, regionArg: slot.regionArg, formal: clone(slot.formal),
+                    input: clone(input.tokens), source: source
+                });
+            };
+        };
+    };
+    return 0;
+};
+// `p` is the finished program: every ID comes from its definition table, and a use that no longer has one
+// exact row, caller and target yields nothing.
+fn resolveLineage(p: &FullProgram, sink: &LineageSink) -> List<CopyLineage> ~ {
+    let out: List<CopyLineage> = [];
+    if size(&sink.uses) = 0 { return out; };
+    defIdx = defFnIndexMap(&p.defs);
+    let fnIdx: HashMap<String, Int> = HashMap::new();
+    for i in 0..size(&p.functions) { fnIdx = uniqueIndex(fnIdx, textAt(&get(p.functions, i).header, 1), i); };
+    let targetIdx: HashMap<String, Int> = HashMap::new();
+    for i in 0..size(&sink.targets) { targetIdx = uniqueIndex(targetIdx, clone(get(&sink.targets, i).name), i); };
+    mainName = textAt(&p.entry.header, 1);
+    for u in &sink.uses {
+        callee = lineageCallee(&u.row);
+        ti = HashMap::lookup(&targetIdx, &callee, 0 - 1);
+        fi = HashMap::lookup(&fnIdx, &callee, 0 - 1);
+        if ti >= 0 && ti < size(&sink.targets) && fi >= 0 && fi < size(&p.functions) {
+            ci = HashMap::lookup(&fnIdx, &u.caller, 0 - 1);
+            if ci >= 0 && ci < size(&p.functions) {
+                if u.caller != mainName { d0 = pushLineage(&mut out, &p.defs, &defIdx, get(&p.functions, ci), u, get(&sink.targets, ti), get(&p.functions, fi)); };
+            } else if u.caller = mainName && !fnIdx.contains(&mainName) {
+                d1 = pushLineage(&mut out, &p.defs, &defIdx, &p.entry, u, get(&sink.targets, ti), get(&p.functions, fi));
+            };
+        };
+    };
+    return out;
+};

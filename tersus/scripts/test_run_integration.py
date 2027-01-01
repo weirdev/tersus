@@ -110,7 +110,7 @@ class ManifestTest(unittest.TestCase):
         ])
         self.assertEqual([s.name for s in heavy_b1.lanes[0].suites],
                          ['worker_pack_origins:checked', 'check_pack_origins', 'check_bound_region_sites',
-                          'bound_region_link:checked', 'bound_region_copies:checked', 'raw-task-source'])
+                          'bound_region_link:checked', 'bound_region_copies:checked', 'bound_region_lineage:checked', 'raw-task-source'])
         self.assertEqual(heavy_b1.lanes[0].suites[-1].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
         self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
                          ['protected_payloads', 'protected_payload_units:checked'])

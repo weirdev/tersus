@@ -87,6 +87,7 @@ def manifest(compiler):
                 python('check_bound_region_sites'),
                 native('bound_region_link', ('data', 'mir'), entry_finish=True),
                 native('bound_region_copies', mir, entry_finish=True),
+                native('bound_region_lineage', mir, entry_finish=True),
                 Suite('raw-task-source', ['python3', 'scripts/update_raw_task_source.py', '--check']),
             ]),
             Lane(2, [
