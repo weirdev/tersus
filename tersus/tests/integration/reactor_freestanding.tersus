@@ -1,0 +1,356 @@
+// Local Linux readiness cases. Run with: ./tersus --freestanding-checked run tests/integration/reactor_freestanding.tersus
+import std::async::reactor { Interest, Reactor, ReactorError, Registration };
+import std::sys::linux {
+    errAgain, errIntr, fDupfdCloexec, fGetfd, oCloexec, oNonblock, pageAlloc, pageFree, sysClose, sysDup2, sysFcntl,
+    sysFutexWaitTimeout, sysFutexWakeAll, sysPipe2, sysRead, sysWrite
+};
+import std::task::task { Poll, RawWaker, RawWakerVTable, Waker };
+import std::time { Instant };
+
+fn ignoreWake(data: Addr<Byte>) -> Int { return 0; };
+
+fn recordWake(data: Addr<Byte>) -> Int {
+    addr = Addr::toInt(data);
+    d = intrinsic::atomicRmw32(addr, 1, 1, 3);
+    return sysFutexWakeAll(addr);
+};
+
+fn recordDrop(data: Addr<Byte>) -> Int {
+    return intrinsic::atomicRmw32(Addr::toInt(data) +% 4, 1, 1, 3);
+};
+
+fn recordingWaker(addr: Int) -> Waker {
+    return Waker::fromRaw(RawWaker {
+        data: Addr::fromInt(addr),
+        vtable: RawWakerVTable {
+            tag: 501, cloneFn: ignoreWake, wakeFn: recordWake, wakeByRefFn: recordWake, dropFn: recordDrop,
+        },
+    });
+};
+
+fn equalCounter(addr: Int, expected: Int) -> Bool {
+    return intrinsic::atomicLoad32(addr, 1) = expected;
+};
+
+fn waitedForWake(addr: Int) -> Bool {
+    start = Instant::now();
+    budget = 2000000000;
+    while budget > 0 [{ affirm budget >= 0; affirm budget <= 2000000000; }] shrinks budget {
+        if !equalCounter(addr, 0) { return equalCounter(addr, 1); };
+        elapsed = start.elapsed().asNanos();
+        if elapsed >= 2000000000 { break; };
+        left = 2000000000 - elapsed;
+        wait = if left < budget { left } else { budget };
+        rc = sysFutexWaitTimeout(addr, 0, wait);
+        if rc != 0 && rc != errIntr() && rc != errAgain() { break; };
+        // Never extend the deadline; make progress even when clock ticks coincide.
+        budget = wait - 1;
+    };
+    return equalCounter(addr, 1);
+};
+
+fn makeCounterFd() -> Int {
+    return intrinsic::syscall2(290, 0, intrinsic::bitOr(oNonblock(), oCloexec()));
+};
+
+fn exerciseEventfd(reg: &Registration, fd: Int, page: Int) -> Int ~ {
+    first = page;
+    refreshed = page +% 8;
+    rearmed = page +% 16;
+    val = page +% 24;
+    p0 = reg.refresh(recordingWaker(refreshed));
+    if !(p0 is Poll::Pending) || !equalCounter(first +% 4, 1) || !equalCounter(first, 0) { return 11; };
+    ds = intrinsic::rawStoreInt(val, 1);
+    if sysWrite(fd, val, 8) != 8 || !waitedForWake(refreshed) { return 12; };
+    p1 = reg.refresh(Waker::noop());
+    if !(p1 is Poll::Ready) { return 13; };
+    got = (p1 as Poll::Ready).value;
+    if !(got is Result::Ok) || !(got as Result::Ok).value.readable() { return 14; };
+    if sysRead(fd, val, 8) != 8 { return 15; };
+    r = reg.rearm(Interest::Write, recordingWaker(rearmed));
+    if !(r is Result::Ok) || !waitedForWake(rearmed) { return 16; };
+    p2 = reg.refresh(Waker::noop());
+    if !(p2 is Poll::Ready) { return 17; };
+    got2 = (p2 as Poll::Ready).value;
+    if !(got2 is Result::Ok) || !(got2 as Result::Ok).value.writable() { return 18; };
+    return 0;
+};
+
+fn eventfdLifecycle(fd: Int, page: Int) -> Int ~ {
+    reactor = Reactor::new();
+    armed = reactor.arm(fd, Interest::Read, recordingWaker(page));
+    code = 10;
+    match armed {
+        Result::Err { error: e } => { },
+        Result::Ok { value: reg } => {
+            duplicate = reactor.arm(fd, Interest::Write, Waker::noop());
+            if duplicate is Result::Err {
+                err = (duplicate as Result::Err).error;
+                if err is ReactorError::Kernel && (err as ReactorError::Kernel).code = -17 {
+                    code = exerciseEventfd(&reg, fd, page);
+                };
+            };
+            if reg.retire() != 0 { code = 19; };
+        },
+    };
+    shut = reactor.shutdown();
+    if !(shut is Result::Ok) { return 20; };
+    return code;
+};
+
+fn cancelThenRegister(reactor: &mut Reactor, fd: Int, page: Int) -> Int writes(reactor) ~ {
+    armed = reactor.arm(fd, Interest::Read, recordingWaker(page));
+    match armed {
+        Result::Err { error: e } => { return 31; },
+        Result::Ok { value: discarded } => { },
+    };
+    if !equalCounter(page +% 4, 1) || !equalCounter(page, 0) { return 32; };
+    // The second ADD must succeed on this same fd after the first registration's Drop.
+    armedAgain = reactor.arm(fd, Interest::Read, recordingWaker(page +% 8));
+    match armedAgain {
+        Result::Err { error: e2 } => { return 33; },
+        Result::Ok { value: reg } => {
+            ds = intrinsic::rawStoreInt(page +% 16, 1);
+            if sysWrite(fd, page +% 16, 8) != 8 || !waitedForWake(page +% 8) { return 34; };
+            if !equalCounter(page, 0) { return 35; };
+        },
+    };
+    return 0;
+};
+
+fn cancellation(fd: Int, page: Int) -> Int ~ {
+    reactor = Reactor::new();
+    code = cancelThenRegister(&mut reactor, fd, page);
+    shut = reactor.shutdown();
+    if !(shut is Result::Ok) { return 36; };
+    return code;
+};
+
+fn observePipeHup(reg: &Registration, writeFd: Int, page: Int) -> Int ~ {
+    dc = sysClose(writeFd);
+    if dc != 0 || !waitedForWake(page) { return 42; };
+    observed = reg.refresh(Waker::noop());
+    if !(observed is Poll::Ready) { return 43; };
+    res = (observed as Poll::Ready).value;
+    if !(res is Result::Ok) || !(res as Result::Ok).value.hangup() { return 44; };
+    return 0;
+};
+
+fn pipeHangup(page: Int) -> Int ~ {
+    fds = page +% 16;
+    p = sysPipe2(fds, intrinsic::bitOr(oNonblock(), oCloexec()));
+    if p != 0 { return 40; };
+    pair = intrinsic::rawLoadInt(fds);
+    readFd = intrinsic::bitAnd(pair, 4294967295);
+    writeFd = intrinsic::lshr(pair, 32);
+    reactor = Reactor::new();
+    armed = reactor.arm(readFd, Interest::Read, recordingWaker(page));
+    code = 41;
+    match armed {
+        Result::Err { error: e } => { dc1 = sysClose(writeFd); },
+        Result::Ok { value: reg } => { code = observePipeHup(&reg, writeFd, page); },
+    };
+    shut = reactor.shutdown();
+    dr = sysClose(readFd);
+    if !(shut is Result::Ok) { return 45; };
+    return code;
+};
+
+fn shutdownPending(fd: Int, page: Int) -> Int ~ {
+    reactor = Reactor::new();
+    armed = reactor.arm(fd, Interest::Read, recordingWaker(page));
+    shut = reactor.shutdown();
+    if !(shut is Result::Ok) { return 51; };
+    if !(armed is Result::Ok) { return 52; };
+    if !equalCounter(page, 1) || !equalCounter(page +% 4, 1) { return 53; };
+    seen = (armed as Result::Ok).value.refresh(Waker::noop());
+    if !(seen is Poll::Ready) { return 54; };
+    value = (seen as Poll::Ready).value;
+    if !(value is Result::Err) || !((value as Result::Err).error is ReactorError::Shutdown) { return 55; };
+    return 0;
+};
+
+fn blockWake(data: Addr<Byte>) -> Int {
+    addr = Addr::toInt(data);
+    dEntered = intrinsic::atomicStore32(addr, 1, 2);
+    dWake = sysFutexWakeAll(addr);
+    if !waitedForWake(addr +% 4) { dExpired = intrinsic::atomicStore32(addr +% 8, 1, 2); };
+    return 0;
+};
+
+fn gateWaker(addr: Int) -> Waker {
+    return Waker::fromRaw(RawWaker {
+        data: Addr::fromInt(addr),
+        vtable: RawWakerVTable {
+            tag: 502, cloneFn: ignoreWake, wakeFn: blockWake, wakeByRefFn: blockWake, dropFn: ignoreWake,
+        },
+    });
+};
+
+fn releaseGate(addr: Int) -> Int {
+    dRelease = intrinsic::atomicStore32(addr +% 4, 1, 2);
+    return sysFutexWakeAll(addr +% 4);
+};
+
+fn exerciseQueuedEvent(reg: &Registration, first: Int, second: Int, target: Int, barrier: Int, page: Int) -> Int ~ {
+    g1 = page;
+    g2 = page +% 16;
+    old = page +% 32;
+    after = page +% 40;
+    passed = page +% 48;
+    val = page +% 56;
+    ds = intrinsic::rawStoreInt(val, 1);
+    if sysWrite(first, val, 8) != 8 || !waitedForWake(g1) { return 61; };
+    // Queue the second gate before the target. The next epoll_wait copies both;
+    // dispatch parks at the gate, leaving the old target token in the returned batch.
+    b = sysWrite(second, val, 8);
+    t = sysWrite(target, val, 8);
+    dG1 = releaseGate(g1);
+    if b != 8 || t != 8 || !waitedForWake(g2) { return 62; };
+    if sysRead(target, val, 8) != 8 { dG2a = releaseGate(g2); return 63; };
+    rearmed = reg.rearm(Interest::Read, recordingWaker(after));
+    barrierWrite = sysWrite(barrier, val, 8);
+    dG2 = releaseGate(g2);
+    if !(rearmed is Result::Ok) || barrierWrite != 8 || !waitedForWake(passed) { return 64; };
+    if !equalCounter(old, 0) || !equalCounter(old +% 4, 1) || !equalCounter(after, 0) { return 65; };
+    if !equalCounter(g1 +% 8, 0) || !equalCounter(g2 +% 8, 0) { return 66; };
+    if sysWrite(target, val, 8) != 8 || !waitedForWake(after) { return 67; };
+    return 0;
+};
+
+fn queuedEventWithReactor(reactor: &mut Reactor, first: Int, second: Int, target: Int, barrier: Int, page: Int) -> Int writes(reactor) ~ {
+    a = reactor.arm(first, Interest::Read, gateWaker(page));
+    b = reactor.arm(second, Interest::Read, gateWaker(page +% 16));
+    t = reactor.arm(target, Interest::Read, recordingWaker(page +% 32));
+    mark = reactor.arm(barrier, Interest::Read, recordingWaker(page +% 48));
+    if !(a is Result::Ok) || !(b is Result::Ok) || !(t is Result::Ok) || !(mark is Result::Ok) { return 60; };
+    return exerciseQueuedEvent(&(t as Result::Ok).value, first, second, target, barrier, page);
+};
+
+fn staleBatch(page: Int) -> Int ~ {
+    first = makeCounterFd();
+    second = makeCounterFd();
+    target = makeCounterFd();
+    barrier = makeCounterFd();
+    code = 68;
+    if first >= 0 && second >= 0 && target >= 0 && barrier >= 0 {
+        reactor = Reactor::new();
+        code = queuedEventWithReactor(&mut reactor, first, second, target, barrier, page);
+        shut = reactor.shutdown();
+        if !(shut is Result::Ok) { code = 69; };
+    };
+    if first >= 0 { df = sysClose(first); };
+    if second >= 0 { ds = sysClose(second); };
+    if target >= 0 { dt = sysClose(target); };
+    if barrier >= 0 { db = sysClose(barrier); };
+    return code;
+};
+
+fn pipeError(page: Int) -> Int ~ {
+    fds = page +% 16;
+    p = sysPipe2(fds, intrinsic::bitOr(oNonblock(), oCloexec()));
+    if p != 0 { return 70; };
+    pair = intrinsic::rawLoadInt(fds);
+    readFd = intrinsic::bitAnd(pair, 4294967295);
+    writeFd = intrinsic::lshr(pair, 32);
+    dr = sysClose(readFd);
+    reactor = Reactor::new();
+    armed = reactor.arm(writeFd, Interest::Write, recordingWaker(page));
+    code = 71;
+    if armed is Result::Ok && waitedForWake(page) {
+        polled = (armed as Result::Ok).value.refresh(Waker::noop());
+        if polled is Poll::Ready {
+            value = (polled as Poll::Ready).value;
+            if value is Result::Ok && (value as Result::Ok).value.error() { code = 0; };
+        };
+    };
+    shut = reactor.shutdown();
+    dw = sysClose(writeFd);
+    if !(shut is Result::Ok) || dr != 0 || dw != 0 { return 72; };
+    return code;
+};
+
+fn closedStdioReadiness(fd: Int, page: Int) -> Int ~ {
+    reactor = Reactor::new();
+    armed = reactor.arm(fd, Interest::Read, recordingWaker(page));
+    code = 81;
+    if armed is Result::Ok {
+        code = 82;
+        // Startup must not leave the reactor on either closed standard descriptor.
+        if sysFcntl(1, fGetfd(), 0) = -9 && sysFcntl(2, fGetfd(), 0) = -9 {
+            val = page +% 8;
+            ds = intrinsic::rawStoreInt(val, 1);
+            code = 83;
+            if sysWrite(2, val, 8) = -9 && sysWrite(fd, val, 8) = 8 && waitedForWake(page) {
+                polled = (armed as Result::Ok).value.refresh(Waker::noop());
+                if polled is Poll::Ready {
+                    value = (polled as Poll::Ready).value;
+                    if value is Result::Ok && (value as Result::Ok).value.readable() { code = 0; };
+                };
+            };
+        };
+    };
+    shut = reactor.shutdown();
+    if !(shut is Result::Ok) { return 84; };
+    return code;
+};
+
+fn closedStdio(page: Int) -> Int ~ {
+    out = sysFcntl(1, fDupfdCloexec(), 3);
+    if out < 0 { return 85; };
+    err = sysFcntl(2, fDupfdCloexec(), 3);
+    if err < 0 { dc = sysClose(out); return 86; };
+    fd = makeCounterFd();
+    if fd < 0 { dOut = sysClose(out); dErr = sysClose(err); return 87; };
+
+    // Only this fixture process loses stdout/stderr; restore both even on a failed check.
+    cOut = sysClose(1);
+    cErr = sysClose(2);
+    code = if cOut = 0 && cErr = 0 { closedStdioReadiness(fd, page) } else { 88 };
+    rOut = sysDup2(out, 1);
+    rErr = sysDup2(err, 2);
+    dOut = sysClose(out);
+    dErr = sysClose(err);
+    dFd = sysClose(fd);
+    if rOut != 1 || rErr != 2 { return 89; };
+    return code;
+};
+
+fn runLocalCases(page: Int) -> Int ~ {
+    cold = Reactor::new();
+    neverStarted = cold.shutdown();
+    if !(neverStarted is Result::Ok) { return 2; };
+    fd1 = makeCounterFd();
+    if fd1 < 0 { return 3; };
+    lifecycle = eventfdLifecycle(fd1, page);
+    d1 = sysClose(fd1);
+    if lifecycle != 0 { return lifecycle; };
+    fd2 = makeCounterFd();
+    if fd2 < 0 { return 4; };
+    cancelled = cancellation(fd2, page +% 64);
+    d2 = sysClose(fd2);
+    if cancelled != 0 { return cancelled; };
+    hangup = pipeHangup(page +% 128);
+    if hangup != 0 { return hangup; };
+    fd3 = makeCounterFd();
+    if fd3 < 0 { return 5; };
+    stopped = shutdownPending(fd3, page +% 192);
+    d3 = sysClose(fd3);
+    if stopped != 0 { return stopped; };
+    stale = staleBatch(page +% 256);
+    if stale != 0 { return stale; };
+    pipe = pipeError(page +% 320);
+    if pipe != 0 { return pipe; };
+    return closedStdio(page +% 384);
+};
+
+page = pageAlloc(4096);
+if page = 0 { intrinsic::trap(1); };
+code = runLocalCases(page);
+dp = pageFree(page, 4096);
+if code != 0 {
+    "reactor case failed: {}\n".format(code).printError();
+    intrinsic::trap(code);
+};
+"REACTOR_FREESTANDING_OK\n".print();
+return 0;

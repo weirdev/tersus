@@ -179,6 +179,9 @@ def manifest(compiler):
             Lane(2, [
                 native('cache_and_seed_refusal', ('compiler',), entry_finish=True),
                 python('failure_stages'),
+                native('reactor_freestanding', expect_marker='REACTOR_FREESTANDING_OK'),
+                Suite('reactor_privacy', ['env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler,
+                                          '--freestanding-checked', 'test', 'tests/fixtures/source/reactor']),
                 Suite('unit', ['env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler, '--freestanding-checked', 'test', '--unit']),
                 python('test_reports'),
                 native('test_schedule', ('testrun',)),

@@ -288,7 +288,7 @@ Once conditional output contracts (roadmap step 16: `affirm return is Poll::Read
 6. **Follow-ups (step 28b–e)**:
    - Protocol bindings (`Future`, `Poll`, `Context`) in `lib/std/package.tersus` and prelude wiring.
    - `async fn` / `.await` syntax and `MirCoroutine` MIR state-machine lowering (liveness across `.await`, boxing self-borrowed locals, cancellation drop semantics, proof framing across suspensions, and `~` termination rules).
-   - Freestanding Linux I/O reactor (`epoll` / `io_uring`) over `std::sys::linux`.
+   - [`std::async::reactor`](lib/std/async/reactor/reactor.tersus) provides a standalone Linux x86-64 `epoll` readiness driver with explicit shutdown. Its integration tests exercise the freestanding backend; the hosted pthread path is not covered. A default reactor and async socket APIs remain follow-up work.
 
 ---
 

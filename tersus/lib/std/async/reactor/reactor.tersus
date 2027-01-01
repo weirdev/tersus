@@ -1,0 +1,416 @@
+// Internal Linux x86-64 readiness driver. The owner is explicit so unrelated executors
+// neither start nor link the worker. Registration never owns the watched descriptor.
+import std::arc { Arc };
+import std::core::ownership { Clone, Copy, Drop };
+import std::core::storage { listReplace, listSwapRemove };
+import std::core::types { List, Option, Result };
+import std::sync::locks { Mutex };
+import std::sys::linux {
+    errAgain,
+    errIntr,
+    fDupfdCloexec,
+    oCloexec,
+    oNonblock,
+    pageAlloc,
+    pageFree,
+    sysClose,
+    sysFcntl,
+    sysRead,
+    sysWrite
+};
+import std::sys::mem { rtThreadBackend };
+import std::task::task { Poll, Waker };
+import std::thread { JoinHandle };
+import std::word { toByte, toInt };
+
+// One direction per fd for now. EPOLLERR and EPOLLHUP are reported for either direction.
+enum Interest { Read, Write };
+impl Clone for Interest { };
+impl Copy for Interest { };
+
+enum ReactorError {
+    InvalidDescriptor,
+    NoMemory,
+    SpawnFailed,
+    UnsupportedBackend,
+    InvalidKernelResult,
+    Exhausted,
+    Retired,
+    Shutdown,
+    Kernel { code: Int },
+};
+impl Clone for ReactorError { };
+impl Copy for ReactorError { };
+
+struct Readiness { flags: Int };
+impl Clone for Readiness { };
+impl Copy for Readiness { };
+
+impl Readiness {
+    fn readable(self: &Self) -> Bool { return intrinsic::bitAnd(self.flags, 1) != 0; };
+    fn writable(self: &Self) -> Bool { return intrinsic::bitAnd(self.flags, 4) != 0; };
+    fn error(self: &Self) -> Bool { return intrinsic::bitAnd(self.flags, 8) != 0; };
+    fn hangup(self: &Self) -> Bool { return intrinsic::bitAnd(self.flags, 16) != 0; };
+};
+
+struct Watch {
+    id: Int,
+    generation: Int,
+    ready: Int,
+    waker: Option<Waker>,
+};
+
+// The ctl region is accessed only during startup or through the registry's exclusive guard.
+struct EpollControl {
+    ep: Int,
+    scratch: Int,
+};
+
+struct ReactorState {
+    control: EpollControl,
+    lastGeneration: Int,
+    terminal: Option<ReactorError>,
+    watches: List<Watch>,
+};
+
+struct RunningReactor {
+    state: Arc<Mutex<ReactorState>>,
+    worker: JoinHandle,
+    ep: Int,
+    control: Int,
+    page: Int,
+};
+
+// Keep the join owner off workers, even if a caller hides it inside a Drop wrapper.
+// Consume it with shutdown once its scope is done; registrations may outlive that scope.
+@notSend
+linear struct Reactor {
+    running: Option<RunningReactor>,
+};
+
+struct Registration {
+    state: Arc<Mutex<ReactorState>>,
+    fd: Int,
+    id: Int,
+};
+
+impl EpollControl {
+    fn setWatch(self: &mut Self, op: Int, fd: Int, flags: Int, generation: Int) -> Int writes(self) {
+        // x86-64 epoll_event is packed. This region starts four bytes before an
+        // eight-byte boundary so its generation payload can be stored aligned.
+        addr = self.scratch;
+        for i in 0..4 {
+            d = intrinsic::rawStoreByte(addr +% i, toByte(intrinsic::bitAnd(intrinsic::lshr(flags, i * 8), 255)));
+        };
+        d = intrinsic::rawStoreInt(addr +% 4, generation);
+        return intrinsic::syscall4(233, self.ep, op, fd, addr);
+    };
+
+    fn removeWatch(self: &Self, fd: Int) -> Int {
+        return intrinsic::syscall4(233, self.ep, 2, fd, 0);
+    };
+};
+
+fn oneShot(interest: Interest) -> Int {
+    return 1073741824 + (if interest is Interest::Read { 1 } else { 4 });
+};
+
+enum WatchKey { Registration { id: Int }, Generation { id: Int } };
+impl Clone for WatchKey { };
+impl Copy for WatchKey { };
+
+fn findWatch(watches: &List<Watch>, key: WatchKey) -> Int
+    [{}]
+    [{ affirm return >= -1; affirm return < size(*watches); }]
+{
+    n = size(watches);
+    for i in 0..n {
+        w = &get(*watches, i);
+        hit = match key {
+            WatchKey::Registration { id: id } => (*w).id = id,
+            WatchKey::Generation { id: id } => (*w).generation = id,
+        };
+        if hit { return i; };
+    };
+    return 0 - 1;
+};
+
+// Returning the moved Waker is deliberate: caller unlocks before invoking or releasing it.
+fn deliverWatch(watches: &mut List<Watch>, generation: Int, flags: Int) -> Option<Waker> writes(watches) {
+    idx = findWatch(&*watches, WatchKey::Generation { id: generation });
+    if idx < 0 || flags = 0 { return Option::None; };
+    if get(*watches, idx).ready != 0 { return Option::None; };
+    id = get(*watches, idx).id;
+    old = mem::replace(watches, []);
+    (next, row) = listReplace(old, idx, Watch { id: id, generation: generation, ready: flags, waker: Option::None });
+    *watches = next;
+    Watch { id: ignoredI, generation: ignoredG, ready: ignoredR, waker: w } = row;
+    return w;
+};
+
+fn dispatch(state: &Mutex<ReactorState>, generation: Int, flags: Int) -> Int ~ {
+    g = state.lockVal();
+    w = deliverWatch(&mut g.value.watches, generation, flags);
+    dU = g.unlock();
+    if w is Option::Some { return (w as Option::Some).value.wake(); };
+    return 0;
+};
+
+fn markTerminal(state: &Mutex<ReactorState>, cause: ReactorError) -> List<Watch> ~ {
+    g = state.lockVal();
+    if g.value.terminal is Option::Some {
+        dU0 = g.unlock();
+        return [];
+    };
+    g.value.terminal = Option::Some { value: cause };
+    drained = mem::replace(&mut g.value.watches, []);
+    dU = g.unlock();
+    return drained;
+};
+
+fn wakeDrained(watches: List<Watch>) -> Int {
+    for i in 0..size(&watches) {
+        w = &get(watches, i);
+        if (*w).waker is Option::Some { d = ((*w).waker as Option::Some).value.wakeByRef(); };
+    };
+    return 0;
+};
+
+fn isTerminal(state: &Mutex<ReactorState>) -> Bool ~ {
+    g = state.lockVal();
+    terminal = g.value.terminal is Option::Some;
+    dU = g.unlock();
+    return terminal;
+};
+
+fn armWatch(state: &Arc<Mutex<ReactorState>>, fd: Int, interest: Interest, waker: Waker) -> Result<Registration, ReactorError> ~ {
+    g = (*(*state)).lockVal();
+    if g.value.terminal is Option::Some {
+        e = (g.value.terminal as Option::Some).value;
+        dU1 = g.unlock();
+        return Result::Err { error: e };
+    };
+    last = g.value.lastGeneration;
+    if last = 9223372036854775807 {
+        dU2 = g.unlock();
+        return Result::Err { error: ReactorError::Exhausted };
+    };
+    generation = last + 1;
+    rc = g.value.control.setWatch(1, fd, oneShot(interest), generation);
+    if rc < 0 {
+        dU3 = g.unlock();
+        return Result::Err { error: ReactorError::Kernel { code: rc } };
+    };
+    g.value.lastGeneration = generation;
+    g.value.watches.push(Watch { id: generation, generation: generation, ready: 0, waker: Option::Some { value: waker } });
+    dU = g.unlock();
+    return Result::Ok { value: Registration { state: state.clone(), fd: fd, id: generation } };
+};
+
+impl Reactor {
+    fn new() -> Self { return Self { running: Option::None }; };
+
+    // The caller owns a live, nonblocking fd and retires before closing or replacing it,
+    // even if another descriptor still refers to the same open file description.
+    fn arm(self: &mut Self, fd: Int, interest: Interest, waker: Waker) -> Result<Registration, ReactorError> writes(self) ~ {
+        if fd < 0 || fd > 2147483647 { return Result::Err { error: ReactorError::InvalidDescriptor }; };
+        if self.running is Option::None {
+            backend = rtThreadBackend();
+            if backend != 0 && backend != 1 { return Result::Err { error: ReactorError::UnsupportedBackend }; };
+            // Relocate each new fd before publishing it; close the original even on failure.
+            moveAboveStdio = fn(fd: Int) -> Int {
+                if fd < 0 || fd >= 3 { return fd; };
+                relocated = sysFcntl(fd, fDupfdCloexec(), 3);
+                dc = sysClose(fd);
+                return relocated;
+            };
+            ep = moveAboveStdio(intrinsic::syscall1(291, oCloexec()));
+            if ep < 0 { return Result::Err { error: ReactorError::Kernel { code: ep } }; };
+            ctl = moveAboveStdio(intrinsic::syscall2(290, 0, intrinsic::bitOr(oCloexec(), oNonblock())));
+            if ctl < 0 {
+                de = sysClose(ep);
+                return Result::Err { error: ReactorError::Kernel { code: ctl } };
+            };
+            page = pageAlloc(4096);
+            if page = 0 {
+                dc = sysClose(ctl);
+                de = sysClose(ep);
+                return Result::Err { error: ReactorError::NoMemory };
+            };
+            ops = EpollControl { ep: ep, scratch: page +% 388 };
+            rc = ops.setWatch(1, ctl, 1, 0);
+            if rc < 0 {
+                dc = sysClose(ctl);
+                de = sysClose(ep);
+                dp = pageFree(page, 4096);
+                return Result::Err { error: ReactorError::Kernel { code: rc } };
+            };
+            state = Arc::new(Mutex::new(ReactorState {
+                control: ops, lastGeneration: 0, terminal: Option::None, watches: [],
+            }));
+            peer = state.clone();
+            worker = JoinHandle::spawn(move fn(self) -> Int ~ {
+                // Only this worker touches the event batch and its control-read scratch.
+                // Shutdown joins before freeing the page.
+                while !isTerminal(&*peer) [{}] ~ {
+                    // The timeout is a backstop if signaling the control fd fails.
+                    n = intrinsic::syscall4(232, ep, page, 32, 1000);
+                    if n < 0 && n != errIntr() {
+                        drained = markTerminal(&*peer, ReactorError::Kernel { code: n });
+                        return wakeDrained(drained);
+                    };
+                    if n > 32 {
+                        drained = markTerminal(&*peer, ReactorError::InvalidKernelResult);
+                        return wakeDrained(drained);
+                    };
+                    if n > 0 {
+                        for i in 0..n {
+                            evt = page +% (i * 12);
+                            token = 0;
+                            for j in 0..8 {
+                                b = toInt(intrinsic::rawLoadByte(evt +% 4 +% j));
+                                token = intrinsic::bitOr(token, intrinsic::shl(b, j * 8));
+                            };
+                            if token = 0 {
+                                if isTerminal(&*peer) { return 0; };
+                                // A write during fd relocation can leave a count. The read can
+                                // also consume shutdown's write, so recheck terminal afterwards.
+                                got = sysRead(ctl, page +% 408, 8);
+                                if isTerminal(&*peer) { return 0; };
+                                if got = 8 || got = errAgain() { continue; };
+                                cause = if got < 0 { ReactorError::Kernel { code: got } } else { ReactorError::InvalidKernelResult };
+                                drained = markTerminal(&*peer, cause);
+                                return wakeDrained(drained);
+                            };
+                            flags = 0;
+                            for j in 0..4 {
+                                b = toInt(intrinsic::rawLoadByte(evt +% j));
+                                flags = intrinsic::bitOr(flags, intrinsic::shl(b, j * 8));
+                            };
+                            d = dispatch(&*peer, token, flags);
+                        };
+                    };
+                };
+                return 0;
+            });
+            if !worker.isValid() {
+                dc = sysClose(ctl);
+                de = sysClose(ep);
+                dp = pageFree(page, 4096);
+                return Result::Err { error: ReactorError::SpawnFailed };
+            };
+            self.running = Option::Some { value: RunningReactor { state: state, worker: worker, ep: ep, control: ctl, page: page } };
+        };
+        if self.running is Option::Some {
+            return armWatch(&(self.running as Option::Some).value.state, fd, interest, waker);
+        };
+        return Result::Err { error: ReactorError::Shutdown };
+    };
+
+    fn shutdown(self: Self) -> Result<Int, ReactorError> ~ {
+        Reactor { running: r } = self;
+        if r is Option::None { return Result::Ok { value: 0 }; };
+        RunningReactor { state: state, worker: worker, ep: ep, control: ctl, page: page } = (r as Option::Some).value;
+        drained = markTerminal(&*state, ReactorError::Shutdown);
+        sig = page +% 400;
+        ds = intrinsic::rawStoreInt(sig, 1);
+        rc = sysWrite(ctl, sig, 8);
+        dw = wakeDrained(drained);
+        dj = worker.join();
+        de = sysClose(ep);
+        dc = sysClose(ctl);
+        df = pageFree(page, 4096);
+        if rc < 0 && rc != errAgain() { return Result::Err { error: ReactorError::Kernel { code: rc } }; };
+        if rc != 8 && rc != errAgain() { return Result::Err { error: ReactorError::InvalidKernelResult }; };
+        return Result::Ok { value: 0 };
+    };
+};
+
+fn retireWatch(state: &Mutex<ReactorState>, fd: Int, id: Int) -> Int ~ {
+    g = state.lockVal();
+    idx = findWatch(&g.value.watches, WatchKey::Registration { id: id });
+    if idx < 0 {
+        dU0 = g.unlock();
+        return 0;
+    };
+    old = mem::replace(&mut g.value.watches, []);
+    (next, removed) = listSwapRemove(old, idx);
+    g.value.watches = next;
+    rc = g.value.control.removeWatch(fd);
+    dU = g.unlock();
+    return rc;
+};
+
+impl Drop for Registration {
+    fn drop(self: Self) -> Int ~ {
+        return retireWatch(&*self.state, self.fd, self.id);
+    };
+};
+
+impl Registration {
+    fn retire(self: Self) -> Int ~ {
+        Registration { state: state, fd: fd, id: id } = self;
+        return retireWatch(&*state, fd, id);
+    };
+
+    // Returned readiness is only a reason to retry the owner's nonblocking syscall.
+    fn refresh(self: &Self, proposed: Waker) -> Poll<Result<Readiness, ReactorError>> ~ {
+        g = (*self.state).lockVal();
+        if g.value.terminal is Option::Some {
+            err = (g.value.terminal as Option::Some).value;
+            dU1 = g.unlock();
+            return Poll::Ready { value: Result::Err { error: err } };
+        };
+        idx = findWatch(&g.value.watches, WatchKey::Registration { id: self.id });
+        if idx < 0 {
+            dU2 = g.unlock();
+            return Poll::Ready { value: Result::Err { error: ReactorError::Retired } };
+        };
+        flags = get(g.value.watches, idx).ready;
+        if flags != 0 {
+            dU3 = g.unlock();
+            return Poll::Ready { value: Result::Ok { value: Readiness { flags: flags } } };
+        };
+        generation = get(g.value.watches, idx).generation;
+        old = mem::replace(&mut g.value.watches, []);
+        (next, previous) = listReplace(old, idx, Watch {
+            id: self.id, generation: generation, ready: 0, waker: Option::Some { value: proposed },
+        });
+        g.value.watches = next;
+        dU = g.unlock();
+        return Poll::Pending;
+    };
+
+    // MOD rechecks level readiness. Every successful rearm invalidates any event already
+    // copied out of epoll_wait for the preceding arm, including a concurrent cancellation.
+    fn rearm(self: &Self, interest: Interest, proposed: Waker) -> Result<Int, ReactorError> ~ {
+        g = (*self.state).lockVal();
+        if g.value.terminal is Option::Some {
+            err = (g.value.terminal as Option::Some).value;
+            dU1 = g.unlock();
+            return Result::Err { error: err };
+        };
+        idx = findWatch(&g.value.watches, WatchKey::Registration { id: self.id });
+        if idx < 0 {
+            dU2 = g.unlock();
+            return Result::Err { error: ReactorError::Retired };
+        };
+        last = g.value.lastGeneration;
+        if last = 9223372036854775807 {
+            dU3 = g.unlock();
+            return Result::Err { error: ReactorError::Exhausted };
+        };
+        token = last + 1;
+        rc = g.value.control.setWatch(3, self.fd, oneShot(interest), token);
+        if rc < 0 {
+            dU4 = g.unlock();
+            return Result::Err { error: ReactorError::Kernel { code: rc } };
+        };
+        old = mem::replace(&mut g.value.watches, []);
+        (next, previous) = listReplace(old, idx, Watch { id: self.id, generation: token, ready: 0, waker: Option::Some { value: proposed } });
+        g.value.watches = next;
+        g.value.lastGeneration = token;
+        dU = g.unlock();
+        return Result::Ok { value: 0 };
+    };
+};
