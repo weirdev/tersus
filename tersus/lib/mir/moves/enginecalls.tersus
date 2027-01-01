@@ -42,6 +42,7 @@ import mir::moves::base {
     cachedHasLinearParts,
     cachedRefFieldNamesIndex,
     cachedMayHoldThreadHandle,
+    cachedDropsThreadHandle,
     cachedHoldsPermRefs,
     localTypeRefOr,
     placeTypeOf
@@ -363,7 +364,7 @@ fn callApplyResultState(
             for i in 1..size(&resultPlaces) { more.push(clone(get(&resultPlaces, i))); };
             dEx = setExtrasIn(&mut (*st).extraLoans, dest, more);
             (*st).loans.insert(dest, Loan { place: p0, mutable: isMutRef(resultType), pos: clone(pos) });
-        } else if cachedMayHoldRef(mp, cache, resultType) || size(declared) > 0 || cachedMayHoldThreadHandle(mp, cache, resultType) || isLinearFutureOutputProjType(mp, resultType) {
+        } else if cachedMayHoldRef(mp, cache, resultType) || size(declared) > 0 || cachedMayHoldThreadHandle(mp, cache, resultType) || isLinearFutureOutputProjType(mp, resultType) || cachedDropsThreadHandle(mp, cache, &cx.drops, resultType) {
             (*st).loans.remove(&dest); (*st).extraLoans.insert(dest, clone(resultPlaces));
         } else {
             (*st).loans.remove(&dest); (*st).extraLoans.remove(&dest);
@@ -733,11 +734,14 @@ fn computeCallSources(
     calleeOp: &List<Token>,
     args: &List<List<Token>>,
     lent: &List<Bool>,
-    resultType: &List<Token>
+    resultType: &List<Token>,
+    drops: &HashSet<String>
 ) -> CallSourcesRes ~ {
     declared = resultFromArgs(mp, cache, fnInfo, stPrime, calleeOp, args, resultType);
     isPollCall = HashSet::contains(&mp.futurePollBoundCalls, callNameEarly) || HashSet::contains(&mp.futurePollFns, callNameEarly);
     defaultSources = [];
+    // A wrapper that joins its thread when it is dropped borrows, as a bare handle does, what the call was given.
+    givesDropHandle = cachedDropsThreadHandle(mp, cache, drops, resultType);
     nDef = size(args);
     if size(lent) < nDef { nDef = size(lent); };
     if isPollCall && nDef >= 1 {
@@ -746,7 +750,7 @@ fn computeCallSources(
         ol0 = operandLocalTok(a0Op);
         if ol0 is Option::Some {
             arg0Ty = localTypeRefOr(fnInfo, (ol0 as Option::Some).value, &mp.intTy);
-            if b0 || cachedMayHoldRef(mp, cache, arg0Ty) || cachedMayHoldThreadHandle(mp, cache, arg0Ty) || (wordIs(arg0Ty, 0, "param") && HashSet::contains(&mp.boundCalls, callNameEarly)) {
+            if b0 || cachedMayHoldRef(mp, cache, arg0Ty) || cachedMayHoldThreadHandle(mp, cache, arg0Ty) || (givesDropHandle && cachedDropsThreadHandle(mp, cache, drops, arg0Ty)) || (wordIs(arg0Ty, 0, "param") && HashSet::contains(&mp.boundCalls, callNameEarly)) {
                 defaultSources.push(SourceArg { op: clone(a0Op), borrowed: b0, throughOnly: false, throughFields: [], carriedOnly: true });
             };
         };
@@ -757,7 +761,7 @@ fn computeCallSources(
             ol = operandLocalTok(aOp);
             if (ol is Option::Some) {
                 argTy = localTypeRefOr(fnInfo, (ol as Option::Some).value, &mp.intTy);
-                if b || cachedMayHoldRef(mp, cache, argTy) || cachedMayHoldThreadHandle(mp, cache, argTy) || (wordIs(argTy, 0, "param") && HashSet::contains(&mp.boundCalls, callNameEarly)) {
+                if b || cachedMayHoldRef(mp, cache, argTy) || cachedMayHoldThreadHandle(mp, cache, argTy) || (givesDropHandle && cachedDropsThreadHandle(mp, cache, drops, argTy)) || (wordIs(argTy, 0, "param") && HashSet::contains(&mp.boundCalls, callNameEarly)) {
                     defaultSources.push(SourceArg { op: clone(aOp), borrowed: b, throughOnly: false, throughFields: [], carriedOnly: false });
                 };
             };
@@ -765,7 +769,7 @@ fn computeCallSources(
     };
     sources = [];
     for da in &declared { sources.push(clone(da)); };
-    if (size(&declared) = 0 && (cachedMayHoldRef(mp, cache, resultType) || cachedMayHoldThreadHandle(mp, cache, resultType) || isLinearFutureOutputProjType(mp, resultType))) || cachedHoldsPermRefs(mp, cache, resultType) {
+    if (size(&declared) = 0 && (givesDropHandle || cachedMayHoldRef(mp, cache, resultType) || cachedMayHoldThreadHandle(mp, cache, resultType) || isLinearFutureOutputProjType(mp, resultType))) || cachedHoldsPermRefs(mp, cache, resultType) {
         for ds in &defaultSources { sources.push(clone(ds)); };
     };
     return CallSourcesRes { declared: declared, sources: sources };
@@ -880,7 +884,7 @@ fn checkCallTerminator(
         let errsF: List<String> = [];
         for a in &accItems { dAsF = accessStep(mp, cache, fnInfo, cx, liveNow, pos, false, true, &call.args, false, &mut *stIn, &mut errsF, a); };
         resultTypeF = localTypeRefOr(fnInfo, call.dest, &mp.intTy);
-        csF = computeCallSources(mp, cache, fnInfo, &*stIn, &callNameEarly, &call.calleeOp, &call.args, &lent, resultTypeF);
+        csF = computeCallSources(mp, cache, fnInfo, &*stIn, &callNameEarly, &call.calleeOp, &call.args, &lent, resultTypeF, &cx.drops);
         declaredF = csF.declared;
         sourcesF = csF.sources;
         for al in &argLocals {
@@ -900,7 +904,7 @@ fn checkCallTerminator(
     for a in &accItems { dAsC = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, true, &call.args, isGhostCallee, &mut *stIn, &mut accErrs, a); };
 
     resultType = localTypeRefOr(fnInfo, call.dest, &mp.intTy);
-    csS = computeCallSources(mp, cache, fnInfo, &*stIn, &callNameEarly, &call.calleeOp, &call.args, &lent, resultType);
+    csS = computeCallSources(mp, cache, fnInfo, &*stIn, &callNameEarly, &call.calleeOp, &call.args, &lent, resultType, &cx.drops);
     declared = csS.declared;
     sources = csS.sources;
 
