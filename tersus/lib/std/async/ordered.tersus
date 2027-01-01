@@ -1,34 +1,74 @@
-// Lock-ordered async Mutex and RwLock (Phase 3 concurrency proofs for std::async).
+// Lock-ordered async Mutex and RwLock (Phase 3 concurrency proofs + Phase 5C LinearFuture,
+// Recoverable, single-lock WaiterToken handoff/cohort wake, and explicit cancellation protocol).
 // Reuses zero-cost ghost tokens `Held` and `LevelTag` from `std::sync::ordered`, backed by
 // `Arc` + `Mutex` + verified `RwCore<T>` (arbitrary non-Copy `T`, zero pageAlloc).
 //
-// Because `Held` and ordered guards are `linear` and cannot instantiate affine `Future<T>`,
 // `AsyncOrderedMutex::lockAsync` and `AsyncOrderedRwLock::{readLockAsync, writeLockAsync}`
-// return concrete `linear` futures with:
-//   - `pollStep(self, cx: &Context) -> Self` (sets `ready = true` once acquired, or registers Waker)
+// return concrete `linear` futures implementing `LinearFuture` (with non-owning `SpecPred`
+// witnesses `AsyncOrdLockSpec<T>`, `AsyncOrdReadSpec<T>`, `AsyncOrdWriteSpec<T>`) and
+// `Recoverable` (for `T: Dormant`), plus:
+//   - `pollStep(self, cx: &Context) -> Self` (legacy step polling; sets `ready = true` on acquire)
 //   - `takeGuard(self) -> (guard, ghost Held)` (statically requires `self.ready = true`)
-//   - `cancel(self) -> ghost Held` (statically requires `self.ready = false`; unregisters waiter,
-//     baton-passes if popped, and returns original Held intact)
+//   - `cancel(self) -> ghost Held` (statically requires `self.ready = false`; single-lock waiter
+//     unregister + wake-one handoff / RwLock leading-reader cohort wake, returning `Held` intact)
 //   - `wait(self) -> (guard, ghost Held) ~` (parking driver over `std::future::future::Parker`)
 //
-// Zero runtime cost for ghost tokens (`Held`, `LevelTag` erased by MirErase) and zero assumptions.
+// Zero runtime cost for ghost tokens (`Held`, `LevelTag`, `AsyncOrd*Spec` erased by MirErase)
+// and zero assumptions.
 
-import std::core::types { List, Option };
-import std::core::ownership { Clone };
+import std::core::types { Option };
+import std::core::ownership { Clone, Drop };
 import std::arc { Arc };
 import std::sync::locks { Mutex, RwCore };
-import std::task::task { Waker, Context };
-import std::future::future { Parker };
+import std::task::task { LinearPoll, Waker, Context };
+import std::future::future { LinearFuture, Recoverable, SpecPred, SpecWitness, Ready, ready, Parker, blockOn };
+import std::async::combinators { RaceResult, race };
 import std::sync::ordered { Held, LevelTag };
-import std::async::waiter { WaitQueue, wqNew, wqContains, wqFrontKind, wqRegister, wqRegisterKind, wqCancel, wqPopOne, wqPopLeadingKind, wakeOption, wakeAllWakers };
+import std::async::waiter {
+    WaiterToken, WaitQueue,
+    wtNone, wtIsRegistered,
+    wqNew, wqContainsToken, wqFrontKind, wqRegisterToken, wqRegisterTokenKind,
+    wqCancelToken, wqCancelAndHandoffOne, wqPopOne, wqPopRwEligible, wqCancelAndPopRwEligible,
+    wakeOption, wakeAllWakers
+};
 
 ghost struct SealedOrdId {
     pub id: Int,
     pub level: Int,
 };
 
-ghost struct SealedOrdReady {
-    pub value: Bool,
+ghost struct SealedOrdGuard {
+    pub id: Int,
+    pub level: Int,
+    pub prev: Int,
+};
+
+ghost struct SealedOrdFut {
+    pub id: Int,
+    pub level: Int,
+    pub origMax: Int,
+    pub ready: Bool,
+};
+
+ghost fn wrapSome<S>(s: S) -> Option<S> [{ }] [{
+    affirm return === Option::Some { value: s };
+    affirm return is Option::Some;
+}] {
+    return Option::Some { value: s };
+};
+
+ghost fn wrapNone<S>(ignored: &SpecWitness<S>) -> Option<S> [{ }] [{
+    affirm return === Option::None;
+    affirm return is Option::None;
+}] {
+    return Option::None;
+};
+
+ghost fn noneSpecWitnessLike<S>(ignored: &SpecWitness<S>) -> SpecWitness<S> [{ }] [{
+    affirm return.value === Option::None;
+    affirm return.value is Option::None;
+}] {
+    return SpecWitness<S> { value: wrapNone(ignored) };
 };
 
 // ---- AsyncOrderedMutex<T> ----
@@ -43,30 +83,52 @@ struct AsyncOrdMutexInner<T> {
     core: RwCore<T>,
 };
 
-fn ordLockStep<T>(inner: &AsyncOrdMutexInner<T>, curWid: Int, w: &Waker) -> Int [{ }] [{ }] ~ {
+// Returns `wtNone()` when the mutex is acquired, or a registered `WaiterToken` when queued.
+fn ordLockStep<T>(inner: &AsyncOrdMutexInner<T>, curTok: WaiterToken, w: &Waker) -> WaiterToken [{ }] [{ }] ~ {
     g = (*inner).state.lockVal();
     if !g.value.locked {
         g.value.locked = true;
-        if curWid > 0 {
-            dRem = wqCancel(&mut g.value.wq, curWid);
+        if wtIsRegistered(curTok) {
+            dRem = wqCancelToken(&mut g.value.wq, curTok);
         };
         dU = g.unlock();
-        return 0 - 1;
+        return wtNone();
     };
-    wid = wqRegister(&mut g.value.wq, curWid, w.clone());
+    tok = wqRegisterToken(&mut g.value.wq, curTok, w.clone());
     dU = g.unlock();
-    return wid;
+    return tok;
 };
 
-fn ordLockWait<T>(inner: &AsyncOrdMutexInner<T>, startWid: Int) -> Int [{ }] [{ }] ~ {
+fn ordLockWait<T>(inner: &AsyncOrdMutexInner<T>, startTok: WaiterToken) -> Int [{ }] [{ }] ~ {
     (parker, w) = Parker::new();
-    curWid = startWid;
+    curTok = startTok;
     while true [{ }] ~ {
-        res = ordLockStep(inner, curWid, &w);
-        if res < 0 { return 0; };
-        curWid = res;
-        if curWid > 0 { dp = parker.park(); };
+        res = ordLockStep(inner, curTok, &w);
+        if !wtIsRegistered(res) { return 0; };
+        curTok = res;
+        dp = parker.park();
     };
+    return 0;
+};
+
+// Single-lock waiter unregister + wake-one handoff; always unlocks before waking.
+fn ordLockCancelWaiter<T>(inner: &AsyncOrdMutexInner<T>, tok: WaiterToken) -> Int [{ }] [{ }] ~ {
+    if wtIsRegistered(tok) {
+        g = (*inner).state.lockVal();
+        baton = wqCancelAndHandoffOne(&mut g.value.wq, tok, !g.value.locked);
+        dU = g.unlock();
+        dW = wakeOption(baton);
+    };
+    return 0;
+};
+
+// Release an already-acquired runtime lock (from legacy `pollStep`) and wake one waiter outside lock.
+fn ordLockReleaseAcquired<T>(inner: &AsyncOrdMutexInner<T>) -> Int [{ }] [{ }] ~ {
+    g = (*inner).state.lockVal();
+    g.value.locked = false;
+    nextW = wqPopOne(&mut g.value.wq);
+    dU = g.unlock();
+    dW = wakeOption(nextW);
     return 0;
 };
 
@@ -77,35 +139,154 @@ linear struct AsyncOrderedMutexGuard<T> {
     pub lockId: Int,
     pub level: Int,
     pub ghost prev: LevelTag,
-    ghost sealed: SealedOrdId,
+    ghost sealed: SealedOrdGuard,
 } invariant [{
     affirm level > 0;
     affirm prev.value >= 0;
     affirm prev.value < level;
     affirm lockId = sealed.id;
     affirm level = sealed.level;
+    affirm prev.value = sealed.prev;
 }];
 
+// Linear outcome returned by `AsyncOrderedLockFut<T>` when polled as a `LinearFuture`.
+linear struct AsyncOrdMutexAcquired<T> {
+    pub guard: AsyncOrderedMutexGuard<T>,
+    pub ghost held: Held,
+} invariant [{
+    affirm held.maxLevel = guard.level;
+}];
+
+// Non-owning proof witness for `AsyncOrderedLockFut<T>`.
+ghost struct AsyncOrdLockSpec<T> {
+    pub lockId: Int,
+    pub level: Int,
+    pub origMaxLevel: Int,
+};
+
+ghost fn mkOrdLockWitness<T>(m: &AsyncOrderedMutex<T>, origMax: Int) -> SpecWitness<AsyncOrdLockSpec<T>> [{ }] [{
+    affirm return.value is Option::Some;
+    affirm return.value === Option::Some { value: AsyncOrdLockSpec<T> { lockId: m.lockId, level: m.level, origMaxLevel: origMax } };
+}] {
+    return SpecWitness<AsyncOrdLockSpec<T>> {
+        value: wrapSome(AsyncOrdLockSpec<T> { lockId: m.lockId, level: m.level, origMaxLevel: origMax })
+    };
+};
+
+impl<T> SpecPred<AsyncOrdMutexAcquired<T>> for AsyncOrdLockSpec<T> {
+    ghost fn holds(self: &Self, out: &AsyncOrdMutexAcquired<T>) -> Bool [{ }] [{
+        affirm return = true => out.guard.lockId = self.lockId;
+        affirm return = true => out.guard.level = self.level;
+        affirm return = true => out.guard.prev.value = self.origMaxLevel;
+        affirm return = true => out.held.maxLevel = self.level;
+        affirm out.guard.lockId = self.lockId => out.guard.level = self.level => out.guard.prev.value = self.origMaxLevel => out.held.maxLevel = self.level => return = true;
+    }] {
+        if out.guard.lockId != self.lockId { return false; };
+        if out.guard.level != self.level { return false; };
+        if out.guard.prev.value != self.origMaxLevel { return false; };
+        if out.held.maxLevel != self.level { return false; };
+        return true;
+    };
+};
+
 // Linear future representing an in-flight async acquisition of an AsyncOrderedMutex<T>.
-// Must be driven to completion (`pollStep` + `takeGuard` or `wait`) or explicitly cancelled
-// (`cancel`), guaranteeing `Held` is never leaked on cancellation.
+// Must be driven to completion (`blockOn` / `pollLinear` / `join2` / `pollStep` + `takeGuard` / `wait`)
+// or explicitly cancelled (`cancel`), guaranteeing `Held` is never leaked on cancellation.
 linear struct AsyncOrderedLockFut<T> {
     inner: Arc<AsyncOrdMutexInner<T>>,
     pub lockId: Int,
     pub level: Int,
-    waiterId: Int,
+    waiter: WaiterToken,
     pub ready: Bool,
     pub ghost held: Held,
-    ghost sealed: SealedOrdId,
-    ghost sealedReady: SealedOrdReady,
+    ghost sealed: SealedOrdFut,
+    ghost sp: SpecWitness<AsyncOrdLockSpec<T>>,
 } invariant [{
     affirm level > 0;
     affirm held.maxLevel >= 0;
     affirm level > held.maxLevel;
     affirm lockId = sealed.id;
     affirm level = sealed.level;
-    affirm ready = sealedReady.value;
+    affirm held.maxLevel = sealed.origMax;
+    affirm ready = sealed.ready;
+    affirm sp.value is Option::Some => ready = false;
+    affirm sp.value is Option::Some => sp.value === Option::Some { value: AsyncOrdLockSpec<T> { lockId: lockId, level: level, origMaxLevel: held.maxLevel } };
 }];
+
+impl<T> LinearFuture for AsyncOrderedLockFut<T> {
+    type Output = AsyncOrdMutexAcquired<T>;
+    type Spec = AsyncOrdLockSpec<T>;
+    ghost fn spec(self: &Self) -> Option<AsyncOrdLockSpec<T>> [{ }] [{
+        affirm return === self.sp.value;
+    }] {
+        return self.sp.value;
+    };
+
+    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<AsyncOrdMutexAcquired<T>, Self> [{ }] [{
+        affirm return is LinearPoll::Pending => LinearFuture::spec((return as LinearPoll::Pending).next) === LinearFuture::spec(self);
+        affirm return is LinearPoll::Ready => LinearFuture::spec(self) is Option::Some => SpecPred::holds((LinearFuture::spec(self) as Option::Some).value, (return as LinearPoll::Ready).value) = true;
+    }] ~ {
+        AsyncOrderedLockFut { inner: inn, lockId: lid, level: lvl, waiter: curTok, ready: rdy, held: h, sealed: sFut, sp: sp0 } = self;
+        if rdy {
+            ghost prevTag = LevelTag { value: h.maxLevel };
+            ghost sg = SealedOrdGuard { id: lid, level: lvl, prev: h.maxLevel };
+            g = AsyncOrderedMutexGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sg };
+            return LinearPoll::Ready { value: AsyncOrdMutexAcquired<T> { guard: g, held: h.enter(lvl) } };
+        };
+        res = ordLockStep(&*inn, curTok, cx.waker());
+        if !wtIsRegistered(res) {
+            ghost prevTag = LevelTag { value: h.maxLevel };
+            ghost sg = SealedOrdGuard { id: lid, level: lvl, prev: h.maxLevel };
+            g = AsyncOrderedMutexGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sg };
+            return LinearPoll::Ready { value: AsyncOrdMutexAcquired<T> { guard: g, held: h.enter(lvl) } };
+        };
+        ghost sNxt = SealedOrdFut { id: lid, level: lvl, origMax: h.maxLevel, ready: false };
+        nxt = AsyncOrderedLockFut<T> {
+            inner: inn,
+            lockId: lid,
+            level: lvl,
+            waiter: res,
+            ready: false,
+            held: h,
+            sealed: sNxt,
+            sp: sp0,
+        };
+        affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+        return LinearPoll::Pending { next: nxt };
+    };
+};
+
+// `T: Dormant` matches Phase 5B's lock recovery rule so non-dormant payloads cannot be hidden inside locks.
+impl<T: Dormant> Recoverable for AsyncOrderedLockFut<T> {
+    fn suspend(self: Self) -> Self [{ }] [{
+        affirm LinearFuture::spec(return) === LinearFuture::spec(self);
+        affirm return.lockId = self.lockId;
+        affirm return.level = self.level;
+        affirm return.held.maxLevel = self.held.maxLevel;
+        affirm return.ready = false;
+    }] ~ {
+        AsyncOrderedLockFut { inner: inn, lockId: lid, level: lvl, waiter: curTok, ready: rdy, held: h, sealed: sFut, sp: sp0 } = self;
+        if rdy {
+            // Release any runtime lock left acquired by legacy `pollStep` so the returned future is genuinely dormant.
+            dRel = ordLockReleaseAcquired(&*inn);
+        } else {
+            dCan = ordLockCancelWaiter(&*inn, curTok);
+        };
+        ghost sNxt = SealedOrdFut { id: lid, level: lvl, origMax: h.maxLevel, ready: false };
+        nxt = AsyncOrderedLockFut<T> {
+            inner: inn,
+            lockId: lid,
+            level: lvl,
+            waiter: wtNone(),
+            ready: false,
+            held: h,
+            sealed: sNxt,
+            sp: sp0,
+        };
+        affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+        return nxt;
+    };
+};
 
 impl<T> AsyncOrderedLockFut<T> {
     // Poll once: if acquired, returns Self with `ready = true`; otherwise registers the task's
@@ -116,17 +297,25 @@ impl<T> AsyncOrderedLockFut<T> {
             affirm return.lockId = self.lockId;
             affirm return.level = self.level;
             affirm return.held.maxLevel = self.held.maxLevel;
+            affirm return.ready = false => LinearFuture::spec(return) === LinearFuture::spec(self);
         }] ~
     {
-        AsyncOrderedLockFut { inner: inn, lockId: lid, level: lvl, waiterId: wid, ready: rdy, held: h, sealed: sMeta, sealedReady: sRdy } = self;
+        AsyncOrderedLockFut { inner: inn, lockId: lid, level: lvl, waiter: curTok, ready: rdy, held: h, sealed: sFut, sp: sp0 } = self;
         if rdy {
-            return Self { inner: inn, lockId: lid, level: lvl, waiterId: wid, ready: true, held: h, sealed: sMeta, sealedReady: SealedOrdReady { value: true } };
+            ghost noSp = noneSpecWitnessLike(&sp0);
+            ghost sR = SealedOrdFut { id: lid, level: lvl, origMax: h.maxLevel, ready: true };
+            return Self { inner: inn, lockId: lid, level: lvl, waiter: curTok, ready: true, held: h, sealed: sR, sp: noSp };
         };
-        res = ordLockStep(&*inn, wid, cx.waker());
-        if res < 0 {
-            return Self { inner: inn, lockId: lid, level: lvl, waiterId: 0, ready: true, held: h, sealed: sMeta, sealedReady: SealedOrdReady { value: true } };
+        res = ordLockStep(&*inn, curTok, cx.waker());
+        if !wtIsRegistered(res) {
+            ghost noSp = noneSpecWitnessLike(&sp0);
+            ghost sR = SealedOrdFut { id: lid, level: lvl, origMax: h.maxLevel, ready: true };
+            return Self { inner: inn, lockId: lid, level: lvl, waiter: wtNone(), ready: true, held: h, sealed: sR, sp: noSp };
         };
-        return Self { inner: inn, lockId: lid, level: lvl, waiterId: res, ready: false, held: h, sealed: sMeta, sealedReady: SealedOrdReady { value: false } };
+        ghost sP = SealedOrdFut { id: lid, level: lvl, origMax: h.maxLevel, ready: false };
+        nxt = Self { inner: inn, lockId: lid, level: lvl, waiter: res, ready: false, held: h, sealed: sP, sp: sp0 };
+        affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+        return nxt;
     };
 
     // Extract the acquired guard and updated Held token once `self.ready = true`.
@@ -139,29 +328,24 @@ impl<T> AsyncOrderedLockFut<T> {
             affirm return.1.maxLevel = self.level;
         }]
     {
-        AsyncOrderedLockFut { inner: inn, lockId: lid, level: lvl, waiterId: ignoredW, ready: ignoredR, held: h, sealed: sMeta, sealedReady: ignoredSR } = self;
+        AsyncOrderedLockFut { inner: inn, lockId: lid, level: lvl, waiter: ignoredW, ready: ignoredR, held: h, sealed: ignoredSF, sp: ignoredSp } = self;
         ghost prevTag = LevelTag { value: h.maxLevel };
-        g = AsyncOrderedMutexGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sMeta };
+        ghost sg = SealedOrdGuard { id: lid, level: lvl, prev: h.maxLevel };
+        g = AsyncOrderedMutexGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sg };
         return (g, ghost h.enter(lvl));
     };
 
-    // Cancel a pending lock future (`self.ready = false`), unregistering its waiter (baton-passing
-    // if already popped) and returning the original Held token intact.
+    // Cancel a pending lock future (`self.ready = false`), unregistering its waiter with single-lock
+    // wake-one handoff if already popped and returning the original Held token intact.
     fn cancel(self: Self) -> ghost Held
         [{ affirm self.ready = false; }]
-        [{ affirm return.maxLevel = self.held.maxLevel; }] ~
+        [{
+            affirm return.maxLevel = self.held.maxLevel;
+            affirm LinearFuture::spec(self) is Option::Some => return.maxLevel = (LinearFuture::spec(self) as Option::Some).value.origMaxLevel;
+        }] ~
     {
-        AsyncOrderedLockFut { inner: inn, lockId: ignoredId, level: ignoredLvl, waiterId: wid, ready: ignoredR, held: h, sealed: ignoredSM, sealedReady: ignoredSR } = self;
-        if wid > 0 {
-            g = (*inn).state.lockVal();
-            removed = wqCancel(&mut g.value.wq, wid);
-            let baton: Option<Waker> = Option::None;
-            if !removed && !g.value.locked {
-                baton = wqPopOne(&mut g.value.wq);
-            };
-            dU = g.unlock();
-            dW = wakeOption(baton);
-        };
+        AsyncOrderedLockFut { inner: inn, lockId: ignoredId, level: ignoredLvl, waiter: curTok, ready: ignoredR, held: h, sealed: ignoredSF, sp: ignoredSp } = self;
+        dC = ordLockCancelWaiter(&*inn, curTok);
         return ghost h;
     };
 
@@ -175,12 +359,13 @@ impl<T> AsyncOrderedLockFut<T> {
             affirm return.1.maxLevel = self.level;
         }] ~
     {
-        AsyncOrderedLockFut { inner: inn, lockId: lid, level: lvl, waiterId: wid, ready: rdy, held: h, sealed: sMeta, sealedReady: ignoredSR } = self;
+        AsyncOrderedLockFut { inner: inn, lockId: lid, level: lvl, waiter: curTok, ready: rdy, held: h, sealed: ignoredSF, sp: ignoredSp } = self;
         if !rdy {
-            d = ordLockWait(&*inn, wid);
+            d = ordLockWait(&*inn, curTok);
         };
         ghost prevTag = LevelTag { value: h.maxLevel };
-        g = AsyncOrderedMutexGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sMeta };
+        ghost sg = SealedOrdGuard { id: lid, level: lvl, prev: h.maxLevel };
+        g = AsyncOrderedMutexGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sg };
         return (g, ghost h.enter(lvl));
     };
 };
@@ -223,17 +408,27 @@ impl<T> AsyncOrderedMutex<T> {
             affirm return.level = self.level;
             affirm return.ready = false;
             affirm return.held.maxLevel = held.maxLevel;
+            affirm LinearFuture::spec(return) is Option::Some;
+            affirm LinearFuture::spec(return) === Option::Some {
+                value: AsyncOrdLockSpec<T> {
+                    lockId: self.lockId,
+                    level: self.level,
+                    origMaxLevel: held.maxLevel,
+                }
+            };
         }]
     {
+        ghost sF = SealedOrdFut { id: self.lockId, level: self.level, origMax: held.maxLevel, ready: false };
+        ghost spW = mkOrdLockWitness(self, held.maxLevel);
         return AsyncOrderedLockFut<T> {
             inner: self.inner.clone(),
             lockId: self.lockId,
             level: self.level,
-            waiterId: 0,
+            waiter: wtNone(),
             ready: false,
             held: held,
-            sealed: SealedOrdId { id: self.sealed.id, level: self.sealed.level },
-            sealedReady: SealedOrdReady { value: false },
+            sealed: sF,
+            sp: spW,
         };
     };
 
@@ -342,69 +537,88 @@ struct AsyncOrdRwInner<T> {
     core: RwCore<T>,
 };
 
-fn ordRwWakeEligible(state: &Mutex<AsyncOrdRwState>) -> Int [{ }] [{ }] ~ {
-    g = state.lockVal();
-    front = wqFrontKind(&g.value.wq);
-    if !g.value.writer && g.value.readers = 0 && front = 2 {
-        w = wqPopOne(&mut g.value.wq);
+// Single-lock waiter cancel + eligible-waiter pop (wakes full leading reader cohort when removing
+// an unselected head writer while preserving writer fairness); always unlocks before waking.
+fn ordRwCancelWaiter<T>(inner: &AsyncOrdRwInner<T>, tok: WaiterToken) -> Int [{ }] [{ }] ~ {
+    if wtIsRegistered(tok) {
+        g = (*inner).state.lockVal();
+        toWake = wqCancelAndPopRwEligible(&mut g.value.wq, tok, g.value.readers, g.value.writer);
         dU = g.unlock();
-        return wakeOption(w);
+        dW = wakeAllWakers(toWake);
     };
-    if !g.value.writer && front = 1 {
-        ws = wqPopLeadingKind(&mut g.value.wq, 1);
-        dU = g.unlock();
-        return wakeAllWakers(ws);
-    };
-    dU = g.unlock();
     return 0;
 };
 
-fn ordRwReadStep<T>(inner: &AsyncOrdRwInner<T>, curWid: Int, w: &Waker) -> Int [{ }] [{ }] ~ {
+// Release an already-acquired read lock (from legacy `pollStep`) and wake eligible waiters outside lock.
+fn ordRwReleaseReadAcquired<T>(inner: &AsyncOrdRwInner<T>) -> Int [{ }] [{ }] ~ {
     g = (*inner).state.lockVal();
-    if !g.value.writer && (wqFrontKind(&g.value.wq) != 2 || (curWid > 0 && !wqContains(&g.value.wq, curWid))) {
-        g.value.readers = g.value.readers + 1;
-        if curWid > 0 { dRem = wqCancel(&mut g.value.wq, curWid); };
-        dU = g.unlock();
-        return 0 - 1;
-    };
-    wid = wqRegisterKind(&mut g.value.wq, curWid, 1, w.clone());
+    g.value.readers = g.value.readers - 1;
+    toWake = wqPopRwEligible(&mut g.value.wq, g.value.readers, g.value.writer);
     dU = g.unlock();
-    return wid;
+    dW = wakeAllWakers(toWake);
+    return 0;
 };
 
-fn ordRwReadWait<T>(inner: &AsyncOrdRwInner<T>, startWid: Int) -> Int [{ }] [{ }] ~ {
+// Release an already-acquired write lock (from legacy `pollStep`) and wake eligible waiters outside lock.
+fn ordRwReleaseWriteAcquired<T>(inner: &AsyncOrdRwInner<T>) -> Int [{ }] [{ }] ~ {
+    g = (*inner).state.lockVal();
+    g.value.writer = false;
+    toWake = wqPopRwEligible(&mut g.value.wq, g.value.readers, g.value.writer);
+    dU = g.unlock();
+    dW = wakeAllWakers(toWake);
+    return 0;
+};
+
+fn ordRwReadStep<T>(inner: &AsyncOrdRwInner<T>, curTok: WaiterToken, w: &Waker) -> WaiterToken [{ }] [{ }] ~ {
+    g = (*inner).state.lockVal();
+    if !g.value.writer && (wqFrontKind(&g.value.wq) != 2 || (wtIsRegistered(curTok) && !wqContainsToken(&g.value.wq, curTok))) {
+        g.value.readers = g.value.readers + 1;
+        if wtIsRegistered(curTok) {
+            dRem = wqCancelToken(&mut g.value.wq, curTok);
+        };
+        dU = g.unlock();
+        return wtNone();
+    };
+    tok = wqRegisterTokenKind(&mut g.value.wq, curTok, 1, w.clone());
+    dU = g.unlock();
+    return tok;
+};
+
+fn ordRwReadWait<T>(inner: &AsyncOrdRwInner<T>, startTok: WaiterToken) -> Int [{ }] [{ }] ~ {
     (parker, w) = Parker::new();
-    curWid = startWid;
+    curTok = startTok;
     while true [{ }] ~ {
-        res = ordRwReadStep(inner, curWid, &w);
-        if res < 0 { return 0; };
-        curWid = res;
-        if curWid > 0 { dp = parker.park(); };
+        res = ordRwReadStep(inner, curTok, &w);
+        if !wtIsRegistered(res) { return 0; };
+        curTok = res;
+        dp = parker.park();
     };
     return 0;
 };
 
-fn ordRwWriteStep<T>(inner: &AsyncOrdRwInner<T>, curWid: Int, w: &Waker) -> Int [{ }] [{ }] ~ {
+fn ordRwWriteStep<T>(inner: &AsyncOrdRwInner<T>, curTok: WaiterToken, w: &Waker) -> WaiterToken [{ }] [{ }] ~ {
     g = (*inner).state.lockVal();
     if !g.value.writer && g.value.readers = 0 {
         g.value.writer = true;
-        if curWid > 0 { dRem = wqCancel(&mut g.value.wq, curWid); };
+        if wtIsRegistered(curTok) {
+            dRem = wqCancelToken(&mut g.value.wq, curTok);
+        };
         dU = g.unlock();
-        return 0 - 1;
+        return wtNone();
     };
-    wid = wqRegisterKind(&mut g.value.wq, curWid, 2, w.clone());
+    tok = wqRegisterTokenKind(&mut g.value.wq, curTok, 2, w.clone());
     dU = g.unlock();
-    return wid;
+    return tok;
 };
 
-fn ordRwWriteWait<T>(inner: &AsyncOrdRwInner<T>, startWid: Int) -> Int [{ }] [{ }] ~ {
+fn ordRwWriteWait<T>(inner: &AsyncOrdRwInner<T>, startTok: WaiterToken) -> Int [{ }] [{ }] ~ {
     (parker, w) = Parker::new();
-    curWid = startWid;
+    curTok = startTok;
     while true [{ }] ~ {
-        res = ordRwWriteStep(inner, curWid, &w);
-        if res < 0 { return 0; };
-        curWid = res;
-        if curWid > 0 { dp = parker.park(); };
+        res = ordRwWriteStep(inner, curTok, &w);
+        if !wtIsRegistered(res) { return 0; };
+        curTok = res;
+        dp = parker.park();
     };
     return 0;
 };
@@ -415,13 +629,14 @@ linear struct AsyncOrderedReadGuard<T> {
     pub lockId: Int,
     pub level: Int,
     pub ghost prev: LevelTag,
-    ghost sealed: SealedOrdId,
+    ghost sealed: SealedOrdGuard,
 } invariant [{
     affirm level > 0;
     affirm prev.value >= 0;
     affirm prev.value < level;
     affirm lockId = sealed.id;
     affirm level = sealed.level;
+    affirm prev.value = sealed.prev;
 }];
 
 linear struct AsyncOrderedWriteGuard<T> {
@@ -429,51 +644,284 @@ linear struct AsyncOrderedWriteGuard<T> {
     pub lockId: Int,
     pub level: Int,
     pub ghost prev: LevelTag,
-    ghost sealed: SealedOrdId,
+    ghost sealed: SealedOrdGuard,
 } invariant [{
     affirm level > 0;
     affirm prev.value >= 0;
     affirm prev.value < level;
     affirm lockId = sealed.id;
     affirm level = sealed.level;
+    affirm prev.value = sealed.prev;
 }];
+
+// Linear outcomes returned by `AsyncOrderedReadFut<T>` and `AsyncOrderedWriteFut<T>` as `LinearFuture`s.
+@sharesInner
+linear struct AsyncOrdReadAcquired<T> {
+    pub guard: AsyncOrderedReadGuard<T>,
+    pub ghost held: Held,
+} invariant [{
+    affirm held.maxLevel = guard.level;
+}];
+
+linear struct AsyncOrdWriteAcquired<T> {
+    pub guard: AsyncOrderedWriteGuard<T>,
+    pub ghost held: Held,
+} invariant [{
+    affirm held.maxLevel = guard.level;
+}];
+
+// Non-owning proof witness for `AsyncOrderedReadFut<T>`.
+ghost struct AsyncOrdReadSpec<T> {
+    pub lockId: Int,
+    pub level: Int,
+    pub origMaxLevel: Int,
+};
+
+ghost fn mkOrdReadWitness<T>(rw: &AsyncOrderedRwLock<T>, origMax: Int) -> SpecWitness<AsyncOrdReadSpec<T>> [{ }] [{
+    affirm return.value is Option::Some;
+    affirm return.value === Option::Some { value: AsyncOrdReadSpec<T> { lockId: rw.lockId, level: rw.level, origMaxLevel: origMax } };
+}] {
+    return SpecWitness<AsyncOrdReadSpec<T>> {
+        value: wrapSome(AsyncOrdReadSpec<T> { lockId: rw.lockId, level: rw.level, origMaxLevel: origMax })
+    };
+};
+
+impl<T> SpecPred<AsyncOrdReadAcquired<T>> for AsyncOrdReadSpec<T> {
+    ghost fn holds(self: &Self, out: &AsyncOrdReadAcquired<T>) -> Bool [{ }] [{
+        affirm return = true => out.guard.lockId = self.lockId;
+        affirm return = true => out.guard.level = self.level;
+        affirm return = true => out.guard.prev.value = self.origMaxLevel;
+        affirm return = true => out.held.maxLevel = self.level;
+        affirm out.guard.lockId = self.lockId => out.guard.level = self.level => out.guard.prev.value = self.origMaxLevel => out.held.maxLevel = self.level => return = true;
+    }] {
+        if out.guard.lockId != self.lockId { return false; };
+        if out.guard.level != self.level { return false; };
+        if out.guard.prev.value != self.origMaxLevel { return false; };
+        if out.held.maxLevel != self.level { return false; };
+        return true;
+    };
+};
+
+// Non-owning proof witness for `AsyncOrderedWriteFut<T>`.
+ghost struct AsyncOrdWriteSpec<T> {
+    pub lockId: Int,
+    pub level: Int,
+    pub origMaxLevel: Int,
+};
+
+ghost fn mkOrdWriteWitness<T>(rw: &AsyncOrderedRwLock<T>, origMax: Int) -> SpecWitness<AsyncOrdWriteSpec<T>> [{ }] [{
+    affirm return.value is Option::Some;
+    affirm return.value === Option::Some { value: AsyncOrdWriteSpec<T> { lockId: rw.lockId, level: rw.level, origMaxLevel: origMax } };
+}] {
+    return SpecWitness<AsyncOrdWriteSpec<T>> {
+        value: wrapSome(AsyncOrdWriteSpec<T> { lockId: rw.lockId, level: rw.level, origMaxLevel: origMax })
+    };
+};
+
+impl<T> SpecPred<AsyncOrdWriteAcquired<T>> for AsyncOrdWriteSpec<T> {
+    ghost fn holds(self: &Self, out: &AsyncOrdWriteAcquired<T>) -> Bool [{ }] [{
+        affirm return = true => out.guard.lockId = self.lockId;
+        affirm return = true => out.guard.level = self.level;
+        affirm return = true => out.guard.prev.value = self.origMaxLevel;
+        affirm return = true => out.held.maxLevel = self.level;
+        affirm out.guard.lockId = self.lockId => out.guard.level = self.level => out.guard.prev.value = self.origMaxLevel => out.held.maxLevel = self.level => return = true;
+    }] {
+        if out.guard.lockId != self.lockId { return false; };
+        if out.guard.level != self.level { return false; };
+        if out.guard.prev.value != self.origMaxLevel { return false; };
+        if out.held.maxLevel != self.level { return false; };
+        return true;
+    };
+};
 
 @sharesInner
 linear struct AsyncOrderedReadFut<T> {
     inner: Arc<AsyncOrdRwInner<T>>,
     pub lockId: Int,
     pub level: Int,
-    waiterId: Int,
+    waiter: WaiterToken,
     pub ready: Bool,
     pub ghost held: Held,
-    ghost sealed: SealedOrdId,
-    ghost sealedReady: SealedOrdReady,
+    ghost sealed: SealedOrdFut,
+    ghost sp: SpecWitness<AsyncOrdReadSpec<T>>,
 } invariant [{
     affirm level > 0;
     affirm held.maxLevel >= 0;
     affirm level > held.maxLevel;
     affirm lockId = sealed.id;
     affirm level = sealed.level;
-    affirm ready = sealedReady.value;
+    affirm held.maxLevel = sealed.origMax;
+    affirm ready = sealed.ready;
+    affirm sp.value is Option::Some => ready = false;
+    affirm sp.value is Option::Some => sp.value === Option::Some { value: AsyncOrdReadSpec<T> { lockId: lockId, level: level, origMaxLevel: held.maxLevel } };
 }];
 
 linear struct AsyncOrderedWriteFut<T> {
     inner: Arc<AsyncOrdRwInner<T>>,
     pub lockId: Int,
     pub level: Int,
-    waiterId: Int,
+    waiter: WaiterToken,
     pub ready: Bool,
     pub ghost held: Held,
-    ghost sealed: SealedOrdId,
-    ghost sealedReady: SealedOrdReady,
+    ghost sealed: SealedOrdFut,
+    ghost sp: SpecWitness<AsyncOrdWriteSpec<T>>,
 } invariant [{
     affirm level > 0;
     affirm held.maxLevel >= 0;
     affirm level > held.maxLevel;
     affirm lockId = sealed.id;
     affirm level = sealed.level;
-    affirm ready = sealedReady.value;
+    affirm held.maxLevel = sealed.origMax;
+    affirm ready = sealed.ready;
+    affirm sp.value is Option::Some => ready = false;
+    affirm sp.value is Option::Some => sp.value === Option::Some { value: AsyncOrdWriteSpec<T> { lockId: lockId, level: level, origMaxLevel: held.maxLevel } };
 }];
+
+impl<T> LinearFuture for AsyncOrderedReadFut<T> {
+    type Output = AsyncOrdReadAcquired<T>;
+    type Spec = AsyncOrdReadSpec<T>;
+    ghost fn spec(self: &Self) -> Option<AsyncOrdReadSpec<T>> [{ }] [{
+        affirm return === self.sp.value;
+    }] {
+        return self.sp.value;
+    };
+
+    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<AsyncOrdReadAcquired<T>, Self> [{ }] [{
+        affirm return is LinearPoll::Pending => LinearFuture::spec((return as LinearPoll::Pending).next) === LinearFuture::spec(self);
+        affirm return is LinearPoll::Ready => LinearFuture::spec(self) is Option::Some => SpecPred::holds((LinearFuture::spec(self) as Option::Some).value, (return as LinearPoll::Ready).value) = true;
+    }] ~ {
+        AsyncOrderedReadFut { inner: inn, lockId: lid, level: lvl, waiter: curTok, ready: rdy, held: h, sealed: sFut, sp: sp0 } = self;
+        if rdy {
+            ghost prevTag = LevelTag { value: h.maxLevel };
+            ghost sg = SealedOrdGuard { id: lid, level: lvl, prev: h.maxLevel };
+            g = AsyncOrderedReadGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sg };
+            return LinearPoll::Ready { value: AsyncOrdReadAcquired<T> { guard: g, held: h.enter(lvl) } };
+        };
+        res = ordRwReadStep(&*inn, curTok, cx.waker());
+        if !wtIsRegistered(res) {
+            ghost prevTag = LevelTag { value: h.maxLevel };
+            ghost sg = SealedOrdGuard { id: lid, level: lvl, prev: h.maxLevel };
+            g = AsyncOrderedReadGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sg };
+            return LinearPoll::Ready { value: AsyncOrdReadAcquired<T> { guard: g, held: h.enter(lvl) } };
+        };
+        ghost sNxt = SealedOrdFut { id: lid, level: lvl, origMax: h.maxLevel, ready: false };
+        nxt = AsyncOrderedReadFut<T> {
+            inner: inn,
+            lockId: lid,
+            level: lvl,
+            waiter: res,
+            ready: false,
+            held: h,
+            sealed: sNxt,
+            sp: sp0,
+        };
+        affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+        return LinearPoll::Pending { next: nxt };
+    };
+};
+
+impl<T: Dormant> Recoverable for AsyncOrderedReadFut<T> {
+    fn suspend(self: Self) -> Self [{ }] [{
+        affirm LinearFuture::spec(return) === LinearFuture::spec(self);
+        affirm return.lockId = self.lockId;
+        affirm return.level = self.level;
+        affirm return.held.maxLevel = self.held.maxLevel;
+        affirm return.ready = false;
+    }] ~ {
+        AsyncOrderedReadFut { inner: inn, lockId: lid, level: lvl, waiter: curTok, ready: rdy, held: h, sealed: sFut, sp: sp0 } = self;
+        if rdy {
+            dRel = ordRwReleaseReadAcquired(&*inn);
+        } else {
+            dCan = ordRwCancelWaiter(&*inn, curTok);
+        };
+        ghost sNxt = SealedOrdFut { id: lid, level: lvl, origMax: h.maxLevel, ready: false };
+        nxt = AsyncOrderedReadFut<T> {
+            inner: inn,
+            lockId: lid,
+            level: lvl,
+            waiter: wtNone(),
+            ready: false,
+            held: h,
+            sealed: sNxt,
+            sp: sp0,
+        };
+        affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+        return nxt;
+    };
+};
+
+impl<T> LinearFuture for AsyncOrderedWriteFut<T> {
+    type Output = AsyncOrdWriteAcquired<T>;
+    type Spec = AsyncOrdWriteSpec<T>;
+    ghost fn spec(self: &Self) -> Option<AsyncOrdWriteSpec<T>> [{ }] [{
+        affirm return === self.sp.value;
+    }] {
+        return self.sp.value;
+    };
+
+    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<AsyncOrdWriteAcquired<T>, Self> [{ }] [{
+        affirm return is LinearPoll::Pending => LinearFuture::spec((return as LinearPoll::Pending).next) === LinearFuture::spec(self);
+        affirm return is LinearPoll::Ready => LinearFuture::spec(self) is Option::Some => SpecPred::holds((LinearFuture::spec(self) as Option::Some).value, (return as LinearPoll::Ready).value) = true;
+    }] ~ {
+        AsyncOrderedWriteFut { inner: inn, lockId: lid, level: lvl, waiter: curTok, ready: rdy, held: h, sealed: sFut, sp: sp0 } = self;
+        if rdy {
+            ghost prevTag = LevelTag { value: h.maxLevel };
+            ghost sg = SealedOrdGuard { id: lid, level: lvl, prev: h.maxLevel };
+            g = AsyncOrderedWriteGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sg };
+            return LinearPoll::Ready { value: AsyncOrdWriteAcquired<T> { guard: g, held: h.enter(lvl) } };
+        };
+        res = ordRwWriteStep(&*inn, curTok, cx.waker());
+        if !wtIsRegistered(res) {
+            ghost prevTag = LevelTag { value: h.maxLevel };
+            ghost sg = SealedOrdGuard { id: lid, level: lvl, prev: h.maxLevel };
+            g = AsyncOrderedWriteGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sg };
+            return LinearPoll::Ready { value: AsyncOrdWriteAcquired<T> { guard: g, held: h.enter(lvl) } };
+        };
+        ghost sNxt = SealedOrdFut { id: lid, level: lvl, origMax: h.maxLevel, ready: false };
+        nxt = AsyncOrderedWriteFut<T> {
+            inner: inn,
+            lockId: lid,
+            level: lvl,
+            waiter: res,
+            ready: false,
+            held: h,
+            sealed: sNxt,
+            sp: sp0,
+        };
+        affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+        return LinearPoll::Pending { next: nxt };
+    };
+};
+
+impl<T: Dormant> Recoverable for AsyncOrderedWriteFut<T> {
+    fn suspend(self: Self) -> Self [{ }] [{
+        affirm LinearFuture::spec(return) === LinearFuture::spec(self);
+        affirm return.lockId = self.lockId;
+        affirm return.level = self.level;
+        affirm return.held.maxLevel = self.held.maxLevel;
+        affirm return.ready = false;
+    }] ~ {
+        AsyncOrderedWriteFut { inner: inn, lockId: lid, level: lvl, waiter: curTok, ready: rdy, held: h, sealed: sFut, sp: sp0 } = self;
+        if rdy {
+            dRel = ordRwReleaseWriteAcquired(&*inn);
+        } else {
+            dCan = ordRwCancelWaiter(&*inn, curTok);
+        };
+        ghost sNxt = SealedOrdFut { id: lid, level: lvl, origMax: h.maxLevel, ready: false };
+        nxt = AsyncOrderedWriteFut<T> {
+            inner: inn,
+            lockId: lid,
+            level: lvl,
+            waiter: wtNone(),
+            ready: false,
+            held: h,
+            sealed: sNxt,
+            sp: sp0,
+        };
+        affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+        return nxt;
+    };
+};
 
 impl<T> AsyncOrderedReadFut<T> {
     fn pollStep(self: Self, cx: &Context) -> Self
@@ -482,17 +930,25 @@ impl<T> AsyncOrderedReadFut<T> {
             affirm return.lockId = self.lockId;
             affirm return.level = self.level;
             affirm return.held.maxLevel = self.held.maxLevel;
+            affirm return.ready = false => LinearFuture::spec(return) === LinearFuture::spec(self);
         }] ~
     {
-        AsyncOrderedReadFut { inner: inn, lockId: lid, level: lvl, waiterId: wid, ready: rdy, held: h, sealed: sMeta, sealedReady: sRdy } = self;
+        AsyncOrderedReadFut { inner: inn, lockId: lid, level: lvl, waiter: curTok, ready: rdy, held: h, sealed: sFut, sp: sp0 } = self;
         if rdy {
-            return Self { inner: inn, lockId: lid, level: lvl, waiterId: wid, ready: true, held: h, sealed: sMeta, sealedReady: SealedOrdReady { value: true } };
+            ghost noSp = noneSpecWitnessLike(&sp0);
+            ghost sR = SealedOrdFut { id: lid, level: lvl, origMax: h.maxLevel, ready: true };
+            return Self { inner: inn, lockId: lid, level: lvl, waiter: curTok, ready: true, held: h, sealed: sR, sp: noSp };
         };
-        res = ordRwReadStep(&*inn, wid, cx.waker());
-        if res < 0 {
-            return Self { inner: inn, lockId: lid, level: lvl, waiterId: 0, ready: true, held: h, sealed: sMeta, sealedReady: SealedOrdReady { value: true } };
+        res = ordRwReadStep(&*inn, curTok, cx.waker());
+        if !wtIsRegistered(res) {
+            ghost noSp = noneSpecWitnessLike(&sp0);
+            ghost sR = SealedOrdFut { id: lid, level: lvl, origMax: h.maxLevel, ready: true };
+            return Self { inner: inn, lockId: lid, level: lvl, waiter: wtNone(), ready: true, held: h, sealed: sR, sp: noSp };
         };
-        return Self { inner: inn, lockId: lid, level: lvl, waiterId: res, ready: false, held: h, sealed: sMeta, sealedReady: SealedOrdReady { value: false } };
+        ghost sP = SealedOrdFut { id: lid, level: lvl, origMax: h.maxLevel, ready: false };
+        nxt = Self { inner: inn, lockId: lid, level: lvl, waiter: res, ready: false, held: h, sealed: sP, sp: sp0 };
+        affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+        return nxt;
     };
 
     fn takeGuard(self: Self) -> (AsyncOrderedReadGuard<T>, ghost Held)
@@ -504,23 +960,22 @@ impl<T> AsyncOrderedReadFut<T> {
             affirm return.1.maxLevel = self.level;
         }]
     {
-        AsyncOrderedReadFut { inner: inn, lockId: lid, level: lvl, waiterId: ignoredW, ready: ignoredR, held: h, sealed: sMeta, sealedReady: ignoredSR } = self;
+        AsyncOrderedReadFut { inner: inn, lockId: lid, level: lvl, waiter: ignoredW, ready: ignoredR, held: h, sealed: ignoredSF, sp: ignoredSp } = self;
         ghost prevTag = LevelTag { value: h.maxLevel };
-        g = AsyncOrderedReadGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sMeta };
+        ghost sg = SealedOrdGuard { id: lid, level: lvl, prev: h.maxLevel };
+        g = AsyncOrderedReadGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sg };
         return (g, ghost h.enter(lvl));
     };
 
     fn cancel(self: Self) -> ghost Held
         [{ affirm self.ready = false; }]
-        [{ affirm return.maxLevel = self.held.maxLevel; }] ~
+        [{
+            affirm return.maxLevel = self.held.maxLevel;
+            affirm LinearFuture::spec(self) is Option::Some => return.maxLevel = (LinearFuture::spec(self) as Option::Some).value.origMaxLevel;
+        }] ~
     {
-        AsyncOrderedReadFut { inner: inn, lockId: ignoredId, level: ignoredLvl, waiterId: wid, ready: ignoredR, held: h, sealed: ignoredSM, sealedReady: ignoredSR } = self;
-        if wid > 0 {
-            g = (*inn).state.lockVal();
-            removed = wqCancel(&mut g.value.wq, wid);
-            dU = g.unlock();
-            if !removed { d = ordRwWakeEligible(&(*inn).state); };
-        };
+        AsyncOrderedReadFut { inner: inn, lockId: ignoredId, level: ignoredLvl, waiter: curTok, ready: ignoredR, held: h, sealed: ignoredSF, sp: ignoredSp } = self;
+        dC = ordRwCancelWaiter(&*inn, curTok);
         return ghost h;
     };
 
@@ -533,12 +988,13 @@ impl<T> AsyncOrderedReadFut<T> {
             affirm return.1.maxLevel = self.level;
         }] ~
     {
-        AsyncOrderedReadFut { inner: inn, lockId: lid, level: lvl, waiterId: wid, ready: rdy, held: h, sealed: sMeta, sealedReady: ignoredSR } = self;
+        AsyncOrderedReadFut { inner: inn, lockId: lid, level: lvl, waiter: curTok, ready: rdy, held: h, sealed: ignoredSF, sp: ignoredSp } = self;
         if !rdy {
-            d = ordRwReadWait(&*inn, wid);
+            d = ordRwReadWait(&*inn, curTok);
         };
         ghost prevTag = LevelTag { value: h.maxLevel };
-        g = AsyncOrderedReadGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sMeta };
+        ghost sg = SealedOrdGuard { id: lid, level: lvl, prev: h.maxLevel };
+        g = AsyncOrderedReadGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sg };
         return (g, ghost h.enter(lvl));
     };
 };
@@ -550,17 +1006,25 @@ impl<T> AsyncOrderedWriteFut<T> {
             affirm return.lockId = self.lockId;
             affirm return.level = self.level;
             affirm return.held.maxLevel = self.held.maxLevel;
+            affirm return.ready = false => LinearFuture::spec(return) === LinearFuture::spec(self);
         }] ~
     {
-        AsyncOrderedWriteFut { inner: inn, lockId: lid, level: lvl, waiterId: wid, ready: rdy, held: h, sealed: sMeta, sealedReady: sRdy } = self;
+        AsyncOrderedWriteFut { inner: inn, lockId: lid, level: lvl, waiter: curTok, ready: rdy, held: h, sealed: sFut, sp: sp0 } = self;
         if rdy {
-            return Self { inner: inn, lockId: lid, level: lvl, waiterId: wid, ready: true, held: h, sealed: sMeta, sealedReady: SealedOrdReady { value: true } };
+            ghost noSp = noneSpecWitnessLike(&sp0);
+            ghost sR = SealedOrdFut { id: lid, level: lvl, origMax: h.maxLevel, ready: true };
+            return Self { inner: inn, lockId: lid, level: lvl, waiter: curTok, ready: true, held: h, sealed: sR, sp: noSp };
         };
-        res = ordRwWriteStep(&*inn, wid, cx.waker());
-        if res < 0 {
-            return Self { inner: inn, lockId: lid, level: lvl, waiterId: 0, ready: true, held: h, sealed: sMeta, sealedReady: SealedOrdReady { value: true } };
+        res = ordRwWriteStep(&*inn, curTok, cx.waker());
+        if !wtIsRegistered(res) {
+            ghost noSp = noneSpecWitnessLike(&sp0);
+            ghost sR = SealedOrdFut { id: lid, level: lvl, origMax: h.maxLevel, ready: true };
+            return Self { inner: inn, lockId: lid, level: lvl, waiter: wtNone(), ready: true, held: h, sealed: sR, sp: noSp };
         };
-        return Self { inner: inn, lockId: lid, level: lvl, waiterId: res, ready: false, held: h, sealed: sMeta, sealedReady: SealedOrdReady { value: false } };
+        ghost sP = SealedOrdFut { id: lid, level: lvl, origMax: h.maxLevel, ready: false };
+        nxt = Self { inner: inn, lockId: lid, level: lvl, waiter: res, ready: false, held: h, sealed: sP, sp: sp0 };
+        affirm LinearFuture::spec(nxt) === LinearFuture::spec(self);
+        return nxt;
     };
 
     fn takeGuard(self: Self) -> (AsyncOrderedWriteGuard<T>, ghost Held)
@@ -572,23 +1036,22 @@ impl<T> AsyncOrderedWriteFut<T> {
             affirm return.1.maxLevel = self.level;
         }]
     {
-        AsyncOrderedWriteFut { inner: inn, lockId: lid, level: lvl, waiterId: ignoredW, ready: ignoredR, held: h, sealed: sMeta, sealedReady: ignoredSR } = self;
+        AsyncOrderedWriteFut { inner: inn, lockId: lid, level: lvl, waiter: ignoredW, ready: ignoredR, held: h, sealed: ignoredSF, sp: ignoredSp } = self;
         ghost prevTag = LevelTag { value: h.maxLevel };
-        g = AsyncOrderedWriteGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sMeta };
+        ghost sg = SealedOrdGuard { id: lid, level: lvl, prev: h.maxLevel };
+        g = AsyncOrderedWriteGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sg };
         return (g, ghost h.enter(lvl));
     };
 
     fn cancel(self: Self) -> ghost Held
         [{ affirm self.ready = false; }]
-        [{ affirm return.maxLevel = self.held.maxLevel; }] ~
+        [{
+            affirm return.maxLevel = self.held.maxLevel;
+            affirm LinearFuture::spec(self) is Option::Some => return.maxLevel = (LinearFuture::spec(self) as Option::Some).value.origMaxLevel;
+        }] ~
     {
-        AsyncOrderedWriteFut { inner: inn, lockId: ignoredId, level: ignoredLvl, waiterId: wid, ready: ignoredR, held: h, sealed: ignoredSM, sealedReady: ignoredSR } = self;
-        if wid > 0 {
-            g = (*inn).state.lockVal();
-            dRem = wqCancel(&mut g.value.wq, wid);
-            dU = g.unlock();
-            d = ordRwWakeEligible(&(*inn).state);
-        };
+        AsyncOrderedWriteFut { inner: inn, lockId: ignoredId, level: ignoredLvl, waiter: curTok, ready: ignoredR, held: h, sealed: ignoredSF, sp: ignoredSp } = self;
+        dC = ordRwCancelWaiter(&*inn, curTok);
         return ghost h;
     };
 
@@ -601,12 +1064,13 @@ impl<T> AsyncOrderedWriteFut<T> {
             affirm return.1.maxLevel = self.level;
         }] ~
     {
-        AsyncOrderedWriteFut { inner: inn, lockId: lid, level: lvl, waiterId: wid, ready: rdy, held: h, sealed: sMeta, sealedReady: ignoredSR } = self;
+        AsyncOrderedWriteFut { inner: inn, lockId: lid, level: lvl, waiter: curTok, ready: rdy, held: h, sealed: ignoredSF, sp: ignoredSp } = self;
         if !rdy {
-            d = ordRwWriteWait(&*inn, wid);
+            d = ordRwWriteWait(&*inn, curTok);
         };
         ghost prevTag = LevelTag { value: h.maxLevel };
-        g = AsyncOrderedWriteGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sMeta };
+        ghost sg = SealedOrdGuard { id: lid, level: lvl, prev: h.maxLevel };
+        g = AsyncOrderedWriteGuard<T> { inner: inn, lockId: lid, level: lvl, prev: prevTag, sealed: sg };
         return (g, ghost h.enter(lvl));
     };
 };
@@ -650,17 +1114,27 @@ impl<T> AsyncOrderedRwLock<T> {
             affirm return.level = self.level;
             affirm return.ready = false;
             affirm return.held.maxLevel = held.maxLevel;
+            affirm LinearFuture::spec(return) is Option::Some;
+            affirm LinearFuture::spec(return) === Option::Some {
+                value: AsyncOrdReadSpec<T> {
+                    lockId: self.lockId,
+                    level: self.level,
+                    origMaxLevel: held.maxLevel,
+                }
+            };
         }]
     {
+        ghost sF = SealedOrdFut { id: self.lockId, level: self.level, origMax: held.maxLevel, ready: false };
+        ghost spW = mkOrdReadWitness(self, held.maxLevel);
         return AsyncOrderedReadFut<T> {
             inner: self.inner.clone(),
             lockId: self.lockId,
             level: self.level,
-            waiterId: 0,
+            waiter: wtNone(),
             ready: false,
             held: held,
-            sealed: SealedOrdId { id: self.sealed.id, level: self.sealed.level },
-            sealedReady: SealedOrdReady { value: false },
+            sealed: sF,
+            sp: spW,
         };
     };
 
@@ -671,17 +1145,27 @@ impl<T> AsyncOrderedRwLock<T> {
             affirm return.level = self.level;
             affirm return.ready = false;
             affirm return.held.maxLevel = held.maxLevel;
+            affirm LinearFuture::spec(return) is Option::Some;
+            affirm LinearFuture::spec(return) === Option::Some {
+                value: AsyncOrdWriteSpec<T> {
+                    lockId: self.lockId,
+                    level: self.level,
+                    origMaxLevel: held.maxLevel,
+                }
+            };
         }]
     {
+        ghost sF = SealedOrdFut { id: self.lockId, level: self.level, origMax: held.maxLevel, ready: false };
+        ghost spW = mkOrdWriteWitness(self, held.maxLevel);
         return AsyncOrderedWriteFut<T> {
             inner: self.inner.clone(),
             lockId: self.lockId,
             level: self.level,
-            waiterId: 0,
+            waiter: wtNone(),
             ready: false,
             held: held,
-            sealed: SealedOrdId { id: self.sealed.id, level: self.sealed.level },
-            sealedReady: SealedOrdReady { value: false },
+            sealed: sF,
+            sp: spW,
         };
     };
 
@@ -699,20 +1183,7 @@ impl<T> AsyncOrderedRwLock<T> {
         if !inn.ptrEq(&self.inner) {
             return intrinsic::trap(102);
         };
-        g = (*inn).state.lockVal();
-        g.value.readers = g.value.readers - 1;
-        front = wqFrontKind(&g.value.wq);
-        if !g.value.writer && front = 1 {
-            readers = wqPopLeadingKind(&mut g.value.wq, 1);
-            dU = g.unlock();
-            dW = wakeAllWakers(readers);
-        } else if g.value.readers = 0 && front = 2 {
-            nextW = wqPopOne(&mut g.value.wq);
-            dU = g.unlock();
-            dW = wakeOption(nextW);
-        } else {
-            dU = g.unlock();
-        };
+        dRel = ordRwReleaseReadAcquired(&*inn);
         return ghost held.restore(prevTag.value);
     };
 
@@ -730,20 +1201,7 @@ impl<T> AsyncOrderedRwLock<T> {
         if !inn.ptrEq(&self.inner) {
             return intrinsic::trap(102);
         };
-        g = (*inn).state.lockVal();
-        g.value.writer = false;
-        front = wqFrontKind(&g.value.wq);
-        if front = 2 {
-            nextW = wqPopOne(&mut g.value.wq);
-            dU = g.unlock();
-            dW = wakeOption(nextW);
-        } else if front = 1 {
-            readers = wqPopLeadingKind(&mut g.value.wq, 1);
-            dU = g.unlock();
-            dW = wakeAllWakers(readers);
-        } else {
-            dU = g.unlock();
-        };
+        dRel = ordRwReleaseWriteAcquired(&*inn);
         return ghost held.restore(prevTag.value);
     };
 
@@ -796,5 +1254,45 @@ impl<T: Clone> AsyncOrderedRwLock<T> {
     {
         if !guard.inner.ptrEq(&self.inner) { return intrinsic::trap(102); };
         return (*self.inner).core.readGet();
+    };
+};
+
+// ---- Explicit Cancellation & Async Linear Cleanup Protocol ----
+
+// Outcome of racing a linear operation against a cancellation signal:
+// strictly either `Completed { value }` or `Cancelled { recovered }`, never both.
+enum CancelRaceOutcome<Done: ?Drop, Recov: ?Drop> {
+    Completed { value: Done },
+    Cancelled { recovered: Recov },
+};
+
+// Outcome of an explicit async linear cleanup step:
+// either `Cleaned { value }` on success, or `Retry { remaining }` returning the unresolved
+// linear resource or retryable cleanup state so cleanup failure never loses ownership.
+enum CancelCleanupResult<Done: ?Drop, Retry: ?Drop> {
+    Cleaned { value: Done },
+    Retry { remaining: Retry },
+};
+
+// Immediate linear cleanup modeled as an immediately-ready `LinearFuture`.
+fn immediateCleanup<T: ?Drop>(value: T) -> Ready<T> [{ }] [{ }] {
+    return ready(value);
+};
+
+// Race a recoverable linear operation `work` against a droppable recoverable `cancelSig`,
+// preserving `work`'s `LinearFuture::spec` across both completion and cancellation recovery.
+fn raceCancel<W: LinearFuture + Recoverable + ?Drop, C: LinearFuture + Recoverable + Drop>(
+    work: W,
+    cancelSig: C
+) -> CancelRaceOutcome<W::Output, W> [{ }] [{
+    affirm return is CancelRaceOutcome::Completed => LinearFuture::spec(work) is Option::Some => SpecPred::holds((LinearFuture::spec(work) as Option::Some).value, (return as CancelRaceOutcome::Completed).value) = true;
+    affirm return is CancelRaceOutcome::Cancelled => LinearFuture::spec((return as CancelRaceOutcome::Cancelled).recovered) === LinearFuture::spec(work);
+}] where C::Output: Drop ~ {
+    return match blockOn(race(work, cancelSig)) {
+        RaceResult::Left { value: v, remaining: remSig } => {
+            dDropSig = remSig;
+            CancelRaceOutcome::Completed { value: v }
+        },
+        RaceResult::Right { value: ignoredSig, remaining: remWork } => CancelRaceOutcome::Cancelled { recovered: remWork },
     };
 };

@@ -1,0 +1,1572 @@
+# Phase 5C: Lock-ordered async Mutex/RwLock LinearFuture, Recoverable, waiter handoff/cohort wake, and explicit cancellation
+CASE phase5c / join2 / AsyncOrderedMutex both completion orders + AsyncOrderedRwLock read/write prove guard unlock and restore Held
+KIND run-eq
+EXPECT 5
+1175
+
+SOURCE 2755
+import std::future::future { blockOn };
+import std::async::combinators { join2, yieldNow };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex, AsyncOrderedMutexGuard, AsyncOrderedRwLock, AsyncOrdMutexAcquired, AsyncOrdReadAcquired, AsyncOrdWriteAcquired };
+
+fn readAndAdd(m: &AsyncOrderedMutex<Int>, g: &AsyncOrderedMutexGuard<Int>, delta: Int) -> Int
+    [{ affirm g.lockId = m.lockId; affirm g.level = m.level; }]
+    [{ }]
+{
+    v = m.get(g);
+    dS = m.set(g, v + delta);
+    return v + dS;
+};
+
+fn joinMutexFirst(m: &AsyncOrderedMutex<Int>, ghost h0: Held) -> (Int, ghost Held)
+    [{ affirm h0.maxLevel = 2; affirm m.level = 5; }]
+    [{ affirm return.1.maxLevel = 2; }] ~
+{
+    (acq, d1) = blockOn(join2(m.lockAsync(ghost h0), yieldNow()));
+    AsyncOrdMutexAcquired { guard: g1, held: h1 } = acq;
+    v1 = readAndAdd(m, &g1, 50);
+    ghost hOut = m.unlock(g1, ghost h1);
+    affirm hOut.maxLevel = 2;
+    return (v1 + d1, ghost hOut);
+};
+
+fn joinMutexSecond(m: &AsyncOrderedMutex<Int>, ghost h0: Held) -> (Int, ghost Held)
+    [{ affirm h0.maxLevel = 2; affirm m.level = 5; }]
+    [{ affirm return.1.maxLevel = 2; }] ~
+{
+    (d2, acq) = blockOn(join2(yieldNow(), m.lockAsync(ghost h0)));
+    AsyncOrdMutexAcquired { guard: g2, held: h2 } = acq;
+    v2 = m.get(&g2);
+    ghost hOut = m.unlock(g2, ghost h2);
+    affirm hOut.maxLevel = 2;
+    return (v2 + d2, ghost hOut);
+};
+
+fn joinRwWriteFirst(rw: &AsyncOrderedRwLock<Int>, ghost h0: Held) -> (Int, ghost Held)
+    [{ affirm h0.maxLevel = 2; affirm rw.level = 8; }]
+    [{ affirm return.1.maxLevel = 2; }] ~
+{
+    (acq, dW) = blockOn(join2(rw.writeLockAsync(ghost h0), yieldNow()));
+    AsyncOrdWriteAcquired { guard: gW, held: hW } = acq;
+    dSW = rw.writeSet(&gW, 900);
+    ghost hOut = rw.writeUnlock(gW, ghost hW);
+    affirm hOut.maxLevel = 2;
+    return (dW + dSW, ghost hOut);
+};
+
+fn joinRwReadSecond(rw: &AsyncOrderedRwLock<Int>, ghost h0: Held) -> (Int, ghost Held)
+    [{ affirm h0.maxLevel = 2; affirm rw.level = 8; }]
+    [{ affirm return.1.maxLevel = 2; }] ~
+{
+    (dR, acq) = blockOn(join2(yieldNow(), rw.readLockAsync(ghost h0)));
+    AsyncOrdReadAcquired { guard: gR, held: hR } = acq;
+    vR = rw.readGet(&gR);
+    ghost hOut = rw.readUnlock(gR, ghost hR);
+    affirm hOut.maxLevel = 2;
+    return (vR + dR, ghost hOut);
+};
+
+m = AsyncOrderedMutex::new(100, 5);
+rw = AsyncOrderedRwLock::new(25, 8);
+ghost h0 = Held::at(2);
+(v1, ghost h0) = joinMutexFirst(&m, ghost h0);
+(v2, ghost h0) = joinMutexSecond(&m, ghost h0);
+(dw, ghost h0) = joinRwWriteFirst(&rw, ghost h0);
+(vR, ghost h0) = joinRwReadSecond(&rw, ghost h0);
+ghost hEmpty = h0.restore(0);
+ghost done = hEmpty.finish();
+// v1=100, v2=150, vR=900, +25 = 1175
+return v1 + v2 + vR + 25 + dw;
+
+END
+CASE phase5c / join2 / refusal: unlocking different same-level AsyncOrderedMutex m2 with guard from join2(m1.lockAsync, yieldNow)
+KIND check-fail
+EXPECT 15
+Could not prove
+SOURCE 486
+import std::future::future { blockOn };
+import std::async::combinators { join2, yieldNow };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex, AsyncOrdMutexAcquired };
+
+m1 = AsyncOrderedMutex::new(10, 1);
+m2 = AsyncOrderedMutex::new(20, 1);
+ghost h0 = Held::empty();
+(acq, d) = blockOn(join2(m1.lockAsync(ghost h0), yieldNow()));
+AsyncOrdMutexAcquired { guard: g, held: h1 } = acq;
+ghost h2 = m2.unlock(g, ghost h1);
+ghost done = h2.finish();
+return d;
+
+END
+CASE phase5c / join2 / refusal: unlocking different same-level AsyncOrderedMutex m2 with guard from join2(yieldNow, m1.lockAsync)
+KIND check-fail
+EXPECT 15
+Could not prove
+SOURCE 486
+import std::future::future { blockOn };
+import std::async::combinators { join2, yieldNow };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex, AsyncOrdMutexAcquired };
+
+m1 = AsyncOrderedMutex::new(10, 1);
+m2 = AsyncOrderedMutex::new(20, 1);
+ghost h0 = Held::empty();
+(d, acq) = blockOn(join2(yieldNow(), m1.lockAsync(ghost h0)));
+AsyncOrdMutexAcquired { guard: g, held: h1 } = acq;
+ghost h2 = m2.unlock(g, ghost h1);
+ghost done = h2.finish();
+return d;
+
+END
+CASE phase5c / join2 / refusal: unlocking different same-level AsyncOrderedRwLock rw2 with guard from join2(rw1.readLockAsync, yieldNow)
+KIND check-fail
+EXPECT 15
+Could not prove
+SOURCE 499
+import std::future::future { blockOn };
+import std::async::combinators { join2, yieldNow };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedRwLock, AsyncOrdReadAcquired };
+
+rw1 = AsyncOrderedRwLock::new(10, 3);
+rw2 = AsyncOrderedRwLock::new(20, 3);
+ghost h0 = Held::empty();
+(acq, d) = blockOn(join2(rw1.readLockAsync(ghost h0), yieldNow()));
+AsyncOrdReadAcquired { guard: g, held: h1 } = acq;
+ghost h2 = rw2.readUnlock(g, ghost h1);
+ghost done = h2.finish();
+return d;
+
+END
+CASE phase5c / cross-module / imported caller times out m.lockAsync via timeoutRecoverOn, cancels remaining to recover Held, then re-acquires and unlocks
+KIND pkg-run-eq
+EXPECT 4
+142
+
+FILE app/package.tersus 1
+
+
+FILE app/locks/locks.tersus 415
+import std::async::ordered { AsyncOrderedMutex, AsyncOrderedRwLock };
+
+pub fn makeMutex(v: Int, lvl: Int) -> AsyncOrderedMutex<Int>
+    [{ affirm lvl > 0; }]
+    [{ affirm return.level = lvl; }]
+{
+    return AsyncOrderedMutex::new(v, lvl);
+};
+
+pub fn makeRw(v: Int, lvl: Int) -> AsyncOrderedRwLock<Int>
+    [{ affirm lvl > 0; }]
+    [{ affirm return.level = lvl; }]
+{
+    return AsyncOrderedRwLock::new(v, lvl);
+};
+
+FILE app/main.tersus 2608
+import std::time { Duration, Instant };
+import std::thread { Thread };
+import std::future::future { blockOn };
+import std::async::timer { TimerDriver, TimeoutRecoverResult, timeoutRecoverOn };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex, AsyncOrdMutexAcquired };
+import app::locks::locks { makeMutex };
+
+fn tryTimedCancel(drv: &TimerDriver, m: &AsyncOrderedMutex<Int>, ghost h0: Held) -> (Int, ghost Held)
+    [{ affirm h0.maxLevel = 2; affirm m.level = 5; }]
+    [{ affirm return.1.maxLevel = 2; }] ~
+{
+    res = blockOn(timeoutRecoverOn(drv, Duration::fromSecs(2), m.lockAsync(ghost h0)));
+    match res {
+        TimeoutRecoverResult::Expired { remaining: rem } => {
+            ghost hBack = rem.cancel();
+            affirm hBack.maxLevel = 2;
+            return (1, ghost hBack);
+        },
+        TimeoutRecoverResult::Completed { value: acq } => {
+            AsyncOrdMutexAcquired { guard: g, held: h1 } = acq;
+            ghost hEnd = m.unlock(g, ghost h1);
+            affirm hEnd.maxLevel = 2;
+            return (0, ghost hEnd);
+        },
+        TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: e } => {
+            ghost hBack = rem.cancel();
+            affirm hBack.maxLevel = 2;
+            return (0, ghost hBack);
+        },
+    };
+};
+
+fn acquireAndBump(m: &AsyncOrderedMutex<Int>, ghost h0: Held) -> (Int, ghost Held)
+    [{ affirm h0.maxLevel = 2; affirm m.level = 5; }]
+    [{ affirm return.1.maxLevel = 2; }] ~
+{
+    acq = blockOn(m.lockAsync(ghost h0));
+    AsyncOrdMutexAcquired { guard: g2, held: h2 } = acq;
+    v = m.get(&g2);
+    dS = m.set(&g2, v + 2);
+    v2 = m.get(&g2);
+    ghost hEnd = m.unlock(g2, ghost h2);
+    affirm hEnd.maxLevel = 2;
+    return (v2 + dS, ghost hEnd);
+};
+
+drvRes = TimerDriver::start();
+if drvRes is Result::Err { return 0; };
+drv = (drvRes as Result::Ok).value;
+dCk = drv.setFakeClock(Instant { secs: 500, nanos: 0 });
+
+m = makeMutex(40, 5);
+ghost hHold = Held::empty();
+AsyncOrdMutexAcquired { guard: gHold, held: hHold } = blockOn(m.lockAsync(ghost hHold));
+
+dh = drv.clone();
+tAdv = Thread::spawn(move fn(self) -> Int ~ {
+    ok = dh.waitInstalled(1);
+    dA = dh.advanceFakeClock(Duration::fromSecs(2));
+    return 0;
+});
+
+ghost h0 = Held::at(2);
+(timedOut, ghost hBack) = tryTimedCancel(&drv, &m, ghost h0);
+dJt = tAdv.join();
+
+ghost hHold2 = m.unlock(gHold, ghost hHold);
+ghost dHH = hHold2.finish();
+(v2, ghost hEnd) = acquireAndBump(&m, ghost hBack);
+ghost hZero = hEnd.restore(0);
+ghost dZ = hZero.finish();
+dSh = drv.shutdown();
+// timedOut=1, v2=42 -> 142
+return timedOut * 100 + v2;
+
+END
+CASE phase5c / cross-module / imported caller times out m.lockAsync via timeoutRecoverOn, then resumes remaining via blockOn and proves unlock restores Held
+KIND pkg-run-eq
+EXPECT 4
+277
+
+FILE app/package.tersus 1
+
+
+FILE app/locks/locks.tersus 415
+import std::async::ordered { AsyncOrderedMutex, AsyncOrderedRwLock };
+
+pub fn makeMutex(v: Int, lvl: Int) -> AsyncOrderedMutex<Int>
+    [{ affirm lvl > 0; }]
+    [{ affirm return.level = lvl; }]
+{
+    return AsyncOrderedMutex::new(v, lvl);
+};
+
+pub fn makeRw(v: Int, lvl: Int) -> AsyncOrderedRwLock<Int>
+    [{ affirm lvl > 0; }]
+    [{ affirm return.level = lvl; }]
+{
+    return AsyncOrderedRwLock::new(v, lvl);
+};
+
+FILE app/main.tersus 2718
+import std::time { Duration, Instant };
+import std::thread { Thread };
+import std::future::future { LinearFuture, blockOn };
+import std::async::timer { TimerDriver, TimeoutRecoverResult, timeoutRecoverOn };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex, AsyncOrderedLockFut, AsyncOrdMutexAcquired, AsyncOrdLockSpec };
+import app::locks::locks { makeMutex };
+
+fn parkAndRecover(drv: &TimerDriver, m: &AsyncOrderedMutex<Int>, ghost h0: Held) -> (Int, AsyncOrderedLockFut<Int>)
+    [{ affirm m.level = 5; affirm h0.maxLevel = 2; }]
+    [{ affirm LinearFuture::spec(return.1) === Option::Some { value: AsyncOrdLockSpec<Int> { lockId: m.lockId, level: 5, origMaxLevel: 2 } }; }] ~
+{
+    res = blockOn(timeoutRecoverOn(drv, Duration::fromSecs(2), m.lockAsync(ghost h0)));
+    match res {
+        TimeoutRecoverResult::Expired { remaining: rem } => {
+            return (1, rem);
+        },
+        TimeoutRecoverResult::Completed { value: acq } => {
+            AsyncOrdMutexAcquired { guard: g, held: h1 } = acq;
+            ghost hEnd = m.unlock(g, ghost h1);
+            affirm hEnd.maxLevel = 2;
+            return (0, m.lockAsync(ghost hEnd));
+        },
+        TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: e } => {
+            return (0, rem);
+        },
+    };
+};
+
+fn resumeAndRead(m: &AsyncOrderedMutex<Int>, rem: AsyncOrderedLockFut<Int>) -> Int
+    [{
+        affirm m.level = 5;
+        affirm LinearFuture::spec(rem) === Option::Some { value: AsyncOrdLockSpec<Int> { lockId: m.lockId, level: 5, origMaxLevel: 2 } };
+    }]
+    [{ }] ~
+{
+    AsyncOrdMutexAcquired { guard: g, held: h1 } = blockOn(rem);
+    v = m.get(&g);
+    ghost hEnd = m.unlock(g, ghost h1);
+    affirm hEnd.maxLevel = 2;
+    ghost hZero = hEnd.restore(0);
+    ghost dZ = hZero.finish();
+    return v;
+};
+
+drvRes = TimerDriver::start();
+if drvRes is Result::Err { return 0; };
+drv = (drvRes as Result::Ok).value;
+dCk = drv.setFakeClock(Instant { secs: 600, nanos: 0 });
+
+m = makeMutex(70, 5);
+ghost hHold = Held::empty();
+AsyncOrdMutexAcquired { guard: gHold, held: hHold } = blockOn(m.lockAsync(ghost hHold));
+
+dh = drv.clone();
+tAdv = Thread::spawn(move fn(self) -> Int ~ {
+    ok = dh.waitInstalled(1);
+    dA = dh.advanceFakeClock(Duration::fromSecs(2));
+    return 0;
+});
+
+ghost h0 = Held::at(2);
+(expiredFlag, rem) = parkAndRecover(&drv, &m, ghost h0);
+dJt = tAdv.join();
+
+// Release holder after updating value, then resume suspended remaining future via blockOn!
+dS0 = m.set(&gHold, 77);
+ghost hHold2 = m.unlock(gHold, ghost hHold);
+ghost dHH = hHold2.finish();
+v = resumeAndRead(&m, rem);
+dSh = drv.shutdown();
+// expiredFlag=1, v=77 -> 277
+return (expiredFlag * 200) + v + dS0;
+
+END
+CASE phase5c / cross-module / refusal: imported caller resuming remaining from timeoutRecover(d, m1.lockAsync) cannot unlock different same-level m2
+KIND pkg-check-fail
+EXPECT 15
+Could not prove
+FILE app/package.tersus 1
+
+
+FILE app/locks/locks.tersus 415
+import std::async::ordered { AsyncOrderedMutex, AsyncOrderedRwLock };
+
+pub fn makeMutex(v: Int, lvl: Int) -> AsyncOrderedMutex<Int>
+    [{ affirm lvl > 0; }]
+    [{ affirm return.level = lvl; }]
+{
+    return AsyncOrderedMutex::new(v, lvl);
+};
+
+pub fn makeRw(v: Int, lvl: Int) -> AsyncOrderedRwLock<Int>
+    [{ affirm lvl > 0; }]
+    [{ affirm return.level = lvl; }]
+{
+    return AsyncOrderedRwLock::new(v, lvl);
+};
+
+FILE app/main.tersus 1282
+import std::time { Duration };
+import std::future::future { LinearFuture, blockOn };
+import std::async::timer { TimeoutRecoverResult, timeoutRecover };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrdMutexAcquired, AsyncOrdLockSpec };
+import app::locks::locks { makeMutex };
+
+m1 = makeMutex(10, 5);
+m2 = makeMutex(20, 5);
+ghost h0 = Held::empty();
+res = blockOn(timeoutRecover(Duration::fromMillis(10), m1.lockAsync(ghost h0)));
+match res {
+    TimeoutRecoverResult::Expired { remaining: rem } => {
+        affirm LinearFuture::spec(rem) === Option::Some { value: AsyncOrdLockSpec<Int> { lockId: m1.lockId, level: 5, origMaxLevel: 0 } };
+        AsyncOrdMutexAcquired { guard: g, held: h1 } = blockOn(rem);
+        // MUST be rejected: guard belongs to m1, NOT same-level m2!
+        ghost h2 = m2.unlock(g, ghost h1);
+        ghost d = h2.finish();
+        return 1;
+    },
+    TimeoutRecoverResult::Completed { value: acq } => {
+        AsyncOrdMutexAcquired { guard: g, held: h1 } = acq;
+        ghost h2 = m1.unlock(g, ghost h1);
+        ghost d = h2.finish();
+        return 2;
+    },
+    TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: e } => {
+        ghost h1 = rem.cancel();
+        ghost d = h1.finish();
+        return 3;
+    },
+};
+
+END
+CASE phase5c / cross-module / imported AsyncOrderedRwLock write recovery + resume proves writeUnlock restores Held
+KIND pkg-run-eq
+EXPECT 4
+188
+
+FILE app/package.tersus 1
+
+
+FILE app/locks/locks.tersus 415
+import std::async::ordered { AsyncOrderedMutex, AsyncOrderedRwLock };
+
+pub fn makeMutex(v: Int, lvl: Int) -> AsyncOrderedMutex<Int>
+    [{ affirm lvl > 0; }]
+    [{ affirm return.level = lvl; }]
+{
+    return AsyncOrderedMutex::new(v, lvl);
+};
+
+pub fn makeRw(v: Int, lvl: Int) -> AsyncOrderedRwLock<Int>
+    [{ affirm lvl > 0; }]
+    [{ affirm return.level = lvl; }]
+{
+    return AsyncOrderedRwLock::new(v, lvl);
+};
+
+FILE app/main.tersus 2707
+import std::time { Duration, Instant };
+import std::thread { Thread };
+import std::future::future { LinearFuture, blockOn };
+import std::async::timer { TimerDriver, TimeoutRecoverResult, timeoutRecoverOn };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedRwLock, AsyncOrderedWriteFut, AsyncOrdReadAcquired, AsyncOrdWriteAcquired, AsyncOrdWriteSpec };
+import app::locks::locks { makeRw };
+
+fn parkWriteRecover(drv: &TimerDriver, rw: &AsyncOrderedRwLock<Int>, ghost hW: Held) -> (Int, AsyncOrderedWriteFut<Int>)
+    [{ affirm rw.level = 4; affirm hW.maxLevel = 1; }]
+    [{ affirm LinearFuture::spec(return.1) === Option::Some { value: AsyncOrdWriteSpec<Int> { lockId: rw.lockId, level: 4, origMaxLevel: 1 } }; }] ~
+{
+    res = blockOn(timeoutRecoverOn(drv, Duration::fromSecs(2), rw.writeLockAsync(ghost hW)));
+    match res {
+        TimeoutRecoverResult::Expired { remaining: rem } => {
+            return (1, rem);
+        },
+        TimeoutRecoverResult::Completed { value: acq } => {
+            AsyncOrdWriteAcquired { guard: gW, held: hW1 } = acq;
+            ghost hWEnd = rw.writeUnlock(gW, ghost hW1);
+            affirm hWEnd.maxLevel = 1;
+            return (0, rw.writeLockAsync(ghost hWEnd));
+        },
+        TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: e } => {
+            return (0, rem);
+        },
+    };
+};
+
+fn resumeWriteSet(rw: &AsyncOrderedRwLock<Int>, rem: AsyncOrderedWriteFut<Int>) -> Int
+    [{
+        affirm rw.level = 4;
+        affirm LinearFuture::spec(rem) === Option::Some { value: AsyncOrdWriteSpec<Int> { lockId: rw.lockId, level: 4, origMaxLevel: 1 } };
+    }]
+    [{ }] ~
+{
+    AsyncOrdWriteAcquired { guard: gW, held: hW1 } = blockOn(rem);
+    dS = rw.writeSet(&gW, 88);
+    v = rw.writeGet(&gW);
+    ghost hWEnd = rw.writeUnlock(gW, ghost hW1);
+    affirm hWEnd.maxLevel = 1;
+    ghost hZ = hWEnd.restore(0);
+    ghost dZ = hZ.finish();
+    return v + dS;
+};
+
+drvRes = TimerDriver::start();
+if drvRes is Result::Err { return 0; };
+drv = (drvRes as Result::Ok).value;
+dCk = drv.setFakeClock(Instant { secs: 700, nanos: 0 });
+
+rw = makeRw(10, 4);
+ghost hR0 = Held::empty();
+AsyncOrdReadAcquired { guard: gR0, held: hR0 } = blockOn(rw.readLockAsync(ghost hR0));
+
+dh = drv.clone();
+tAdv = Thread::spawn(move fn(self) -> Int ~ {
+    ok = dh.waitInstalled(1);
+    dA = dh.advanceFakeClock(Duration::fromSecs(2));
+    return 0;
+});
+
+ghost hW = Held::at(1);
+(expiredFlag, rem) = parkWriteRecover(&drv, &rw, ghost hW);
+dJt = tAdv.join();
+
+ghost hR0Done = rw.readUnlock(gR0, ghost hR0);
+ghost dR0 = hR0Done.finish();
+v = resumeWriteSet(&rw, rem);
+dSh = drv.shutdown();
+// expiredFlag=1, v=88 -> 188
+return expiredFlag * 100 + v;
+
+END
+CASE phase5c / rwlock / suspending queued writer W while R0 held wakes full leading reader cohort R1 and R2 before R0 unlocks
+KIND run-eq
+EXPECT 8
+1122099
+
+SOURCE 4740
+import std::task::task { LinearPoll, RawWakerVTable, RawWaker, Waker, Context };
+import std::atomic::atomic { Ordering, load32Ord, store32Ord };
+import std::sys::linux { pageAlloc, pageFree };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedRwLock, AsyncOrderedReadFut, AsyncOrderedWriteFut, AsyncOrdReadAcquired, AsyncOrdWriteAcquired, AsyncOrdReadSpec, AsyncOrdWriteSpec };
+import std::future::future { LinearFuture, Recoverable, blockOn };
+
+fn noopW(data: Addr<Byte>) -> Int { return 0; };
+fn markW(data: Addr<Byte>) -> Int {
+    d = store32Ord(Addr::toInt(data), load32Ord(Addr::toInt(data), Ordering::Acquire) + 1, Ordering::Release);
+    return 0;
+};
+
+fn queueWriter(rw: &AsyncOrderedRwLock<Int>, cx: &Context, ghost h: Held) -> AsyncOrderedWriteFut<Int>
+    [{ affirm h.maxLevel = 0; affirm rw.level = 2; }]
+    [{ affirm LinearFuture::spec(return) === Option::Some { value: AsyncOrdWriteSpec<Int> { lockId: rw.lockId, level: 2, origMaxLevel: 0 } }; }] ~
+{
+    match rw.writeLockAsync(ghost h).pollLinear(cx) {
+        LinearPoll::Pending { next: nf } => { return nf; },
+        LinearPoll::Ready { value: acq } => {
+            AsyncOrdWriteAcquired { guard: g, held: hh } = acq;
+            ghost hb = rw.writeUnlock(g, ghost hh);
+            return rw.writeLockAsync(ghost hb);
+        },
+    };
+};
+
+fn queueReader(rw: &AsyncOrderedRwLock<Int>, cx: &Context, ghost h: Held) -> AsyncOrderedReadFut<Int>
+    [{ affirm h.maxLevel = 0; affirm rw.level = 2; }]
+    [{ affirm LinearFuture::spec(return) === Option::Some { value: AsyncOrdReadSpec<Int> { lockId: rw.lockId, level: 2, origMaxLevel: 0 } }; }] ~
+{
+    match rw.readLockAsync(ghost h).pollLinear(cx) {
+        LinearPoll::Pending { next: nf } => { return nf; },
+        LinearPoll::Ready { value: acq } => {
+            AsyncOrdReadAcquired { guard: g, held: hh } = acq;
+            ghost hb = rw.readUnlock(g, ghost hh);
+            return rw.readLockAsync(ghost hb);
+        },
+    };
+};
+
+fn finishRead(rw: &AsyncOrderedRwLock<Int>, f: AsyncOrderedReadFut<Int>) -> Int
+    [{ affirm rw.level = 2; affirm LinearFuture::spec(f) === Option::Some { value: AsyncOrdReadSpec<Int> { lockId: rw.lockId, level: 2, origMaxLevel: 0 } }; }]
+    [{ }] ~
+{
+    AsyncOrdReadAcquired { guard: g, held: h } = blockOn(f);
+    v = rw.readGet(&g);
+    ghost hEnd = rw.readUnlock(g, ghost h);
+    ghost d = hEnd.finish();
+    return v;
+};
+
+fn finishWriteSet(rw: &AsyncOrderedRwLock<Int>, f: AsyncOrderedWriteFut<Int>, val: Int) -> Int
+    [{ affirm rw.level = 2; affirm LinearFuture::spec(f) === Option::Some { value: AsyncOrdWriteSpec<Int> { lockId: rw.lockId, level: 2, origMaxLevel: 0 } }; }]
+    [{ }] ~
+{
+    AsyncOrdWriteAcquired { guard: g, held: h } = blockOn(f);
+    dSet = rw.writeSet(&g, val);
+    v = rw.writeGet(&g);
+    ghost hEnd = rw.writeUnlock(g, ghost h);
+    ghost d = hEnd.finish();
+    return v + dSet;
+};
+
+pW = pageAlloc(4096);
+pR1 = pageAlloc(4096);
+pR2 = pageAlloc(4096);
+dI0 = store32Ord(pW, 0, Ordering::Release);
+dI1 = store32Ord(pR1, 0, Ordering::Release);
+dI2 = store32Ord(pR2, 0, Ordering::Release);
+vt = RawWakerVTable { tag: 8814, cloneFn: noopW, wakeFn: markW, wakeByRefFn: markW, dropFn: noopW };
+cxW = Context::fromWaker(Waker::fromRaw(RawWaker { data: Addr::fromInt(pW), vtable: vt }));
+cxR1 = Context::fromWaker(Waker::fromRaw(RawWaker { data: Addr::fromInt(pR1), vtable: vt }));
+cxR2 = Context::fromWaker(Waker::fromRaw(RawWaker { data: Addr::fromInt(pR2), vtable: vt }));
+
+rw = AsyncOrderedRwLock::new(40, 2);
+// 1. Hold R0
+ghost h0 = Held::empty();
+AsyncOrdReadAcquired { guard: r0, held: h0 } = blockOn(rw.readLockAsync(ghost h0));
+
+// 2. Queue W, then R1 and R2 behind W (blocked by writer fairness!)
+ghost hW = Held::empty();
+ghost hR1 = Held::empty();
+ghost hR2 = Held::empty();
+fW = queueWriter(&rw, &cxW, ghost hW);
+fR1 = queueReader(&rw, &cxR1, ghost hR1);
+fR2 = queueReader(&rw, &cxR2, ghost hR2);
+bothBlocked = if load32Ord(pR1, Ordering::Acquire) = 0 && load32Ord(pR2, Ordering::Acquire) = 0 { 1 } else { 0 };
+
+// 3. Suspend W while R0 is STILL held! Must wake BOTH R1 and R2 in ONE lock acquisition!
+fW2 = Recoverable::suspend(fW);
+w1 = load32Ord(pR1, Ordering::Acquire);
+w2 = load32Ord(pR2, Ordering::Acquire);
+
+// 4. BOTH R1 and R2 acquire while R0 is STILL held!
+v0 = rw.readGet(&r0);
+v1 = finishRead(&rw, fR1);
+v2 = finishRead(&rw, fR2);
+vSum = v0 + v1 + v2;
+
+// 5. Release R0 and resume W!
+ghost h0End = rw.readUnlock(r0, ghost h0);
+ghost d0 = h0End.finish();
+vW = finishWriteSet(&rw, fW2, 99);
+
+df0 = pageFree(pW, 4096);
+df1 = pageFree(pR1, 4096);
+df2 = pageFree(pR2, 4096);
+// bothBlocked=1, w1=1, w2=1, vSum=120, vW=99 -> 1122099
+return bothBlocked * 1000000 + w1 * 100000 + w2 * 10000 + vSum * 100 + vW;
+
+END
+CASE phase5c / rwlock / suspending W1 with W2 still at front preserves writer fairness and keeps R1 blocked until W2 clears
+KIND run-eq
+EXPECT 6
+12030
+
+SOURCE 5358
+import std::task::task { LinearPoll, RawWakerVTable, RawWaker, Waker, Context };
+import std::atomic::atomic { Ordering, load32Ord, store32Ord };
+import std::sys::linux { pageAlloc, pageFree };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedRwLock, AsyncOrderedReadFut, AsyncOrderedWriteFut, AsyncOrdReadAcquired, AsyncOrdWriteAcquired, AsyncOrdReadSpec, AsyncOrdWriteSpec };
+import std::future::future { LinearFuture, Recoverable, blockOn };
+
+fn noopW(data: Addr<Byte>) -> Int { return 0; };
+fn markW(data: Addr<Byte>) -> Int {
+    d = store32Ord(Addr::toInt(data), load32Ord(Addr::toInt(data), Ordering::Acquire) + 1, Ordering::Release);
+    return 0;
+};
+
+fn queueWriter(rw: &AsyncOrderedRwLock<Int>, cx: &Context, ghost h: Held) -> AsyncOrderedWriteFut<Int>
+    [{ affirm h.maxLevel = 0; affirm rw.level = 2; }]
+    [{ affirm LinearFuture::spec(return) === Option::Some { value: AsyncOrdWriteSpec<Int> { lockId: rw.lockId, level: 2, origMaxLevel: 0 } }; }] ~
+{
+    match rw.writeLockAsync(ghost h).pollLinear(cx) {
+        LinearPoll::Pending { next: nf } => { return nf; },
+        LinearPoll::Ready { value: acq } => {
+            AsyncOrdWriteAcquired { guard: g, held: hh } = acq;
+            ghost hb = rw.writeUnlock(g, ghost hh);
+            return rw.writeLockAsync(ghost hb);
+        },
+    };
+};
+
+fn queueReader(rw: &AsyncOrderedRwLock<Int>, cx: &Context, ghost h: Held) -> AsyncOrderedReadFut<Int>
+    [{ affirm h.maxLevel = 0; affirm rw.level = 2; }]
+    [{ affirm LinearFuture::spec(return) === Option::Some { value: AsyncOrdReadSpec<Int> { lockId: rw.lockId, level: 2, origMaxLevel: 0 } }; }] ~
+{
+    match rw.readLockAsync(ghost h).pollLinear(cx) {
+        LinearPoll::Pending { next: nf } => { return nf; },
+        LinearPoll::Ready { value: acq } => {
+            AsyncOrdReadAcquired { guard: g, held: hh } = acq;
+            ghost hb = rw.readUnlock(g, ghost hh);
+            return rw.readLockAsync(ghost hb);
+        },
+    };
+};
+
+fn repollReaderBlocked(rw: &AsyncOrderedRwLock<Int>, f: AsyncOrderedReadFut<Int>, cx: &Context) -> (Int, AsyncOrderedReadFut<Int>)
+    [{ affirm rw.level = 2; affirm LinearFuture::spec(f) === Option::Some { value: AsyncOrdReadSpec<Int> { lockId: rw.lockId, level: 2, origMaxLevel: 0 } }; }]
+    [{ affirm LinearFuture::spec(return.1) === Option::Some { value: AsyncOrdReadSpec<Int> { lockId: rw.lockId, level: 2, origMaxLevel: 0 } }; }] ~
+{
+    match f.pollLinear(cx) {
+        LinearPoll::Pending { next: nf } => { return (1, nf); },
+        LinearPoll::Ready { value: acq } => {
+            AsyncOrdReadAcquired { guard: g, held: hh } = acq;
+            ghost hb = rw.readUnlock(g, ghost hh);
+            return (0, rw.readLockAsync(ghost hb));
+        },
+    };
+};
+
+fn finishRead(rw: &AsyncOrderedRwLock<Int>, f: AsyncOrderedReadFut<Int>) -> Int
+    [{ affirm rw.level = 2; affirm LinearFuture::spec(f) === Option::Some { value: AsyncOrdReadSpec<Int> { lockId: rw.lockId, level: 2, origMaxLevel: 0 } }; }]
+    [{ }] ~
+{
+    AsyncOrdReadAcquired { guard: g, held: h } = blockOn(f);
+    v = rw.readGet(&g);
+    ghost hEnd = rw.readUnlock(g, ghost h);
+    ghost d = hEnd.finish();
+    return v;
+};
+
+fn finishWriteSet(rw: &AsyncOrderedRwLock<Int>, f: AsyncOrderedWriteFut<Int>, val: Int) -> Int
+    [{ affirm rw.level = 2; affirm LinearFuture::spec(f) === Option::Some { value: AsyncOrdWriteSpec<Int> { lockId: rw.lockId, level: 2, origMaxLevel: 0 } }; }]
+    [{ }] ~
+{
+    AsyncOrdWriteAcquired { guard: g, held: h } = blockOn(f);
+    dSet = rw.writeSet(&g, val);
+    v = rw.writeGet(&g);
+    ghost hEnd = rw.writeUnlock(g, ghost h);
+    ghost d = hEnd.finish();
+    return v + dSet;
+};
+
+pW1 = pageAlloc(4096);
+pW2 = pageAlloc(4096);
+pR1 = pageAlloc(4096);
+dI0 = store32Ord(pW1, 0, Ordering::Release);
+dI1 = store32Ord(pW2, 0, Ordering::Release);
+dI2 = store32Ord(pR1, 0, Ordering::Release);
+vt = RawWakerVTable { tag: 8815, cloneFn: noopW, wakeFn: markW, wakeByRefFn: markW, dropFn: noopW };
+cxW1 = Context::fromWaker(Waker::fromRaw(RawWaker { data: Addr::fromInt(pW1), vtable: vt }));
+cxW2 = Context::fromWaker(Waker::fromRaw(RawWaker { data: Addr::fromInt(pW2), vtable: vt }));
+cxR1 = Context::fromWaker(Waker::fromRaw(RawWaker { data: Addr::fromInt(pR1), vtable: vt }));
+
+rw = AsyncOrderedRwLock::new(10, 2);
+ghost h0 = Held::empty();
+AsyncOrdReadAcquired { guard: r0, held: h0 } = blockOn(rw.readLockAsync(ghost h0));
+
+ghost hW1 = Held::empty();
+ghost hW2 = Held::empty();
+ghost hR1 = Held::empty();
+fW1 = queueWriter(&rw, &cxW1, ghost hW1);
+fW2 = queueWriter(&rw, &cxW2, ghost hW2);
+fR1 = queueReader(&rw, &cxR1, ghost hR1);
+
+// Suspend W1: W2 is now at front, so R1 MUST NOT be woken and MUST stay blocked!
+fW1s = Recoverable::suspend(fW1);
+r1WakeAfterW1Suspend = load32Ord(pR1, Ordering::Acquire);
+(r1StillBlocked, fR1b) = repollReaderBlocked(&rw, fR1, &cxR1);
+
+// Release R0 -> W2 acquires and writes 20 -> releases W2 -> R1 acquires and sees 20!
+ghost h0End = rw.readUnlock(r0, ghost h0);
+ghost d0 = h0End.finish();
+vW2 = finishWriteSet(&rw, fW2, 20);
+vR1 = finishRead(&rw, fR1b);
+vW1 = finishWriteSet(&rw, fW1s, 30);
+
+df0 = pageFree(pW1, 4096);
+df1 = pageFree(pW2, 4096);
+df2 = pageFree(pR1, 4096);
+// r1WakeAfterW1Suspend=0, r1StillBlocked=1, vR1=20, vW1=30 -> 12030
+return r1WakeAfterW1Suspend * 100000 + r1StillBlocked * 10000 + vR1 * 100 + vW1 + (vW2 - 20);
+
+END
+CASE phase5c / rwlock / cancel() on queued head writer W while R0 held wakes full reader cohort R1 and R2 and reclaims Held
+KIND run-eq
+EXPECT 6
+11150
+
+SOURCE 3916
+import std::task::task { LinearPoll, RawWakerVTable, RawWaker, Waker, Context };
+import std::atomic::atomic { Ordering, load32Ord, store32Ord };
+import std::sys::linux { pageAlloc, pageFree };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedRwLock, AsyncOrderedReadFut, AsyncOrderedWriteFut, AsyncOrdReadAcquired, AsyncOrdWriteAcquired, AsyncOrdReadSpec, AsyncOrdWriteSpec };
+import std::future::future { LinearFuture, blockOn };
+
+fn noopW(data: Addr<Byte>) -> Int { return 0; };
+fn markW(data: Addr<Byte>) -> Int {
+    d = store32Ord(Addr::toInt(data), load32Ord(Addr::toInt(data), Ordering::Acquire) + 1, Ordering::Release);
+    return 0;
+};
+
+fn queueWriterAt1(rw: &AsyncOrderedRwLock<Int>, cx: &Context, ghost h: Held) -> AsyncOrderedWriteFut<Int>
+    [{ affirm h.maxLevel = 1; affirm rw.level = 4; }]
+    [{ affirm return.ready = false; affirm return.held.maxLevel = 1; }] ~
+{
+    match rw.writeLockAsync(ghost h).pollLinear(cx) {
+        LinearPoll::Pending { next: nf } => { return nf; },
+        LinearPoll::Ready { value: acq } => {
+            AsyncOrdWriteAcquired { guard: g, held: hh } = acq;
+            ghost hb = rw.writeUnlock(g, ghost hh);
+            return rw.writeLockAsync(ghost hb);
+        },
+    };
+};
+
+fn queueReader(rw: &AsyncOrderedRwLock<Int>, cx: &Context, ghost h: Held) -> AsyncOrderedReadFut<Int>
+    [{ affirm h.maxLevel = 0; affirm rw.level = 4; }]
+    [{ affirm LinearFuture::spec(return) === Option::Some { value: AsyncOrdReadSpec<Int> { lockId: rw.lockId, level: 4, origMaxLevel: 0 } }; }] ~
+{
+    match rw.readLockAsync(ghost h).pollLinear(cx) {
+        LinearPoll::Pending { next: nf } => { return nf; },
+        LinearPoll::Ready { value: acq } => {
+            AsyncOrdReadAcquired { guard: g, held: hh } = acq;
+            ghost hb = rw.readUnlock(g, ghost hh);
+            return rw.readLockAsync(ghost hb);
+        },
+    };
+};
+
+fn finishRead(rw: &AsyncOrderedRwLock<Int>, f: AsyncOrderedReadFut<Int>) -> Int
+    [{ affirm rw.level = 4; affirm LinearFuture::spec(f) === Option::Some { value: AsyncOrdReadSpec<Int> { lockId: rw.lockId, level: 4, origMaxLevel: 0 } }; }]
+    [{ }] ~
+{
+    AsyncOrdReadAcquired { guard: g, held: h } = blockOn(f);
+    v = rw.readGet(&g);
+    ghost hEnd = rw.readUnlock(g, ghost h);
+    ghost d = hEnd.finish();
+    return v;
+};
+
+pW = pageAlloc(4096);
+pR1 = pageAlloc(4096);
+pR2 = pageAlloc(4096);
+dI0 = store32Ord(pW, 0, Ordering::Release);
+dI1 = store32Ord(pR1, 0, Ordering::Release);
+dI2 = store32Ord(pR2, 0, Ordering::Release);
+vt = RawWakerVTable { tag: 8816, cloneFn: noopW, wakeFn: markW, wakeByRefFn: markW, dropFn: noopW };
+cxW = Context::fromWaker(Waker::fromRaw(RawWaker { data: Addr::fromInt(pW), vtable: vt }));
+cxR1 = Context::fromWaker(Waker::fromRaw(RawWaker { data: Addr::fromInt(pR1), vtable: vt }));
+cxR2 = Context::fromWaker(Waker::fromRaw(RawWaker { data: Addr::fromInt(pR2), vtable: vt }));
+
+rw = AsyncOrderedRwLock::new(50, 4);
+ghost h0 = Held::empty();
+AsyncOrdReadAcquired { guard: r0, held: h0 } = blockOn(rw.readLockAsync(ghost h0));
+
+ghost hW = Held::at(1);
+ghost hR1 = Held::empty();
+ghost hR2 = Held::empty();
+fW = queueWriterAt1(&rw, &cxW, ghost hW);
+fR1 = queueReader(&rw, &cxR1, ghost hR1);
+fR2 = queueReader(&rw, &cxR2, ghost hR2);
+
+// Cancel W while R0 is held -> wakes BOTH R1 and R2 and returns Held at maxLevel == 1!
+ghost hWBack = fW.cancel();
+affirm hWBack.maxLevel = 1;
+w1 = load32Ord(pR1, Ordering::Acquire);
+w2 = load32Ord(pR2, Ordering::Acquire);
+
+// Both R1 and R2 acquire while R0 is STILL held!
+v0 = rw.readGet(&r0);
+v1 = finishRead(&rw, fR1);
+v2 = finishRead(&rw, fR2);
+tot = v0 + v1 + v2;
+
+ghost h0End = rw.readUnlock(r0, ghost h0);
+ghost hWZ = hWBack.restore(0);
+ghost d0 = h0End.finish();
+ghost dW = hWZ.finish();
+df0 = pageFree(pW, 4096);
+df1 = pageFree(pR1, 4096);
+df2 = pageFree(pR2, 4096);
+// w1=1, w2=1, tot=150 -> 11150
+return w1 * 10000 + w2 * 1000 + tot;
+
+END
+CASE phase5c / mutex / wake-one barrier: timeoutRecover returns A, B registers & completes before A is touched, then A resumes
+KIND run-eq
+EXPECT 7
+100101
+
+SOURCE 2801
+import std::time { Duration };
+import std::thread { Thread };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex, AsyncOrderedLockFut, AsyncOrdMutexAcquired, AsyncOrdLockSpec };
+import std::async::timer { TimerDriver, TimeoutRecoverResult, timeoutRecoverOn };
+import std::future::future { LinearFuture, blockOn };
+
+fn timeoutLockA(drv: &TimerDriver, m: &AsyncOrderedMutex<Int>, ghost hA: Held) -> AsyncOrderedLockFut<Int>
+    [{ affirm hA.maxLevel = 0; affirm m.level = 3; }]
+    [{ affirm LinearFuture::spec(return) === Option::Some { value: AsyncOrdLockSpec<Int> { lockId: m.lockId, level: 3, origMaxLevel: 0 } }; }] ~
+{
+    resA = blockOn(timeoutRecoverOn(drv, Duration::fromMillis(15), m.lockAsync(ghost hA)));
+    match resA {
+        TimeoutRecoverResult::Expired { remaining: rem } => { return rem; },
+        TimeoutRecoverResult::Completed { value: acq } => {
+            AsyncOrdMutexAcquired { guard: gd, held: hd } = acq;
+            ghost hBack = m.unlock(gd, ghost hd);
+            affirm hBack.maxLevel = 0;
+            return m.lockAsync(ghost hBack);
+        },
+        TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: e } => { return rem; },
+    };
+};
+
+fn finishLockA(m: &AsyncOrderedMutex<Int>, f: AsyncOrderedLockFut<Int>) -> Int
+    [{ affirm m.level = 3; affirm LinearFuture::spec(f) === Option::Some { value: AsyncOrdLockSpec<Int> { lockId: m.lockId, level: 3, origMaxLevel: 0 } }; }]
+    [{ }] ~
+{
+    AsyncOrdMutexAcquired { guard: gA, held: hAHeld } = blockOn(f);
+    aVal = m.get(&gA);
+    ghost hAEnd = m.unlock(gA, ghost hAHeld);
+    ghost dHA = hAEnd.finish();
+    return aVal;
+};
+
+drvRes = TimerDriver::start();
+if drvRes is Result::Err { return 0; };
+drv = (drvRes as Result::Ok).value;
+m = AsyncOrderedMutex::new(100, 3);
+ghost hHold = Held::empty();
+AsyncOrdMutexAcquired { guard: gHold, held: hHold } = blockOn(m.lockAsync(ghost hHold));
+
+// 1. A queues on held ordered mutex, timeoutRecover expires and returns suspended A.
+ghost hA = Held::empty();
+remA = timeoutLockA(&drv, &m, ghost hA);
+
+// 2. B registers & parks on another thread; unlock MUST wake B BEFORE touching remA!
+mB = m.clone();
+tB = Thread::spawn(move fn(self) -> Int ~ {
+    ghost hB = Held::empty();
+    AsyncOrdMutexAcquired { guard: gb, held: hB } = blockOn(mB.lockAsync(ghost hB));
+    val = mB.get(&gb);
+    dSet = mB.set(&gb, val + 1);
+    ghost hBEnd = mB.unlock(gb, ghost hB);
+    ghost dHB = hBEnd.finish();
+    return val;
+});
+dSleep = std::time::sleep(Duration::fromMillis(15));
+ghost hHoldEnd = m.unlock(gHold, ghost hHold);
+ghost dHH = hHoldEnd.finish();
+bVal = tB.join();
+
+// 3. Now resume suspended A -> acquires and sees 101!
+aVal = finishLockA(&m, remA);
+dSh = drv.shutdown();
+// bVal=100, aVal=101 -> 100101
+return bVal * 1000 + aVal;
+
+END
+CASE phase5c / mutex / selected-handoff racing suspend + pollStep ready=true suspend releases runtime lock cleanly
+KIND run-eq
+EXPECT 6
+10187
+
+SOURCE 4046
+import std::task::task { LinearPoll, RawWakerVTable, RawWaker, Waker, Context };
+import std::atomic::atomic { Ordering, load32Ord, store32Ord };
+import std::sys::linux { pageAlloc, pageFree };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex, AsyncOrderedLockFut, AsyncOrdMutexAcquired, AsyncOrdLockSpec };
+import std::future::future { LinearFuture, Recoverable, blockOn };
+
+fn noopW(data: Addr<Byte>) -> Int { return 0; };
+fn markW(data: Addr<Byte>) -> Int {
+    d = store32Ord(Addr::toInt(data), load32Ord(Addr::toInt(data), Ordering::Acquire) + 1, Ordering::Release);
+    return 0;
+};
+
+fn testPollStepSuspendReleases(m: &AsyncOrderedMutex<Int>, cx: &Context) -> Int
+    [{ affirm m.level = 2; }]
+    [{ }] ~
+{
+    ghost hPre = Held::empty();
+    fPre = m.lockAsync(ghost hPre);
+    fPre = fPre.pollStep(cx);
+    fPre = Recoverable::suspend(fPre);
+    // suspend statically guarantees ready=false and preserves held.maxLevel=0!
+    ghost hPreBack = fPre.cancel();
+    ghost dPre = hPreBack.finish();
+    return 0;
+};
+
+fn queueMutex(m: &AsyncOrderedMutex<Int>, cx: &Context, ghost h: Held) -> AsyncOrderedLockFut<Int>
+    [{ affirm h.maxLevel = 0; affirm m.level = 2; }]
+    [{ affirm LinearFuture::spec(return) === Option::Some { value: AsyncOrdLockSpec<Int> { lockId: m.lockId, level: 2, origMaxLevel: 0 } }; }] ~
+{
+    match m.lockAsync(ghost h).pollLinear(cx) {
+        LinearPoll::Pending { next: nf } => { return nf; },
+        LinearPoll::Ready { value: acq } => {
+            AsyncOrdMutexAcquired { guard: g, held: hh } = acq;
+            ghost hb = m.unlock(g, ghost hh);
+            return m.lockAsync(ghost hb);
+        },
+    };
+};
+
+fn finishBump(m: &AsyncOrderedMutex<Int>, f: AsyncOrderedLockFut<Int>, delta: Int) -> Int
+    [{ affirm m.level = 2; affirm LinearFuture::spec(f) === Option::Some { value: AsyncOrdLockSpec<Int> { lockId: m.lockId, level: 2, origMaxLevel: 0 } }; }]
+    [{ }] ~
+{
+    AsyncOrdMutexAcquired { guard: g, held: h } = blockOn(f);
+    v = m.get(&g);
+    dS = m.set(&g, v + delta);
+    ghost hEnd = m.unlock(g, ghost h);
+    ghost d = hEnd.finish();
+    return v + dS;
+};
+
+pA = pageAlloc(4096);
+pB = pageAlloc(4096);
+dI1 = store32Ord(pA, 0, Ordering::Release);
+dI2 = store32Ord(pB, 0, Ordering::Release);
+vt = RawWakerVTable { tag: 8811, cloneFn: noopW, wakeFn: markW, wakeByRefFn: markW, dropFn: noopW };
+cxA = Context::fromWaker(Waker::fromRaw(RawWaker { data: Addr::fromInt(pA), vtable: vt }));
+cxB = Context::fromWaker(Waker::fromRaw(RawWaker { data: Addr::fromInt(pB), vtable: vt }));
+
+m = AsyncOrderedMutex::new(7, 2);
+
+// Soundness check: legacy pollStep acquires runtime lock (ready=true); Recoverable::suspend MUST
+// unlock the runtime lock and return a dormant future (ready=false) so another waiter acquires!
+dPreOk = testPollStepSuspendReleases(&m, &cxA);
+
+// Now hold m, queue A then B behind it: wq = [A, B]
+ghost hHold = Held::empty();
+AsyncOrdMutexAcquired { guard: gHold, held: hHold } = blockOn(m.lockAsync(ghost hHold));
+ghost hA = Held::empty();
+ghost hB = Held::empty();
+fA = queueMutex(&m, &cxA, ghost hA);
+fB = queueMutex(&m, &cxB, ghost hB);
+
+// Unlock pops A (wq = [B]) and fires A's old waker (pA == 1, pB == 0)!
+ghost hHoldEnd = m.unlock(gHold, ghost hHold);
+ghost dHH = hHoldEnd.finish();
+wakesABefore = load32Ord(pA, Ordering::Acquire);
+wakesBBefore = load32Ord(pB, Ordering::Acquire);
+
+// BEFORE A polls again, A is suspended! A sees AlreadyPopped && !locked -> hands baton to B (pB == 1)!
+fA2 = Recoverable::suspend(fA);
+// Repeated suspend is a clean no-op!
+fA3 = Recoverable::suspend(fA2);
+wakesBAfter = load32Ord(pB, Ordering::Acquire);
+
+// B acquires and completes BEFORE touching fA3 again!
+vB = finishBump(&m, fB, 10);
+// Resume fA3 with a fresh waker -> acquires and sees 17!
+vA = finishBump(&m, fA3, 0);
+
+df1 = pageFree(pA, 4096);
+df2 = pageFree(pB, 4096);
+// wakesABefore=1, wakesBBefore=0, wakesBAfter=1, vB=7, vA=17, dPreOk=0 -> 10187
+return wakesABefore * 10000 + wakesBBefore * 1000 + wakesBAfter * 100 + vB * 10 + vA + dPreOk;
+
+END
+CASE phase5c / cancellation / immediateCleanup as ready LinearFuture + multi-step async linear cleanup driven to completion
+KIND run-eq
+EXPECT 4
+142
+
+SOURCE 1204
+import std::task::task { LinearPoll, Context };
+import std::future::future { LinearFuture, blockOn };
+import std::async::ordered { immediateCleanup };
+
+linear struct Lease { pub id: Int };
+impl Lease {
+    fn close(self: Self) -> Int {
+        Lease { id: id } = self;
+        return id;
+    };
+};
+
+// Multi-step async linear cleanup future that MUST be driven to completion (non-Drop).
+linear struct AsyncLeaseCleanup {
+    lease: Lease,
+    stepsLeft: Int,
+};
+
+impl LinearFuture for AsyncLeaseCleanup {
+    type Output = Int;
+    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<Int, Self> [{ }] [{ }] {
+        AsyncLeaseCleanup { lease: l, stepsLeft: rem } = self;
+        if rem > 0 {
+            d = cx.wakeByRef();
+            return LinearPoll::Pending { next: AsyncLeaseCleanup { lease: l, stepsLeft: rem - 1 } };
+        };
+        return LinearPoll::Ready { value: l.close() };
+    };
+};
+
+// 1. Immediate cleanup modeled as immediately-ready LinearFuture (`Ready<T>`)
+l1 = blockOn(immediateCleanup(Lease { id: 100 }));
+v1 = l1.close();
+
+// 2. Multi-step async linear cleanup driven to completion
+v2 = blockOn(AsyncLeaseCleanup { lease: Lease { id: 42 }, stepsLeft: 3 });
+
+return v1 + v2;
+
+END
+CASE phase5c / cancellation / refusal: discarding an async linear cleanup future is rejected
+KIND check-fail
+EXPECT 6
+linear
+SOURCE 752
+import std::task::task { LinearPoll, Context };
+import std::future::future { LinearFuture };
+
+linear struct Lease { pub id: Int };
+linear struct AsyncLeaseCleanup {
+    lease: Lease,
+    stepsLeft: Int,
+};
+
+impl LinearFuture for AsyncLeaseCleanup {
+    type Output = Int;
+    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<Int, Self> [{ }] [{ }] {
+        AsyncLeaseCleanup { lease: l, stepsLeft: rem } = self;
+        if rem > 0 {
+            d = cx.wakeByRef();
+            return LinearPoll::Pending { next: AsyncLeaseCleanup { lease: l, stepsLeft: rem - 1 } };
+        };
+        Lease { id: id } = l;
+        return LinearPoll::Ready { value: id };
+    };
+};
+
+cleanup = AsyncLeaseCleanup { lease: Lease { id: 7 }, stepsLeft: 2 };
+return 0;
+
+END
+CASE phase5c / cancellation / cleanup failure returns CancelCleanupResult::Retry with unresolved linear resource for retry
+KIND run-eq
+EXPECT 3
+88
+
+SOURCE 1562
+import std::task::task { LinearPoll, Context };
+import std::future::future { LinearFuture, blockOn };
+import std::async::ordered { CancelCleanupResult };
+
+linear struct Handle { pub code: Int };
+impl Handle {
+    fn finalize(self: Self) -> Int {
+        Handle { code: c } = self;
+        return c;
+    };
+};
+
+linear struct FallibleCleanup {
+    handle: Handle,
+    failFirst: Bool,
+    steps: Int,
+};
+
+impl LinearFuture for FallibleCleanup {
+    type Output = CancelCleanupResult<Int, Handle>;
+    fn pollLinear(self: Self, cx: &Context) -> LinearPoll<CancelCleanupResult<Int, Handle>, Self> [{ }] [{ }] {
+        FallibleCleanup { handle: h, failFirst: ff, steps: st } = self;
+        if st > 0 {
+            d = cx.wakeByRef();
+            return LinearPoll::Pending { next: FallibleCleanup { handle: h, failFirst: ff, steps: st - 1 } };
+        };
+        if ff {
+            return LinearPoll::Ready { value: CancelCleanupResult::Retry { remaining: h } };
+        };
+        return LinearPoll::Ready { value: CancelCleanupResult::Cleaned { value: h.finalize() } };
+    };
+};
+
+r1 = blockOn(FallibleCleanup { handle: Handle { code: 88 }, failFirst: true, steps: 1 });
+out = match r1 {
+    CancelCleanupResult::Cleaned { value: v } => v,
+    CancelCleanupResult::Retry { remaining: h } => {
+        r2 = blockOn(FallibleCleanup { handle: h, failFirst: false, steps: 1 });
+        match r2 {
+            CancelCleanupResult::Cleaned { value: v2 } => v2,
+            CancelCleanupResult::Retry { remaining: h2 } => h2.finalize(),
+        }
+    },
+};
+return out;
+
+END
+CASE phase5c / cancellation / raceCancel returns strictly Completed or Cancelled (never both) while preserving AsyncOrderedMutex spec
+KIND run-eq
+EXPECT 4
+135
+
+SOURCE 2148
+import std::future::future { Pending, ready, pending, blockOn };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex, AsyncOrdMutexAcquired, CancelRaceOutcome, raceCancel };
+
+fn runCompletedRace(m: &AsyncOrderedMutex<Int>) -> Int [{ affirm m.level = 5; }] [{ }] ~ {
+    ghost h1 = Held::at(2);
+    let neverSig: Pending<Int> = pending();
+    rComp = raceCancel(m.lockAsync(ghost h1), neverSig);
+    match rComp {
+        CancelRaceOutcome::Completed { value: acq } => {
+            AsyncOrdMutexAcquired { guard: g, held: hHeld } = acq;
+            v = m.get(&g);
+            ghost hBack = m.unlock(g, ghost hHeld);
+            affirm hBack.maxLevel = 2;
+            ghost hZ = hBack.restore(0);
+            ghost dZ = hZ.finish();
+            return v;
+        },
+        CancelRaceOutcome::Cancelled { recovered: rem } => {
+            ghost hBack = rem.cancel();
+            affirm hBack.maxLevel = 2;
+            ghost hZ = hBack.restore(0);
+            ghost dZ = hZ.finish();
+            return 0;
+        },
+    };
+};
+
+fn runCancelledRace(m: &AsyncOrderedMutex<Int>) -> Int [{ affirm m.level = 5; }] [{ }] ~ {
+    ghost h2 = Held::at(2);
+    rCan = raceCancel(m.lockAsync(ghost h2), ready(0));
+    match rCan {
+        CancelRaceOutcome::Cancelled { recovered: rem } => {
+            ghost hBack = rem.cancel();
+            affirm hBack.maxLevel = 2;
+            ghost hZ = hBack.restore(0);
+            ghost dZ = hZ.finish();
+            return 100;
+        },
+        CancelRaceOutcome::Completed { value: acq } => {
+            AsyncOrdMutexAcquired { guard: g, held: hHeld } = acq;
+            ghost hBack = m.unlock(g, ghost hHeld);
+            ghost hZ = hBack.restore(0);
+            ghost dZ = hZ.finish();
+            return 0;
+        },
+    };
+};
+
+m = AsyncOrderedMutex::new(35, 5);
+v1 = runCompletedRace(&m);
+
+ghost hHold = Held::empty();
+AsyncOrdMutexAcquired { guard: gHold, held: hHold } = blockOn(m.lockAsync(ghost hHold));
+v2 = runCancelledRace(&m);
+ghost hHoldEnd = m.unlock(gHold, ghost hHold);
+ghost dHH = hHoldEnd.finish();
+// v1=35 (Completed), v2=100 (Cancelled) -> 135
+return v1 + v2;
+
+END
+CASE phase5c / refusal / double recovery: using consumed AsyncOrderedLockFut twice is rejected
+KIND check-fail
+EXPECT 4
+used
+SOURCE 385
+import std::future::future { Recoverable };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex };
+
+m = AsyncOrderedMutex::new(10, 1);
+ghost h0 = Held::empty();
+f = m.lockAsync(ghost h0);
+f1 = Recoverable::suspend(f);
+f2 = Recoverable::suspend(f);
+ghost h1 = f1.cancel();
+ghost h2 = f2.cancel();
+ghost d1 = h1.finish();
+ghost d2 = h2.finish();
+return 0;
+
+END
+CASE phase5c / refusal / dropping abandoned loser from race is rejected
+KIND check-fail
+EXPECT 6
+linear
+SOURCE 632
+import std::future::future { ready, blockOn };
+import std::async::combinators { RaceResult, race };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex, AsyncOrdMutexAcquired };
+
+m = AsyncOrderedMutex::new(10, 1);
+ghost h0 = Held::empty();
+r = blockOn(race(ready(1), m.lockAsync(ghost h0)));
+match r {
+    RaceResult::Left { value: v, remaining: rem } => {
+        return v;
+    },
+    RaceResult::Right { value: acq, remaining: rem } => {
+        AsyncOrdMutexAcquired { guard: g, held: h1 } = acq;
+        ghost h2 = m.unlock(g, ghost h1);
+        ghost d = h2.finish();
+        return 0;
+    },
+};
+
+END
+CASE phase5c / refusal / dropping abandoned loser from timeoutRecover is rejected
+KIND check-fail
+EXPECT 6
+linear
+SOURCE 861
+import std::time { Duration };
+import std::future::future { blockOn };
+import std::async::timer { TimeoutRecoverResult, timeoutRecover };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex, AsyncOrdMutexAcquired };
+
+m = AsyncOrderedMutex::new(10, 1);
+ghost h0 = Held::empty();
+r = blockOn(timeoutRecover(Duration::fromMillis(10), m.lockAsync(ghost h0)));
+match r {
+    TimeoutRecoverResult::Completed { value: acq } => {
+        AsyncOrdMutexAcquired { guard: g, held: h1 } = acq;
+        ghost h2 = m.unlock(g, ghost h1);
+        ghost d = h2.finish();
+        return 1;
+    },
+    TimeoutRecoverResult::Expired { remaining: rem } => {
+        return 2;
+    },
+    TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: e } => {
+        ghost h1 = rem.cancel();
+        ghost d = h1.finish();
+        return 3;
+    },
+};
+
+END
+CASE phase5c / refusal / calling cancel() when ready=true after pollStep on AsyncOrderedLockFut is rejected
+KIND check-fail
+EXPECT 15
+Could not prove
+SOURCE 420
+import std::task::task { Waker, Context };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex };
+
+m = AsyncOrderedMutex::new(10, 1);
+cx = Context::fromWaker(Waker::noop());
+ghost h0 = Held::empty();
+f = m.lockAsync(ghost h0);
+f = f.pollStep(&cx);
+if f.ready {
+    ghost h1 = f.cancel();
+    ghost d = h1.finish();
+    return 1;
+};
+ghost h2 = f.cancel();
+ghost d2 = h2.finish();
+return 0;
+
+END
+CASE phase5c / refusal / calling cancel() when ready=true after pollStep on AsyncOrderedWriteFut is rejected
+KIND check-fail
+EXPECT 15
+Could not prove
+SOURCE 429
+import std::task::task { Waker, Context };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedRwLock };
+
+rw = AsyncOrderedRwLock::new(10, 1);
+cx = Context::fromWaker(Waker::noop());
+ghost h0 = Held::empty();
+f = rw.writeLockAsync(ghost h0);
+f = f.pollStep(&cx);
+if f.ready {
+    ghost h1 = f.cancel();
+    ghost d = h1.finish();
+    return 1;
+};
+ghost h2 = f.cancel();
+ghost d2 = h2.finish();
+return 0;
+
+END
+CASE phase5c / refusal / AsyncOrderedLockFut<AsyncRecvFut<Int>> does not implement Recoverable (T: Dormant)
+KIND check-fail
+EXPECT 42
+to implement std$future$future$Recoverable
+SOURCE 472
+import std::time { Duration };
+import std::future::future { blockOn };
+import std::async::channel { AsyncChannel, AsyncRecvFut };
+import std::async::timer { timeoutRecover };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex };
+
+let ch: AsyncChannel<Int> = AsyncChannel::bounded(1);
+m = AsyncOrderedMutex::new(ch.recv(), 1);
+ghost h0 = Held::empty();
+r = blockOn(timeoutRecover(Duration::fromMillis(10), m.lockAsync(ghost h0)));
+return 0;
+
+END
+CASE phase5c / refusal / AsyncOrderedReadFut<AsyncRecvFut<Int>> does not implement Recoverable (T: Dormant)
+KIND check-fail
+EXPECT 42
+to implement std$future$future$Recoverable
+SOURCE 480
+import std::time { Duration };
+import std::future::future { blockOn };
+import std::async::channel { AsyncChannel, AsyncRecvFut };
+import std::async::timer { timeoutRecover };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedRwLock };
+
+let ch: AsyncChannel<Int> = AsyncChannel::bounded(1);
+rw = AsyncOrderedRwLock::new(ch.recv(), 1);
+ghost h0 = Held::empty();
+r = blockOn(timeoutRecover(Duration::fromMillis(10), rw.readLockAsync(ghost h0)));
+return 0;
+
+END
+CASE phase5c / refusal / mutating sealed AsyncOrderedLockFut.held.maxLevel is rejected
+KIND check-fail
+EXPECT 15
+Could not prove
+SOURCE 250
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex };
+
+m = AsyncOrderedMutex::new(10, 5);
+ghost h0 = Held::at(2);
+f = m.lockAsync(ghost h0);
+f.held.maxLevel = 0;
+ghost h1 = f.cancel();
+ghost d = h1.finish();
+return 0;
+
+END
+CASE phase5c / refusal / mutating sealed AsyncOrderedMutexGuard.prev.value is rejected
+KIND check-fail
+EXPECT 15
+Could not prove
+SOURCE 373
+import std::future::future { blockOn };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex, AsyncOrdMutexAcquired };
+
+m = AsyncOrderedMutex::new(10, 5);
+ghost h0 = Held::at(2);
+AsyncOrdMutexAcquired { guard: g, held: h1 } = blockOn(m.lockAsync(ghost h0));
+g.prev.value = 0;
+ghost h2 = m.unlock(g, ghost h1);
+ghost d = h2.finish();
+return 0;
+
+END
+CASE phase5c / mutex / wake-one barrier with cancel: timeoutRecover returns A, B completes before A is touched, then A cancels to reclaim Held
+KIND run-eq
+EXPECT 6
+10002
+
+SOURCE 2336
+import std::time { Duration };
+import std::thread { Thread };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedMutex, AsyncOrderedLockFut, AsyncOrdMutexAcquired, AsyncOrdLockSpec };
+import std::async::timer { TimerDriver, TimeoutRecoverResult, timeoutRecoverOn };
+import std::future::future { LinearFuture, blockOn };
+
+fn timeoutLockAAt2(drv: &TimerDriver, m: &AsyncOrderedMutex<Int>, ghost hA: Held) -> AsyncOrderedLockFut<Int>
+    [{ affirm hA.maxLevel = 2; affirm m.level = 5; }]
+    [{ affirm LinearFuture::spec(return) === Option::Some { value: AsyncOrdLockSpec<Int> { lockId: m.lockId, level: 5, origMaxLevel: 2 } }; affirm return.ready = false; affirm return.held.maxLevel = 2; }] ~
+{
+    resA = blockOn(timeoutRecoverOn(drv, Duration::fromMillis(15), m.lockAsync(ghost hA)));
+    match resA {
+        TimeoutRecoverResult::Expired { remaining: rem } => { return rem; },
+        TimeoutRecoverResult::Completed { value: acq } => {
+            AsyncOrdMutexAcquired { guard: gd, held: hd } = acq;
+            ghost hBack = m.unlock(gd, ghost hd);
+            affirm hBack.maxLevel = 2;
+            return m.lockAsync(ghost hBack);
+        },
+        TimeoutRecoverResult::TimerUnavailable { remaining: rem, err: e } => { return rem; },
+    };
+};
+
+drvRes = TimerDriver::start();
+if drvRes is Result::Err { return 0; };
+drv = (drvRes as Result::Ok).value;
+m = AsyncOrderedMutex::new(100, 5);
+ghost hHold = Held::empty();
+AsyncOrdMutexAcquired { guard: gHold, held: hHold } = blockOn(m.lockAsync(ghost hHold));
+
+ghost hA = Held::at(2);
+remA = timeoutLockAAt2(&drv, &m, ghost hA);
+
+// B acquires & completes BEFORE touching remA!
+mB = m.clone();
+tB = Thread::spawn(move fn(self) -> Int ~ {
+    ghost hB = Held::empty();
+    AsyncOrdMutexAcquired { guard: gb, held: hB } = blockOn(mB.lockAsync(ghost hB));
+    val = mB.get(&gb);
+    ghost hBEnd = mB.unlock(gb, ghost hB);
+    ghost dHB = hBEnd.finish();
+    return val;
+});
+dSleep = std::time::sleep(Duration::fromMillis(15));
+ghost hHoldEnd = m.unlock(gHold, ghost hHold);
+ghost dHH = hHoldEnd.finish();
+bVal = tB.join();
+
+// Now A explicitly cancels and reclaims original Held at maxLevel == 2!
+ghost hABack = remA.cancel();
+affirm hABack.maxLevel = 2;
+ghost hAZ = hABack.restore(0);
+ghost dHA = hAZ.finish();
+dSh = drv.shutdown();
+return bVal * 100 + 2;
+
+END
+CASE phase5c / rwlock / pollStep ready=true suspend releases runtime read and write locks cleanly
+KIND run-eq
+EXPECT 3
+42
+
+SOURCE 1125
+import std::task::task { Waker, Context };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedRwLock, AsyncOrdWriteAcquired };
+import std::future::future { Recoverable, blockOn };
+
+rw = AsyncOrderedRwLock::new(40, 2);
+cx = Context::fromWaker(Waker::noop());
+
+// 1. pollStep acquires read lock (ready=true), suspend releases it cleanly so a writer can acquire!
+ghost hR = Held::empty();
+fR = rw.readLockAsync(ghost hR).pollStep(&cx);
+fR = Recoverable::suspend(fR);
+ghost hRBack = fR.cancel();
+ghost dR = hRBack.finish();
+
+// 2. pollStep acquires write lock (ready=true), suspend releases it cleanly so another writer acquires!
+ghost hW = Held::empty();
+fW = rw.writeLockAsync(ghost hW).pollStep(&cx);
+fW = Recoverable::suspend(fW);
+ghost hWBack = fW.cancel();
+ghost dW = hWBack.finish();
+
+// 3. Fresh write lock succeeds without deadlock and updates value!
+ghost h2 = Held::empty();
+AsyncOrdWriteAcquired { guard: g, held: h2 } = blockOn(rw.writeLockAsync(ghost h2));
+dS = rw.writeSet(&g, 42);
+v = rw.writeGet(&g);
+ghost hEnd = rw.writeUnlock(g, ghost h2);
+ghost dEnd = hEnd.finish();
+return v + dS;
+
+END
+CASE phase5c / refusal / AsyncOrderedWriteFut<AsyncRecvFut<Int>> does not implement Recoverable (T: Dormant)
+KIND check-fail
+EXPECT 42
+to implement std$future$future$Recoverable
+SOURCE 481
+import std::time { Duration };
+import std::future::future { blockOn };
+import std::async::channel { AsyncChannel, AsyncRecvFut };
+import std::async::timer { timeoutRecover };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedRwLock };
+
+let ch: AsyncChannel<Int> = AsyncChannel::bounded(1);
+rw = AsyncOrderedRwLock::new(ch.recv(), 1);
+ghost h0 = Held::empty();
+r = blockOn(timeoutRecover(Duration::fromMillis(10), rw.writeLockAsync(ghost h0)));
+return 0;
+
+END
+CASE phase5c / refusal / calling cancel() when ready=true after pollStep on AsyncOrderedReadFut is rejected
+KIND check-fail
+EXPECT 15
+Could not prove
+SOURCE 428
+import std::task::task { Waker, Context };
+import std::sync::ordered { Held };
+import std::async::ordered { AsyncOrderedRwLock };
+
+rw = AsyncOrderedRwLock::new(10, 1);
+cx = Context::fromWaker(Waker::noop());
+ghost h0 = Held::empty();
+f = rw.readLockAsync(ghost h0);
+f = f.pollStep(&cx);
+if f.ready {
+    ghost h1 = f.cancel();
+    ghost d = h1.finish();
+    return 1;
+};
+ghost h2 = f.cancel();
+ghost d2 = h2.finish();
+return 0;
+
+END
