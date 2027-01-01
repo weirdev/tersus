@@ -26,7 +26,9 @@ pub import elaborate::common::common {
     isNonTypeKind,
     joinWith,
     parseIntCount,
-    pushStrLit
+    pushStrLit,
+    pushStr,
+    catStr2S
 };
 pub import elaborate::elabstate {
     numberOf,
@@ -284,7 +286,20 @@ pub import elaborate::elabstate {
     notModelledStr,
     failInStr,
     typeErrorInStr,
-    rParamS
+    rParamS,
+    boundsListHasQuant,
+    stateWhereHasQuant,
+    traitHasQuantSuperGo,
+    pushTyCanonLts,
+    quantBoundCanonKey,
+    mkBound,
+    mkBoundSelf,
+    addTySimple,
+    pushCanonNameList,
+    pushCanonFnType,
+    fnTraitCanonKey,
+    fnTraitConflicts,
+    paramTyIn
 };
 import elaborate::elabstate {
     StatusOk,
@@ -329,10 +344,13 @@ pub import elaborate::statenorm {
     traitDeclaresConst,
     traitHasSuperInState,
     traitImpliesDropInState,
-    tyContainsVar
+    tyContainsVar,
+    noRefInState,
+    matchQuantArgInState,
+    checkImplQuantBoundsInState
 };
 import elaborate::statenorm { staticRulesCheck };
-
+import elaborate::traits { unknownIn };
 fn newState() -> St ~ {
     return St {
         nodes: [], tys: initialSingletons(), subst: HashMap::new(), sizeSubst: HashMap::new(), regionSubst: HashMap::new(), lifetimeSubst: HashMap::new(), next: 0, localNames: HashMap::new(), rewrittenNodes: [], trialRound: false, trialLent: false, coverageTrial: [], trialTypes: [], trialCtors: [], trialFns: [],
@@ -1523,6 +1541,15 @@ fn unifyTyArgsN(st: St, x: Int, y: Int, n: Int, args: Bool) -> St ~ {
     st.ok = true;
     return st;
 };
+@noinline
+fn projTyIn(st: &mut St, selfTy: Int, traitName: String, traitDef: Int, traitArgs: List<Int>, assoc: String, assocArgs: List<Int>) -> Int writes(st) ~ {
+    allArgs = [selfTy];
+    for a in &traitArgs { allArgs.push(a); };
+    for a in &assocArgs { allArgs.push(a); };
+    dAt9 = addTyIn(st, Ty { kind: TyKind::Proj, name: assoc, args: allArgs, n: traitDef, flag: false, sizes: [intText(size(&traitArgs))], types: [traitName] });
+    st.hasProjections = true;
+    return st.ty;
+};
 fn normalizeSize(st: St, s: Int) -> St ~ {
     dNs = normalizeSizeIn(&mut st, s);
     return st;
@@ -1555,6 +1582,43 @@ fn drainPendingProjs(st: St) -> St ~ {
             };
         };
         if !progressed { round = 16; } else { round = round + 1; };
+    };
+    return st;
+};
+
+// The projection equations of a call in a body with higher-ranked bounds that wait on lifetimes alone. A projection of a
+// type parameter reduces no further, so it equals another only at the same arguments, which decides the lifetimes.
+fn settleLifetimeProjs(st: St) -> St ~ {
+    if size(&st.pendingProjEqs) = 0 || size(&st.defState.activeQuantBounds) = 0 { return st; };
+    round = 0;
+    going = true;
+    while going && size(&st.pendingProjEqs) > 0 && round < 64 [{ affirm round >= 0; }] ~ {
+        round = round + 1;
+        st = drainPendingProjs(st);
+        if st.status != StatusOk { return st; };
+        todo = mem::replace(&mut st.pendingProjEqs, []);
+        let kept: List<ProjEq> = [];
+        going = false;
+        for pe in &todo {
+            if unknownIn(&st, pe.lhs) || unknownIn(&st, pe.rhs) {
+                kept.push(clone(pe));
+            } else {
+                going = true;
+                x = tyAt(&st, resolve(&st, pe.lhs));
+                y = tyAt(&st, resolve(&st, pe.rhs));
+                same = x.kind = TyKind::Proj && y.kind = TyKind::Proj && x.name = y.name && x.types = y.types && size(&x.args) = size(&y.args);
+                if same {
+                    st = unifyTyArgsN(st, resolve(&st, pe.lhs), resolve(&st, pe.rhs), size(&x.args), true);
+                };
+                if !same || !st.ok {
+                    return typeError(st, catStrings(catStrS("associated type mismatch: ", render(&st, pe.lhs)), catStrS(" != ", render(&st, pe.rhs))));
+                };
+            };
+        };
+        for pe in &kept { st.pendingProjEqs.push(clone(pe)); };
+    };
+    if going && size(&st.pendingProjEqs) > 0 {
+        return typeErrorStr(st, "an associated type nests too deeply to compare");
     };
     return st;
 };

@@ -143,7 +143,12 @@ import elaborate::records {
     signatureOf,
     superTraitRefsChecked
 };
-import elaborate::refs { putRefResult, refResultIndex, traitResultFrom };
+import elaborate::refs {
+    putRefResult,
+    refResultIndex,
+    traitResultFrom,
+    putRefResultIn
+};
 import elaborate::resolve {
     Line,
     Pkg,
@@ -163,7 +168,9 @@ import elaborate::rewrite {
     storageBound
 };
 import elaborate::snapshot { readBytes };
-import elaborate::state { emptyBoundCallTable, fnTraitKindTag,
+import elaborate::state {
+    emptyBoundCallTable,
+    fnTraitKindTag,
     newState,
     resolve,
     tyAt,
@@ -240,8 +247,12 @@ import elaborate::state { emptyBoundCallTable, fnTraitKindTag,
     takeQuantBoundsOut,
     typeError,
     notModelledStr,
-    rParamS
+    rParamS,
+    fnTraitConflicts,
+    rParamIn,
+    typeErrorStrS
 };
+import elaborate::state { quantBoundCanonKey };
 import elaborate::traits {
     asyncSpecPredSpec,
     argListOfIn,
@@ -267,7 +278,8 @@ import elaborate::traits {
     selfOf,
     boundsWithQuantOf,
     validateLoadedDropProvider,
-    wherePredsWithQuantOf
+    wherePredsWithQuantOf,
+    isFnTrait
 };
 import elaborate::units { answerLoad, answerLoadWith, answerLoadWithCache };
 import elaborate::wire {
@@ -282,7 +294,6 @@ import elaborate::wire {
     wireValidateBindings,
     wireWrapInterface
 };
-
 // The elaborator written in Tersus: a `tersus-elaborate 1` request on standard input, a `tersus-elaborated 1`
 // response on standard output (AST_DATA.md). It answers `unmodelled` for what it does not handle yet.
 
@@ -612,6 +623,14 @@ fn loadInterfaceDefs(st: St, nodes: &List<AstNode>, defsNode: Int) -> St ~ {
     return st;
 };
 
+fn pushQuantBoundUnique(st: &St, out: &mut List<QuantBoundInfo>, wqb: &QuantBoundInfo) -> Int writes(out) ~ {
+    wk = quantBoundCanonKey(st, wqb);
+    for qi in 0..size(out) {
+        if qi < size(out) && quantBoundCanonKey(st, &get(*out, qi)) = wk { return 0; };
+    };
+    out.push(clone(*wqb));
+    return 0;
+};
 fn normalizeLoadedBounds<'a>(st: &mut St, typeParams: &List<String>, bounds: List<BoundInfo>, dropCap: &String, skipSelfDefault: Bool, wherePrefix: Str<'a>, whereName: &String) -> List<BoundInfo> writes(st) ~ {
     hasQ = false;
     hasDrop = false;
@@ -702,10 +721,11 @@ fn loadInterfaceTemplates(st: St, nodes: &List<AstNode>, templatesNode: Int, bas
                     if isLifetimeParamName(s) { tmLtScope.push(clone(s)); };
                 };
                 if size(tmRegName.bytes) > 0 {
-                    st = rParam(st, tmRegName);
+                    dInTmp = rParamIn(&mut st, tmRegName);
                     p9v4 = st.ty; st.currentRegion = p9v4;
                 };
                 outerTmLt = mem::replace(&mut st.lifetimeScope, tmLtScope);
+                if name.contains("::") { st.lifetimeScope = []; };
                 st = boundsWithQuantOf(st, base +| tme.bs);
                 if st.status != 0 { st.lifetimeScope = outerTmLt; st.currentRegion = outerTmReg; return st; };
                 bounds = takeBoundsOut(&mut st);
@@ -735,7 +755,7 @@ fn loadInterfaceTemplates(st: St, nodes: &List<AstNode>, templatesNode: Int, bas
                     };
                     for we in &st.boundsRes.projEqs { tEqs.push(clone(we)); };
                     for wc in &st.boundsRes.constEqs { tConstEqs.push(clone(wc)); };
-                    for wqb in &st.defState.quantBoundsOut { tQBounds.push(clone(wqb)); };
+                    for wqb in &st.defState.quantBoundsOut { dPq = pushQuantBoundUnique(&st, &mut tQBounds, wqb); };
                 };
                 st.lifetimeScope = outerTmLt;
                 st.currentRegion = outerTmReg;
@@ -1032,7 +1052,7 @@ fn loadInterfaceImplBounds(st: St, nodes: &List<AstNode>, implBoundsNode: Int, b
                             for wb in &st.boundsRes.bounds { bounds.push(clone(wb)); };
                             for we in &st.boundsRes.projEqs { eqs.push(clone(we)); };
                             for wc in &st.boundsRes.constEqs { constants.push(clone(wc)); };
-                            for wqb in &st.defState.quantBoundsOut { qbounds.push(clone(wqb)); };
+                            for wqb in &st.defState.quantBoundsOut { dPqIb = pushQuantBoundUnique(&st, &mut qbounds, wqb); };
                             st.implWhereNodes.insert(clone(key), base +| ibWh);
                         };
                         let ibTNs: List<String> = [];
@@ -1113,7 +1133,34 @@ fn loadInterfaceAssoc(st: St, nodes: &List<AstNode>, assocNode: Int) -> St ~ {
     };
     return st;
 };
-fn loadInterfaceFunctions(st: St, nodes: &List<AstNode>, fnsNode: Int) -> St ~ {
+@noinline
+fn mergeCanonicalImportedFns(dstIdx: &mut HashMap<String, Int>, dstPool: &mut List<Int>, srcIdx: &HashMap<String, Int>, srcPool: &List<Int>) -> Int writes(dstIdx, dstPool) ~ {
+    for i in 0..srcIdx.size() {
+        if i < srcIdx.size() {
+            e = srcIdx.entryRef(i);
+            off = (*e).value;
+            if canonicalName(&(*e).key) && off >= 0 && off < size(srcPool) - 5 {
+                dIfm = pushImportedFnRec(dstIdx, dstPool, clone((*e).key),
+                    get(srcPool, off), get(srcPool, off + 1),
+                    get(srcPool, off + 2), get(srcPool, off + 3),
+                    get(srcPool, off + 4), get(srcPool, off + 5));
+            };
+        };
+    };
+    return 0;
+};
+@noinline
+fn pushImportedFnRec(idxMap: &mut HashMap<String, Int>, pool: &mut List<Int>, key: String, ps: Int, sig: Int, ins: Int, outs: Int, term: Int, exports: Int) -> Int writes(idxMap, pool) ~ {
+    if idxMap.lookupIndex(&key) < 0 {
+        off = size(pool);
+        pool.push(ps); pool.push(sig); pool.push(ins); pool.push(outs); pool.push(term); pool.push(exports);
+        idxMap.insert(key, off);
+    };
+    return 0;
+};
+fn rebaseOptId(id: Int, base: Int) -> Int ~ { if id >= 0 { return id +| base; }; return 0 - 1; };
+@noinline
+fn loadInterfaceFunctions(st: St, nodes: &List<AstNode>, fnsNode: Int, base: Int) -> St ~ {
     curFn = fnsNode;
     while curFn >= 0 && curFn < size(nodes) [{}] ~ {
         (e, nxtFn) = nodeConsPair(&get(*nodes, curFn));
@@ -1122,14 +1169,20 @@ fn loadInterfaceFunctions(st: St, nodes: &List<AstNode>, fnsNode: Int) -> St ~ {
             if er is Option::Some {
                 en = (er as Option::Some).value;
                 if *en is AstNode::Entry && ((*en) as AstNode::Entry).value is AstEntry::FunctionEntry {
-                    feN = (((*en) as AstNode::Entry).value as AstEntry::FunctionEntry).n;
-                    fePs = (((*en) as AstNode::Entry).value as AstEntry::FunctionEntry).ps;
-                    feSig = (((*en) as AstNode::Entry).value as AstEntry::FunctionEntry).sig;
-                    feIns = (((*en) as AstNode::Entry).value as AstEntry::FunctionEntry).ins;
+                    feVal = (((*en) as AstNode::Entry).value as AstEntry::FunctionEntry);
+                    feN = feVal.n;
+                    fePs = feVal.ps;
+                    feSig = feVal.sig;
+                    feIns = feVal.ins;
                     nameCs = nameStr(nodes, feN);
                     if st.fns.lookupIndex(&nameCs) < 0 {
                         sd = sigData(nodes, feSig); st = functionTypeFrom(st, &sd);
                         st.fns.insert(nameCs.asStr().toString(), st.ty);
+                    };
+                    if st.defState.importedFnIdx.lookupIndex(&nameCs) < 0 {
+                        dIf = pushImportedFnRec(&mut st.defState.importedFnIdx, &mut st.defState.importedFnPool, nameCs.asStr().toString(),
+                            rebaseOptId(fePs, base), rebaseOptId(feSig, base), rebaseOptId(feIns, base),
+                            rebaseOptId(feVal.outs, base), rebaseOptId(feVal.term, base), rebaseOptId(feVal.exports, base));
                     };
                     fsNode = 0 - 1;
                     sr = nodeRef(nodes, feSig);
@@ -1141,7 +1194,7 @@ fn loadInterfaceFunctions(st: St, nodes: &List<AstNode>, fnsNode: Int) -> St ~ {
                         nameF = nameCs.asStr().toString();
                         if refResultIndex(st, &nameF) < 0 {
                             froms = namesText(nodes, fsNode);
-                            if size(&froms) > 0 { st = putRefResult(st, nameF, namesText(nodes, fePs), froms); };
+                            if size(&froms) > 0 { dInV = putRefResultIn(&mut st, nameF, namesText(nodes, fePs), froms); };
                         };
                     };
                     if isListNonEmpty(nodes, feIns) {
@@ -1233,7 +1286,7 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                 if geReg.eqStr("$r") { st.implicitRegions.insertBorrowed(&name); };
                 st.generics.insert(clone(name), structGenericWith(clone(gPs), clone(geFNames), [], clone(geFPubs), true));
                 if size(geReg.bytes) > 0 {
-                    st = rParam(st, geReg);
+                    dInTmp = rParamIn(&mut st, geReg);
                     p9v1 = st.ty; st.currentRegion = p9v1;
                 };
                 outerGeSizes = pushSizeParams(&mut st, &gPs);
@@ -1268,7 +1321,7 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
                 if geeReg.eqStr("$r") { st.implicitRegions.insertBorrowed(&name); };
                 st.generics.insert(clone(name), enumGeneric(clone(gPs), [], [], []));
                 if size(geeReg.bytes) > 0 {
-                    st = rParam(st, geeReg);
+                    dInTmp = rParamIn(&mut st, geeReg);
                     p9v2 = st.ty; st.currentRegion = p9v2;
                 };
                 outerGeeSizes = pushSizeParams(&mut st, &gPs);
@@ -1310,6 +1363,19 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
         if entry is AstEntry::TraitEntry {
             te = entry as AstEntry::TraitEntry;
             name = nameText(nodes, te.n);
+            if HashMap::contains(&st.traitFns, &name) && (isFnTrait(&st, &name) || name.startsWith("Fn$")) {
+                impFns = listItems(nodes, te.fs);
+                impParams = [];
+                for eTp in listItems(nodes, v.traitParams) {
+                    entTp = entryOf(nodes, eTp);
+                    if entTp is AstEntry::NamesEntry && nameText(nodes, (entTp as AstEntry::NamesEntry).n) = name {
+                        impParams = namesText(nodes, (entTp as AstEntry::NamesEntry).ns);
+                    };
+                };
+                if fnTraitConflicts(&st, &name, nodes, &impParams, &impFns) {
+                    return typeErrorStrS(st, "conflicting Fn trait definition for ", name);
+                };
+            };
             if !HashMap::contains(&st.traitFns, &name) {
                 fns = [];
                 for f in listItems(nodes, te.fs) { fns.push(base +| f); };
@@ -1440,7 +1506,7 @@ fn loadInterface(st: St, iface: &AstProgram, base: Int, collectBindings: Bool) -
     st = loadInterfaceImplBounds(st, nodes, v.implBounds, base, &producerArgsIdx, &mut producerBoundsNodes, &dropCapIface);
     if st.status != 0 { return st; };
     dUid = loadInterfaceUnboundedImplDrops(&mut st, &blanketTupleKeys, &dropCapIface);
-    st = loadInterfaceFunctions(st, nodes, v.functions);
+    st = loadInterfaceFunctions(st, nodes, v.functions, base);
     curIm = v.impls;
     while curIm >= 0 && curIm < size(nodes) [{}] ~ {
         (e, nxtIm) = nodeConsPair(&get(*nodes, curIm));
@@ -2227,6 +2293,8 @@ fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
     implSpecs = mem::replace(&mut st.implSpecs, HashMap::new());
     templates = mem::replace(&mut st.templates, HashMap::new());
     fns = mem::replace(&mut st.fns, HashMap::new());
+    importedFnIdx = mem::replace(&mut st.defState.importedFnIdx, HashMap::new());
+    importedFnPool = mem::replace(&mut st.defState.importedFnPool, []);
     fnLtRequires = mem::replace(&mut st.fnLtRequires, HashMap::new());
     fnTyRequires = mem::replace(&mut st.fnTyRequires, HashMap::new());
     refResultNames = mem::replace(&mut st.refResultNames, []);
@@ -2239,6 +2307,7 @@ fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
     if st.status != 0 { return st; };
     for i in 0..st.templates.size() { if i >= 0 && i < st.templates.size() { e = st.templates.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&templates, &(*e).key) { templates.insert(clone((*e).key), clone((*e).value)); }; }; };
     dMfns = mergeCanonStrIntMap(&st.fns, &mut fns);
+    dMif = mergeCanonicalImportedFns(&mut importedFnIdx, &mut importedFnPool, &st.defState.importedFnIdx, &st.defState.importedFnPool);
     for i in 0..st.fnLtRequires.size() { if i >= 0 && i < st.fnLtRequires.size() { e = st.fnLtRequires.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&fnLtRequires, &(*e).key) { fnLtRequires.insert(clone((*e).key), clone((*e).value)); }; }; };
     for i in 0..st.fnTyRequires.size() { if i >= 0 && i < st.fnTyRequires.size() { e = st.fnTyRequires.entryRef(i); if canonicalName(&(*e).key) && !HashMap::contains(&fnTyRequires, &(*e).key) { fnTyRequires.insert(clone((*e).key), clone((*e).value)); }; }; };
     dMty = mergeCanonStrListMap(&st.types, &mut types);
@@ -2291,6 +2360,8 @@ fn contextFacts(st: St, iface: &AstProgram, base: Int) -> St ~ {
     st.implSpecs = implSpecs;
     st.templates = templates;
     st.fns = fns;
+    st.defState.importedFnIdx = importedFnIdx;
+    st.defState.importedFnPool = importedFnPool;
     st.fnLtRequires = fnLtRequires;
     st.fnTyRequires = fnTyRequires;
     st.refResultNames = refResultNames;

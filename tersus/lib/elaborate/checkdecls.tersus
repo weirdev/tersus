@@ -34,9 +34,10 @@ import data::intrinsics::intrinsics { AstPrim };
 import data::meta::meta { stripLocalPrefix, isRuntimeExportOwner, isRuntimeProvidedSymbol };
 import data::patternkeys::patternkeys { flatCoverageIdentity };
 
+import elaborate::asyncfn { isAsyncDecl };
 import elaborate::calls { bindInner, coerce, head, popScope, scopeLookup };
-import elaborate::checkfn { checkInvariant };
-import elaborate::common::common { DeclAttr, TyKind };
+import elaborate::checkfn { checkInvariant, fnSigOf, fnSigOfSystemRegion };
+import elaborate::common::common { DeclAttr, TyKind, nativeFn };
 import elaborate::core {
     baseNameOf,
     checkFieldType,
@@ -166,14 +167,25 @@ import elaborate::state {
     typeErrorSStr,
     typeErrorCat,
     failStr,
-    rParamS
+    rParamS,
+    ConstEq,
+    QuantBoundInfo,
+    takeQuantBoundsOut,
+    paramTyIn,
+    rParamIn
 };
+import elaborate::traitimplassoc { saveDefEnvSnap, restoreDefEnvSnap };
 import elaborate::traits {
     defaultDropBoundsForParams,
     expandImpliedBound,
     loadOutlivesFromWhere,
     whereNodeHasConstEq,
-    wherePredsOf
+    wherePredsOf,
+    boundsWithQuantOf,
+    wherePredsWithQuantOf,
+    boundsNodeFromInfos,
+    declareTemplate,
+    templateOf
 };
 
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
@@ -312,6 +324,70 @@ fn mapExtendDeclAttrs(m: &mut HashMap<String, List<DeclAttr>>, targetName: &Stri
     };
     return 0;
 };
+// A function with bounds on its types, inline (bsNode) or in its `where` (whNode), -1 for the one it does not have
+fn declareBoundedFn(st: St, v: Int, nameNode: Int, bsNode: Int, whNode: Int) -> St ~ {
+    value = nativeFn(&st.nodes, v);
+    name = nameText(&st.nodes, nameNode);
+    fs = if isAsyncDecl(&st, &name) { fnSigOfSystemRegion(&mut st, value.ps, value.sig) } else { fnSigOf(&mut st, value.ps, value.sig) };
+    if st.status != 0 { return st; };
+    outerReg = st.currentRegion;
+    regName = String::new();
+    let lifetimes: List<String> = [];
+    for s in &fs.sizes {
+        if whNode < 0 && isRegionParamName(s) && size(regName.bytes) = 0 { regName = regionParamBase(s); };
+        if isLifetimeParamName(s) { lifetimes.push(clone(s)); };
+    };
+    if size(regName.bytes) > 0 {
+        dInTmp = rParamIn(&mut st, regName);
+        p9v4 = st.ty; st.currentRegion = p9v4;
+    };
+    // (a lifetime binder may not reuse the name of an outer/impl lifetime or one of the function's lifetimes)
+    outerLts = clone(st.lifetimeScope);
+    for ltn in &lifetimes { if indexIn(&st.lifetimeScope, &ltn) < 0 { st.lifetimeScope.push(clone(ltn)); }; };
+    let bounds: List<BoundInfo> = [];
+    let eqs: List<ProjEq> = [];
+    let ceqs: List<ConstEq> = [];
+    let quants: List<QuantBoundInfo> = [];
+    if bsNode >= 0 {
+        st = boundsWithQuantOf(st, bsNode);
+        bounds = takeBoundsOut(&mut st);
+        eqs = takeProjEqsOut(&mut st);
+        ceqs = mem::replace(&mut st.boundsRes.constEqs, []);
+        quants = takeQuantBoundsOut(&mut st);
+    };
+    st.currentRegion = outerReg;
+    boundsNode = bsNode;
+    if st.status = 0 && whNode >= 0 {
+        outerAB = clone(st.activeBounds);
+        if bsNode >= 0 { stu10 = clone(bounds); st.activeBounds = stu10; };
+        st = wherePredsWithQuantOf(st, whNode);
+        st.activeBounds = outerAB;
+        if st.status = 0 {
+            wBounds = takeBoundsOut(&mut st);
+            wEqs = takeProjEqsOut(&mut st);
+            wCeqs = mem::replace(&mut st.boundsRes.constEqs, []);
+            wQuants = takeQuantBoundsOut(&mut st);
+            for wb in &wBounds { bounds.push(clone(wb)); };
+            for we in &wEqs { eqs.push(clone(we)); };
+            for wc in &wCeqs { ceqs.push(clone(wc)); };
+            for wq in &wQuants { quants.push(clone(wq)); };
+            st = boundsNodeFromInfos(st, bsNode, &wBounds);
+            boundsNode = st.nid;
+        };
+    };
+    st.lifetimeScope = outerLts;
+    if st.status != 0 { return st; };
+    outerLtOut = clone(st.lifetimeOutlives);
+    outerTyOut = clone(st.typeOutlives);
+    st = loadOutlivesFromWhere(st, whNode);
+    tm = templateOf(st, v, &bounds, boundsNode, &fs, 0 - 1);
+    tm.projEqs = eqs; tm.constEqs = ceqs; tm.quantBounds = quants; tm.whereNode = whNode;
+    st = declareTemplate(st, name, bounds, tm);
+    st.lifetimeOutlives = outerLtOut; st.typeOutlives = outerTyOut;
+    stu11 = []; st.outs = stu11; stu12 = TE { node: 0 - 1, types: [] }; st.te = stu12;
+    return st;
+};
+
 fn recordWithLocal(st: St, name: &String) -> St ~ {
     n = size(st.withLocals);
     if n <= 0 { return st; };
@@ -514,32 +590,18 @@ fn checkGenericStructInvariant(st: St, params: &List<String>, fieldNamesList: &L
     outerLifetimes = clone(st.lifetimeScope);
     outerLtOut = clone(st.lifetimeOutlives);
     outerTyOut = clone(st.typeOutlives);
-    outerDefChk = st.defChecking;
-    outerAB = clone(st.activeBounds);
-    outerPE = clone(st.projEqs);
-    outerCE = cloneConstEqs(&st.constEqs);
-    outerEqScope = st.eqScopeId;
     hasInvBounds = size(invBounds) > 0;
-    outerScopedCtors = if hasInvBounds { cloneScopedCtors(&st.scopedCtors) } else { HashMap::new() };
-    outerScopedInsts = if hasInvBounds { cloneScopedInsts(&st.scopedInsts) } else { HashSet::new() };
-    savedImpls = if hasInvBounds { clone(st.impls) } else { HashSet::new() };
-    savedImplArgs = if hasInvBounds { clone(st.implArgs) } else { HashMap::new() };
-    savedImplSpecs = if hasInvBounds { clone(st.implSpecs) } else { HashMap::new() };
-    savedAssoc = if hasInvBounds { clone(st.assoc) } else { HashMap::new() };
-    savedFns = if hasInvBounds { clone(st.fns) } else { HashMap::new() };
+    snapOpt = if hasInvBounds { Option::Some { value: saveDefEnvSnap(&st) } } else { Option::None };
     savedGhostFns = if hasInvBounds { clone(st.ghostFns) } else { HashSet::new() };
     savedBMW = if hasInvBounds { clone(st.boundMethodWhere) } else { HashMap::new() };
-    savedRefNames = if hasInvBounds { clone(st.refResultNames) } else { [] };
-    savedRefParams = if hasInvBounds { clone(st.refResultParams) } else { [] };
-    savedRefFroms = if hasInvBounds { clone(st.refResultFroms) } else { [] };
     st.sizeScope = sizes; st.typeScope = types; st.regionScope = regions; st.lifetimeScope = lifetimes;
     if whereNode >= 0 { st = loadOutlivesFromWhere(st, whereNode); };
     if hasInvBounds {
         st.activeBounds = clone(invBounds);
         st.projEqs = clone(invProjEqs);
         if whereNode >= 0 && whereNodeHasConstEq(&st.nodes, whereNode) {
-            st = wherePredsOf(st, whereNode);
-            if st.status = 0 { dIb = takeBoundsOut(&mut st); dIp = takeProjEqsOut(&mut st); st.constEqs = takeConstEqsOut(&mut st); }
+            st = wherePredsWithQuantOf(st, whereNode);
+            if st.status = 0 { dIb = takeBoundsOut(&mut st); dIp = takeProjEqsOut(&mut st); dIq = takeQuantBoundsOut(&mut st); st.constEqs = takeConstEqsOut(&mut st); }
             else { st.status = 0; st.msg = String::new(); };
         };
         nextInvEqScope = if size(&st.projEqs) > 0 || size(&st.constEqs) > 0 { st.eqScopeId +| 1 } else { st.eqScopeId };
@@ -548,17 +610,15 @@ fn checkGenericStructInvariant(st: St, params: &List<String>, fieldNamesList: &L
         let invVis: HashSet<String> = HashSet::new();
         for ab in clone(invBounds) {
             if !isProjOwnerKey(&ab.p) && !isPackTypeName(&ab.p) {
-                dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(ab.p), args: [], n: 0, flag: false, sizes: [], types: [] });
+                dAt9 = paramTyIn(&mut st, clone(ab.p));
                 st = expandImpliedBound(st, &ab.p, st.ty, &ab.n, &ab.ts, &mut invVis, 16);
             };
         };
     };
     st = checkInvariant(st, fieldNamesList, fieldTys, vs);
-    if hasInvBounds {
-        st.activeBounds = outerAB; st.projEqs = outerPE; st.constEqs = outerCE;
-        st.eqScopeId = outerEqScope; st.scopedCtors = outerScopedCtors; st.scopedInsts = outerScopedInsts;
-        st.defChecking = outerDefChk; st.impls = savedImpls; st.implArgs = savedImplArgs; st.implSpecs = savedImplSpecs; st.assoc = savedAssoc; st.fns = savedFns;
-        st.ghostFns = savedGhostFns; st.boundMethodWhere = savedBMW; st.refResultNames = savedRefNames; st.refResultParams = savedRefParams; st.refResultFroms = savedRefFroms;
+    if snapOpt is Option::Some {
+        st = restoreDefEnvSnap(st, (snapOpt as Option::Some).value);
+        st.ghostFns = savedGhostFns; st.boundMethodWhere = savedBMW;
     };
     st.sizeScope = outerSizes; st.typeScope = outerTypes; st.regionScope = outerRegions;
     st.lifetimeScope = outerLifetimes; st.lifetimeOutlives = outerLtOut; st.typeOutlives = outerTyOut;

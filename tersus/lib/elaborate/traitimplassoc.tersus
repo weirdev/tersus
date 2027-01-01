@@ -19,7 +19,7 @@ import data::codec::codec {
 
 import elaborate::asyncfn { isHiddenAsyncAssocName };
 import elaborate::check { checkFunction, emitConstInitFn, functionValue, stmtOf };
-import elaborate::common::common { DeclAttr, TyKind };
+import elaborate::common::common { DeclAttr, TyKind, BoundCallTable };
 import elaborate::consteval { ConstVal, emitConstValExpr, evalConstExpr };
 import elaborate::core { assocLinearError, checkType, holdsGhost, isDroppable, unrefOf };
 import elaborate::derive {
@@ -56,7 +56,8 @@ import elaborate::records {
     codecLifetime,
     codecLifetimeAt
 };
-import elaborate::state { copyBoundCallTable,
+import elaborate::state {
+    copyBoundCallTable,
     StrPair,
     isProjOwnerKey,
     isPackTypeName,
@@ -116,7 +117,12 @@ import elaborate::state { copyBoundCallTable,
     typeErrorStrS,
     typeErrorSStr,
     typeErrorCat,
-    expectStr
+    expectStr,
+    CtorInfo,
+    QuantBoundInfo,
+    paramTyIn,
+    ConstEq,
+    FnSig
 };
 import elaborate::templates { emitSignature, findProjTyByKey };
 import elaborate::traitimplhead {
@@ -1199,25 +1205,76 @@ fn emitConcreteExactEqChecker(st: St, typeName: &String, selfName: &String, self
     stu73 = [ghostStmt, assignStmt]; st.outs = stu73; stu74 = TE { node: 0 - 1, types: bodyTypes }; st.te = stu74;
     return st;
 };
+struct DefEnvSnap {
+    impls: HashSet<(String, String)>,
+    implArgs: HashMap<(String, String), ImplArgs>,
+    implSpecs: HashMap<(String, String), List<String>>,
+    assoc: HashMap<(String, String), List<String>>,
+    fns: HashMap<String, Int>,
+    boundCalls: BoundCallTable,
+    boundStubs: HashMap<String, Int>,
+    boundStubSigs: List<FnSig>,
+    refNames: List<String>,
+    refParams: List<List<String>>,
+    refFroms: List<List<String>>,
+    defChecking: Bool,
+    activeBounds: List<BoundInfo>,
+    activeQuantBounds: List<QuantBoundInfo>,
+    projEqs: List<ProjEq>,
+    constEqs: List<ConstEq>,
+    eqScopeId: Int,
+    scopedCtors: HashMap<(Int, String), CtorInfo>,
+    scopedInsts: HashSet<(Int, String)>
+};
+@noinline
+fn saveDefEnvSnap(st: &St) -> DefEnvSnap ~ {
+    return DefEnvSnap {
+        impls: clone(st.impls),
+        implArgs: clone(st.implArgs),
+        implSpecs: clone(st.implSpecs),
+        assoc: clone(st.assoc),
+        fns: clone(st.fns),
+        boundCalls: copyBoundCallTable(&st.defState.boundCalls),
+        boundStubs: clone(st.boundStubs),
+        boundStubSigs: clone(st.boundStubSigs),
+        refNames: clone(st.refResultNames),
+        refParams: clone(st.refResultParams),
+        refFroms: clone(st.refResultFroms),
+        defChecking: st.defChecking,
+        activeBounds: clone(st.activeBounds),
+        activeQuantBounds: clone(st.defState.activeQuantBounds),
+        projEqs: clone(st.projEqs),
+        constEqs: cloneConstEqs(&st.constEqs),
+        eqScopeId: st.eqScopeId,
+        scopedCtors: cloneScopedCtors(&st.scopedCtors),
+        scopedInsts: cloneScopedInsts(&st.scopedInsts)
+    };
+};
+@noinline
+fn restoreDefEnvSnap(st: St, snap: DefEnvSnap) -> St ~ {
+    st.defState.boundCalls = snap.boundCalls;
+    st.defState.activeQuantBounds = snap.activeQuantBounds;
+    st.impls = snap.impls;
+    st.implArgs = snap.implArgs;
+    st.implSpecs = snap.implSpecs;
+    st.assoc = snap.assoc;
+    st.fns = snap.fns;
+    st.boundStubs = snap.boundStubs;
+    st.boundStubSigs = snap.boundStubSigs;
+    st.refResultNames = snap.refNames;
+    st.refResultParams = snap.refParams;
+    st.refResultFroms = snap.refFroms;
+    st.defChecking = snap.defChecking;
+    st.activeBounds = snap.activeBounds;
+    st.projEqs = snap.projEqs;
+    st.constEqs = snap.constEqs;
+    st.eqScopeId = snap.eqScopeId;
+    st.scopedCtors = snap.scopedCtors;
+    st.scopedInsts = snap.scopedInsts;
+    return st;
+};
 fn checkDerivedFieldsExactEq(st: St, shape: &DeriveShape, exactBounds: &List<BoundInfo>, projEqs: &List<ProjEq>) -> St ~ {
-    savedImpls = clone(st.impls);
-    savedImplArgs = clone(st.implArgs);
-    savedImplSpecs = clone(st.implSpecs);
-    savedAssoc = clone(st.assoc);
-    savedFns = clone(st.fns);
-    savedBoundCalls = copyBoundCallTable(&st.defState.boundCalls);
-    savedBoundStubs = clone(st.boundStubs);
-    savedBoundStubSigs = clone(st.boundStubSigs);
-    savedRefNames = clone(st.refResultNames);
-    savedRefParams = clone(st.refResultParams);
-    savedRefFroms = clone(st.refResultFroms);
-    savedDefChecking = st.defChecking;
-    savedActiveBounds = clone(st.activeBounds);
-    savedProjEqs = clone(st.projEqs);
-    savedConstEqs = cloneConstEqs(&st.constEqs);
-    savedEqScopeId = st.eqScopeId;
-    savedScopedCtors = cloneScopedCtors(&st.scopedCtors);
-    savedScopedInsts = cloneScopedInsts(&st.scopedInsts);
+    snap = saveDefEnvSnap(&st);
     if size(exactBounds) > 0 {
         nextEq = if size(projEqs) > 0 || size(&st.constEqs) > 0 { st.eqScopeId +| 1 } else { st.eqScopeId };
         st.defChecking = true; stu75 = clone(exactBounds); st.activeBounds = stu75; stu76 = clone(projEqs); st.projEqs = stu76; st.eqScopeId = nextEq;
@@ -1228,7 +1285,7 @@ fn checkDerivedFieldsExactEq(st: St, shape: &DeriveShape, exactBounds: &List<Bou
                     pty = findProjTyByKey(&st, &b.p);
                     if pty >= 0 { st = expandImpliedBound(st, &b.p, pty, &b.n, &b.ts, &mut impliedVis, 16); };
                 } else {
-                    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(b.p), args: [], n: 0, flag: false, sizes: [], types: [] });
+                    dAt9 = paramTyIn(&mut st, clone(b.p));
                     pty = st.ty;
                     st = expandImpliedBound(st, &b.p, pty, &b.n, &b.ts, &mut impliedVis, 16);
                 };
@@ -1245,33 +1302,16 @@ fn checkDerivedFieldsExactEq(st: St, shape: &DeriveShape, exactBounds: &List<Bou
             };
         };
     };
-    st.defState.boundCalls = savedBoundCalls;
-    st.ok = allExact; st.impls = savedImpls; st.implArgs = savedImplArgs; st.implSpecs = savedImplSpecs; st.assoc = savedAssoc; st.fns = savedFns; st.boundStubs = savedBoundStubs; st.boundStubSigs = savedBoundStubSigs; st.refResultNames = savedRefNames; st.refResultParams = savedRefParams; st.refResultFroms = savedRefFroms; st.defChecking = savedDefChecking; st.activeBounds = savedActiveBounds; st.projEqs = savedProjEqs; st.constEqs = savedConstEqs; st.eqScopeId = savedEqScopeId; st.scopedCtors = savedScopedCtors; st.scopedInsts = savedScopedInsts;
+    st = restoreDefEnvSnap(st, snap);
+    st.ok = allExact;
     return st;
 };
 
 fn checkDerivedFieldsEq(st: St, tname: &String, typeName: &String, selfInput: Int, tyNode: Int, argsNode: Int, shape: &DeriveShape, eqBounds: &List<BoundInfo>, projEqs: &List<ProjEq>) -> St ~ {
-    savedImpls = clone(st.impls);
-    savedImplArgs = clone(st.implArgs);
+    snap = saveDefEnvSnap(&st);
     savedImplBounds = clone(st.implBounds);
     savedImplProjEqs = clone(st.implProjEqs);
     savedImplConstEqs = cloneImplConstEqs(&st.defState.implConstEqs);
-    savedImplSpecs = clone(st.implSpecs);
-    savedAssoc = clone(st.assoc);
-    savedFns = clone(st.fns);
-    savedBoundCalls = copyBoundCallTable(&st.defState.boundCalls);
-    savedBoundStubs = clone(st.boundStubs);
-    savedBoundStubSigs = clone(st.boundStubSigs);
-    savedRefNames = clone(st.refResultNames);
-    savedRefParams = clone(st.refResultParams);
-    savedRefFroms = clone(st.refResultFroms);
-    savedDefChecking = st.defChecking;
-    savedActiveBounds = clone(st.activeBounds);
-    savedProjEqs = clone(st.projEqs);
-    savedConstEqs = cloneConstEqs(&st.constEqs);
-    savedEqScopeId = st.eqScopeId;
-    savedScopedCtors = cloneScopedCtors(&st.scopedCtors);
-    savedScopedInsts = cloneScopedInsts(&st.scopedInsts);
     if !st.impls.contains(StrPair { a: tname.asStr(), b: typeName.asStr() }) {
         st = selfOf(st, typeName, selfInput);
         eqSelfTy = st.ty;
@@ -1293,7 +1333,7 @@ fn checkDerivedFieldsEq(st: St, tname: &String, typeName: &String, selfInput: In
                     pty = findProjTyByKey(&st, &b.p);
                     if pty >= 0 { st = expandImpliedBound(st, &b.p, pty, &b.n, &b.ts, &mut impliedVis, 16); };
                 } else {
-                    dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(b.p), args: [], n: 0, flag: false, sizes: [], types: [] });
+                    dAt9 = paramTyIn(&mut st, clone(b.p));
                     pty = st.ty;
                     st = expandImpliedBound(st, &b.p, pty, &b.n, &b.ts, &mut impliedVis, 16);
                 };
@@ -1314,8 +1354,8 @@ fn checkDerivedFieldsEq(st: St, tname: &String, typeName: &String, selfInput: In
             };
         };
     };
-    st.defState.boundCalls = savedBoundCalls;
-    st.ok = allEq; st.impls = savedImpls; st.implArgs = savedImplArgs; st.implBounds = savedImplBounds; st.implProjEqs = savedImplProjEqs; st.defState.implConstEqs = savedImplConstEqs; st.implSpecs = savedImplSpecs; st.assoc = savedAssoc; st.fns = savedFns; st.boundStubs = savedBoundStubs; st.boundStubSigs = savedBoundStubSigs; st.refResultNames = savedRefNames; st.refResultParams = savedRefParams; st.refResultFroms = savedRefFroms; st.defChecking = savedDefChecking; st.activeBounds = savedActiveBounds; st.projEqs = savedProjEqs; st.constEqs = savedConstEqs; st.eqScopeId = savedEqScopeId; st.scopedCtors = savedScopedCtors; st.scopedInsts = savedScopedInsts;
+    st = restoreDefEnvSnap(st, snap);
+    st.ok = allEq; st.implBounds = savedImplBounds; st.implProjEqs = savedImplProjEqs; st.defState.implConstEqs = savedImplConstEqs;
     return st;
 };
 

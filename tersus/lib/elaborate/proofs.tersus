@@ -43,7 +43,7 @@ import elaborate::calls {
     valueType,
     primType
 };
-import elaborate::check { fnSigOf, stmtOf };
+import elaborate::check { fnSigOf, stmtOf, extractInsOutlives };
 import elaborate::common::common { TyKind };
 import elaborate::core {
     arrayOk,
@@ -87,7 +87,15 @@ import elaborate::expr {
     unwrapVariantOwnerTy,
     cellPermPrimFor
 };
-import elaborate::out { emit, emitName, emitProofs, emitVal, emitValidations };
+import elaborate::out {
+    emit,
+    emitName,
+    emitProofs,
+    emitVal,
+    emitValidations,
+    emitVar,
+    emitProofNode
+};
 import elaborate::records { exprOf, listItems, nameStr, nameText, namesText, nodeIn, varName };
 import elaborate::refs { CallView, callViewOf };
 import elaborate::state {
@@ -143,8 +151,20 @@ import elaborate::state {
     typeErrorSStr,
     builtinValueAt,
     failStr,
-    notModelledStr
+    notModelledStr,
+    addTyIn,
+    lParamIn,
+    lStaticIn,
+    lifetimeNameOutlives,
+    typeOutlives,
+    typeErrorCat,
+    addTySimple,
+    paramTyIn,
+    catStr2S,
+    simpleTyIn
 };
+import elaborate::templates { hasLtPreconditions };
+import elaborate::traitresolve { resolvedCallPost };
 import elaborate::traits {
     argListOf,
     bareRelValueOf,
@@ -171,7 +191,6 @@ import elaborate::traits {
     traitOwner,
     barePrimValue
 };
-
 fn proofOf(st: &St, p: Int) -> AstProof ~ {
     node = nodeIn(&st.nodes, p);
     if node is AstNode::Proof { return clone((node as AstNode::Proof).value); };
@@ -183,6 +202,12 @@ fn proofBuiltin(st: &St, p: Int) -> Int ~ {
     pr = proofOf(st, p);
     if pr is AstProof::CTerm { return builtinOfValue(st, (pr as AstProof::CTerm).v); };
     return 0 - 1;
+};
+@noinline
+fn emitFAppIn(st: &mut St, f: Int, args: &List<Int>) -> Int writes(st) ~ {
+    dA = emitProofs(st, args);
+    xsNid = st.nid;
+    return emitProofNode(st, AstProof::FApp { f: f, xs: xsNid });
 };
 fn emitFApp(st: St, f: Int, args: &List<Int>) -> St ~ {
     dP4v1 = emitProofs(&mut st, args);
@@ -628,7 +653,7 @@ fn proofVariantCall(st: St, p: Int, funct: Int, rec: AstBuiltin, arg: Int) -> St
     unwrapped = unwrapVariantOwnerTy(&st, st.ty);
     ux = tyAt(st, unwrapped);
     if ux.kind != TyKind::Named || !vbase.sameString(&ux.name) || size(ux.args) = 0 {
-        return typeError(st, cat3S(catStrS("expected ", vowner), ", got ", render(st, unwrapped)));
+        return typeError3S(st, catStrS("expected ", vowner), ", got ", render(st, unwrapped));
     };
     st = ensureInstance(st, unwrapped);
     if st.status != 0 { return st; };
@@ -641,10 +666,10 @@ fn proofVariantCall(st: St, p: Int, funct: Int, rec: AstBuiltin, arg: Int) -> St
     crV = ctorInfoRef(&st, &resolved);
     if crV is Option::Some {
         if rec is AstBuiltin::Is {
-            st = simpleTy(st, TyKind::Bool);
+            dInTmp = simpleTyIn(&mut st, TyKind::Bool);
             resTy = st.ty;
         } else if rec is AstBuiltin::Cast {
-            dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Variant, name: clone(resolved), args: [], n: 0, flag: false, sizes: [], types: [] });
+            dAt9 = addTySimple(&mut st, TyKind::Variant, clone(resolved));
             resTy = st.ty;
         } else {
             ft = fieldOf((crV as Option::Some).value, &fname);
@@ -655,10 +680,10 @@ fn proofVariantCall(st: St, p: Int, funct: Int, rec: AstBuiltin, arg: Int) -> St
         st = ctorInfo(st, &resolved);
         if st.status != 0 { return st; };
         if key.same("Is") {
-            st = simpleTy(st, TyKind::Bool);
+            dInTmp = simpleTyIn(&mut st, TyKind::Bool);
             resTy = st.ty;
         } else if key.same("Cast") {
-            dAt9 = addTyIn(&mut st, Ty { kind: TyKind::Variant, name: clone(resolved), args: [], n: 0, flag: false, sizes: [], types: [] });
+            dAt9 = addTySimple(&mut st, TyKind::Variant, clone(resolved));
             resTy = st.ty;
         } else {
             ft = fieldOf(&st.ctor, &fname);
@@ -667,10 +692,10 @@ fn proofVariantCall(st: St, p: Int, funct: Int, rec: AstBuiltin, arg: Int) -> St
         };
     };
     st = emitVariantBuiltinValue(st, key, resolved, fname);
-    ndEm9 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    vEmProof = AstProof::CTerm { v: st.nid }; dEm9 = emitProofNode(&mut st, vEmProof);
     callee = st.nid;
     callArgs = [argNode];
-    st = emitFApp(st, callee, &callArgs);
+    dInV = emitFAppIn(&mut st, callee, &callArgs);
     st.ty = resTy;
     return st;
 };
@@ -1418,6 +1443,54 @@ fn wrapProofParamLifetimes(st: St, argTys: &List<Int>, argNodes: &List<Int>, pts
     return st;
 };
 
+// A proof runs nothing, so a lifetime relation that a call in it needs, which a call that runs would assert in the block at
+// `node`, is asked for here
+fn proofCallOutlives(st: St, name: &String, node: Int) -> St ~ {
+    ex = exprOf(&st, node);
+    if !(ex is AstExpression::BlockExpr) { return st; };
+    let asserts: List<Int> = [];
+    for s in listItems(&st.nodes, (ex as AstExpression::BlockExpr).xs) {
+        stmt = stmtOf(&st, s);
+        if stmt is AstStatement::ValidationStatement { asserts.push((stmt as AstStatement::ValidationStatement).v); };
+    };
+    dV = emitValidations(&mut st, &asserts);
+    reqs = extractInsOutlives(&st.nodes, st.nid);
+    i = 0;
+    while i + 1 < size(&reqs.ltReqs) [{ affirm i >= 0; affirm i <= size(reqs.ltReqs); }] ~ {
+        longer = clone(get(&reqs.ltReqs, i));
+        shorter = clone(get(&reqs.ltReqs, i + 1));
+        if !lifetimeNameOutlives(&st, &longer, &shorter) { return proofOutlivesError(st, name, longer, &shorter); };
+        i = i + 2;
+    };
+    i = 0;
+    while i + 1 < size(&reqs.tyReqs) [{ affirm i >= 0; affirm i <= size(reqs.tyReqs); }] ~ {
+        tyName = clone(get(&reqs.tyReqs, i));
+        shorter = clone(get(&reqs.tyReqs, i + 1));
+        if !tyName.eqStr("$static_concrete") {
+            t = paramTyIn(&mut st, clone(tyName));
+            lt = if shorter.eqStr("'static") { lStaticIn(&mut st) } else { lParamIn(&mut st, clone(shorter)) };
+            if !typeOutlives(&st, t, lt, 0) { return proofOutlivesError(st, name, tyName, &shorter); };
+        };
+        i = i + 2;
+    };
+    return st;
+};
+fn proofOutlivesError(st: St, name: &String, longer: String, shorter: &String) -> St ~ {
+    return typeErrorCat(st, catStr2S("call to ", name, catStrS(": lifetime bound not satisfied: ", longer)), catStrS(" does not outlive ", shorter));
+};
+// The same for a call that made no block, of a function whose sizes and types the call makes `vars`
+fn proofCallPost(st: St, name: &String, sizes: &List<String>, types: &List<String>, vars: &List<Int>, t: Int) -> St ~ {
+    if !hasLtPreconditions(&st, name) && !HashMap::contains(&st.boundMethodWhere, name) { return st; };
+    let sizeVars: List<Int> = [];
+    let typeVars: List<Int> = [];
+    for i in 0..size(vars) { if i < size(sizes) { sizeVars.push(get(vars, i)); } else { typeVars.push(get(vars, i)); }; };
+    // (only the asserts in front of the call are read)
+    dF = emitVar(&mut st, clone(*name));
+    st = resolvedCallPost(st, name, sizes, types, &sizeVars, &typeVars, TE { node: st.nid, types: [t] });
+    if st.status != 0 { return st; };
+    return proofCallOutlives(st, name, st.te.node);
+};
+
 // A call of a function with bounds in a proof: the function made for the types of the arguments
 fn templateProofCall(st: St, name: String, argTys: &List<Int>, argNodes: &List<Int>) -> St ~ {
     tmIdx = st.templates.lookupIndex(&name);
@@ -1432,7 +1505,10 @@ fn templateProofCall(st: St, name: String, argTys: &List<Int>, argNodes: &List<I
     st.defState.allowDeferBoundCalls = prevDefer;
     if st.status != 0 { return st; };
     t = teHead(&st.te);
-    CallView { ok: cOkP, head: cHead, args: cArgs, bi: cBiP, callee: cCalleeP, field: cFieldP } = callViewOf(&st, st.te.node);
+    callNode = st.te.node;
+    st = proofCallOutlives(st, &name, callNode);
+    if st.status != 0 { return st; };
+    CallView { ok: cOkP, head: cHead, args: cArgs, bi: cBiP, callee: cCalleeP, field: cFieldP } = callViewOf(&st, callNode);
     instance = varName(st, cHead);
     st = sizeProofs(st, &cArgs, size(argTys));
     all = clone(argNodes);
@@ -1496,6 +1572,9 @@ fn ghostCall(st: St, funct: Int, name: String, argTys: &List<Int>, argNodes: &Li
         if st.status != 0 { return st; };
         t = st.ty;
         given = nodesOf(&st.tes);
+        vars = takeTeTypes(&mut st);
+        st = proofCallPost(st, &name, &x.sizes, &x.types, &vars, t);
+        if st.status != 0 { return st; };
         st = sizeProofs(st, &given, size(argTys));
         all = clone(argNodes);
         for n in &st.outs { all.push(n); };
@@ -1510,6 +1589,8 @@ fn ghostCall(st: St, funct: Int, name: String, argTys: &List<Int>, argNodes: &Li
     st = checkCall(st, &name, ft, &effArgTysC);
     if st.status != 0 { return st; };
     t = st.ty;
+    st = proofCallPost(st, &name, [], [], [], t);
+    if st.status != 0 { return st; };
     st = emitATerm(st, name);
     st = emitFApp(st, st.nid, argNodes);
     st.ty = t;

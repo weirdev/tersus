@@ -73,10 +73,12 @@ import elaborate::elabstate {
     typeError,
     typeErrorIn,
     wordNameOfTy,
-    typeErrorStr
+    typeErrorStr,
+    lRigidIn,
+    rigidLifetimeName
 };
+import elaborate::quantproof { quantAssumedEq, quantSlotsIn };
 import elaborate::transfer { TransferVerdict, evaluateTransfer, transferMarkerNeed };
-
 // Whether two types are the same, as Haskell's == on zonked types says
 fn sameTy(st: &St, a: Int, b: Int) -> Bool ~ {
     ra = resolve(st, a);
@@ -550,12 +552,116 @@ fn specsSatisfyTraitInState(st: &mut St, trName: &String, owner: &String, r: Int
                 };
             };
         };
-    } else if !isRigidOwner && size(wantedArgs) = 0 && !(*owner).eqStr("$blanket") && st.impls.contains(StrPair { a: trName.asStr(), b: owner.asStr() }) {
+    };
+    if !isRigidOwner && size(wantedArgs) = 0 && !(*owner).eqStr("$blanket") && st.impls.contains(StrPair { a: trName.asStr(), b: owner.asStr() }) {
         let emptyN: List<String> = [];
         let emptyV: List<Int> = [];
         if implBoundsMetInState(st, trName, owner, &emptyN, &emptyV, sysReg, scopedLt, depth -| 1, stack, fuel) { return true; };
     };
     return false;
+};
+fn noRefInState(st: &St, t: Int, seen: &mut HashSet<String>, depth: Int) -> Bool writes(seen) ~ {
+    // false only fails to prove the type holds no reference, so the caller stays strict
+    if depth <= 0 { return false; };  // perf-lint: allow
+    r = resolve(st, t);
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { return false; };
+    x = (xr as Option::Some).value;
+    match (*x).kind {
+        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Float | TyKind::Fn | TyKind::Addr | TyKind::Forall | TyKind::Closure => { return true; },
+        TyKind::Ref | TyKind::MutRef | TyKind::Var | TyKind::Proj => { return false; },
+        TyKind::Param => {
+            nm = clone((*x).name);
+            for ai in 0..size(&st.activeBounds) {
+                if ai < size(&st.activeBounds) {
+                    ab = &get(st.activeBounds, ai);
+                    if (*ab).p = nm && protocolIs(st, "NoRef", &(*ab).n) { return true; };
+                };
+            };
+            return false;
+        },
+        TyKind::Array | TyKind::Tuple | TyKind::Block | TyKind::Uninit => {
+            for ai in 0..size(&(*x).args) {
+                if ai < size(&(*x).args) {
+                    a = get(&(*x).args, ai);
+                    if !isNonTypeKind(kindOf(st, a)) && !noRefInState(st, a, seen, depth -| 1) { return false; };
+                };
+            };
+            return true;
+        },
+        TyKind::Named | TyKind::Variant => {
+            key = render(st, r);
+            if HashSet::contains(seen, &key) { return true; };
+            seen.insert(key);
+            for ai in 0..size(&(*x).args) {
+                if ai < size(&(*x).args) {
+                    a = get(&(*x).args, ai);
+                    if isLifetime(st, a) && kindOf(st, a) != TyKind::LifetimeStatic { return false; };
+                    if !isNonTypeKind(kindOf(st, a)) && !noRefInState(st, a, seen, depth -| 1) { return false; };
+                };
+            };
+            tname = clone((*x).name);
+            cIdx = st.ctors.lookupIndex(&tname);
+            if cIdx >= 0 {
+                ci = st.ctors.valueRefAt(cIdx);
+                for fi in 0..size(&(*ci).types) {
+                    if fi < size(&(*ci).types) && !noRefInState(st, get(&(*ci).types, fi), seen, depth -| 1) { return false; };
+                };
+                return true;
+            };
+            tIdx = st.types.lookupIndex(&tname);
+            if tIdx >= 0 {
+                ctorsList = st.types.valueRefAt(tIdx);
+                for vi in 0..size(ctorsList) {
+                    if vi < size(ctorsList) {
+                        vcIdx = st.ctors.lookupIndex(&get(*ctorsList, vi));
+                        if vcIdx >= 0 {
+                            vci = st.ctors.valueRefAt(vcIdx);
+                            for fi in 0..size(&(*vci).types) {
+                                if fi < size(&(*vci).types) && !noRefInState(st, get(&(*vci).types, fi), seen, depth -| 1) { return false; };
+                            };
+                        };
+                    };
+                };
+                return true;
+            };
+            return true;
+        },
+        _ => { return false; },
+    };
+};
+fn matchQuantArgInState(st: &St, pat: Int, actual: Int, binderLts: &List<String>, qLk: &mut List<String>, qLv: &mut List<Int>, depth: Int) -> Bool writes(qLk, qLv) ~ {
+    // false is no match, so the quantified assumption is not used
+    if depth <= 0 || pat < 0 || actual < 0 { return false; };  // perf-lint: allow
+    pa = resolve(st, pat);
+    wa = resolve(st, actual);
+    pxr = tyRef(st, pa);
+    wxr = tyRef(st, wa);
+    if !(pxr is Option::Some) || !(wxr is Option::Some) { return false; };
+    px = (pxr as Option::Some).value;
+    wx = (wxr as Option::Some).value;
+    if (*px).kind = TyKind::LifetimeParam && indexIn(binderLts, &(*px).name) >= 0 {
+        if !isLifetime(st, wa) { return false; };
+        prev = indexIn(qLk, &(*px).name);
+        if prev >= 0 && prev < size(qLv) { return sameTy(st, get(qLv, prev), wa); };
+        qLk.push(clone((*px).name));
+        qLv.push(wa);
+        return true;
+    };
+    if (*px).kind != (*wx).kind || (*px).n != (*wx).n || (*px).flag != (*wx).flag || (*px).name != (*wx).name { return false; };
+    if size(&(*px).args) != size(&(*wx).args) || size(&(*px).sizes) != size(&(*wx).sizes) || size(&(*px).types) != size(&(*wx).types) { return false; };
+    for i in 0..size(&(*px).args) {
+        if i < size(&(*px).args) && i < size(&(*wx).args) {
+            if !matchQuantArgInState(st, get(&(*px).args, i), get(&(*wx).args, i), binderLts, qLk, qLv, depth -| 1) { return false; };
+        };
+    };
+    for i in 0..size(&(*px).sizes) {
+        if i < size(&(*px).sizes) && i < size(&(*wx).sizes) && get(&(*px).sizes, i) != get(&(*wx).sizes, i) { return false; };
+    };
+    for i in 0..size(&(*px).types) {
+        if i < size(&(*px).types) && i < size(&(*wx).types) && get(&(*px).types, i) != get(&(*wx).types, i) { return false; };
+    };
+    return true;
 };
 fn isDropBoundName(st: &St, name: &String) -> Bool ~ {
     if (*name).eqStr("$Drop") { return true; };
@@ -949,6 +1055,10 @@ fn typeSatisfiesTraitInState(st: &mut St, trName: &String, t: Int, wantedArgs: &
     if depth <= 0 { return false; };
     r = resolve(st, t);
     if r < 0 || r >= size(&st.tys) { return false; };
+    if size(wantedArgs) = 0 && protocolIs(st, "NoRef", trName) {
+        let nrSeen: HashSet<String> = HashSet::new();
+        if noRefInState(st, r, &mut nrSeen, 32) { return true; };
+    };
     transferNeed = transferMarkerNeed(trName);
     if transferNeed is Option::Some {
         if size(wantedArgs) != 0 { return false; };
@@ -988,9 +1098,37 @@ fn typeSatisfiesTraitInState(st: &mut St, trName: &String, t: Int, wantedArgs: &
                     if (*ab).p = okKey {
                         if size(wantedArgs) = 0 {
                             if traitHasSuperInState(st, &(*ab).n, trName, 8) { return true; };
-                        } else if (*ab).n = *trName && tyArgsMatchRigid(st, &(*ab).ts, wantedArgs) {
-                            return true;
+                        } else if (*ab).n = *trName {
+                            if tyArgsMatchRigid(st, &(*ab).ts, wantedArgs) { return true; };
+                            if st.hasProjections {
+                                abTs = clone((*ab).ts);
+                                abNormOk = true;
+                                let abNorm: List<Int> = [];
+                                for abi in 0..size(&abTs) {
+                                    if abNormOk && abi < size(&abTs) {
+                                        (okA, naA) = tryNormalizeInState(st, get(&abTs, abi), stack, fuel -| 1);
+                                        if okA { abNorm.push(naA); } else { abNormOk = false; };
+                                    };
+                                };
+                                if abNormOk && tyArgsMatchRigid(st, &abNorm, wantedArgs) { return true; };
+                            };
                         };
+                    };
+                };
+            };
+            for qi in 0..size(&st.defState.activeQuantBounds) {
+                if qi < size(&st.defState.activeQuantBounds) {
+                    aqb = &get(st.defState.activeQuantBounds, qi);
+                    if (*aqb).p = okKey && (*aqb).n = *trName && size(&(*aqb).ts) = size(wantedArgs) {
+                        let qLk: List<String> = [];
+                        let qLv: List<Int> = [];
+                        qOk = true;
+                        for wi in 0..size(wantedArgs) {
+                            if qOk && wi < size(&(*aqb).ts) && wi < size(wantedArgs) {
+                                if !matchQuantArgInState(st, get(&(*aqb).ts, wi), get(wantedArgs, wi), &(*aqb).lts, &mut qLk, &mut qLv, 32) { qOk = false; };
+                            };
+                        };
+                        if qOk { return true; };
                     };
                 };
             };
@@ -1002,6 +1140,8 @@ fn typeSatisfiesTraitInState(st: &mut St, trName: &String, t: Int, wantedArgs: &
     h = headOwnerOfTy(st, r);
     if size(&h.bytes) > 0 {
         if specsSatisfyTraitInState(st, trName, &h, r, wantedArgs, false, sysReg, scopedLt, depth, stack, fuel) { return true; };
+        // Closure impls for ordinary Fn$ traits are synthesized lazily by checkBound at call/use sites.
+        if h.startsWith("$closure$") && trName.startsWith("Fn$") { return true; };
     };
     bOwner = String::fromStr("$blanket");
     return specsSatisfyTraitInState(st, trName, &bOwner, r, wantedArgs, false, sysReg, scopedLt, depth, stack, fuel);
@@ -1084,19 +1224,70 @@ fn checkImplConstEqsInState(st: &mut St, iaSpec: &String, iaOwner: &String, cIdx
     dPop = popBlanketStackIn(&mut st.blanketStack);
     return ok;
 };
+fn checkImplQuantBoundsInState<'a, 'b>(st: &mut St, keyS: &StrPair<'a, 'b>, bindNames: &List<String>, bindVals: &List<Int>, sysReg: Int, scopedLt: Int, depth: Int, stack: &List<String>, fuel: Int) -> Bool writes(st) ~ {
+    qIdx = st.defState.implQuantIdx.lookupIndex(keyS);
+    if qIdx < 0 { return true; };
+    slot = *st.defState.implQuantIdx.valueRefAt(qIdx);
+    if slot < 0 || slot >= size(&st.defState.implQuantPool) { return true; };
+    qbs = clone(get(st.defState.implQuantPool, slot));
+    if size(&qbs) = 0 { return true; };
+    okAll = true;
+    for qi in 0..size(&qbs) {
+        if okAll && qi < size(&qbs) {
+            qb = &get(qbs, qi);
+            qNames = clone(*bindNames);
+            qVals = clone(*bindVals);
+            qid = st.next;
+            st.next = qid +| 1;
+            for li in 0..size(&(*qb).lts) {
+                if li < size(&(*qb).lts) {
+                    rLt = lRigidIn(st, rigidLifetimeName(qid, li));
+                    qNames.push(patBindKey(TyKind::LifetimeParam, &get((*qb).lts, li)));
+                    qVals.push(rLt);
+                };
+            };
+            subjQ = substAssocTyIn(st, (*qb).subjTy, &qNames, &qVals);
+            (okS, subjN) = tryNormalizeInState(st, subjQ, stack, fuel -| 1);
+            if !okS { okAll = false; }
+            else {
+                (wOk, wantedQ) = evalBoundWantedInState(st, &(*qb).ts, &qNames, &qVals, stack, fuel);
+                if !wOk || !typeSatisfiesTraitInState(st, &(*qb).n, subjN, &wantedQ, sysReg, scopedLt, depth -| 1, stack, fuel) { okAll = false; };
+                if okAll {
+                    for pi in 0..size(&(*qb).projEqs) {
+                        if okAll && pi < size(&(*qb).projEqs) {
+                            pe = &get((*qb).projEqs, pi);
+                            subL = substAssocTyIn(st, (*pe).lhs, &qNames, &qVals);
+                            (okL, nl) = tryNormalizeInState(st, subL, stack, fuel -| 1);
+                            subR = substAssocTyIn(st, (*pe).rhs, &qNames, &qVals);
+                            (okR, nr) = tryNormalizeInState(st, subR, stack, fuel -| 1);
+                            if !okL || !okR || !sameTy(st, nl, nr) { okAll = false; };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return okAll;
+};
 fn implBoundsMetInState(st: &mut St, iaSpec: &String, iaOwner: &String, bindNames: &List<String>, bindVals: &List<Int>, sysReg: Int, scopedLt: Int, depth: Int, stack: &List<String>, fuel: Int) -> Bool writes(st) ~ {
     keyS = StrPair { a: iaSpec.asStr(), b: iaOwner.asStr() };
-    if implHasQuantBounds(st, &keyS) { return false; };
+    hasQ = implHasQuantBounds(st, &keyS);
     bIdx = st.implBounds.lookupIndex(&keyS);
     eIdx = st.implProjEqs.lookupIndex(&keyS);
     cIdx = if st.defState.implConstEqs.size() > 0 { st.defState.implConstEqs.lookupIndex(&keyS) } else { 0 - 1 };
     hasB = bIdx >= 0 && size(st.implBounds.valueRefAt(bIdx)) > 0;
     hasE = eIdx >= 0 && size(st.implProjEqs.valueRefAt(eIdx)) > 0;
     hasC = cIdx >= 0;
-    if !hasB && !hasE && !hasC { return true; };
+    if !hasB && !hasE && !hasC && !hasQ { return true; };
     if (*iaOwner).eqStr("$blanket") && size(bindVals) > 0 && isCurrentBlanketSelfParam(st, get(*bindVals, 0)) {
         curTrBase = baseNameOf(&st.currentImplTrait);
         if *iaSpec = st.currentImplTrait || baseNameOf(iaSpec).same(curTrBase) {
+            return true;
+        };
+    };
+    if !(*iaOwner).eqStr("$blanket") && size(&st.currentImplOwner.bytes) > 0 && *iaOwner = st.currentImplOwner {
+        curTrBase2 = baseNameOf(&st.currentImplTrait);
+        if *iaSpec = st.currentImplTrait || baseNameOf(iaSpec).same(curTrBase2) {
             return true;
         };
     };
@@ -1137,8 +1328,12 @@ fn implBoundsMetInState(st: &mut St, iaSpec: &String, iaOwner: &String, bindName
         return false;
     };
     // Pass 4: associated-constant equality constraints (`where const T::C = N` / `Trait<C = N>`)
-    if cIdx >= 0 {
-        return checkImplConstEqsInState(st, iaSpec, iaOwner, cIdx, bindNames, bindVals);
+    if cIdx >= 0 && !checkImplConstEqsInState(st, iaSpec, iaOwner, cIdx, bindNames, bindVals) {
+        return false;
+    };
+    // Pass 5: higher-ranked quantified impl bounds (`where F: for 'a: Peek<'a>`)
+    if hasQ && !checkImplQuantBoundsInState(st, &keyS, bindNames, bindVals, sysReg, scopedLt, depth, stack, fuel) {
+        return false;
     };
     return true;
 };
@@ -1167,7 +1362,9 @@ fn matchAssocConstList(st: &mut St, icIdx: Int, spec: &String, curOwnerC: &Strin
                     };
                 };
                 qKeyC = StrPair { a: (*spec).asStr(), b: (*curOwnerC).asStr() };
-                if m.ok && (isBlanketC || implHasQuantBounds(st, &qKeyC)) {
+                hasCondC = implHasQuantBounds(st, &qKeyC)
+                    || (!tyContainsVar(st, selfN) && (st.implBounds.lookupIndex(&qKeyC) >= 0 || st.implProjEqs.lookupIndex(&qKeyC) >= 0));
+                if m.ok && (isBlanketC || hasCondC) {
                     if !implBoundsMetInState(st, spec, curOwnerC, &m.names, &m.vals, sysReg, scopedLt, 8, &emptyStack, 32) {
                         m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
                     };
@@ -1592,7 +1789,12 @@ fn resolveShorthandProjTrait(st: &mut St, selfTy: Int, assoc: &String, stack: &L
         found = TraitLookup::NotFound;
         for b in &st.activeBounds {
             if b.p = okKey {
+                // (`F::Out` does not say at which lifetimes a higher-ranked bound of F is meant)
                 sub = findAssocTraitInSuper(st, &b.n, assoc, 16);
+                if !(sub is TraitLookup::NotFound) {
+                    qSlotsB = quantSlotsIn(st, &b.ts);
+                    if size(&qSlotsB) > 0 { return TraitLookup::Ambiguous; };
+                };
                 found = traitLookupMerge(found, sub);
                 if found is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
             };
@@ -1692,7 +1894,9 @@ fn findMatchingImplAssoc(st: &mut St, iatSpec: &String, iatOwner: &String, assoc
                     };
                 };
                 qKeyIat = StrPair { a: iatSpec.asStr(), b: iatOwner.asStr() };
-                if m.ok && (isBlanketOwner || implHasQuantBounds(st, &qKeyIat)) {
+                hasCondIat = implHasQuantBounds(st, &qKeyIat)
+                    || (!tyContainsVar(st, selfN) && (st.implBounds.lookupIndex(&qKeyIat) >= 0 || st.implProjEqs.lookupIndex(&qKeyIat) >= 0));
+                if m.ok && (isBlanketOwner || hasCondIat) {
                     if !implBoundsMetInState(st, iatSpec, iatOwner, &m.names, &m.vals, sysReg, scopedLt, 8, stack, fuel) {
                         m = PatMatchOut { ok: false, names: m.names, vals: m.vals };
                     };
@@ -1893,7 +2097,7 @@ fn normalizeTyGoIn(st: &mut St, t: Int, stack: &List<String>, fuel: Int) -> Int 
     if size(trName.bytes) = 0 && !tyContainsVar(st, selfN) {
         resolvedTr = resolveShorthandProjTrait(st, selfN, &assocName, stack, fuel -| 1);
         if resolvedTr is TraitLookup::Ambiguous {
-            errM = catStrings(catSStr(catStrS("ambiguous associated type ", render(st, selfN)), "::"), catSStr(clone(assocName), ": disambiguate with <Type as Trait>::Assoc"));
+            errM = catStrings(catSStr(catStrS("ambiguous associated type ", render(st, selfN)), "::"), catSStr(assocName, ": disambiguate with <Type as Trait>::Assoc"));
             dE = typeErrorIn(st, errM);
             return st.ty;
         };
@@ -1951,6 +2155,11 @@ fn normalizeTyGoIn(st: &mut St, t: Int, stack: &List<String>, fuel: Int) -> Int 
             };
         };
     };
+    // (one that a higher-ranked bound gives is for any lifetimes)
+    if size(&st.defState.activeQuantBounds) > 0 {
+        eqAt = quantAssumedEq(st, projId);
+        if eqAt >= 0 { return normalizeTyGoIn(st, eqAt, &nextStack, fuel -| 1); };
+    };
     // Step 5: Impl lookup in st.implAssocTypes
     ownerHead = headOwnerOfTy(st, selfN);
     if size(trName.bytes) > 0 && kindOf(st, selfN) != TyKind::Var {
@@ -1979,7 +2188,7 @@ fn normalizeTyGoIn(st: &mut St, t: Int, stack: &List<String>, fuel: Int) -> Int 
                     nAssoc = size(&projArgs) -| 1 -| nTrait;
                     if nAssoc < 0 { nAssoc = 0; };
                     if size(&iaGatParams) != nAssoc {
-                        dE = typeErrorIn(st, catStrings(catStrings(catStrS("associated type ", clone(assocName)), catStrS(" expects ", intText(size(&iaGatParams)))), catStrS(" generic arguments, got ", intText(nAssoc))));
+                        dE = typeErrorIn(st, catStrings(catStrings(catStrS("associated type ", assocName), catStrS(" expects ", intText(size(&iaGatParams)))), catStrS(" generic arguments, got ", intText(nAssoc))));
                         return st.ty;
                     };
                     // Put GAT bindings BEFORE impl bindings so GAT params shadow impl params of the same name;
@@ -1999,19 +2208,19 @@ fn normalizeTyGoIn(st: &mut St, t: Int, stack: &List<String>, fuel: Int) -> Int 
                             };
                             if isRegGp && !isRegion(st, argId) {
                                 rLabel = if size(&rawGp.bytes) >= 1 { rawGp.slice(1, size(&rawGp.bytes)) } else { clone(rawGp) };
-                                dE = typeErrorIn(st, catStrings(catStrS("associated type ", clone(assocName)), catStrS(": expected a region argument for ", rLabel)));
+                                dE = typeErrorIn(st, catStrings(catStrS("associated type ", assocName), catStrS(": expected a region argument for ", rLabel)));
                                 return st.ty;
                             };
                             if isLtGp && !isLifetime(st, argId) {
-                                dE = typeErrorIn(st, catStrings(catStrS("associated type ", clone(assocName)), catStrS(": expected a lifetime argument for ", clone(rawGp))));
+                                dE = typeErrorIn(st, catStrings(catStrS("associated type ", assocName), catStrS(": expected a lifetime argument for ", rawGp)));
                                 return st.ty;
                             };
                             if isTyGp && isNonTypeKind(kindOf(st, argId)) {
-                                dE = typeErrorIn(st, catStrings(catStrS("associated type ", clone(assocName)), catStrS(": expected a type argument for ", clone(rawGp))));
+                                dE = typeErrorIn(st, catStrings(catStrS("associated type ", assocName), catStrS(": expected a type argument for ", rawGp)));
                                 return st.ty;
                             };
                             if !isRegGp && !isLtGp && !isTyGp && !isSize(st, argId) {
-                                dE = typeErrorIn(st, catStrings(catStrS("associated type ", clone(assocName)), catStrS(": expected a size argument for ", clone(rawGp))));
+                                dE = typeErrorIn(st, catStrings(catStrS("associated type ", assocName), catStrS(": expected a size argument for ", rawGp)));
                                 return st.ty;
                             };
                             gpName = if isRegGp && size(&rawGp.bytes) >= 1 { rawGp.slice(1, size(&rawGp.bytes)) } else { clone(rawGp) };
