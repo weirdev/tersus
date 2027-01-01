@@ -26,7 +26,7 @@ import elaborate::records {
     namesText,
     nodeIn
 };
-import elaborate::state {
+import elaborate::state { typeErrorIn, tyContainsVar, normalizeTyIn,
     BoundInfo,
     ConstEq,
     LifetimeOutlivesBound,
@@ -909,6 +909,201 @@ fn quantImplAssoc(st: &St, ev: &QuantEvidence, assoc: &String) -> (Int, List<Str
     };
     return (0 - 1, []);
 };
+// Resolve a projection's declaring trait associated-type whereNode and build the (allNames, allVals) substitution.
+fn openAstLt(st: &mut St, lN: Int, names: &List<String>, vals: &List<Int>) -> Int writes(st) ~ {
+    lc = codecLifetimeAt(&st.nodes, lN);
+    lt = codecLifetime(st, &lc);
+    lo = openQuantTy(st, lt, names, vals);
+    return resolve(st, lo);
+};
+fn openAstTy(st: &mut St, tyN: Int, names: &List<String>, vals: &List<Int>) -> Int writes(st) ~ {
+    tc = codecTypeAt(&st.nodes, tyN);
+    t0 = fromCodec(st, &tc);
+    return openQuantTy(st, t0, names, vals);
+};
+@noinline
+fn lookupProjGatWhereSubst(st: &mut St, projLabel: &String, selfTy: Int, trName: &String, trArgs: &List<Int>, gatArgs: &List<Int>) -> (Int, List<String>, List<Int>) writes(st) ~ {
+    ltPos = indexOfByteIn(trName, 60);
+    baseTr = if ltPos >= 0 && ltPos <= size(trName.bytes) { trName.slice(0, ltPos) } else { clone(*trName) };
+    declTr = findAssocTraitInSuper(st, &baseTr, projLabel, 16);
+    lookTr = if declTr is TraitLookup::Found { (declTr as TraitLookup::Found).name } else { baseTr };
+    taIdx = st.traitAssocTypes.lookupIndex(&lookTr);
+    if taIdx < 0 { return (0 - 1, [], []); };
+    taList = clone(*st.traitAssocTypes.valueRefAt(taIdx));
+    whNode = 0 - 1;
+    let gatParams: List<String> = [];
+    for tai in 0..size(&taList) {
+        if tai < size(&taList) && get(&taList, tai).name = *projLabel {
+            whNode = get(&taList, tai).whereNode;
+            gatParams = clone(get(&taList, tai).gatParams);
+        };
+    };
+    if whNode < 0 || size(&gatParams) != size(gatArgs) { return (0 - 1, [], []); };
+    (allNames, allVals) = genericSubstKeys(st, &gatParams, gatArgs);
+    (trNames, trVals) = quantTraitKeys(st, &lookTr, selfTy, trArgs);
+    for ti in 0..size(&trNames) {
+        if ti < size(&trNames) && ti < size(&trVals) {
+            tn = clone(get(&trNames, ti));
+            if indexIn(&allNames, &tn) < 0 {
+                allNames.push(tn);
+                allVals.push(nth(&trVals, ti));
+            };
+        };
+    };
+    return (whNode, allNames, allVals);
+};
+
+// Enforce a GAT's declared where-clause domain (outlives, trait bounds, type equalities) before normalizing or using a projection.
+@noinline
+fn checkProjGatWhereInState(st: &mut St, projLabel: &String, selfTy: Int, trName: &String, nTrait: Int, projArgs: &List<Int>) -> Int writes(st) ~ {
+    if size(trName.bytes) = 0 || size(projArgs) = 0 { return 0; };
+    if nTrait < 0 || nTrait >= size(projArgs) { return 0; };
+    nTr = nTrait;
+    nAssoc = size(projArgs) - 1 - nTr;
+    let trArgs: List<Int> = [];
+    for ti in 0..nTr { trArgs.push(nth(projArgs, 1 + ti)); };
+    let gatArgs: List<Int> = [];
+    for gi in 0..nAssoc { gatArgs.push(nth(projArgs, 1 + nTr + gi)); };
+    (whNode, allNames, allVals) = lookupProjGatWhereSubst(st, projLabel, selfTy, trName, &trArgs, &gatArgs);
+    if whNode < 0 { return 0; };
+    hasNonOut = false;
+    for pid in listItems(&st.nodes, whNode) {
+        pnode = nodeIn(&st.nodes, pid);
+        if pnode is AstNode::WherePred {
+            wp = (pnode as AstNode::WherePred).value;
+            match wp {
+                AstWherePred::LifetimeOutlives { lhs: lN, rhs: rN } => {
+                    lhsI = openAstLt(st, lN, &allNames, &allVals);
+                    rhsI = openAstLt(st, rN, &allNames, &allVals);
+                    if kindOf(st, lhsI) = TyKind::LifetimeVar || kindOf(st, rhsI) = TyKind::LifetimeVar {
+                        st.pendingLtOutlives.push(ConstEq { lhs: lhsI, rhs: rhsI });
+                    } else if !lifetimeOutlives(st, lhsI, rhsI) {
+                        errMsgL = cat3S(projLabel, ": lifetime bound not satisfied: ", cat3S(lifetimeText(st, lhsI, true), " does not outlive ", lifetimeText(st, rhsI, true)));
+                        return typeErrorIn(st, errMsgL);
+                    };
+                },
+                AstWherePred::TypeOutlives { ty: tyN, lt: ltN } => {
+                    tyI = openAstTy(st, tyN, &allNames, &allVals);
+                    if st.hasProjections && tyI >= 0 {
+                        tyI = normalizeTyIn(st, tyI);
+                        if st.status != 0 { return 0; };
+                    };
+                    ltI = openAstLt(st, ltN, &allNames, &allVals);
+                    if tyI >= 0 && (tyContainsVar(st, tyI) || kindOf(st, ltI) = TyKind::LifetimeVar) {
+                        st.pendingTyOutlives.push(TypeOutlivesBound { ty: tyI, lt: ltI });
+                    } else if tyI >= 0 && !typeOutlives(st, tyI, ltI, 0) {
+                        errMsgT = cat3S(projLabel, ": type outlives bound not satisfied: ", cat3S(render(st, tyI), " does not outlive ", lifetimeText(st, ltI, true)));
+                        return typeErrorIn(st, errMsgT);
+                    };
+                },
+                _ => { hasNonOut = true; },
+            };
+        };
+    };
+    if !hasNonOut { return 0; };
+    // Check trait bounds, type equalities, etc. via isolated quantWherePreds (skipping when inference vars remain).
+    let vars: List<Int> = [];
+    for a in projArgs { dV = collectUnknownVars(st, a, &mut vars); };
+    if size(&vars) > 0 { return 0; };
+    ltFrom = size(&st.pendingLtOutlives);
+    tyFrom = size(&st.pendingTyOutlives);
+    ctx = newQuantCtx();
+    trial = openQuantTrial(st, &mut ctx);
+    ok = quantWherePreds(st, &mut ctx, whNode, &allNames, &allVals, false, quantDepthLimit()) && drainQuantOutlives(st, &mut ctx, ltFrom, tyFrom);
+    clean = closeQuantTrial(st, trial);
+    if size(&ctx.unknowns) > 0 { return 0; };
+    if !ok {
+        return typeErrorIn(st, cat3S(projLabel, ": associated type where clause not satisfied: ", prettyQuantWhy(&ctx.why, &ctx.rigidLabels)));
+    };
+    return 0;
+};
+
+// Temporarily assume ONLY the declared where-clause premises of a quantified projection subject (e.g., `I: 'a` from `where Self: 'a`)
+// inside a rigid proof trial; quantRestore rolls them back when the trial exits.
+@noinline
+fn assumeQuantProjPremises(st: &mut St, ctx: &mut QuantCtx, subj: Int) -> Bool writes(st, ctx) ~ {
+    r = resolve(st, subj);
+    if kindOf(st, r) != TyKind::Proj { return true; };
+    x = tyAt(st, r);
+    if size(&x.args) = 0 { return true; };
+    selfTy = nth(&x.args, 0);
+    if !assumeQuantProjPremises(st, ctx, selfTy) { return false; };
+    (trOk, written, wrArgs) = quantProjTrait(st, ctx, &x, &x.args);
+    if !trOk { return false; };
+    nTr = quantTraitArity(&x);
+    let gatArgs: List<Int> = [];
+    if nTr >= 0 && nTr < size(&x.args) {
+        for gi in (1 + nTr)..size(&x.args) { gatArgs.push(nth(&x.args, gi)); };
+    };
+    (whNode, allNames, allVals) = lookupProjGatWhereSubst(st, &x.name, selfTy, &written, &wrArgs, &gatArgs);
+    if whNode < 0 { return true; };
+    for pid in listItems(&st.nodes, whNode) {
+        pnode = nodeIn(&st.nodes, pid);
+        if pnode is AstNode::WherePred {
+            wp = (pnode as AstNode::WherePred).value;
+            match wp {
+                AstWherePred::LifetimeOutlives { lhs: lN, rhs: rN } => {
+                    lI = openAstLt(st, lN, &allNames, &allVals);
+                    rI = openAstLt(st, rN, &allNames, &allVals);
+                    lNm = lifetimeText(st, lI, true);
+                    rNm = lifetimeText(st, rI, true);
+                    if !lNm.eqStr("'_") && !rNm.eqStr("'_") {
+                        st.lifetimeOutlives.push(LifetimeOutlivesBound { lhs: lNm, rhs: rNm });
+                    };
+                },
+                AstWherePred::TypeOutlives { ty: tyN, lt: ltN } => {
+                    tyI = openAstTy(st, tyN, &allNames, &allVals);
+                    ltI = openAstLt(st, ltN, &allNames, &allVals);
+                    if tyI >= 0 { st.typeOutlives.push(TypeOutlivesBound { ty: tyI, lt: ltI }); };
+                },
+                AstWherePred::TypeBound { ty: tyN, bs: bsN } => {
+                    sI = openAstTy(st, tyN, &allNames, &allVals);
+                    if sI >= 0 {
+                        pKey = projOwnerKey(st, sI);
+                        for bid in listItems(&st.nodes, bsN) {
+                            bn = nodeIn(&st.nodes, bid);
+                            if bn is AstNode::Bound {
+                                bv = (bn as AstNode::Bound).value;
+                                trB = nameText(&st.nodes, bv.n);
+                                if !trB.startsWith("?") {
+                                    let bArgs: List<Int> = [];
+                                    for tidB in listItems(&st.nodes, bv.ts) {
+                                        bArgs.push(openAstTy(st, tidB, &allNames, &allVals));
+                                    };
+                                    st.activeBounds.push(mkBound(clone(pKey), trB, bArgs, Option::None));
+                                };
+                            } else if bn is AstNode::QuantBound {
+                                return quantStopStr(ctx, "higher-ranked bound inside associated type where clause is not supported");
+                            };
+                        };
+                    };
+                },
+                AstWherePred::QuantTypeBound { lts: qlN, ty: tyN, bs: bsN } => {
+                    return quantStopStr(ctx, "higher-ranked where predicate on associated type is not supported");
+                },
+                AstWherePred::TypeEq { lhs: lN, rhs: rN } => {
+                    lI = openAstTy(st, lN, &allNames, &allVals);
+                    rI = openAstTy(st, rN, &allNames, &allVals);
+                    if lI >= 0 && rI >= 0 { st.projEqs.push(ProjEq { lhs: lI, rhs: rI }); };
+                },
+                AstWherePred::ConstEq { lhs: lN, rhs: rN } => {
+                    return quantStopStr(ctx, "associated constant equality inside associated type where clause is not supported");
+                },
+            };
+        };
+    };
+    return true;
+};
+
+fn quantProjRootParam(st: &St, t: Int, depth: Int) -> String ~ {
+    if depth <= 0 { return String::new(); };
+    r = resolve(st, t);
+    x = tyAt(st, r);
+    if x.kind = TyKind::Param { return clone(x.name); };
+    if x.kind = TyKind::Proj && size(&x.args) > 0 { return quantProjRootParam(st, nth(&x.args, 0), depth - 1); };
+    return String::new();
+};
+
 // Whether an associated type takes these arguments of its own: as many and of the kinds the trait declares, with the
 // `where` of the declaration holding of them
 fn quantGatDomain(st: &mut St, ctx: &mut QuantCtx, trName: &String, selfTy: Int, trArgs: &List<Int>, assoc: &String, gatArgs: &List<Int>, depth: Int) -> Bool writes(st, ctx) ~ {
@@ -1029,13 +1224,15 @@ fn canonicalQuantBounds(st: &mut St, qbs: &List<QuantBoundInfo>) -> List<QuantBo
         for k in 0..size(&q.lts) {
             if k < size(&q.lts) {
                 slot = catStrS("'_hr", intText(k));
-                names.push(clone(get(&q.lts, k)));
+                ltNm = get(&q.lts, k);
+                names.push(patBindKey(TyKind::LifetimeParam, &ltNm));
                 vals.push(lParamIn(st, clone(slot)));
                 lts.push(slot);
             };
         };
+        subjOut = openQuantTy(st, q.subjTy, &names, &vals);
         (ok, ts) = openQuantTys(st, &q.ts, &names, &vals);
-        if !ok {
+        if subjOut < 0 || !ok {
             st.status = 1;
             st.msg = String::fromStr("Type error: a higher-ranked bound nests too deeply to canonicalize its lifetimes");
             return [];
@@ -1051,7 +1248,8 @@ fn canonicalQuantBounds(st: &mut St, qbs: &List<QuantBoundInfo>) -> List<QuantBo
             };
             eqs.push(ProjEq { lhs: get(&pairOut, 0), rhs: get(&pairOut, 1) });
         };
-        q.lts = lts; q.ts = ts; q.projEqs = eqs;
+        if kindOf(st, resolve(st, subjOut)) = TyKind::Proj { q.p = projOwnerKey(st, subjOut); };
+        q.lts = lts; q.subjTy = subjOut; q.ts = ts; q.projEqs = eqs;
         out.push(q);
     };
     return out;
@@ -1156,8 +1354,11 @@ fn checkQuantDecl(st: St, name: &String, tm: &Template) -> St ~ {
     whose = catStrS(" of ", name);
     for q in &tm.quantBounds {
         if q.fnKind is Option::Some { return typeErrorSStr(st, name, ": higher-ranked bounds on callable traits are not yet supported"); };
-        if kindOf(&st, resolve(&st, q.subjTy)) != TyKind::Param || indexIn(&tm.types, &q.p) < 0 || isPackTypeName(&q.p) || isInterfaceParamName(&q.n) {
-            msg = cat3S(name, ": a higher-ranked lifetime bound is on a type parameter of the function, and this one is not: ", quantBoundText(&st, &q));
+        qSubjR = resolve(&st, q.subjTy);
+        qSubjK = kindOf(&st, qSubjR);
+        qRootP = if qSubjK = TyKind::Param { clone(q.p) } else if qSubjK = TyKind::Proj { quantProjRootParam(&st, qSubjR, 16) } else { String::new() };
+        if (qSubjK != TyKind::Param && qSubjK != TyKind::Proj) || indexIn(&tm.types, &qRootP) < 0 || isPackTypeName(&qRootP) || isInterfaceParamName(&q.n) {
+            msg = cat3S(name, ": a higher-ranked lifetime bound is on a type parameter or its associated type, and this one is not: ", quantBoundText(&st, &q));
             return typeError(st, msg);
         };
         asBound = mkBound(clone(q.p), clone(q.n), clone(q.ts), Option::None);
@@ -1746,6 +1947,9 @@ fn proveOpened(st: &mut St, ctx: &mut QuantCtx, qb: &QuantBoundInfo, names: &Lis
     (ok, args) = if closed { openCondTys(st, ctx, &(*qb).ts, &qNames, &qVals) } else { openQuantTys(st, &(*qb).ts, &qNames, &qVals) };
     if subj < 0 || !ok {
         if !closed { d = quantFailStr(ctx, "a lifetime of the bound would be captured by a forall inside it"); };
+        return noQuantEvidence();
+    };
+    if kindOf(st, resolve(st, subj)) = TyKind::Proj && !assumeQuantProjPremises(st, ctx, subj) {
         return noQuantEvidence();
     };
     ev = proveTraitGoal(st, ctx, &(*qb).n, subj, &args, depth);

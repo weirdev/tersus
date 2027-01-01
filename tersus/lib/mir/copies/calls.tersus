@@ -117,6 +117,117 @@ fn namedCopy(cx: &CopyCx, key: CopyKey, extras: List<List<Token>>) -> CopyCall ~
 fn resolveProjParamType(program: &FullProgram, cx: &CopyCx, key: &String) -> List<Token> ~ {
     return resolveProjParamTypeDepth(program, cx, key, 16);
 };
+fn isAllAsciiDigitsStr<'a>(s: Str<'a>) -> Bool ~ {
+    if s.bytes.len = 0 { return false; };
+    for i in 0..s.bytes.len {
+        b = toInt(s.get(i));
+        if b < 48 || b > 57 { return false; };
+    };
+    return true;
+};
+fn parseSpecGenericArgTokensInto<'a>(out: &mut List<Token>, raw: Str<'a>) -> Bool ~ {
+    s = trimSpacesStrView(raw);
+    n = s.bytes.len;
+    if n = 0 { return false; };
+    if s.same("'static") {
+        out.push(word(String::fromStr("lifetime")));
+        out.push(word(String::fromStr("lstatic")));
+        return true;
+    };
+    if s.same("'_") {
+        out.push(word(String::fromStr("lifetime")));
+        out.push(word(String::fromStr("lscoped")));
+        return true;
+    };
+    if n >= 2 && s.get(0) = toByte(39) {
+        c1 = toInt(s.get(1));
+        if (c1 >= 97 && c1 <= 122) || c1 = 95 || c1 = 36 {
+            out.push(word(String::fromStr("lifetime")));
+            out.push(word(String::fromStr("lparam")));
+            out.push(name(s.toString()));
+            return true;
+        };
+    };
+    if s.same("System") {
+        out.push(word(String::fromStr("region")));
+        out.push(word(String::fromStr("rsys")));
+        return true;
+    };
+    if n >= 2 && s.get(0) = toByte(64) {
+        out.push(word(String::fromStr("region")));
+        out.push(word(String::fromStr("rparam")));
+        out.push(name(s.sub(1, n).toString()));
+        return true;
+    };
+    if isAllAsciiDigitsStr(s) {
+        out.push(word(String::fromStr("size")));
+        out.push(word(String::fromStr("sconst")));
+        out.push(word(s.toString()));
+        return true;
+    };
+    tt = specAtomToTokens(s, 16);
+    if size(&tt) = 0 { return false; };
+    out.push(word(String::fromStr("type")));
+    d = appendTokensInto(out, &tt);
+    return true;
+};
+fn splitSpecNameAndArgs<'a>(s: Str<'a>, argsOut: &mut List<Token>) -> (String, Int) ~ {
+    n = s.bytes.len;
+    lt = s.find(toByte(60), 0);
+    if lt > 0 && lt + 1 <= n - 1 && s.get(n - 1) = toByte(62) {
+        inner = s.sub(lt + 1, n - 1);
+        spans = splitAngleCommaSpans(inner);
+        cnt = size(&spans) / 2;
+        let tmp: List<Token> = [];
+        ok = true;
+        for i in 0..cnt {
+            if !parseSpecGenericArgTokensInto(&mut tmp, subSpan(inner, &spans, i)) { ok = false; };
+        };
+        if ok {
+            d = appendTokensInto(argsOut, &tmp);
+            return (s.sub(0, lt).toString(), cnt);
+        };
+    };
+    return (s.toString(), 0);
+};
+fn substProjArgTextInCx<'a>(program: &FullProgram, cx: &CopyCx, raw: Str<'a>, out: &mut List<Token>, depth: Int) -> Bool ~ {
+    s = trimSpacesStrView(raw);
+    n = s.bytes.len;
+    if n = 0 { return false; };
+    if s.same("'static") || s.same("'_") || (n >= 2 && s.get(0) = toByte(39) && ((toInt(s.get(1)) >= 97 && toInt(s.get(1)) <= 122) || s.get(1) = toByte(95) || s.get(1) = toByte(36))) {
+        return parseSpecGenericArgTokensInto(out, s);
+    };
+    if s.same("System") || (n >= 2 && s.get(0) = toByte(64)) {
+        return parseSpecGenericArgTokensInto(out, s);
+    };
+    sKey = if n > 1 && s.get(0) = toByte(39) { s.sub(1, n) } else { s };
+    tIdx = copyLookupIndex(&cx.types, sKey);
+    if tIdx >= 0 && tIdx < size(&cx.types) && size(&get(cx.types, tIdx).tokens) > 0 {
+        out.push(word(String::fromStr("type")));
+        d = appendTokensInto(out, &get(cx.types, tIdx).tokens);
+        return true;
+    };
+    szIdx = copyLookupIndex(&cx.sizes, sKey);
+    if szIdx >= 0 && szIdx < size(&cx.sizes) && size(&get(cx.sizes, szIdx).tokens) > 0 {
+        out.push(word(String::fromStr("size")));
+        d = appendTokensInto(out, &get(cx.sizes, szIdx).tokens);
+        return true;
+    };
+    if s.startsWith("<") || s.contains("::") {
+        subKey = String { bytes: List::withCapacity(s.bytes.len + 6) };
+        d0 = subKey.pushStrView("$proj ");
+        d1 = subKey.pushStrView(s);
+        subToks = resolveProjParamTypeDepth(program, cx, &subKey, depth - 1);
+        if size(&subToks) > 0 {
+            out.push(word(String::fromStr("type")));
+            d2 = appendTokensInto(out, &subToks);
+            return true;
+        };
+    };
+    subSpec = substTraitSpecDepth(program, cx, s, depth - 1);
+    return parseSpecGenericArgTokensInto(out, subSpec.asStr());
+};
+
 fn resolveProjParamTypeDepth(program: &FullProgram, cx: &CopyCx, key: &String, depth: Int) -> List<Token> ~ {
     if depth <= 0 { return []; };
     if !key.startsWith("$proj ") { return copyLookup(&cx.types, key); };
@@ -176,11 +287,34 @@ fn resolveProjParamTypeDepth(program: &FullProgram, cx: &CopyCx, key: &String, d
         dpt1 = appendTokensInto(&mut projToks, &get(cx.types, sIdx).tokens);
     };
     subTrait = if !traitStr.isEmpty() { substTraitSpecDepth(program, cx, traitStr, depth - 1) } else { String::new() };
-    projToks.push(name(subTrait));
+    let trArgToksR: List<Token> = [];
+    (trBaseR, trArgCntR) = splitSpecNameAndArgs(subTrait.asStr(), &mut trArgToksR);
+    projToks.push(name(trBaseR));
     projToks.push(intToken(0 - 1));
-    projToks.push(intToken(0));
-    projToks.push(name(assocStr.toString()));
-    projToks.push(intToken(0));
+    projToks.push(intToken(trArgCntR));
+    if trArgCntR > 0 { dptTr = appendTokensInto(&mut projToks, &trArgToksR); };
+    asBaseR = assocStr.toString();
+    asArgCntR = 0;
+    let asArgToksR: List<Token> = [];
+    asLt = assocStr.find(toByte(60), 0);
+    if asLt > 0 && asLt + 1 <= assocStr.bytes.len - 1 && assocStr.get(assocStr.bytes.len - 1) = toByte(62) {
+        asInner = assocStr.sub(asLt + 1, assocStr.bytes.len - 1);
+        asSpans = splitAngleCommaSpans(asInner);
+        nAs = size(&asSpans) / 2;
+        asOk = true;
+        for ai in 0..nAs {
+            if !substProjArgTextInCx(program, cx, subSpan(asInner, &asSpans, ai), &mut asArgToksR, depth) { asOk = false; };
+        };
+        if asOk {
+            asBaseR = assocStr.sub(0, asLt).toString();
+            asArgCntR = nAs;
+        } else {
+            asArgToksR = [];
+        };
+    };
+    projToks.push(name(asBaseR));
+    projToks.push(intToken(asArgCntR));
+    if asArgCntR > 0 { dptAs = appendTokensInto(&mut projToks, &asArgToksR); };
     if size(&program.assocTypes) = 0 { return []; };
     norm = normalizeProjTypeWithSys(&projToks, &program.assocTypes, (*cx.sh).sysAlloc, 64);
     if size(&norm) > 0 && !wordIs(&norm, 0, "proj") { return norm; };
@@ -988,57 +1122,37 @@ fn substSpecBindsStr<'a>(program: &FullProgram, sysAlloc: &String, atom: Str<'a>
             assocStr = atom.sub(gtPos + 3, n);
             subSelf = substSpecBindsStr(program, sysAlloc, selfStr, binds, depth - 1);
             subTrait = substSpecBindsStr(program, sysAlloc, traitStr, binds, depth - 1);
+            subAssoc = substSpecBindsStr(program, sysAlloc, assocStr, binds, depth - 1);
             if size(&program.assocTypes) > 0 && size(&subSelf.bytes) > 0 && get(&subSelf.bytes, 0) != toByte(39) {
                 subSelfView = subSelf.asStr();
                 selfToks = specAtomToTokens(subSelfView, 16);
                 if size(&selfToks) > 0 {
-                    trBase = String::new();
-                    trArgCount = 0;
                     let trArgToks: List<Token> = [];
-                    {
-                        subTraitView = subTrait.asStr();
-                        stn = subTraitView.bytes.len;
-                        tLt = subTraitView.find(toByte(60), 0);
-                        if tLt > 0 && tLt + 1 <= stn - 1 && subTraitView.get(stn - 1) = toByte(62) {
-                            tInner = subTraitView.sub(tLt + 1, stn - 1);
-                            tSpans = splitAngleCommaSpans(tInner);
-                            nt = size(&tSpans) / 2;
-                            tOk = true;
-                            for ti in 0..nt {
-                                tv = subSpan(tInner, &tSpans, ti);
-                                tt = specAtomToTokens(tv, 16);
-                                if size(&tt) = 0 { tOk = false; }
-                                else {
-                                    trArgToks.push(word(String::fromStr("type")));
-                                    dpt0 = appendTokensInto(&mut trArgToks, &tt);
-                                };
-                            };
-                            if tOk { trBase = subTraitView.sub(0, tLt).toString(); trArgCount = nt; } else { trBase = clone(subTrait); trArgToks = []; };
-                        } else {
-                            trBase = clone(subTrait);
-                        };
-                    };
+                    (trBase, trArgCount) = splitSpecNameAndArgs(subTrait.asStr(), &mut trArgToks);
+                    let asArgToks: List<Token> = [];
+                    (asBase, asArgCount) = splitSpecNameAndArgs(subAssoc.asStr(), &mut asArgToks);
                     projToks = [word(String::fromStr("proj"))];
                     dpt1 = appendTokensInto(&mut projToks, &selfToks);
                     projToks.push(name(trBase));
                     projToks.push(intToken(0 - 1));
                     projToks.push(intToken(trArgCount));
                     if trArgCount > 0 { dpt2 = appendTokensInto(&mut projToks, &trArgToks); };
-                    projToks.push(name(assocStr.toString()));
-                    projToks.push(intToken(0));
+                    projToks.push(name(asBase));
+                    projToks.push(intToken(asArgCount));
+                    if asArgCount > 0 { dpt3 = appendTokensInto(&mut projToks, &asArgToks); };
                     norm = normalizeProjTypeWithSys(&projToks, &program.assocTypes, sysAlloc, 64);
                     if size(&norm) > 0 && !wordIs(&norm, 0, "proj") {
                         return renderSpecType(&norm);
                     };
                 };
             };
-            fallback = String { bytes: List::withCapacity(size(&subSelf.bytes) + size(&subTrait.bytes) + assocStr.bytes.len + 8) };
+            fallback = String { bytes: List::withCapacity(size(&subSelf.bytes) + size(&subTrait.bytes) + size(&subAssoc.bytes) + 8) };
             df0 = fallback.pushByte(toByte(60));
             df1 = fallback.pushStr(&subSelf);
             df2 = fallback.pushStrView(" as ");
             df3 = fallback.pushStr(&subTrait);
             df4 = fallback.pushStrView(">::");
-            df5 = fallback.pushStrView(assocStr);
+            df5 = fallback.pushStr(&subAssoc);
             return fallback;
         };
     };

@@ -240,7 +240,7 @@ import elaborate::state { fnTraitKindFromTag, fnTraitKindTag, projTyIn,
     typeError3S,
     typeErrorStrS,
     typeErrorSStr,
-    typeErrorCat,
+    typeErrorCat, typeErrorIn,
     mkBound,
     addTySimple,
     isInterface,
@@ -2513,24 +2513,46 @@ fn addWhereTypeBound(st: St, subjTy: Int, bsNode: Int, outerAB: &List<BoundInfo>
     };
     return st;
 };
-fn addWhereQuantTypeBound(st: St, ltsNode: Int, tyNode: Int, bsNode: Int, allowQuant: Bool, out: &mut List<BoundInfo>, eqs: &mut List<ProjEq>, ceqs: &mut List<ConstEq>, qout: &mut List<QuantBoundInfo>) -> St writes(out, eqs, ceqs, qout) ~ {
-    if !allowQuant { return typeErrorStr(st, "higher-ranked lifetime bounds are not yet supported"); };
+fn addWhereQuantTypeBound(st: St, ltsNode: Int, tyNode: Int, bsNode: Int, outerAB: &List<BoundInfo>, out: &mut List<BoundInfo>, eqs: &mut List<ProjEq>, ceqs: &mut List<ConstEq>, allowQuant: Bool, qout: &mut List<QuantBoundInfo>) -> St writes(out, eqs, ceqs, qout) ~ {
+    if !allowQuant { dE0 = typeErrorIn(&mut st, String::fromStr("higher-ranked lifetime bounds are not yet supported")); return st; };
     qlts = namesText(&st.nodes, ltsNode);
     qErr = validateQuantBinderListInScope(&st, &qlts);
-    if size(&qErr.bytes) > 0 { return typeError(st, qErr); };
+    if size(&qErr.bytes) > 0 { dE1 = typeErrorIn(&mut st, qErr); return st; };
     bsItems = listItems(&st.nodes, bsNode);
-    if size(&bsItems) = 0 { return typeErrorStr(st, "higher-ranked where predicate must have at least one bound"); };
+    if size(&bsItems) = 0 { dE2 = typeErrorIn(&mut st, String::fromStr("higher-ranked where predicate must have at least one bound")); return st; };
     tc = codecTypeAt(&st.nodes, tyNode);
     subjTy = fromCodec(&mut st, &tc);
     sxQ = tyAt(&st, resolve(&st, subjTy));
     if sxQ.kind = TyKind::Named && sxQ.name.eqStr("Self") && size(&sxQ.args) = 0 {
         dSelfQ = addTyIn(&mut st, Ty { kind: TyKind::Param, name: String::fromStr("Self"), args: [], n: 0, flag: false, sizes: [], types: [] });
         subjTy = st.ty;
+    } else if sxQ.kind = TyKind::Proj && size(&sxQ.args) > 0 {
+        trEmptyQ = size(&sxQ.types) = 0;
+        if size(&sxQ.types) > 0 { tr0Q = get(&sxQ.types, 0); if size(&tr0Q.bytes) = 0 { trEmptyQ = true; }; };
+        if trEmptyQ {
+            // Resolve shorthand `I::Item<'a>` against outer + declared where bounds without normalizing the projection.
+            combQ = clone(*outerAB);
+            for obQ in out { combQ.push(clone(obQ)); };
+            st.activeBounds = combQ;
+            let noStQ: List<String> = [];
+            resQ = resolveShorthandProjTrait(&mut st, get(&sxQ.args, 0), &sxQ.name, &noStQ, 16);
+            st.activeBounds = clone(*outerAB);
+            if resQ is TraitLookup::Ambiguous {
+                errMsgA = catSStr(catStrS("ambiguous associated type ", render(&st, subjTy)), ": disambiguate with <Type as Trait>::Assoc");
+                dE3 = typeErrorIn(&mut st, errMsgA);
+                return st;
+            };
+            if resQ is TraitLookup::Found {
+                sxQ.types = [(resQ as TraitLookup::Found).name];
+                subjTy = addTyIn(&mut st, sxQ);
+            };
+        };
     };
     for bItemId in &bsItems {
         bItemNode = nodeIn(&st.nodes, bItemId);
         if !(bItemNode is AstNode::Bound) && !(bItemNode is AstNode::QuantBound) {
-            return typeErrorStr(st, "malformed bound inside higher-ranked where predicate");
+            dE4 = typeErrorIn(&mut st, String::fromStr("malformed bound inside higher-ranked where predicate"));
+            return st;
         };
         st = decodeOneBound(st, bItemId, subjTy, &qlts, true, out, eqs, ceqs, qout);
         if st.status != 0 { return st; };
@@ -2665,8 +2687,11 @@ fn wherePredsMode(st: St, whNode: Int, allowQuant: Bool) -> St ~ {
     predIds = listItems(&st.nodes, whNode);
     let projBoundSubjs: List<Int> = [];
     let projBoundNodes: List<Int> = [];
+    let quantPredLts: List<Int> = [];
+    let quantPredTys: List<Int> = [];
+    let quantPredBs: List<Int> = [];
     hasEqPred = false;
-    // Pass 1: collect all TypeBound predicates (non-Proj subjects first, then Proj subjects shallowest-first) so Pass 2 sees every trait bound in any order.
+    // Pass 1: collect all TypeBound predicates (non-Proj subjects first, then Proj & QuantTypeBound subjects) so Pass 1b/2 sees every trait bound in any order.
     for pid in &predIds {
         if st.status = 0 {
             pr = nodeRef(&st.nodes, pid);
@@ -2689,7 +2714,9 @@ fn wherePredsMode(st: St, whNode: Int, allowQuant: Bool) -> St ~ {
                         qLts = ((*wpRef) as AstWherePred::QuantTypeBound).lts;
                         qTy = ((*wpRef) as AstWherePred::QuantTypeBound).ty;
                         qBs = ((*wpRef) as AstWherePred::QuantTypeBound).bs;
-                        st = addWhereQuantTypeBound(st, qLts, qTy, qBs, allowQuant, &mut out, &mut eqs, &mut ceqs, &mut qout);
+                        quantPredLts.push(qLts);
+                        quantPredTys.push(qTy);
+                        quantPredBs.push(qBs);
                     } else if *wpRef is AstWherePred::TypeEq || *wpRef is AstWherePred::ConstEq {
                         hasEqPred = true;
                     };
@@ -2711,6 +2738,11 @@ fn wherePredsMode(st: St, whNode: Int, allowQuant: Bool) -> St ~ {
                     st = addWhereTypeBound(st, get(&projBoundSubjs, pbi), get(&projBoundNodes, pbi), &outerAB, &mut out, &mut eqs, &mut ceqs, allowQuant, &mut qout);
                 };
             };
+        };
+    };
+    for qpi in 0..size(&quantPredLts) {
+        if st.status = 0 && qpi < size(&quantPredTys) && qpi < size(&quantPredBs) {
+            st = addWhereQuantTypeBound(st, get(&quantPredLts, qpi), get(&quantPredTys, qpi), get(&quantPredBs, qpi), &outerAB, &mut out, &mut eqs, &mut ceqs, allowQuant, &mut qout);
         };
     };
     if !hasEqPred {
@@ -2749,7 +2781,7 @@ fn wherePredsMode(st: St, whNode: Int, allowQuant: Bool) -> St ~ {
                         lEx = exprOf(&st, lNode);
                         evR = evalConstExpr(&st, rNode);
                         if !(lEx is AstExpression::Var) || !evR.ok || !(evR.val is ConstVal::CVInt) {
-                            st = typeErrorStr(st, "unsupported associated constant constraint in where clause");
+                            dWerr = typeErrorIn(&mut st, String::fromStr("unsupported associated constant constraint in where clause"));
                         } else {
                             lTxt = nameText(&st.nodes, (lEx as AstExpression::Var).n);
                             (isQual, qOwner, qSpec, qConst) = splitQualifiedConst(&lTxt);
@@ -2758,14 +2790,14 @@ fn wherePredsMode(st: St, whNode: Int, allowQuant: Bool) -> St ~ {
                                 st = parseWhereConstOwner(st, &qOwner, &outerAB, &out, 16);
                                 if st.status = 0 {
                                     if st.ty < 0 {
-                                        st = typeErrorStrS(st, "unresolved or ambiguous associated constant constraint ", lTxt);
+                                        dWerr = typeErrorIn(&mut st, catStrS("unresolved or ambiguous associated constant constraint ", lTxt));
                                     } else {
                                         lpTy = st.ty;
                                         ownerKey = projOwnerKey(&st, lpTy);
                                         trBase = baseNameOf(&qSpec).toString();
                                         defTr = findConstTraitInSuper(&st, &trBase, &qConst, 16);
                                         if defTr is TraitLookup::Ambiguous {
-                                            st = typeErrorStrS(st, "ambiguous associated constant ", lTxt);
+                                            dWerr = typeErrorIn(&mut st, catStrS("ambiguous associated constant ", lTxt));
                                         } else {
                                             useTr = if defTr is TraitLookup::Found { (defTr as TraitLookup::Found).name } else { clone(trBase) };
                                             foundMatch = false;
@@ -2787,7 +2819,7 @@ fn wherePredsMode(st: St, whNode: Int, allowQuant: Bool) -> St ~ {
                                                 };
                                             };
                                             if !foundMatch || ambigMatch || !traitDeclaresConst(&st, &useTr, &qConst, 16) {
-                                                st = typeErrorStrS(st, "unresolved or ambiguous associated constant constraint ", lTxt);
+                                                dWerr = typeErrorIn(&mut st, catStrS("unresolved or ambiguous associated constant constraint ", lTxt));
                                             } else {
                                                 cArgs = [lpTy];
                                                 for ma in &matchedArgs { cArgs.push(ma); };
@@ -2811,14 +2843,14 @@ fn wherePredsMode(st: St, whNode: Int, allowQuant: Bool) -> St ~ {
                                     ci = ci + 1;
                                 };
                                 if col <= 0 || col + 2 >= size(lTxt.bytes) {
-                                    st = typeErrorStrS(st, "unsupported associated constant constraint ", lTxt);
+                                    dWerr = typeErrorIn(&mut st, catStrS("unsupported associated constant constraint ", lTxt));
                                 } else {
                                     lp = lTxt.slice(0, col);
                                     lc = lTxt.slice(col + 2, size(lTxt.bytes));
                                     st = parseWhereConstOwner(st, &lp, &outerAB, &out, 16);
                                     if st.status = 0 {
                                         if st.ty < 0 {
-                                            st = typeErrorStrS(st, "unresolved or ambiguous associated constant constraint ", lTxt);
+                                            dWerr = typeErrorIn(&mut st, catStrS("unresolved or ambiguous associated constant constraint ", lTxt));
                                         } else {
                                             lpTy = st.ty;
                                             ownerKey = projOwnerKey(&st, lpTy);
@@ -2826,7 +2858,7 @@ fn wherePredsMode(st: St, whNode: Int, allowQuant: Bool) -> St ~ {
                                             resTrLookup = resolveShorthandConstTrait(&st, lpTy, &lc);
                                             st.activeBounds = clone(outerAB);
                                             if !(resTrLookup is TraitLookup::Found) {
-                                                st = typeErrorStrS(st, "unresolved or ambiguous associated constant constraint ", lTxt);
+                                                dWerr = typeErrorIn(&mut st, catStrS("unresolved or ambiguous associated constant constraint ", lTxt));
                                             } else {
                                                 resTr = (resTrLookup as TraitLookup::Found).name;
                                                 foundShort = false;
@@ -2844,7 +2876,7 @@ fn wherePredsMode(st: St, whNode: Int, allowQuant: Bool) -> St ~ {
                                                     };
                                                 };
                                                 if !foundShort || ambigShort {
-                                                    st = typeErrorStrS(st, "ambiguous associated constant constraint ", lTxt);
+                                                    dWerr = typeErrorIn(&mut st, catStrS("ambiguous associated constant constraint ", lTxt));
                                                 } else {
                                                     cArgs = [lpTy];
                                                     for ma in &matchedShort { cArgs.push(ma); };
@@ -3954,14 +3986,23 @@ fn expandImpliedQuantBound(st: St, qb: &QuantBoundInfo, visited: &mut HashSet<St
     vkey = quantBoundCanonKey(&st, qb);
     if HashSet::contains(visited, &vkey) { return st; };
     visited.insert(vkey);
-    st.defState.activeQuantBounds.push(clone(*qb));
     oneQb = [clone(*qb)];
     cList = canonicalQuantBounds(&mut st, &oneQb);
     if st.status != 0 { return st; };
     if size(&cList) > 0 {
-        cq = get(&cList, 0);
-        st.activeBounds.push(mkBound(clone(cq.p), clone(cq.n), clone(cq.ts), cq.fnKind));
-        st = boundAsImpl(st, &cq.p, cq.subjTy, &cq.n, &cq.ts);
+        cqRef = &get(cList, 0);
+        cqSubj = (*cqRef).subjTy;
+        cqN = clone((*cqRef).n);
+        cqTs = clone((*cqRef).ts);
+        cqP = clone((*cqRef).p);
+        cqFk = (*cqRef).fnKind;
+        cqKey = if kindOf(&st, resolve(&st, cqSubj)) = TyKind::Proj { projOwnerKey(&st, cqSubj) } else { cqP };
+        cq = QuantBoundInfo { lts: clone((*cqRef).lts), p: clone(cqKey), subjTy: cqSubj, n: clone(cqN), ts: clone(cqTs), fnKind: cqFk, projEqs: clone((*cqRef).projEqs) };
+        st.defState.activeQuantBounds.push(cq);
+        st.activeBounds.push(mkBound(clone(cqKey), clone(cqN), clone(cqTs), cqFk));
+        st = boundAsImpl(st, &cqKey, cqSubj, &cqN, &cqTs);
+    } else {
+        st.defState.activeQuantBounds.push(clone(*qb));
     };
     tpIdxQ = st.traitParams.lookupIndex(&(*qb).n);
     tparamsQ = if tpIdxQ >= 0 { clone(*st.traitParams.valueRefAt(tpIdxQ)) } else { [] };

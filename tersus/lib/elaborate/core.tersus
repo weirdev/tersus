@@ -14,7 +14,12 @@ import data::codec::codec {
 
 import elaborate::builtins { substitute, substituteIn };
 import elaborate::check { mentionsParameter };
-import elaborate::quantproof { QuantOutcome, proveQuantBoundWith, quantOutcomeErr };
+import elaborate::quantproof {
+    checkProjGatWhereInState,
+    QuantOutcome,
+    proveQuantBoundWith,
+    quantOutcomeErr
+};
 import elaborate::records {
     codecLifetime,
     codecLifetimeAt,
@@ -128,93 +133,6 @@ fn substSelfNamed(st: St, selfTy: Int, t: Int) -> St ~ {
     x.args = newArgs;
     return addTy(st, x);
 };
-fn checkGatWhereOutlives(st: St, projLabel: &String, whNode: Int, selfTy: Int, trName: &String, traitArgs: &List<Int>, gatParams: &List<String>, assocArgs: &List<Int>) -> St ~ {
-    if whNode < 0 { return st; };
-    hasOut = false;
-    for pid0 in listItems(&st.nodes, whNode) {
-        pn0 = nodeIn(&st.nodes, pid0);
-        if pn0 is AstNode::WherePred {
-            wp0 = (pn0 as AstNode::WherePred).value;
-            if wp0 is AstWherePred::LifetimeOutlives || wp0 is AstWherePred::TypeOutlives { hasOut = true; };
-        };
-    };
-    if !hasOut { return st; };
-    let subKeys: List<String> = [];
-    let subVals: List<Int> = [];
-    for gi in 0..size(gatParams) {
-        if gi < size(assocArgs) {
-            rawGp = get(gatParams, gi);
-            argId = get(assocArgs, gi);
-            isRegGp = size(&rawGp.bytes) > 0 && get(&rawGp.bytes, 0) = toByte(64);
-            isLtGp = isLifetimeParamName(&rawGp);
-            isTyGp = !isRegGp && !isLtGp && size(&rawGp.bytes) > 0 && toInt(get(&rawGp.bytes, 0)) >= 65 && toInt(get(&rawGp.bytes, 0)) <= 90;
-            gpName = if isRegGp && size(&rawGp.bytes) >= 1 { rawGp.slice(1, size(&rawGp.bytes)) } else { clone(rawGp) };
-            gpKind = if isRegGp { TyKind::RegionParam } else if isLtGp { TyKind::LifetimeParam } else if isTyGp { TyKind::Param } else { TyKind::SizeParam };
-            subKeys.push(patBindKey(gpKind, &gpName));
-            subVals.push(argId);
-        };
-    };
-    tpIdx = st.traitParams.lookupIndex(trName);
-    if tpIdx >= 0 {
-        trPs = clone(*st.traitParams.valueRefAt(tpIdx));
-        for ti in 0..size(&trPs) {
-            if ti < size(traitArgs) {
-                tpN = get(&trPs, ti);
-                taV = get(traitArgs, ti);
-                tpK = if isLifetimeParamName(&tpN) { TyKind::LifetimeParam } else { TyKind::Param };
-                bk = patBindKey(tpK, &tpN);
-                if indexIn(&subKeys, &bk) < 0 {
-                    subKeys.push(bk);
-                    subVals.push(taV);
-                };
-            };
-        };
-    };
-    for pid in listItems(&st.nodes, whNode) {
-        pnode = nodeIn(&st.nodes, pid);
-        if pnode is AstNode::WherePred {
-            wp = (pnode as AstNode::WherePred).value;
-            if wp is AstWherePred::LifetimeOutlives {
-                lo = wp as AstWherePred::LifetimeOutlives;
-                lhsL = codecLifetimeAt(&st.nodes, lo.lhs);
-                rhsL = codecLifetimeAt(&st.nodes, lo.rhs);
-                lhsT = codecLifetime(&mut st, &lhsL);
-                st = substAssocTy(st, lhsT, &subKeys, &subVals);
-                lhsI = resolve(&st, st.ty);
-                rhsT = codecLifetime(&mut st, &rhsL);
-                st = substAssocTy(st, rhsT, &subKeys, &subVals);
-                rhsI = resolve(&st, st.ty);
-                if kindOf(&st, lhsI) = TyKind::LifetimeVar || kindOf(&st, rhsI) = TyKind::LifetimeVar {
-                    st.pendingLtOutlives.push(ConstEq { lhs: lhsI, rhs: rhsI });
-                } else if !lifetimeOutlives(&st, lhsI, rhsI) {
-                    return typeError3S(st, projLabel, ": lifetime bound not satisfied: ", cat3S(lifetimeText(&st, lhsI, true), " does not outlive ", lifetimeText(&st, rhsI, true)));
-                };
-            } else if wp is AstWherePred::TypeOutlives {
-                to = wp as AstWherePred::TypeOutlives;
-                tc = codecTypeAt(&st.nodes, to.ty);
-                tcT = fromCodec(&mut st, &tc);
-                st = substAssocTy(st, tcT, &subKeys, &subVals);
-                st = substSelfNamed(st, selfTy, st.ty);
-                tyI = st.ty;
-                if st.hasProjections {
-                    stTyTmp = normalizeTyIn(&mut st, tyI); st.ty = stTyTmp;
-                    if st.status != 0 { return st; };
-                    tyI = st.ty;
-                };
-                ltC = codecLifetimeAt(&st.nodes, to.lt);
-                ltT = codecLifetime(&mut st, &ltC);
-                st = substAssocTy(st, ltT, &subKeys, &subVals);
-                ltI = resolve(&st, st.ty);
-                if tyContainsVar(&st, tyI) || kindOf(&st, ltI) = TyKind::LifetimeVar {
-                    st.pendingTyOutlives.push(TypeOutlivesBound { ty: tyI, lt: ltI });
-                } else if !typeOutlives(&st, tyI, ltI, 0) {
-                    return typeError3S(st, projLabel, ": type outlives bound not satisfied: ", cat3S(render(&st, tyI), " does not outlive ", lifetimeText(&st, ltI, true)));
-                };
-            };
-        };
-    };
-    return st;
-};
 fn checkProjGatArgsAndWhere(st: St, px: &Ty, trName: &String, alreadyNormalized: Bool) -> St ~ {
     if size(&px.args) = 0 { return st; };
     nTrR = if size(&px.sizes) > 0 { parseIntCount(get(&px.sizes, 0)) } else { 0 };
@@ -230,7 +148,7 @@ fn checkProjGatArgsAndWhere(st: St, px: &Ty, trName: &String, alreadyNormalized:
         taR = &get(taListR, taiR);
         if (*taR).name = px.name {
             if size(&(*taR).gatParams) != nAssocR {
-                return typeErrorCat(st, catStr2S("associated type ", px.name, catStrS(" expects ", intText(size(&(*taR).gatParams)))), catStrS(" generic arguments, got ", intText(nAssocR)));
+                dE = typeErrorIn(&mut st, catStrings(catStr2S("associated type ", px.name, catStrS(" expects ", intText(size(&(*taR).gatParams)))), catStrS(" generic arguments, got ", intText(nAssocR)))); return st;
             };
             let gatTraitArgsR: List<Int> = [];
             for tiR in 0..nTrR {
@@ -258,14 +176,14 @@ fn checkProjGatArgsAndWhere(st: St, px: &Ty, trName: &String, alreadyNormalized:
                     isTyGpR = !isRegGpR && !isLtGpR && size(&(*rawGpR).bytes) > 0 && toInt(get(&(*rawGpR).bytes, 0)) >= 65 && toInt(get(&(*rawGpR).bytes, 0)) <= 90;
                     if isRegGpR && !isRegion(&st, argIdR) && !isSystemNamedTy(&st, argIdR) {
                         rLabelR = if size(&(*rawGpR).bytes) >= 1 { (*rawGpR).slice(1, size(&(*rawGpR).bytes)) } else { clone(*rawGpR) };
-                        return typeErrorCat(st, catStrS("associated type ", px.name), catStrS(": expected a region argument for ", rLabelR));
+                        dE = typeErrorIn(&mut st, catStrings(catStrS("associated type ", px.name), catStrS(": expected a region argument for ", rLabelR))); return st;
                     };
                     if isLtGpR && !isLifetime(&st, argIdR) {
-                        return typeErrorCat(st, catStrS("associated type ", px.name), catStrS(": expected a lifetime argument for ", rawGpR));
+                        dE = typeErrorIn(&mut st, catStrings(catStrS("associated type ", px.name), catStrS(": expected a lifetime argument for ", rawGpR))); return st;
                     };
                     if isTyGpR {
                         if isNonTypeKind(kindOf(&st, argIdR)) {
-                            return typeErrorCat(st, catStrS("associated type ", px.name), catStrS(": expected a type argument for ", rawGpR));
+                            dE = typeErrorIn(&mut st, catStrings(catStrS("associated type ", px.name), catStrS(": expected a type argument for ", rawGpR))); return st;
                         };
                         normArgR = argIdR;
                         if !alreadyNormalized {
@@ -276,17 +194,20 @@ fn checkProjGatArgsAndWhere(st: St, px: &Ty, trName: &String, alreadyNormalized:
                         if !(alreadyNormalized && kindOf(&st, resolve(&st, normArgR)) = TyKind::Proj) {
                             st = holdsGhost(st, normArgR);
                             if st.ok {
-                                return typeErrorSStr(st, cat3S(catStrS("a permission and a value of a linear type are used exactly once, so associated type ", px.name), " cannot take ", render(&st, normArgR)), ", which is or holds one");
+                                msgLin = catSStr(cat3S(catStrS("a permission and a value of a linear type are used exactly once, so associated type ", px.name), " cannot take ", render(&st, normArgR)), ", which is or holds one"); dE = typeErrorIn(&mut st, msgLin); return st;
                             };
                         };
                     };
                     if !isRegGpR && !isLtGpR && !isTyGpR && !isSize(&st, argIdR) {
-                        return typeErrorCat(st, catStrS("associated type ", px.name), catStrS(": expected a size argument for ", rawGpR));
+                        dE = typeErrorIn(&mut st, catStrings(catStrS("associated type ", px.name), catStrS(": expected a size argument for ", rawGpR))); return st;
                     };
                 };
             };
             if (*taR).whereNode >= 0 {
-                st = checkGatWhereOutlives(st, &px.name, (*taR).whereNode, get(&px.args, 0), &lookTrR, &gatTraitArgsR, &(*taR).gatParams, &gatAssocArgsR);
+                let fullArgsW: List<Int> = [get(&px.args, 0)];
+                for taW in &gatTraitArgsR { fullArgsW.push(taW); };
+                for aaW in &gatAssocArgsR { fullArgsW.push(aaW); };
+                dGw = checkProjGatWhereInState(&mut st, &px.name, get(&px.args, 0), &lookTrR, size(&gatTraitArgsR), &fullArgsW);
                 if st.status != 0 { return st; };
             };
         };

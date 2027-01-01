@@ -170,7 +170,7 @@ import elaborate::records {
 import elaborate::refs {
     putRefResult
 , putRefResultIn };
-import elaborate::state { projTyIn,
+import elaborate::state { typeSatisfiesTraitInState, typeErrorIn, substAssocTyIn, projTyIn,
     StrPair,
     TyKind,
     TraitLookup,
@@ -873,6 +873,88 @@ fn collectAllTraitAssocTypes(st: &St, tname: &String, depth: Int, out: List<Trai
     };
     return out;
 };
+@noinline
+fn loadDeclGatWhereTypeBoundsIn(st: &mut St, declWhereNode: Int, selfName: &String, selfType: Int, dwKeys: &List<String>, dwVals: &List<Int>) -> Int writes(st) ~ {
+    for pidD in listItems(&st.nodes, declWhereNode) {
+        pnD = nodeIn(&st.nodes, pidD);
+        if pnD is AstNode::WherePred {
+            wpD = (pnD as AstNode::WherePred).value;
+            if wpD is AstWherePred::TypeBound {
+                tbD = wpD as AstWherePred::TypeBound;
+                tcBD = codecTypeAt(&st.nodes, tbD.ty);
+                tcBDT = fromCodec(st, &tcBD);
+                tSub0 = substAssocTyIn(st, tcBDT, dwKeys, dwVals);
+                subjBD = substSelfAsIn(st, selfName, selfType, tSub0);
+                pKeyBD = projOwnerKey(st, subjBD);
+                for bidD in listItems(&st.nodes, tbD.bs) {
+                    bnD = nodeIn(&st.nodes, bidD);
+                    if bnD is AstNode::Bound {
+                        bvD = (bnD as AstNode::Bound).value;
+                        trBD = nameText(&st.nodes, bvD.n);
+                        if !trBD.startsWith("?") {
+                            let bArgsD: List<Int> = [];
+                            for tidBD in listItems(&st.nodes, bvD.ts) {
+                                tcBA = codecTypeAt(&st.nodes, tidBD);
+                                tBA0 = fromCodec(st, &tcBA);
+                                tBA1 = substAssocTyIn(st, tBA0, dwKeys, dwVals);
+                                bArgsD.push(substSelfAsIn(st, selfName, selfType, tBA1));
+                            };
+                            st.activeBounds.push(mkBound(clone(pKeyBD), trBD, bArgsD, Option::None));
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+@noinline
+fn checkImplGatWhereNonOutlivesIn(st: &mut St, aname: &String, whNode: Int, selfName: &String, selfType: Int, iwSubK: &List<String>, iwSubV: &List<Int>) -> Bool writes(st) ~ {
+    sysRegW = rSystemIn(st);
+    scopedLtW = lScopedIn(st);
+    let noStW: List<String> = [];
+    for pidIW in listItems(&st.nodes, whNode) {
+        pnIW = nodeIn(&st.nodes, pidIW);
+        if pnIW is AstNode::WherePred {
+            wpIW = (pnIW as AstNode::WherePred).value;
+            if wpIW is AstWherePred::TypeBound {
+                tbIW = wpIW as AstWherePred::TypeBound;
+                tcIW = codecTypeAt(&st.nodes, tbIW.ty);
+                tIW0 = fromCodec(st, &tcIW);
+                tIW1 = substAssocTyIn(st, tIW0, iwSubK, iwSubV);
+                subjIW = substSelfAsIn(st, selfName, selfType, tIW1);
+                for bidIW in listItems(&st.nodes, tbIW.bs) {
+                    bnIW = nodeIn(&st.nodes, bidIW);
+                    if bnIW is AstNode::Bound {
+                        bvIW = (bnIW as AstNode::Bound).value;
+                        trIW = nameText(&st.nodes, bvIW.n);
+                        if !trIW.startsWith("?") {
+                            let bArgsIW: List<Int> = [];
+                            for tidIW in listItems(&st.nodes, bvIW.ts) {
+                                tcIA = codecTypeAt(&st.nodes, tidIW);
+                                tIA0 = fromCodec(st, &tcIA);
+                                tIA1 = substAssocTyIn(st, tIA0, iwSubK, iwSubV);
+                                bArgsIW.push(substSelfAsIn(st, selfName, selfType, tIA1));
+                            };
+                            if !typeSatisfiesTraitInState(st, &trIW, subjIW, &bArgsIW, sysRegW, scopedLtW, 16, &noStW, 16) {
+                                dErr = typeErrorIn(st, catSStr(catStrS("associated type ", clone(*aname)), ": impl adds stricter where constraint than trait declares"));
+                                return false;
+                            };
+                        };
+                    } else if bnIW is AstNode::QuantBound {
+                        dErr = typeErrorIn(st, catSStr(catStrS("associated type ", clone(*aname)), ": impl adds stricter where constraint than trait declares"));
+                        return false;
+                    };
+                };
+            } else if wpIW is AstWherePred::QuantTypeBound {
+                dErr = typeErrorIn(st, catSStr(catStrS("associated type ", clone(*aname)), ": impl adds stricter where constraint than trait declares"));
+                return false;
+            };
+        };
+    };
+    return true;
+};
+
 fn processImplTypeDefsLoop(st: St, tname: &String, traitArgs: &List<Int>, typeName: &String, selfName: &String, selfType: Int, typeDefs: &List<AstStatement>, reqAssocs: &List<TraitAssocType>, variants: &List<String>, definedNames: &mut List<String>, definedAssocs: &mut List<ImplAssocType>) -> St writes(definedNames, definedAssocs) ~ {
     for tdStmt in typeDefs {
         if tdStmt is AstStatement::ImplTypeDef {
@@ -920,6 +1002,7 @@ fn processImplTypeDefsLoop(st: St, tname: &String, traitArgs: &List<Int>, typeNa
         savedImplRS = clone(st.regionScope);
         savedImplLtO = clone(st.lifetimeOutlives);
         savedImplTyO = clone(st.typeOutlives);
+        savedImplAB = clone(st.activeBounds);
         for gp in &gparams {
             if isRegionParamName(gp) {
                 rb = regionParamBase(gp);
@@ -1040,10 +1123,10 @@ fn processImplTypeDefsLoop(st: St, tname: &String, traitArgs: &List<Int>, typeNa
                         lLD = codecLifetimeAt(&st.nodes, loD.lhs);
                         rLD = codecLifetimeAt(&st.nodes, loD.rhs);
                         lLDT = codecLifetime(&mut st, &lLD);
-                        st = substAssocTy(st, lLDT, &dwKeys, &dwVals);
+                        stTySub = substAssocTyIn(&mut st, lLDT, &dwKeys, &dwVals); st.ty = stTySub;
                         lResD = resolve(&st, st.ty);
                         rLDT = codecLifetime(&mut st, &rLD);
-                        st = substAssocTy(st, rLDT, &dwKeys, &dwVals);
+                        stTySub = substAssocTyIn(&mut st, rLDT, &dwKeys, &dwVals); st.ty = stTySub;
                         rResD = resolve(&st, st.ty);
                         lNmD = lifetimeText(&st, lResD, true);
                         rNmD = lifetimeText(&st, rResD, true);
@@ -1054,22 +1137,25 @@ fn processImplTypeDefsLoop(st: St, tname: &String, traitArgs: &List<Int>, typeNa
                         toD = wpD as AstWherePred::TypeOutlives;
                         tcD = codecTypeAt(&st.nodes, toD.ty);
                         tcDT = fromCodec(&mut st, &tcD);
-                        st = substAssocTy(st, tcDT, &dwKeys, &dwVals);
+                        stTySub = substAssocTyIn(&mut st, tcDT, &dwKeys, &dwVals); st.ty = stTySub;
                         tyResD = substSelfAsIn(&mut st, selfName, selfType, st.ty);
                         ltD = codecLifetimeAt(&st.nodes, toD.lt);
                         ltDT = codecLifetime(&mut st, &ltD);
-                        st = substAssocTy(st, ltDT, &dwKeys, &dwVals);
+                        stTySub = substAssocTyIn(&mut st, ltDT, &dwKeys, &dwVals); st.ty = stTySub;
                         ltResD = resolve(&st, st.ty);
                         st.typeOutlives.push(TypeOutlivesBound { ty: tyResD, lt: ltResD });
                     };
                 };
             };
+            dDeclB = loadDeclGatWhereTypeBoundsIn(&mut st, declWhereNode, selfName, selfType, &dwKeys, &dwVals);
         };
-        if itd.wh >= 0 && whereNodeHasOutlives(&st.nodes, itd.wh) {
+        if itd.wh >= 0 {
             let iwSN: List<String> = [];
             let iwSV: List<Int> = [];
             let iwTN: List<String> = [String::fromStr("Self")];
             let iwTV: List<Int> = [selfType];
+            let iwSubK: List<String> = [String::fromStr("Self")];
+            let iwSubV: List<Int> = [selfType];
             for egiW in 0..size(&gparams) {
                 if egiW < size(&hygGParams) {
                     gpW = get(&gparams, egiW);
@@ -1079,49 +1165,64 @@ fn processImplTypeDefsLoop(st: St, tname: &String, traitArgs: &List<Int>, typeNa
                             iwSN.push(clone(gpW));
                             dInTmp = lParamIn(&mut st, clone(hpW));
                             iwSV.push(st.ty);
+                            iwSubK.push(patBindKey(TyKind::LifetimeParam, &gpW));
+                            iwSubV.push(st.ty);
                         } else if isRegionParamName(&gpW) {
-                            iwSN.push(regionParamBase(&gpW));
+                            rbW = regionParamBase(&gpW);
+                            iwSN.push(clone(rbW));
                             dInTmp = rParamIn(&mut st, regionParamBase(&hpW));
                             iwSV.push(st.ty);
+                            iwSubK.push(patBindKey(TyKind::RegionParam, &rbW));
+                            iwSubV.push(st.ty);
                         } else if isGatTypeParamName(&gpW) {
                             iwTN.push(clone(gpW));
                             dInTmp = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(hpW), args: [], n: 0, flag: false, sizes: [], types: [] });
                             iwTV.push(st.ty);
+                            iwSubK.push(patBindKey(TyKind::Param, &gpW));
+                            iwSubV.push(st.ty);
                         } else {
                             iwSN.push(clone(gpW));
                             dInTmp = addTyIn(&mut st, Ty { kind: TyKind::SizeParam, name: clone(hpW), args: [], n: 0, flag: false, sizes: [], types: [] });
                             iwSV.push(st.ty);
+                            iwSubK.push(patBindKey(TyKind::SizeParam, &gpW));
+                            iwSubV.push(st.ty);
                         };
                     };
                 };
             };
-            st = checkWhereOutlives(st, catStrS("associated type ", aname), itd.wh, &iwSN, &iwSV, &iwTN, &iwTV);
-            if st.status != 0 {
-                st.status = 0; emptyStricter = String::new(); st.msg = emptyStricter;
-                st = typeErrorSStr(st, catStrS("associated type ", aname), ": impl adds stricter outlives constraint than trait declares");
-                st.regionScope = savedImplRS; st.lifetimeOutlives = savedImplLtO; st.typeOutlives = savedImplTyO;
+            if whereNodeHasOutlives(&st.nodes, itd.wh) {
+                st = checkWhereOutlives(st, catStrS("associated type ", aname), itd.wh, &iwSN, &iwSV, &iwTN, &iwTV);
+                if st.status != 0 {
+                    st.status = 0; emptyStricter = String::new(); st.msg = emptyStricter;
+                    dEOut = typeErrorIn(&mut st, catSStr(catStrS("associated type ", clone(aname)), ": impl adds stricter outlives constraint than trait declares"));
+                    st.typeScope = savedImplTS; st.sizeScope = savedImplSS; st.regionScope = savedImplRS; st.lifetimeOutlives = savedImplLtO; st.typeOutlives = savedImplTyO; st.activeBounds = savedImplAB;
+                    return st;
+                };
+            };
+            if !checkImplGatWhereNonOutlivesIn(&mut st, &aname, itd.wh, selfName, selfType, &iwSubK, &iwSubV) {
+                st.typeScope = savedImplTS; st.sizeScope = savedImplSS; st.regionScope = savedImplRS; st.lifetimeOutlives = savedImplLtO; st.typeOutlives = savedImplTyO; st.activeBounds = savedImplAB;
                 return st;
             };
         };
         rhsC = codecTypeAt(&st.nodes, itd.ty);
         dRhsC = fromCodec(&mut st, &rhsC);
         if size(&expRenNames) > 0 {
-            st = substAssocTy(st, dRhsC, &expRenNames, &expRenVals);
+            stTySub = substAssocTyIn(&mut st, dRhsC, &expRenNames, &expRenVals); st.ty = stTySub;
         };
         st = substSelfAs(st, selfName, selfType, st.ty);
         rhsTy = st.ty;
         st = checkType(st, rhsTy);
         if st.status != 0 {
-            st.regionScope = savedImplRS; st.lifetimeOutlives = savedImplLtO; st.typeOutlives = savedImplTyO;
+            st.regionScope = savedImplRS; st.lifetimeOutlives = savedImplLtO; st.typeOutlives = savedImplTyO; st.activeBounds = savedImplAB;
             return st;
         };
         stTyTmp = normalizeTyIn(&mut st, rhsTy); st.ty = stTyTmp;
         if st.status != 0 {
-            st.regionScope = savedImplRS; st.lifetimeOutlives = savedImplLtO; st.typeOutlives = savedImplTyO;
+            st.regionScope = savedImplRS; st.lifetimeOutlives = savedImplLtO; st.typeOutlives = savedImplTyO; st.activeBounds = savedImplAB;
             return st;
         };
         rhsTy = st.ty;
-        st.typeScope = savedImplTS; st.sizeScope = savedImplSS; st.regionScope = savedImplRS; st.lifetimeOutlives = savedImplLtO; st.typeOutlives = savedImplTyO;
+        st.typeScope = savedImplTS; st.sizeScope = savedImplSS; st.regionScope = savedImplRS; st.lifetimeOutlives = savedImplLtO; st.typeOutlives = savedImplTyO; st.activeBounds = savedImplAB;
         let allowedImplLts: List<String> = [];
         hasImplLtScope = false;
         for taIdxL in 0..size(&trParamsProc) {
@@ -1202,7 +1303,7 @@ fn processImplTypeDefsLoop(st: St, tname: &String, traitArgs: &List<Int>, typeNa
                 };
             };
             if size(&renNames) > 0 {
-                st = substAssocTy(st, rhsTy, &renNames, &renVals);
+                stTySub = substAssocTyIn(&mut st, rhsTy, &renNames, &renVals); st.ty = stTySub;
                 rhsTy = st.ty;
             };
         };
@@ -1287,7 +1388,7 @@ fn processImplDefaultAssocsLoop(st: St, tname: &String, traitArgs: &List<Int>, t
             dc = codecTypeAt(&st.nodes, ta.defaultTyNode);
             dDc = fromCodec(&mut st, &dc);
             if size(&defRenNames) > 0 {
-                st = substAssocTy(st, dDc, &defRenNames, &defRenVals);
+                stTySub = substAssocTyIn(&mut st, dDc, &defRenNames, &defRenVals); st.ty = stTySub;
             };
             let unshadowedTPs: List<String> = [];
             let unshadowedTAs: List<Int> = [];
@@ -1328,10 +1429,10 @@ fn processImplDefaultAssocsLoop(st: St, tname: &String, traitArgs: &List<Int>, t
                             lLDW = codecLifetimeAt(&st.nodes, loDW.lhs);
                             rLDW = codecLifetimeAt(&st.nodes, loDW.rhs);
                             lLDWT = codecLifetime(&mut st, &lLDW);
-                            st = substAssocTy(st, lLDWT, &defWhKeys, &defWhVals);
+                            stTySub = substAssocTyIn(&mut st, lLDWT, &defWhKeys, &defWhVals); st.ty = stTySub;
                             lResDW = resolve(&st, st.ty);
                             rLDWT = codecLifetime(&mut st, &rLDW);
-                            st = substAssocTy(st, rLDWT, &defWhKeys, &defWhVals);
+                            stTySub = substAssocTyIn(&mut st, rLDWT, &defWhKeys, &defWhVals); st.ty = stTySub;
                             rResDW = resolve(&st, st.ty);
                             lNmDW = lifetimeText(&st, lResDW, true);
                             rNmDW = lifetimeText(&st, rResDW, true);
@@ -1342,11 +1443,11 @@ fn processImplDefaultAssocsLoop(st: St, tname: &String, traitArgs: &List<Int>, t
                             toDW = wpDW as AstWherePred::TypeOutlives;
                             tcDW = codecTypeAt(&st.nodes, toDW.ty);
                             tcDWT = fromCodec(&mut st, &tcDW);
-                            st = substAssocTy(st, tcDWT, &defWhKeys, &defWhVals);
+                            stTySub = substAssocTyIn(&mut st, tcDWT, &defWhKeys, &defWhVals); st.ty = stTySub;
                             tyResDW = substSelfAsIn(&mut st, selfName, selfType, st.ty);
                             ltDW = codecLifetimeAt(&st.nodes, toDW.lt);
                             ltDWT = codecLifetime(&mut st, &ltDW);
-                            st = substAssocTy(st, ltDWT, &defWhKeys, &defWhVals);
+                            stTySub = substAssocTyIn(&mut st, ltDWT, &defWhKeys, &defWhVals); st.ty = stTySub;
                             ltResDW = resolve(&st, st.ty);
                             st.typeOutlives.push(TypeOutlivesBound { ty: tyResDW, lt: ltResDW });
                         };
