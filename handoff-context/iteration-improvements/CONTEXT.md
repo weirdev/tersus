@@ -1,6 +1,6 @@
 # Tersus Iteration Improvements — Handoff Context
 
-**Last updated:** 2027-01-01 (against `master` `e88b9a2eeb94c244a289ebdaa3e56a18b91c4b53`, `tersus.sha256` `89513e36d7d4`, `runtime.sha256` `80847128a4da`)
+**Last updated:** 2027-01-01 (against `master` `739e1b283040`, Merge #354)
 
 ## 1. Overview
 
@@ -13,7 +13,7 @@ This workstream delivers Rust-like iteration ergonomics for Tersus while preserv
 
 ## 2. Status Matrix
 
-### Merged on `master` (14 PRs / 17 pre-fold PRs)
+### Merged on `master` (15 PRs / 18 pre-fold PRs)
 
 | Phase | PR | Merged Commit | Summary |
 |---|---|---|---|
@@ -29,13 +29,13 @@ This workstream delivers Rust-like iteration ergonomics for Tersus while preserv
 | **Phase 6b** | `#785` | `933b90005752` | First-class `low..high` `AstExpression::Range` + `@lang("range")`. |
 | **Phase 7a** | `#821` | `7576260c460c` | Zero-alloc O(1) `listIsEmpty` + O(N) `listLen` replacing 61 `size(listItems/namesText(...))` calls across 17 `lib/elaborate/` files. |
 | **Frontend IR Shrink** | `#846` | `a49e9c5de699` | Zero-clone streaming payload serializer (`streamAstFromRoots`), `Arena`/`System` lowering split (`LoweredMirText`), and `&mut St`/`LowSt` leaf helpers (`frontend.ll` `-534 KB` -> `+890 KB` total headroom under `56.9 MiB`). |
+| **Phase 7b** | `#824` | `739e1b283040` | Zero-alloc `AstListIter<'a>` across 78 read-only `listItems()` loops in `lib/elaborate/lower/` + 14 `HashMap`/`HashSet` direct-ref loops in `lib/mir/` (`-4.6%` wall time, `-35.5K` `fe_lower:validation` allocs, 22/22 green). |
 
 ### Unmerged Branches (Backed Up on GitHub)
 
 | Item | GitHub Branch | PR | Current Commit SHA | Base Commit | Status & Notes |
 |---|---|---|---|---|---|
 | **Phase 6c** (`MT-451`) | `handoff/mt/MT-451-phase6c-for-in` | `#790` | `8f02aa3e5e6167b3b452136646ab7abd67c06cc5` (`tersus.sha256` `907a2be1716b`) | `e88b9a2eeb94` | Unified trait-based `for` loops (`AstStatement::ForIn`, wire tag `328`, LangItems `37..41`, `WhileLetPlan` lowering, 102/102 cases in `tests/corpus/iteration.tests`). Lean Stage B certified on `e88b9a2eeb94` (`T1 == T2 & R1 == R2` `907a2be1716b`, `check_format.py` 18/18, `perf_guard lint` 0 anti-patterns, `check-ir` 4/4 `frontend` `56.5/56.9 MiB`, `check-alloc` 19/19, 645/645 focused corpus tests). All 15 Codex review threads resolved/fixed. |
-| **Phase 7b** (`MT-548`) | `handoff/mt/MT-548-phase7b-compiler-iters` | `#824` | `02cdde40ad67b087cd57300393dcc9d22cb118bf` | `d9e60aeea45a` | Zero-alloc `AstListIter<'a>` across 78 read-only `listItems()` loops in `lib/elaborate/lower/{lower,lowerout,lowerexpr}.tersus` + 14 `HashMap`/`HashSet` direct-ref loops in `lib/mir/`. Stage A certified (9,148/9,148 corpus, matched-hardware A/B wall `-4.6%`, `fe_lower:validation` `-35.5K` allocs, 2/2 independent reviews PASS, Codex-clean). Only needs rebase + Stage B recertification onto latest `master`. |
 
 ## 3. Phase 6c (`MT-451` / PR `#790`) Review Status & Technical Notes
 
@@ -61,10 +61,7 @@ This workstream delivers Rust-like iteration ergonomics for Tersus while preserv
    - Check latest commit on `handoff/mt/MT-451-phase6c-for-in`.
    - Rebase onto current `master` if `master` advanced past `e88b9a2eeb94`, run `T0 -> T1 == T2 & R1 == R2` (pinning `bootstrap/tersus.sha256`), verify `scripts/check_format.py`, `scripts/perf_guard.py lint --strict-base`, `check-ir` (4/4), `check-alloc` (19/19), and `tests/corpus/{iteration,control,closures,patterns,scoped_proofs}.tests`.
    - Re-check Codex / CI and merge.
-2. **Land Phase 7b (`handoff/mt/MT-548-phase7b-compiler-iters` / PR `#824`):**
-   - Rebase `handoff/mt/MT-548-phase7b-compiler-iters` onto `master` (note: `lib/elaborate/lower/lowerout.tersus` was touched by `#846`, so verify the `astListIter` loops in `lowerout.tersus` cleanly against `#846`'s `writeLoweredOutputLinesInCtx` split).
-   - Certify `T1 == T2 & R1 == R2`, `check_format.py`, `perf_guard.py lint`/`check-ir`/`check-alloc`, and corpus/integration tests; merge.
-3. **Future Follow-Up (Gated on Higher-Ranked Lifetime Bounds `for<'a>`):**
+2. **Future Follow-Up (Gated on Higher-Ranked Lifetime Bounds `for<'a>`):**
    - Add closure-taking `LendingFiniteIterator` consumers (`fold`, `forEach`, `any`, `all`, `find`) and adapters (`map`, `filter`, `filterMap`) parameterized over `for<'a> Fn(&mut self, Self::Item<'a>) -> ...`.
    - Optional `FiniteIterator -> LendingFiniteIterator` adapter wrapper and mutable collection iterators (`SliceMut::iterMut`, `HashMap::iterMut`) once disjointness/lending ergonomics settle.
 
