@@ -7,7 +7,7 @@ import std::eq { Eq, Equivalent };
 import std::ops { Hash, hashCombine };
 import std::table {
     SlotMap, TableCore, TableSnap,
-    nextPow2Table, slotStart, nextSlot, probeDist,
+    nextPow2Table, reserveTarget, slotStart, nextSlot, probeDist,
     countOcc, lemmaCountOccSet,
     isGoodSlotEntry, firstBadSlotEntry, slotEntryOk,
     isGoodIndexSlot, firstBadIndexSlot, indexSlotOk,
@@ -1270,19 +1270,6 @@ ghost fn lemmaMapRehashInv<K: Hash, V>(oldI: &List<Int>, oldH: &List<Int>, newI:
     return 0;
 };
 
-ghost fn ghostSlotOkIf(origI: &List<Int>, oldSlots: &List<Int>, km: Int) -> Int
-    [{ affirm km >= 0; affirm firstBadSlotEntry(origI, oldSlots) = size(oldSlots); }]
-    [{
-        affirm km < size(oldSlots) => get(oldSlots, km) >= 0;
-        affirm km < size(oldSlots) => get(oldSlots, km) < size(origI);
-    }]
-{
-    if km < size(oldSlots) {
-        d = slotEntryOk(origI, oldSlots, km);
-    };
-    return 0;
-};
-
 ghost fn ghostBadEntryFirstMatch<K: Hash, V>(newE: &List<Entry<K, V>>, km: Int) -> Int
     [{ affirm km >= 0; affirm km <= size(newE); }]
     [{
@@ -1741,46 +1728,86 @@ fn swapRemoveEntryPair<K, V>(es: List<Entry<K, V>>, ei: Int) -> (List<Entry<K, V
     return listSwapRemove(es, ei);
 };
 
-ghost fn ghostPrepareSwapRemove<K: Hash, V>(
-    origI: &List<Int>, origH: &List<Int>, es: &List<Entry<K, V>>, oldSlots: &List<Int>
+// After a swap-remove at `gone`, the entry at `km` still has the slot, the hash and the only key it had.
+ghost fn lemmaMapSwapKept<K: Hash, V>(
+    origI: &List<Int>, origH: &List<Int>, es: &List<Entry<K, V>>, es2: &List<Entry<K, V>>, oldSlots: &List<Int>, midSlots: &List<Int>, gone: Int, km: Int
 ) -> Int
     [{
         affirm size(origH) = size(origI);
-        affirm size(es) >= 1;
         affirm size(oldSlots) = size(es);
+        affirm size(midSlots) = size(es) - 1;
+        affirm size(es2) = size(es) - 1;
+        affirm gone >= 0;
+        affirm km >= 0;
+        affirm km < size(es2);
+        affirm gone < size(es) - 1 => get(midSlots, gone) = get(oldSlots, size(es) - 1);
+        affirm forall j where j >= 0, j < size(es) - 1, j != gone: get(midSlots, j)
+            = get(oldSlots, j);
+        affirm forall j where j >= 0, j < size(es2), j != gone: get(es2, j) === get(es, j);
+        affirm gone < size(es2) => get(es2, gone) === get(es, size(es) - 1);
         affirm firstBadSlotEntry(origI, oldSlots) = size(es);
         affirm firstBadMapEntry(origH, es, oldSlots) = size(es);
     }]
     [{
-        affirm get(oldSlots, size(es) - 1) >= 0;
-        affirm get(oldSlots, size(es) - 1) < size(origI);
-        affirm get(origH, get(oldSlots, size(es) - 1)) = Hash::hash(get(es, size(es) - 1).key);
-        affirm firstKeyMatch(es, get(es, size(es) - 1).key) = size(es) - 1;
-        affirm forall j in 0..(size(es) - 1): get(es, j).key != get(es, size(es) - 1).key;
+        affirm return = 0;
+        affirm get(midSlots, km) >= 0;
+        affirm get(midSlots, km) < size(origH);
+        affirm get(origH, get(midSlots, km)) = Hash::hash(get(es2, km).key);
+        affirm firstKeyMatch(es2, get(es2, km).key) = km;
     }]
 {
-    lastIdx = size(es) - 1;
-    okLast = mapEntryOk(origI, origH, es, oldSlots, lastIdx);
-    dLastM = firstKeyMatch(es, &get(es, lastIdx).key);
+    last = size(es) - 1;
+    first = ghostBadEntryFirstMatch(es2, km);
+    if km = gone {
+        ok = mapEntryOk(origI, origH, es, oldSlots, last);
+        if first < km { d = lemmaMapNoDupPair(origI, origH, es, oldSlots, first, last); };
+        return 0;
+    };
+    ok = mapEntryOk(origI, origH, es, oldSlots, km);
+    if first < km {
+        if first = gone {
+            d = lemmaMapNoDupPair(origI, origH, es, oldSlots, km, last);
+            return 0;
+        };
+        d = lemmaMapNoDupPair(origI, origH, es, oldSlots, first, km);
+    };
     return 0;
 };
 
-ghost fn mapEntryOkIf<K: Hash, V>(index: &List<Int>, hashes: &List<Int>, entries: &List<Entry<K, V>>, slots: &List<Int>, ei: Int) -> Int
+ghost fn ghostEntriesOf<K, V>(es: &List<Entry<K, V>>) -> List<Entry<K, V>>
+    [{}]
+    [{ affirm return === *es; }]
+{ return *es; };
+
+ghost fn lemmaMapSwapRemoved<K: Hash, V>(
+    origI: &List<Int>, origH: &List<Int>, newI: &List<Int>, newH: &List<Int>, es: &List<Entry<K, V>>, es2: &List<Entry<K, V>>,
+    oldSlots: &List<Int>, midSlots: &List<Int>, newSlots: &List<Int>, gone: Int
+) -> Int
     [{
-        affirm size(hashes) = size(index);
-        affirm size(slots) = size(entries);
-        affirm ei >= 0;
-        affirm firstBadSlotEntry(index, slots) = size(entries);
-        affirm firstBadMapEntry(hashes, entries, slots) = size(entries);
+        affirm size(origH) = size(origI);
+        affirm size(newH) = size(newI);
+        affirm size(oldSlots) = size(es);
+        affirm size(midSlots) = size(es) - 1;
+        affirm size(newSlots) = size(es) - 1;
+        affirm size(es2) = size(es) - 1;
+        affirm gone >= 0;
+        affirm gone < size(es) - 1 => get(midSlots, gone) = get(oldSlots, size(es) - 1);
+        affirm forall j where j >= 0, j < size(es) - 1, j != gone: get(midSlots, j)
+            = get(oldSlots, j);
+        affirm forall j where j >= 0, j < size(es2), j != gone: get(es2, j) === get(es, j);
+        affirm gone < size(es2) => get(es2, gone) === get(es, size(es) - 1);
+        affirm firstBadSlotEntry(origI, oldSlots) = size(es);
+        affirm firstBadSlotEntry(newI, newSlots) = size(es2);
+        affirm firstBadMapEntry(origH, es, oldSlots) = size(es);
+        affirm firstBadPresHash(origH, newH, midSlots, newSlots) = size(es2);
     }]
-    [{
-        affirm return = 0;
-        affirm ei < size(entries) => get(slots, ei) >= 0;
-        affirm ei < size(entries) => get(slots, ei) < size(index);
-        affirm ei < size(entries) => get(hashes, get(slots, ei)) = Hash::hash(get(entries, ei).key);
-    }]
+    [{ affirm firstBadMapEntry(newH, es2, newSlots) = size(es2); }]
 {
-    if ei < size(entries) { d = mapEntryOk(index, hashes, entries, slots, ei); };
+    km = firstBadMapEntry(newH, es2, newSlots);
+    if km < size(es2) {
+        d = lemmaMapSwapKept(origI, origH, es, es2, oldSlots, midSlots, gone, km);
+        d2 = lemmaMapBadEntryFinish(origI, origH, newI, newH, es2, oldSlots, midSlots, newSlots, km);
+    };
     return 0;
 };
 
@@ -1814,80 +1841,41 @@ fn swapRemoveMapFinish<K: Hash, V>(
         affirm firstBadMapEntry(newSnap.hashes, return.0, newSM.slots) = size(return.0);
     }]
 {
-    ghost dFb = firstBadMapEntry(&orig.hashes, &es, &oldSM.slots);
-    ghost dPrep = ghostPrepareSwapRemove(&orig.index, &orig.hashes, &es, &oldSM.slots);
+    ghost old = ghostEntriesOf(&es);
     (es2, removed) = swapRemoveEntryPair(es, ei);
-    ghost km = firstBadMapEntry(&newSnap.hashes, &es2, &newSM.slots);
-    ghost okKm = ghostSlotOkIf(&orig.index, &oldSM.slots, km);
-    affirm km < size(es2) => mapEntryOkIf(orig.index, orig.hashes, es, oldSM.slots, km) = 0;
-    affirm km < size(es2) => mapEntryOkIf(orig.index, orig.hashes, es, oldSM.slots, km) = 0 => get(orig.hashes, get(oldSM.slots, km)) = Hash::hash(get(es, km).key);
-    ghost i2 = ghostBadEntryFirstMatch(&es2, km);
-    affirm km < size(es2) => km = ei => get(midSM.slots, km) = get(oldSM.slots, size(es) - 1);
-    affirm km < size(es2) => km != ei => get(midSM.slots, km) = get(oldSM.slots, km);
-    affirm km < size(es2) => km != ei => isGoodMapEntry(orig.hashes, es, oldSM.slots, km, get(oldSM.slots, km)) = 1;
-    affirm km < size(es2) => get(midSM.slots, km) >= 0;
-    affirm km < size(es2) => get(midSM.slots, km) < size(orig.hashes);
-    affirm km < size(es2) => km = ei => get(orig.hashes, get(midSM.slots, km)) = Hash::hash(get(es2, km).key);
-    affirm km < size(es2) => km != ei => get(es2, km) === get(es, km);
-    affirm km < size(es2) => km != ei => get(orig.hashes, get(midSM.slots, km)) = Hash::hash(get(es2, km).key);
-    affirm km < size(es2) => get(orig.hashes, get(midSM.slots, km)) = Hash::hash(get(es2, km).key);
-    affirm km < size(es2) => i2 < km => km = ei => get(es, i2).key != get(es, size(es) - 1).key;
-    affirm km < size(es2) => km = ei => i2 = km;
-    affirm km < size(es2) => i2 < km => km != ei => i2 = ei => get(es, km).key != get(es, size(es) - 1).key;
-    affirm km < size(es2) => km != ei => i2 = ei => i2 = km;
-    affirm km < size(es2) => i2 < km => km != ei => i2 != ei => lemmaMapNoDupPair(orig.index, orig.hashes, es, oldSM.slots, i2, km) = 0;
-    affirm km < size(es2) => i2 < km => km != ei => i2 != ei => lemmaMapNoDupPair(orig.index, orig.hashes, es, oldSM.slots, i2, km) = 0 => get(es, i2).key != get(es, km).key;
-    affirm km < size(es2) => km != ei => i2 != ei => i2 = km;
-    affirm km < size(es2) => i2 = km;
-    ghost df = lemmaMapBadEntryFinish(&orig.index, &orig.hashes, &newSnap.index, &newSnap.hashes, &es2, &oldSM.slots, &midSM.slots, &newSM.slots, km);
+    ghost d = lemmaMapSwapRemoved(&orig.index, &orig.hashes, &newSnap.index, &newSnap.hashes, &old, &es2, &oldSM.slots, &midSM.slots, &newSM.slots, ei);
     return (es2, removed);
 };
 
-ghost fn lemmaMapUniqueEquiv<K: Hash, V, Q: Hash + Equivalent<K>>(
-    entries: &List<Entry<K, V>>, q: &Q, ei: Int
-) -> Int
+// Taking out the only match for `q` leaves none.
+ghost fn lemmaMapRemovedMiss<K: Hash, V, Q: Hash + Equivalent<K>>(old: &List<Entry<K, V>>, now: &List<Entry<K, V>>, q: &Q, gone: Int) -> Int
     [{
-        affirm ei >= 0;
-        affirm ei < size(entries);
-        affirm Hash::hash(get(entries, ei).key) = Hash::hash(q);
-        affirm Equivalent::equivalent(q, get(entries, ei).key) === true;
+        affirm gone >= 0;
+        affirm gone < size(old);
+        affirm Hash::hash(get(old, gone).key) = Hash::hash(q);
+        affirm Equivalent::equivalent(q, get(old, gone).key) === true;
+        affirm size(now) = size(old) - 1;
+        affirm forall j where j >= 0, j < size(now), j != gone: get(now, j) === get(old, j);
+        affirm gone < size(now) => get(now, gone) === get(old, size(old) - 1);
     }]
     [{
-        affirm mapEntryOf(entries, q) != size(entries);
-        affirm mapEntryOf(entries, q) < size(entries) => mapEntryOf(entries, q) = ei;
-        affirm forall j where j >= 0, j < size(entries), j != ei, mapEntryOf(entries, q)
-            < size(entries), Hash::hash(get(entries, j).key)
-            = Hash::hash(q): Equivalent::equivalent(q, get(entries, j).key) === false;
+        affirm mapEntryOf(old, q) != size(old);
+        affirm mapEntryOf(old, q) < size(old) => mapEntryOf(old, q) = gone;
+        affirm mapEntryOf(old, q) < size(old) => mapEntryOf(now, q) = size(now);
     }]
 {
-    df = lemmaEquivFound(entries, q, ei);
-    me = mapEntryOf(entries, q);
-    if me < size(entries) {
-        fe = firstEquivMatch(entries, q);
-        le = lastEquivMatch(entries, q);
-        affirm fe = ei;
-        affirm le = ei;
-    };
+    d = lemmaEquivFound(old, q, gone);
+    m = mapEntryOf(old, q);
+    if m >= size(old) { return 0; };
+    f = firstEquivMatch(old, q);
+    l = lastEquivMatch(old, q);
+    affirm f = gone;
+    affirm l = gone;
+    n = firstEquivMatch(now, q);
+    if n = size(now) { e = mapEntryOf(now, q); return 0; };
+    if n = gone { affirm Equivalent::equivalent(q, get(old, size(old) - 1).key) === false; return 0; };
+    affirm Equivalent::equivalent(q, get(old, n).key) === false;
     return 0;
-};
-
-ghost fn ghostMapRemovedWitness<K: Hash, V, Q: Hash + Equivalent<K>>(
-    newE: &List<Entry<K, V>>, q: &Q
-) -> Int
-    [{}]
-    [{
-        affirm return >= 0;
-        affirm return <= size(newE);
-        affirm return = size(newE) => mapEntryOf(newE, q) = size(newE);
-        affirm return < size(newE) => Hash::hash(get(newE, return).key) = Hash::hash(q);
-        affirm return < size(newE) => Equivalent::equivalent(q, get(newE, return).key) === true;
-    }]
-{
-    fe = firstEquivMatch(newE, q);
-    if fe = size(newE) {
-        me = mapEntryOf(newE, q);
-    };
-    return fe;
 };
 
 fn removeMapEntry<K: Hash, V>(t: TableCore, es: List<Entry<K, V>>, ghost sm: SlotMap, s: Int, ei: Int) -> HashMap<K, V>
@@ -2045,8 +2033,8 @@ impl<K: Hash, V> HashMap<K, V> {
     {
         if additional = 0 { return 0; };
         curLen = size((*self).entries);
-        target = if additional <= 9223372036854775807 - curLen { curLen + additional } else { 9223372036854775807 };
-        if target <= 2305843009213693951 && target * 4 <= size((*self).tbl.index) * 3 { return 0; };
+        target = reserveTarget(curLen, additional);
+        if target <= 2305843009213693951 && target * 4 <= size((*self).tbl.index) *| 3 { return 0; };
         t0 = tableEmpty();
         let es0: List<Entry<K, V>> = [];
         ghost slots0 = ghostZeroInts(0);
@@ -2367,15 +2355,10 @@ impl<K: Hash, V> HashMap<K, V> {
         affirm ei < size(es);
         affirm Hash::hash(get(es, ei).key) = Hash::hash(k);
         affirm Equivalent::equivalent(k, get(es, ei).key) === true;
-        ghost du = lemmaMapUniqueEquiv(&es, k, ei);
+        ghost old = ghostEntriesOf(&es);
         (nextMap, removed) = removeMapEntryTake(t, es, sm, s, ei);
         *self = nextMap;
-        ghost feNew = ghostMapRemovedWitness(&(*self).entries, k);
-        affirm mapEntryOf(es, k) < size(es) => feNew < size((*self).entries) => feNew != ei => get((*self).entries, feNew) === get(es, feNew);
-        affirm mapEntryOf(es, k) < size(es) => feNew < size((*self).entries) => feNew != ei => Equivalent::equivalent(k, get(es, feNew).key) === false;
-        affirm mapEntryOf(es, k) < size(es) => feNew < size((*self).entries) => feNew = ei => get((*self).entries, ei) === get(es, size(es) - 1);
-        affirm mapEntryOf(es, k) < size(es) => feNew < size((*self).entries) => feNew = ei => Equivalent::equivalent(k, get(es, size(es) - 1).key) === false;
-        affirm mapEntryOf(es, k) < size(es) => feNew = size((*self).entries);
+        ghost d = lemmaMapRemovedMiss(&old, &(*self).entries, k, ei);
         Entry { key: rk, value: rv } = removed;
         return Option::Some { value: (rk, rv) };
     };
@@ -2449,16 +2432,9 @@ impl<K: Hash, V> HashMap<K, V> {
         ei = get(t.index, s) - 1;
         affirm ei >= 0;
         affirm ei < size(es);
-        affirm Hash::hash(get(es, ei).key) = Hash::hash(k);
-        affirm Equivalent::equivalent(k, get(es, ei).key) === true;
-        ghost du = lemmaMapUniqueEquiv(&es, k, ei);
+        ghost old = ghostEntriesOf(&es);
         *self = removeMapEntry(t, es, sm, s, ei);
-        ghost feNew = ghostMapRemovedWitness(&(*self).entries, k);
-        affirm mapEntryOf(es, k) < size(es) => feNew < size((*self).entries) => feNew != ei => get((*self).entries, feNew) === get(es, feNew);
-        affirm mapEntryOf(es, k) < size(es) => feNew < size((*self).entries) => feNew != ei => Equivalent::equivalent(k, get(es, feNew).key) === false;
-        affirm mapEntryOf(es, k) < size(es) => feNew < size((*self).entries) => feNew = ei => get((*self).entries, ei) === get(es, size(es) - 1);
-        affirm mapEntryOf(es, k) < size(es) => feNew < size((*self).entries) => feNew = ei => Equivalent::equivalent(k, get(es, size(es) - 1).key) === false;
-        affirm mapEntryOf(es, k) < size(es) => feNew = size((*self).entries);
+        ghost d = lemmaMapRemovedMiss(&old, &(*self).entries, k, ei);
         return true;
     };
 
@@ -2909,7 +2885,24 @@ ghost fn lemmaVacantHashEq<'a, K: Hash, V, a: Alloc>(e: &MapEntry<'a, K, V, a>) 
             = size((*((e as MapEntry::Vacant).entry.map)).entries);
     }]
 {
+    v = &((*e) as MapEntry::Vacant).entry;
+    affirm (*v).hash = Hash::hash((*v).key);
+    affirm firstKeyMatch((*(*v).map).entries, (*v).key) = size((*(*v).map).entries);
     return 0;
+};
+
+fn replaceValueAt<K: Hash, V, a: Alloc>(m: &mut HashMap<K, V, a>, idx: Int, value: V) -> V
+    [{ affirm idx >= 0; affirm idx < size((*m).entries); }]
+    [{ affirm size((*m).entries) = old(size((*m).entries)); }]
+{
+    cur = mem::replace(m, HashMap::new());
+    HashMap { tbl: t, entries: es, slotOf: sm } = cur;
+    ghost oldEntry = ghostEntryAt(&es, idx);
+    r = &mut get(es, idx).value;
+    prev = mem::replace(r, value);
+    dInv = ghostVerifyMapAfterReplace(&t.index, &t.hashes, &es, &sm.slots, idx, &oldEntry);
+    *m = HashMap { tbl: t, entries: es, slotOf: sm };
+    return prev;
 };
 
 fn modifyValueAt<K: Hash, V, a: Alloc, F: Fn(self, &mut V) -> Int + NoRef>(m: &mut HashMap<K, V, a>, idx: Int, f: F) -> Int
@@ -2918,13 +2911,39 @@ fn modifyValueAt<K: Hash, V, a: Alloc, F: Fn(self, &mut V) -> Int + NoRef>(m: &m
 {
     cur = mem::replace(m, HashMap::new());
     HashMap { tbl: t, entries: es, slotOf: sm } = cur;
-    ghost oldEntry = get(es, idx);
+    ghost oldEntry = ghostEntryAt(&es, idx);
     e = &mut get(es, idx);
     r = &mut (*e).value;
     d = f(r);
     dInv = ghostVerifyMapAfterReplace(&t.index, &t.hashes, &es, &sm.slots, idx, &oldEntry);
     *m = HashMap { tbl: t, entries: es, slotOf: sm };
     return d;
+};
+
+fn removeEntryAt<K: Hash, V, a: Alloc>(m: &mut HashMap<K, V, a>, idx: Int, slot: Int) -> (K, V)
+    [{
+        affirm idx >= 0;
+        affirm idx < size((*m).entries);
+        affirm slot >= 0;
+        affirm slot < size((*m).tbl.index);
+        affirm get((*m).tbl.index, slot) = idx + 1;
+    }]
+    [{}]
+{
+    cur = mem::replace(m, HashMap::new());
+    HashMap { tbl: t, entries: es, slotOf: sm } = cur;
+    (nextMap, removed) = removeMapEntryTake(t, es, sm, slot, idx);
+    *m = nextMap;
+    Entry { key: k, value: v } = removed;
+    return (k, v);
+};
+
+fn entryKeyAt<K: Hash, V, a: Alloc>(m: &HashMap<K, V, a>, idx: Int) -> &K from m
+    [{ affirm idx >= 0; affirm idx < size(m.entries); }]
+    [{ affirm *return === get(m.entries, idx).key; }]
+{
+    e = m.entryRef(idx);
+    return &(*e).key;
 };
 
 fn entryValueMutAt<'a, K: Hash, V, a: Alloc>(m: &'a mut HashMap<K, V, a>, idx: Int) -> &'a mut V from m
@@ -2964,8 +2983,9 @@ impl<'a, K: Hash, V, a: Alloc> OccupiedEntry<'a, K, V, a> {
     };
 
     fn getMut(self: &mut Self) -> &mut V from self {
-        idx = (*self).idx;
-        return (*(*self).map).valueMutAt(idx);
+        es = &mut (*(*self).map).entries;
+        e = &mut get(*es, (*self).idx);
+        return &mut (*e).value;
     };
 
     fn intoMut(self: Self) -> &'a mut V from self {
@@ -2975,29 +2995,23 @@ impl<'a, K: Hash, V, a: Alloc> OccupiedEntry<'a, K, V, a> {
 
     fn insert(self: Self, value: V) -> &'a mut V from self {
         OccupiedEntry { map: m, idx: idx, slot: s } = self;
-        r = entryValueMutAt(m, idx);
-        *r = value;
-        return r;
+        d = replaceValueAt(m, idx, value);
+        return entryValueMutAt(m, idx);
     };
 
     fn replace(self: Self, value: V) -> V {
         OccupiedEntry { map: m, idx: idx, slot: s } = self;
-        r = entryValueMutAt(m, idx);
-        return mem::replace(r, value);
+        return replaceValueAt(m, idx, value);
     };
 
     fn removeEntry(self: Self) -> (K, V) {
         OccupiedEntry { map: m, idx: ei, slot: s } = self;
-        cur = mem::replace(m, HashMap::new());
-        HashMap { tbl: t, entries: es, slotOf: sm } = cur;
-        (nextMap, removed) = removeMapEntryTake(t, es, sm, s, ei);
-        *m = nextMap;
-        Entry { key: k, value: v } = removed;
-        return (k, v);
+        return removeEntryAt(m, ei, s);
     };
 
     fn remove(self: Self) -> V {
-        (k, v) = self.removeEntry();
+        OccupiedEntry { map: m, idx: ei, slot: s } = self;
+        (k, v) = removeEntryAt(m, ei, s);
         return v;
     };
 };
@@ -3029,7 +3043,7 @@ impl<'a, K: Hash, V, a: Alloc> MapEntry<'a, K, V, a> {
 
     fn key(self: &Self) -> &K from self {
         if self is MapEntry::Occupied {
-            return (self as MapEntry::Occupied).entry.key();
+            return entryKeyAt(&*(self as MapEntry::Occupied).entry.map, (self as MapEntry::Occupied).entry.idx);
         };
         v = &(self as MapEntry::Vacant).entry;
         return &(*v).key;

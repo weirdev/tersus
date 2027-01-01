@@ -52,7 +52,15 @@ import elaborate::core {
     fieldOf,
     isFieldPrivate,
     splitVariantName,
-    typeCtors
+    typeCtors,
+    typeHasDeclAttr,
+    arrayOk,
+    checkNoInteriorMutability,
+    instanceFieldsIn,
+    lookupCtorFieldTypes,
+    lookupCtorOwnerAndTypes,
+    noGhostIn,
+    strictlyGrowingBaseSteps
 };
 import elaborate::expr {
     inferExpected,
@@ -64,6 +72,7 @@ import elaborate::expr {
     emitVariantBuiltinValue,
     inferExpectedStr
 };
+import elaborate::foreignlayout { checkReprCFields, reprError };
 import elaborate::out {
     emitIn,
     emitName,
@@ -107,6 +116,7 @@ import elaborate::refs {
 };
 import elaborate::state {
     normalizeTyIn,
+    rSystemIn,
     BoundInfo,
     ProjEq,
     CtorInfo,
@@ -166,6 +176,15 @@ import elaborate::state {
     typeErrorStrS,
     typeErrorSStr,
     typeErrorCat,
+    Generic,
+    firstText,
+    isInterface,
+    isLifetime,
+    isStaticRefTy,
+    lParam,
+    namedTy,
+    rawInstanceName,
+    sameTy,
     failStr,
     rParamS
 };
@@ -174,7 +193,9 @@ import elaborate::traits {
     expandImpliedBound,
     loadOutlivesFromWhere,
     whereNodeHasConstEq,
-    wherePredsOf
+    wherePredsOf,
+    collectImpliedProjEqs,
+    sortTexts
 };
 
 fn stmtOf(st: &St, s: Int) -> AstStatement ~ {
@@ -241,6 +262,11 @@ fn recordDeclAttrs(st: St, attrsNode: Int, targetName: &String) -> St ~ {
         for a in &parsed {
             if a.name.eqStr("lang") { return typeErrorStr(st, "@lang cannot be applied to an impl method"); };
             if a.name.eqStr("sharedMutable") { return typeErrorStr(st, "@sharedMutable can only be applied to a struct or enum"); };
+            if a.name.eqStr("repr") {
+                // A method is not a statement of its own: any statement that is not a struct gives its error.
+                problem = reprError(&st.nodes, a, AstStatement::Break, false);
+                return typeError(st, problem);
+            };
         };
     };
     hasRuntimeProvided = false;
@@ -645,6 +671,10 @@ fn checkStatementStructDef(st: St, top: Bool, n: Int, ps: Int, fs: Int, vs: Int)
     };
     if st.status != 0 { return st; };
     vsOut = st.nid;
+    if top && typeHasDeclAttr(&st, &name, "repr") {
+        dRepr = checkReprCFields(&mut st, &name, &fieldNamesList, &fieldTys);
+        if st.status != 0 { return st; };
+    };
     psOut = ps;
     fsOut = outFs;
     if HashSet::contains(&st.implicitRegions, &name) {
@@ -1754,17 +1784,17 @@ fn selfExpands(st: &St, name: &String, t: Int) -> Bool ~ {
             if x.name = clone(name) {
                 for a in x.args {
                     ak = kindOf(st, a);
-                    if !isSize(st, a) && !isRegion(st, a) && ak != TyKind::Param && ak != TyKind::IfaceParam && mentionsParameter(st, a) { return true; };
+                    if !isSize(st, a) && !isRegion(st, a) && !isLifetime(st, a) && ak != TyKind::Param && ak != TyKind::IfaceParam && ak != TyKind::LifetimeParam && mentionsParameter(st, a) { return true; };
                 };
             };
-            for a in x.args { if !isSize(st, a) && !isRegion(st, a) && selfExpands(st, name, a) { return true; }; };
+            for a in x.args { if !isSize(st, a) && !isRegion(st, a) && !isLifetime(st, a) && selfExpands(st, name, a) { return true; }; };
             return false;
         },
         TyKind::IfaceTrait | TyKind::Fn | TyKind::Tuple => {
             for a in x.args { if selfExpands(st, name, a) { return true; }; };
             return false;
         },
-        TyKind::Array | TyKind::Addr | TyKind::Block | TyKind::Uninit | TyKind::Ref => { return selfExpands(st, name, nth(&x.args, 0)); },
+        TyKind::Array | TyKind::Addr | TyKind::Block | TyKind::Uninit | TyKind::Ref | TyKind::MutRef => { return selfExpands(st, name, nth(&x.args, 0)); },
         _ => { return false; },
     };
 };
@@ -1787,4 +1817,386 @@ fn mentionsParameter(st: &St, t: Int) -> Bool ~ {
         },
         _ => { return false; },
     };
+};
+
+// Post-impl value-type finiteness and field well-formedness check.
+// Runs after checkDefinitions so every impl's associated types and instantiated generics are registered.
+fn finiteTyHasProj(st: &St, t: Int) -> Bool ~ {
+    if t < 0 { return false; };
+    r = resolve(st, t);
+    if r < 0 || r >= size(&st.tys) { return false; };
+    x = &get(st.tys, r);
+    if (*x).kind = TyKind::Proj || (*x).kind = TyKind::SizeAssoc { return true; };
+    for a in &(*x).args {
+        if finiteTyHasProj(st, a) { return true; };
+    };
+    return false;
+};
+
+fn finiteCycleError(st: St, activeKeys: &List<String>, target: &String) -> St ~ {
+    at = indexIn(activeKeys, target);
+    if at < 0 { at = 0; };
+    cycle = [];
+    for j in 0..size(activeKeys) {
+        if j >= at { cycle.push(clone(get(activeKeys, j))); };
+    };
+    cycle.push(clone(target));
+    return typeErrorSStr(st, cat3S(firstText(&cycle), " holds itself, so it would have no size: hold the recursion in a Box (cycle: ", joinWith(&cycle, " -> ")), ")");
+};
+
+fn finiteExpansionError(st: St, activeKeys: &List<String>, target: &String) -> St ~ {
+    chain = [];
+    for j in 0..size(activeKeys) {
+        chain.push(clone(get(activeKeys, j)));
+    };
+    chain.push(clone(target));
+    return typeErrorSStr(st, cat3S(firstText(&chain), " expands infinitely by value, so it would have no size: hold the recursion in a Box (expansion: ", joinWith(&chain, " -> ")), ")");
+};
+
+fn finiteWalkFieldsOf(
+    st: St,
+    key: String,
+    fieldList: &List<Int>,
+    activeKeys: &mut List<String>,
+    visited: &mut HashSet<String>
+) -> St ~ {
+    activeKeys.push(clone(key));
+    for fi in 0..size(fieldList) {
+        st = finiteWalkTy(st, get(fieldList, fi), activeKeys, visited);
+        if st.status != 0 {
+            if size(activeKeys) > 0 { dPk1 = activeKeys.pop(); };
+            return st;
+        };
+    };
+    if size(activeKeys) > 0 { dPk2 = activeKeys.pop(); };
+    visited.insert(key);
+    return st;
+};
+
+fn genericAllFields(g: &Generic) -> List<Int> ~ {
+    let out: List<Int> = [];
+    if g.isEnum {
+        for vfts in &g.variantFieldTypes {
+            for ft in vfts { out.push(ft); };
+        };
+    } else {
+        for ft in &g.types { out.push(ft); };
+    };
+    return out;
+};
+// The fields of an instance that is not declared, those of an enum's variants together
+fn instantiateGenericFields(st: &mut St, baseName: &String, args: &List<Int>) -> List<Int> writes(st) ~ {
+    gIdx = (*st).generics.lookupIndex(baseName);
+    if gIdx < 0 { return []; };
+    g = clone(*(*st).generics.valueRefAt(gIdx));
+    effArgs = clone(*args);
+    if size(&effArgs) < size(&g.params) && size(&effArgs) +| 1 = size(&g.params) {
+        lastP = get(&g.params, size(&effArgs));
+        if isRegionParamName(&lastP) {
+            system = rSystemIn(st);
+            effArgs.push(system);
+        };
+    };
+    allFields = genericAllFields(&g);
+    (ok, fields) = instanceFieldsIn(st, &g.params, &effArgs, &allFields);
+    return fields;
+};
+
+fn finiteWalkDeclKey(
+    st: St,
+    key: String,
+    baseName: String,
+    args: &List<Int>,
+    activeKeys: &mut List<String>,
+    visited: &mut HashSet<String>
+) -> St ~ {
+    if st.status != 0 { return st; };
+    if indexIn(activeKeys, &key) >= 0 { return finiteCycleError(st, activeKeys, &key); };
+    if visited.contains(&key) { return st; };
+    let fieldList: List<Int> = [];
+    haveFields = false;
+    tIdx = st.types.lookupIndex(&key);
+    if tIdx >= 0 {
+        ctors = clone(*st.types.valueRefAt(tIdx));
+        if size(&ctors) = 0 {
+            haveFields = true;
+        } else {
+            allFound = true;
+            for ci in 0..size(&ctors) {
+                cn = get(&ctors, ci);
+                (okC, fts) = lookupCtorFieldTypes(&st, &cn);
+                if okC {
+                    for ft in &fts { fieldList.push(ft); };
+                } else {
+                    allFound = false;
+                };
+            };
+            if allFound { haveFields = true; } else { fieldList = []; };
+        };
+    };
+    if !haveFields {
+        if HashMap::contains(&st.generics, &baseName) {
+            // Only cap synthesized generic instantiations with a strictly growing length subsequence for the same base on the active path.
+            if strictlyGrowingBaseSteps(activeKeys, &baseName, size(&key.bytes)) >= 8 {
+                return finiteExpansionError(st, activeKeys, &key);
+            };
+            fieldList = instantiateGenericFields(&mut st, &baseName, args);
+        };
+    };
+    return finiteWalkFieldsOf(st, key, &fieldList, activeKeys, visited);
+};
+
+fn finiteWalkTy(
+    st: St,
+    t: Int,
+    activeKeys: &mut List<String>,
+    visited: &mut HashSet<String>
+) -> St ~ {
+    if st.status != 0 || t < 0 { return st; };
+    st = normalizeTy(st, t);
+    if st.status != 0 { return st; };
+    r = resolve(&st, st.ty);
+    x = tyAt(&st, r);
+    if x.kind = TyKind::Array || x.kind = TyKind::Uninit {
+        if size(&x.args) > 0 {
+            return finiteWalkTy(st, nth(&x.args, 0), activeKeys, visited);
+        };
+        return st;
+    };
+    if x.kind = TyKind::Tuple {
+        for a in &x.args {
+            st = finiteWalkTy(st, a, activeKeys, visited);
+            if st.status != 0 { return st; };
+        };
+        return st;
+    };
+    if x.kind = TyKind::Variant {
+        cIdx = st.ctors.lookupIndex(&x.name);
+        if cIdx >= 0 {
+            ownTy = (*st.ctors.valueRefAt(cIdx)).ownerTy;
+            if ownTy >= 0 { return finiteWalkTy(st, ownTy, activeKeys, visited); };
+        };
+        (okV, ownName, vFields) = lookupCtorOwnerAndTypes(&st, &x.name);
+        if okV && size(&ownName.bytes) > 0 {
+            let emptyArgs: List<Int> = [];
+            return finiteWalkDeclKey(st, clone(ownName), baseNameOf(&ownName).toString(), &emptyArgs, activeKeys, visited);
+        };
+        return st;
+    };
+    if x.kind = TyKind::Named {
+        key = rawInstanceName(&st, r);
+        return finiteWalkDeclKey(st, key, clone(x.name), &x.args, activeKeys, visited);
+    };
+    return st;
+};
+
+fn recheckPostImplField(st: St, t: Int) -> St ~ {
+    if st.status != 0 || t < 0 { return st; };
+    r = resolve(&st, t);
+    if finiteTyHasProj(&st, r) {
+        st = normalizeTy(st, r);
+        if st.status != 0 { return st; };
+        nft = st.ty;
+        if !sameTy(&st, nft, r) {
+            return checkFieldType(st, nft);
+        };
+    };
+    x = tyAt(&st, r);
+    if x.kind = TyKind::Array {
+        st = noGhostIn(st, String::fromStr("an array"), nth(&x.args, 0));
+        if st.status != 0 { return st; };
+        st = arrayOk(st, r);
+        if st.status != 0 { return st; };
+        return recheckPostImplField(st, nth(&x.args, 0));
+    };
+    if x.kind = TyKind::Ref && isStaticRefTy(&st, r) {
+        st = checkNoInteriorMutability(st, nth(&x.args, 0));
+        if st.status != 0 { return st; };
+    };
+    if x.kind = TyKind::Tuple || x.kind = TyKind::Uninit || x.kind = TyKind::Ref || x.kind = TyKind::MutRef || x.kind = TyKind::Addr || x.kind = TyKind::Named || x.kind = TyKind::Fn || x.kind = TyKind::Closure || x.kind = TyKind::Forall || x.kind = TyKind::Block {
+        for a in &x.args {
+            if !isSize(&st, a) && !isRegion(&st, a) && !isLifetime(&st, a) && !isInterface(&st, a) {
+                st = recheckPostImplField(st, a);
+                if st.status != 0 { return st; };
+            };
+        };
+    };
+    return st;
+};
+
+fn checkGenericTemplatePostElab(st: St, gname: &String, g: &Generic, hasProj: Bool) -> St ~ {
+    sizes = [];
+    types = [];
+    regions = [];
+    lifetimes = [];
+    let paramTys: List<Int> = [];
+    for p in &g.params {
+        if isTypeName(p) {
+            types.push(clone(p));
+            dAt = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(p), args: [], n: 0, flag: false, sizes: [], types: [] });
+            paramTys.push(st.ty);
+        } else if isInterfaceParamName(p) {
+            types.push(clone(p));
+            dAt = addTyIn(&mut st, Ty { kind: TyKind::IfaceParam, name: interfaceParamBase(p), args: [], n: 0, flag: false, sizes: [], types: [] });
+            paramTys.push(st.ty);
+        } else if isRegionParamName(p) {
+            rb = regionParamBase(p);
+            regions.push(clone(rb));
+            st = rParam(st, rb);
+            paramTys.push(st.ty);
+        } else if isLifetimeParamName(p) {
+            lifetimes.push(clone(p));
+            st = lParam(st, clone(p));
+            paramTys.push(st.ty);
+        } else {
+            sizes.push(clone(p));
+            dAt = addTyIn(&mut st, Ty { kind: TyKind::SizeParam, name: clone(p), args: [], n: 0, flag: false, sizes: [], types: [] });
+            paramTys.push(st.ty);
+        };
+    };
+    outerSizes = clone(st.sizeScope);
+    outerTypes = clone(st.typeScope);
+    outerRegions = clone(st.regionScope);
+    outerLifetimes = clone(st.lifetimeScope);
+    outerLtOut = clone(st.lifetimeOutlives);
+    outerTyOut = clone(st.typeOutlives);
+    outerAB = clone(st.activeBounds);
+    outerPE = clone(st.projEqs);
+    outerCE = cloneConstEqs(&st.constEqs);
+    outerEqScope = st.eqScopeId;
+    st.sizeScope = sizes;
+    st.typeScope = types;
+    st.regionScope = regions;
+    st.lifetimeScope = lifetimes;
+    st.activeBounds = clone(g.bounds);
+    st.projEqs = clone(g.projEqs);
+    if size(&g.bounds) > 0 {
+        let impVis: HashSet<String> = HashSet::new();
+        for ab in &g.bounds {
+            if !isProjOwnerKey(&ab.p) && !isPackTypeName(&ab.p) {
+                dAtB = addTyIn(&mut st, Ty { kind: TyKind::Param, name: clone(ab.p), args: [], n: 0, flag: false, sizes: [], types: [] });
+                st = collectImpliedProjEqs(st, &ab.p, st.ty, &ab.n, &ab.ts, &mut impVis, 16);
+                if st.status != 0 { st.status = 0; st.msg = String::new(); };
+            };
+        };
+    };
+    if g.whereNode >= 0 {
+        st = loadOutlivesFromWhere(st, g.whereNode);
+        if whereNodeHasConstEq(&st.nodes, g.whereNode) {
+            st = wherePredsOf(st, g.whereNode);
+            if st.status = 0 {
+                dB = takeBoundsOut(&mut st);
+                dP = takeProjEqsOut(&mut st);
+                st.constEqs = takeConstEqsOut(&mut st);
+            } else {
+                st.status = 0;
+                st.msg = String::new();
+            };
+        };
+    };
+    allFields = genericAllFields(g);
+    st = loadImpliedParamOutlives(st, &allFields);
+    st = namedTy(st, clone(*gname), paramTys);
+    selfKey = rawInstanceName(&st, st.ty);
+    let activeKeys: List<String> = [];
+    let visitedGen: HashSet<String> = HashSet::new();
+    st = finiteWalkFieldsOf(st, selfKey, &allFields, &mut activeKeys, &mut visitedGen);
+    if st.status = 0 && (hasProj || st.hasProjections) {
+        for fi in 0..size(&allFields) {
+            ft = get(&allFields, fi);
+            if finiteTyHasProj(&st, ft) {
+                st = normalizeTy(st, ft);
+                if st.status = 0 {
+                    nft = st.ty;
+                    if !sameTy(&st, nft, ft) {
+                        if selfExpands(&st, gname, nft) {
+                            if g.isEnum {
+                                st = typeErrorSStr(st, clone(*gname), " uses itself with a type made of its own parameters, which would make an enum for each depth: an enum that holds itself gives its own parameters as they are");
+                            } else {
+                                st = typeErrorSStr(st, clone(*gname), " uses itself with a type made of its own parameters, which would make a struct for each depth (Node<List<T>> inside Node<T>): a struct that holds itself gives its own parameters as they are");
+                            };
+                        } else {
+                            st = checkFieldType(st, nft);
+                        };
+                    };
+                };
+            } else if st.hasProjections {
+                st = recheckPostImplField(st, ft);
+            };
+            if st.status != 0 { break; };
+        };
+    };
+    st.sizeScope = outerSizes;
+    st.typeScope = outerTypes;
+    st.regionScope = outerRegions;
+    st.lifetimeScope = outerLifetimes;
+    st.lifetimeOutlives = outerLtOut;
+    st.typeOutlives = outerTyOut;
+    st.activeBounds = outerAB;
+    st.projEqs = outerPE;
+    st.constEqs = outerCE;
+    st.eqScopeId = outerEqScope;
+    return st;
+};
+
+fn checkTypesFinitePostElab(st: St) -> St ~ {
+    if st.status != 0 { return st; };
+    let visited: HashSet<String> = HashSet::new();
+    let activeKeys: List<String> = [];
+    let emptyArgs: List<Int> = [];
+    typeKeys = sortTexts(st.types.keys());
+    for ti in 0..size(&typeKeys) {
+        tname = &get(typeKeys, ti);
+        // An instance keyed by an undecided type (`?`) is walked under its final name, and its generic as a template.
+        if !visited.contains(tname) && (*tname).find(toByte(63), 0) >= size(&(*tname).bytes) {
+            if !HashMap::contains(&st.generics, tname) || HashMap::contains(&st.ctors, tname) {
+                st = finiteWalkDeclKey(st, clone(*tname), baseNameOf(tname).toString(), &emptyArgs, &mut activeKeys, &mut visited);
+                if st.status != 0 { return st; };
+            };
+        };
+    };
+    // Re-check field well-formedness across concrete types (including block-local structs, instantiated generics, and indirect wrappers) when projections exist.
+    if st.hasProjections {
+        for ti in 0..size(&typeKeys) {
+            tname = get(&typeKeys, ti);
+            if !HashMap::contains(&st.generics, tname) || HashMap::contains(&st.ctors, tname) {
+                tIdx = st.types.lookupIndex(tname);
+                if tIdx >= 0 {
+                    ctors = clone(*st.types.valueRefAt(tIdx));
+                    for ci in 0..size(&ctors) {
+                        cn = get(&ctors, ci);
+                        (okC, fts) = lookupCtorFieldTypes(&st, &cn);
+                        if okC {
+                            for fi in 0..size(&fts) {
+                                ft = get(&fts, fi);
+                                if !mentionsParameter(&st, ft) {
+                                    st = recheckPostImplField(st, ft);
+                                    if st.status != 0 { return st; };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    genKeys = sortTexts(st.generics.keys());
+    for gi in 0..size(&genKeys) {
+        gname = clone(get(&genKeys, gi));
+        gIdx = st.generics.lookupIndex(&gname);
+        if gIdx >= 0 {
+            isOwn = !st.defState.importedDefs.contains(&gname);
+            allF = genericAllFields(st.generics.valueRefAt(gIdx));
+            hasProj = false;
+            for fi in 0..size(&allF) {
+                if !hasProj && finiteTyHasProj(&st, get(&allF, fi)) { hasProj = true; };
+            };
+            if isOwn || hasProj {
+                g = clone(*st.generics.valueRefAt(gIdx));
+                st = checkGenericTemplatePostElab(st, &gname, &g, hasProj);
+                if st.status != 0 { return st; };
+            };
+        };
+    };
+    return st;
 };

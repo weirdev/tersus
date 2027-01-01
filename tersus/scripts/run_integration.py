@@ -80,6 +80,7 @@ def manifest(compiler):
         Bucket('integration-heavy-b1', [
             Lane(2, [
                 python('native_declarations'),
+                native('proof_coverage', mir, entry_finish=True),
                 python('opt_replay'),
                 python('counted_loops'),
                 Suite('hrtb-pr1', ['bash', 'scripts/check-hrtb-pr1.sh', compiler]),
@@ -186,6 +187,7 @@ def manifest(compiler):
             Lane(2, [
                 native('cache_and_seed_refusal', ('compiler',), entry_finish=True),
                 python('failure_stages'),
+                python('repr_c'),
                 python('test_reports'),
                 native('test_schedule', ('testrun',)),
                 Suite('test_weights', ['python3', 'tests/integration/test_weights.py']),

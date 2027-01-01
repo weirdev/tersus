@@ -66,7 +66,7 @@ A function that is lent a value only reads it. It cannot grow the value, free it
 Three things follow:
 
 - **Equality ignores regions.** `=` between two lists compares what they hold, whatever their regions are. A `Box`, a list and every type that holds an `Addr` already have an equality that is a relation of their library and not equality of terms (`POINTERS.md`, `Box<T>`), so nothing in the proof engine changes.
-- **The validator never sees a region.** Regions are erased from the terms it reasons about, so `affirm return = l` holds between a list and its copy in another region, and no proof of a program mentions one.
+- **The validator never sees a region.** Regions are erased from the terms it reasons about, so `affirm return = l` holds between a list and its copy in another region, and no proof of a program mentions one. The functions of an allocator are proved all the same: if the program calls `alloc`, `resize` or `free` through any region, directly or through `List` or `Box`, that function of every `impl Allocator` it has is proved for any `T`, whether or not it is also called directly.
 - **`clone` copies into the region it is expected in.** The trait function is `fn clone(self: &Self) -> Self`. The borrow ignores `self`'s region, so the result's region is decided like any other made value: by the type it is expected to have, else the context. `kept: List<Token, System> = clone(tokens);` copies the tokens out of the arena. `fn first(l: &List<String>) -> String { return clone(get(l, 0)); }` gives a string in the caller's context. A derived `Clone` and a written one both work this way, with no other trait.
 
 ## Making values

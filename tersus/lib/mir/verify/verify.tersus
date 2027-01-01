@@ -45,6 +45,7 @@ import data::meta::meta { FnKind, LocalKind };
 
 import mir::abi::layout { LayoutGraph, boundedLayoutGraph, boundedLayoutOf };
 import mir::abi::selected { SelectedBinding, selectedFnType, validSelectedBindingShape };
+import mir::full::full { firstValueCycle };
 import mir::reader::reader {
     Field,
     TypeDecl,
@@ -65,6 +66,7 @@ import mir::reader::reader {
     programAt
 };
 import mir::support::support {
+    declName,
     escaped,
     renderType,
     lookupDecl,
@@ -94,6 +96,51 @@ fn global(prefix: &String, name: &String) -> String [{}] [{}] {
 };
 
 // Types
+
+// Adds the types that a type holds by value.
+fn pushHeldTypes(declIdx: &HashMap<String, Int>, ctorToDecl: &HashMap<String, Int>, t: &Type, out: &mut List<Int>) -> Int ~ {
+    i = 0 - 1;
+    match *t {
+        Type::TUninit { inner: inner } => { return pushHeldTypes(declIdx, ctorToDecl, &*inner, out); },
+        Type::TArray { elem: elem } => { return pushHeldTypes(declIdx, ctorToDecl, &*elem, out); },
+        Type::TTuple { elems: elems } => { for e in &elems { d = pushHeldTypes(declIdx, ctorToDecl, e, out); }; },
+        Type::TVariant { name: name } => { i = ctorToDecl.lookup(&name, 0 - 1); },
+        Type::TNamed => {
+            k = typeNamedKey(t);
+            i = declIdx.lookup(&k, 0 - 1);
+        },
+        _ => { },
+    };
+    if i >= 0 { out.push(i); };
+    return 0;
+};
+
+fn findMirValueTypeCycle(types: &List<TypeDecl>, ctorToDecl: &HashMap<String, Int>) -> String ~ {
+    let declIdx: HashMap<String, Int> = HashMap::withCapacity(size(types));
+    let names: List<String> = List::withCapacity(size(types));
+    for i in 0..size(types) {
+        name = declName(get(*types, i));
+        declIdx.insertIfAbsentBorrowed(&name, i);
+        names.push(name);
+    };
+    let holds: List<List<Int>> = List::withCapacity(size(types));
+    for td in types {
+        let held: List<Int> = [];
+        match td {
+            TypeDecl::DStruct { fields: fields } => { for f in &fields { d = pushHeldTypes(&declIdx, ctorToDecl, &f.ty, &mut held); }; },
+            TypeDecl::DEnum { variants: variants } => {
+                for v in &variants { for f in &v.fields { d = pushHeldTypes(&declIdx, ctorToDecl, &f.ty, &mut held); }; };
+            },
+        };
+        holds.push(held);
+    };
+    return firstValueCycle(&names, &holds);
+};
+
+fn findMirProgramValueTypeCycle(p: &Program) -> String ~ {
+    ctorToDecl = buildCtorToDecl(&p.types);
+    return findMirValueTypeCycle(&p.types, &ctorToDecl);
+};
 
 // The 8-byte words of room a value held inline takes in a frame (Mir.slotsOf)
 fn slotsOf(types: &List<TypeDecl>, t: &Type, layouts: &mut LayoutGraph) -> Result<Int, String> ~ {
@@ -2419,6 +2466,8 @@ fn verifyProgramWithSelected(p: &Program, selected: &List<SelectedBinding>, lega
         selectedByName.insert(clone((*sb).declaration), si);
     };
     ctorToDecl = buildCtorToDecl(&p.types);
+    cycMir = findMirValueTypeCycle(&p.types, &ctorToDecl);
+    if size(&cycMir.bytes) > 0 { return "Type error: ".concatString(&cycMir); };
     hasLocalOpen = false;
     for di in 0..size(&p.defs) {
         if !hasLocalOpen && defLocalInvariantGenRole(&p.defs, di).eqStr("open") { hasLocalOpen = true; };

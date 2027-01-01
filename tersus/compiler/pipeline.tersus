@@ -16,6 +16,7 @@ import data::prof::prof { profAllocIsEnabled };
 import mir::full::full { FullFunction, FullProgram, FullRecord, programHasSendPack };
 import mir::full::handoff {
     CheckedErasure,
+    E0EncodedEntry,
     E0DirectUnit,
     E0DirectReq,
     E0DirectResp,
@@ -54,6 +55,7 @@ import compiler::backend {
 import compiler::backend::wire { keepSourceLocations };
 import compiler::bootstrap { EmitUnitOpts, Toolchain, defaultEmitUnitOpts };
 import compiler::capture { CaptureOpts, buildStdSnapshot, captureStdInventory, quoteWire };
+import compiler::coverage { coverageError, parseEmitted };
 import compiler::handoff {
     moveRefusal,
     preferFinishError,
@@ -1639,16 +1641,17 @@ struct EmitOut {
     pub refused: Bool,
     pub error: String,
     pub ir: String,
-    pub hosted: Bool
+    pub hosted: Bool,
+    pub emitted: List<E0EncodedEntry>
 };
 impl Clone for EmitOut { };
 fn emitErr(msg: String) -> EmitOut ~ { return emitFailure(false, msg); };
 fn emitFailure(refused: Bool, msg: String) -> EmitOut ~ {
-    return EmitOut { refused: refused, ok: false, error: msg, ir: String::new(), hosted: false };
+    return EmitOut { refused: refused, ok: false, error: msg, ir: String::new(), hosted: false, emitted: [] };
 };
 fn formatEmitWireOpts(opts: &EmitUnitOpts) -> String ~ {
     out = String { bytes: List::withCapacity(128) };
-    d0 = out.pushStrView(" with-meta");
+    d0 = out.pushStrView(" with-meta with-functions");
     if size(&opts.symbolPrefix.bytes) > 0 {
         qp = quoteWire(&opts.symbolPrefix);
         d1 = out.pushStrView(" symbol-prefix ");
@@ -1666,24 +1669,28 @@ fn formatEmitWireOpts(opts: &EmitUnitOpts) -> String ~ {
     return out;
 };
 fn parseEmitReply(raw: &String) -> EmitOut ~ {
-    nl = raw.find(toByte(10), 0);
-    if nl < 0 || nl >= size(&raw.bytes) {
+    listed = parseEmitted(raw);
+    start = listed.next;
+    if !listed.ok || start < 0 || start > size(&raw.bytes) { return emitErr(String::fromStr("emitter worker returned a malformed list of functions")); };
+    nl = raw.find(toByte(10), start);
+    if nl < start || nl >= size(&raw.bytes) {
         return emitErr(String::fromStr("emitter worker returned malformed emit metadata header"));
     };
-    hdr = raw.sub(0, nl);
+    hdr = raw.sub(start, nl);
     if hdr.same("tersus-emit 1 hosted 0") {
         body = raw.sub(nl + 1, size(&raw.bytes)).toString();
-        return EmitOut { refused: false, ok: true, error: String::new(), ir: body, hosted: false };
+        return EmitOut { refused: false, ok: true, error: String::new(), ir: body, hosted: false, emitted: listed.emitted };
     };
     if hdr.same("tersus-emit 1 hosted 1") {
         body = raw.sub(nl + 1, size(&raw.bytes)).toString();
-        return EmitOut { refused: false, ok: true, error: String::new(), ir: body, hosted: true };
+        return EmitOut { refused: false, ok: true, error: String::new(), ir: body, hosted: true, emitted: listed.emitted };
     };
     return emitErr("emitter worker returned unexpected emit metadata header: ".concat(hdr));
 };
 
 // Fast fused backend: mono + ownership + verify + prune + LLVM IR emit in one E0 round trip.
-fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool, opts: &EmitUnitOpts, profileSource: &String) -> EmitOut ~ {
+// Emits without asking what was proved. Only the validator is built this way: it has to run before it can prove itself.
+fn lowerAndEmitUnchecked(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool, opts: &EmitUnitOpts, profileSource: &String) -> EmitOut ~ {
     prof = profEnabled();
     profile = size(&profileSource.bytes) > 0;
     input = if profile { keepSourceLocations(prog) } else { prog };
@@ -1724,7 +1731,7 @@ fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: B
         dpE0 = profLog(prof, "emit_mono_own_ir", tE0);
         if !feResp.ok { return emitFailure(isBuildRefusal(feResp.code, &feResp.error), feResp.error); };
         if size(&originTrace.bytes) > 0 { dOrigins = originTrace.printError(); };
-        return EmitOut { refused: false, ok: true, error: String::new(), ir: feResp.text, hosted: feResp.hosted };
+        return EmitOut { refused: false, ok: true, error: String::new(), ir: feResp.text, hosted: feResp.hosted, emitted: feResp.entries };
     };
     m = captureFullMir(&cur);
     if !m.ok { return emitErr(m.error); };
@@ -1750,7 +1757,7 @@ fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: B
     dOrigins = traceTextPackOrigins(e0, &m.value, &linked);
     return parseEmitReply(&out.value);
 };
-fn lowerAndEmitLibraryFused(
+fn lowerAndEmitLibraryUnchecked(
     e0: &Worker,
     prog: FullProgram,
     exportRoots: &HashSet<String>,
@@ -1779,12 +1786,12 @@ fn lowerAndEmitLibraryFused(
             exportSyms
         ));
         if !feResp.ok { return emitFailure(feResp.code = 1 || feResp.code = 2, feResp.error); };
-        return EmitOut { refused: false, ok: true, error: String::new(), ir: feResp.text, hosted: feResp.hosted };
+        return EmitOut { refused: false, ok: true, error: String::new(), ir: feResp.text, hosted: feResp.hosted, emitted: feResp.entries };
     };
     m = captureFullMir(&cur);
     if !m.ok { return emitErr(m.error); };
     optSuffix = String { bytes: List::withCapacity(256) };
-    d0 = optSuffix.pushStrView(" with-meta external-rt-state library-mode symbol-prefix ");
+    d0 = optSuffix.pushStrView(" with-meta with-functions external-rt-state library-mode symbol-prefix ");
     qp = quoteWire(&symbolPrefix);
     d1 = optSuffix.pushStr(&qp);
     for ei in 0..size(&exportDecls) {
@@ -1810,16 +1817,39 @@ fn lowerAndEmitLibraryFused(
     if !out.ok { return emitFailure(out.refused, out.error); };
     return parseEmitReply(&out.value);
 };
-
-fn lowerAndEmitFused(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool, trustedStd: Bool) -> EmitOut ~ {
-    opts = defaultEmitUnitOpts();
-    opts.trustedStd = trustedStd;
-    return lowerAndEmitFusedWithOpts(e0, prog, skipGeneralErase, &opts, String::new());
+// A library's native code, under the same rule as `lowerAndEmitFusedWithOpts`.
+fn lowerAndEmitLibraryFused(
+    e0: &Worker,
+    prog: FullProgram,
+    exportRoots: &HashSet<String>,
+    symbolPrefix: String,
+    exportDecls: List<String>,
+    exportSyms: List<String>,
+    proved: &List<String>
+) -> EmitOut ~ {
+    out = lowerAndEmitLibraryUnchecked(e0, prog, exportRoots, symbolPrefix, exportDecls, exportSyms);
+    if !out.ok { return out; };
+    why = coverageError(&out.emitted, proved);
+    if size(&why.bytes) > 0 { return emitFailure(true, why); };
+    return out;
 };
-fn lowerAndEmitProfile(e0: &Worker, prog: FullProgram, trustedStd: Bool, source: &String) -> EmitOut ~ {
+// Native code for a proved program. `proved` names what validation proved, and nothing else may reach the IR.
+fn lowerAndEmitFusedWithOpts(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool, opts: &EmitUnitOpts, profileSource: &String, proved: &List<String>) -> EmitOut ~ {
+    out = lowerAndEmitUnchecked(e0, prog, skipGeneralErase, opts, profileSource);
+    if !out.ok { return out; };
+    why = coverageError(&out.emitted, proved);
+    if size(&why.bytes) > 0 { return emitFailure(true, why); };
+    return out;
+};
+fn lowerAndEmitFused(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool, trustedStd: Bool, proved: &List<String>) -> EmitOut ~ {
     opts = defaultEmitUnitOpts();
     opts.trustedStd = trustedStd;
-    return lowerAndEmitFusedWithOpts(e0, prog, false, &opts, source);
+    return lowerAndEmitFusedWithOpts(e0, prog, skipGeneralErase, &opts, String::new(), proved);
+};
+fn lowerAndEmitProfile(e0: &Worker, prog: FullProgram, trustedStd: Bool, source: &String, proved: &List<String>) -> EmitOut ~ {
+    opts = defaultEmitUnitOpts();
+    opts.trustedStd = trustedStd;
+    return lowerAndEmitFusedWithOpts(e0, prog, false, &opts, source, proved);
 };
 fn lowerToOwnedMir1(e0: &Worker, prog: FullProgram, skipGeneralErase: Bool) -> StatusOut ~ {
     post = lowerToPostStorage(e0, prog, skipGeneralErase);

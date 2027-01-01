@@ -10,6 +10,8 @@ import data::validator::validator { ValidatorBuiltin, ValueRef };
 
 import mir::analysis::fninfo {
     FnInfo,
+    FnTable,
+    StorageInfo,
     SplitEnv,
     fnTableIndex,
     isModelBoxName,
@@ -17,6 +19,7 @@ import mir::analysis::fninfo {
     isModelSliceName
 };
 import mir::analysis::rows {
+    ParsedCall,
     RefStepVal,
     operandLocalAt,
     operandLocalTok,
@@ -35,6 +38,7 @@ import mir::analysis::types {
     holdsInteriorMut,
     holdsMutRef,
     holdsRef,
+    holdsRefStored,
     holdsSharedInteriorMut,
     isDynMutHolderTy,
     isMutRef,
@@ -42,6 +46,7 @@ import mir::analysis::types {
     pushDeclFields,
     scalarType,
     tableBaseName,
+    completeTupleElemTypes,
     tupleElemTypes,
     typeKey,
     unref,
@@ -61,8 +66,8 @@ import mir::encode::analysis {
     swapRefRootTok,
     trackedBorrows
 };
-import mir::encode::calls { ProofHead, resolveProofHead };
-import mir::encode::checks { localTypeOf };
+import mir::encode::calls { ProofHead, mentionsParameter, resolveProofHead };
+import mir::encode::checks { isOpenTypeAt, localTypeOf };
 import mir::encode::composites { bindEnvEntry, maybeAssumeMakeDataVariant };
 import mir::encode::contracts { RuleState, appendSteps, contractClauses, contractSteps };
 import mir::encode::models { effectiveModelTag };
@@ -108,6 +113,7 @@ import mir::full::tokens {
     name,
     numberAt,
     operandEnd,
+    quotedAt,
     sliceTokens,
     textAt,
     textStrAt,
@@ -817,203 +823,60 @@ fn localHoldsMutRef(penv: &ProgramEnv, fnInfo: &FnInfo, local: Int) -> Bool ~ {
     inner = unref(&ltVal);
     return holdsMutRef(&penv.storage, &penv.table, &inner);
 };
-fn typeHasDropMode(penv: &ProgramEnv, ty: &List<Token>, seen: &mut HashSet<String>, conservative: Bool) -> Bool ~ {
+fn typeHasDropMode(penv: &ProgramEnv, ty: &List<Token>, seen: &mut HashSet<String>, conservative: Bool, opaque: Bool) -> Bool ~ {
     if size(ty) = 0 { return conservative; };
-    if scalarType(ty) || isRefAt(ty, 0) || wordIs(ty, 0, "addr") || wordIs(ty, 0, "block") || wordIs(ty, 0, "blockr") || wordIs(ty, 0, "fn") || wordIs(ty, 0, "fnc") {
-        return false;
-    };
-    if wordIs(ty, 0, "uninit") {
-        inner = sliceTokens(ty, 1, size(ty));
-        return typeHasDropMode(penv, &inner, seen, conservative);
-    };
-    if wordIs(ty, 0, "array") {
-        end = typeEnd(ty, 1);
-        if end <= 1 || end > size(ty) { return conservative; };
-        el = sliceTokens(ty, 1, end);
-        return typeHasDropMode(penv, &el, seen, conservative);
-    };
-    if wordIs(ty, 0, "tuple") {
-        ets = tupleElemTypes(ty);
-        for el in &ets {
-            if typeHasDropMode(penv, el, seen, conservative) { return true; };
-        };
-        return false;
-    };
+    if isRefAt(ty, 0) || wordIs(ty, 0, "addr") || wordIs(ty, 0, "block") || wordIs(ty, 0, "blockr") || wordIs(ty, 0, "fnc") { return false; };
+    if opaque && isOpenTypeAt(ty, 0) { return false; };
     if wordIs(ty, 0, "named") {
-        if size(ty) < 3 { return conservative; };
         inst = instanceNameAt(ty, 0);
         base = textAt(ty, 1);
         bname = baseNameOf(&base);
-        hasOwnDrop = penv.aux.dropByOwner.contains(&inst) || penv.aux.dropByOwner.contains(&base) || penv.aux.dropByOwner.contains(&bname);
         isSeqOrBox = isModelSequenceName(&penv.storage, &bname) || isModelBoxName(&penv.storage, &bname);
-        if hasOwnDrop && (!conservative || (!isSeqOrBox && !invariantFreeGo(penv, ty, false))) {
-            return true;
+        if (penv.aux.dropByOwner.contains(&inst) || penv.aux.dropByOwner.contains(&base) || penv.aux.dropByOwner.contains(&bname))
+            && (!conservative || (!isSeqOrBox && !invariantFreeGo(penv, ty, opaque, false))) { return true; };
+        if !isSeqOrBox {
+            if !(penv.table.decls.contains(&inst) || (conservative && penv.table.decls.contains(&base))) { return conservative; };
+            // A slice does not own what it points to.
+            if isModelSliceName(&penv.storage, &bname) { return false; };
         };
-        if isSeqOrBox {
-            argc = numberAt(ty, 2);
-            if argc < 0 { return conservative; };
-            cur = 3;
-            for ai in 0..argc {
-                nxt = argEnd(ty, cur);
-                if nxt <= cur || nxt > size(ty) { return conservative; };
-                if wordIs(ty, cur, "type") {
-                    argTy = sliceTokens(ty, cur + 1, nxt);
-                    if typeHasDropMode(penv, &argTy, seen, conservative) { return true; };
-                };
-                cur = nxt;
-            };
-            return false;
-        };
-        declKey = clone(inst);
-        dIdx = penv.table.decls.lookupIndex(&inst);
-        if dIdx < 0 && conservative {
-            declKey = clone(base);
-            dIdx = penv.table.decls.lookupIndex(&base);
-        };
-        if dIdx < 0 { return conservative; };
-        if (*seen).contains(&declKey) { return false; };
-        (*seen).insert(declKey);
-        decl = penv.table.decls.valueRefAt(dIdx);
-        if (*decl).isStruct {
-            sfs = &(*decl).structFields;
-            for fi in 0..size(sfs) {
-                if fi < size(sfs) && typeHasDropMode(penv, &get(*sfs, fi).ty, seen, conservative) {
-                    return true;
-                };
-            };
-            return false;
-        };
-        evs = &(*decl).enumVariants;
-        for vi in 0..size(evs) {
-            if vi < size(evs) {
-                vr = &get(*evs, vi);
-                vfs = &(*vr).fields;
-                for fi in 0..size(vfs) {
-                    if fi < size(vfs) && typeHasDropMode(penv, &get(*vfs, fi).ty, seen, conservative) {
-                        return true;
-                    };
-                };
-            };
-        };
-        return false;
     };
     if wordIs(ty, 0, "variant") {
-        if size(ty) < 2 { return conservative; };
         vname = textAt(ty, 1);
         fam = variantFamily(&vname);
         bfam = baseNameOf(&fam);
-        if (penv.aux.dropByOwner.contains(&fam) || penv.aux.dropByOwner.contains(&bfam)) && (!conservative || !invariantFree(penv, ty)) {
-            return true;
-        };
-        fr = fieldsOfRef(&penv.table, ty);
-        if !fr.found { return conservative; };
-        if (*seen).contains(&vname) { return false; };
-        (*seen).insert(vname);
-        for fi in 0..size(fr.fields) {
-            if fi < size(fr.fields) && typeHasDropMode(penv, &get(*fr.fields, fi).ty, seen, conservative) { return true; };
-        };
-        return false;
+        if (penv.aux.dropByOwner.contains(&fam) || penv.aux.dropByOwner.contains(&bfam)) && (!conservative || !invariantFree(penv, ty, opaque)) { return true; };
     };
-    return conservative;
+    k = typeKey(ty);
+    if (*seen).contains(&k) { return false; };
+    (*seen).insert(k);
+    held = heldTypes(penv, ty);
+    for h in &held.types { if typeHasDropMode(penv, &h, seen, conservative, opaque) { return true; }; };
+    return !held.known && conservative;
 };
 fn typeDefinitelyHasDrop(penv: &ProgramEnv, ty: &List<Token>) -> Bool ~ {
     let seen: HashSet<String> = HashSet::new();
-    return typeHasDropMode(penv, ty, &mut seen, false);
+    return typeHasDropMode(penv, ty, &mut seen, false, false);
 };
 fn typeContainsCellOrPermGo(penv: &ProgramEnv, ty: &List<Token>, seen: &mut HashSet<String>) -> Bool ~ {
     if size(ty) = 0 { return true; };
-    if scalarType(ty) || wordIs(ty, 0, "addr") || wordIs(ty, 0, "block") || wordIs(ty, 0, "blockr") || wordIs(ty, 0, "fn") || wordIs(ty, 0, "fnc") {
-        return false;
-    };
     if isRefAt(ty, 0) {
         inner = unwrapRefTokens(ty);
         return typeContainsCellOrPermGo(penv, &inner, seen);
     };
-    if wordIs(ty, 0, "uninit") {
-        inner = sliceTokens(ty, 1, size(ty));
-        return typeContainsCellOrPermGo(penv, &inner, seen);
-    };
-    if wordIs(ty, 0, "array") {
-        end = typeEnd(ty, 1);
-        if end <= 1 || end > size(ty) { return true; };
-        el = sliceTokens(ty, 1, end);
-        return typeContainsCellOrPermGo(penv, &el, seen);
-    };
-    if wordIs(ty, 0, "tuple") {
-        ets = tupleElemTypes(ty);
-        for el in &ets {
-            if typeContainsCellOrPermGo(penv, el, seen) { return true; };
-        };
-        return false;
-    };
-    if wordIs(ty, 0, "named") {
-        if size(ty) < 3 { return true; };
-        baseStr = textStrAt(ty, 1);
-        rcLen = size(&penv.storage.rawCellName.bytes);
-        cpLen = size(&penv.storage.cellPermName.bytes);
-        if (rcLen > 0 && baseStr.sameString(&penv.storage.rawCellName)) || (cpLen > 0 && baseStr.sameString(&penv.storage.cellPermName)) {
-            return true;
-        };
-        inst = instanceNameAt(ty, 0);
-        base = textAt(ty, 1);
-        bname = baseNameOf(&base);
-        if isModelSequenceName(&penv.storage, &bname) || isModelBoxName(&penv.storage, &bname) || isModelSliceName(&penv.storage, &bname) {
-            argc = numberAt(ty, 2);
-            if argc < 0 { return true; };
-            cur = 3;
-            for ai in 0..argc {
-                nxt = argEnd(ty, cur);
-                if nxt <= cur || nxt > size(ty) { return true; };
-                if wordIs(ty, cur, "type") {
-                    argTy = sliceTokens(ty, cur + 1, nxt);
-                    if typeContainsCellOrPermGo(penv, &argTy, seen) { return true; };
-                };
-                cur = nxt;
-            };
-            return false;
-        };
-        declKey = clone(inst);
-        dIdx = penv.table.decls.lookupIndex(&inst);
-        if dIdx < 0 {
-            declKey = clone(base);
-            dIdx = penv.table.decls.lookupIndex(&base);
-        };
-        if dIdx < 0 { return true; };
-        if (*seen).contains(&declKey) { return false; };
-        (*seen).insert(declKey);
-        decl = penv.table.decls.valueRefAt(dIdx);
-        if (*decl).isStruct {
-            sfs = &(*decl).structFields;
-            for fi in 0..size(sfs) {
-                if fi < size(sfs) && typeContainsCellOrPermGo(penv, &get(*sfs, fi).ty, seen) { return true; };
-            };
-            return false;
-        };
-        evs = &(*decl).enumVariants;
-        for vi in 0..size(evs) {
-            if vi < size(evs) {
-                vr = &get(*evs, vi);
-                vfs = &(*vr).fields;
-                for fi in 0..size(vfs) {
-                    if fi < size(vfs) && typeContainsCellOrPermGo(penv, &get(*vfs, fi).ty, seen) { return true; };
-                };
-            };
-        };
-        return false;
-    };
-    if wordIs(ty, 0, "variant") {
-        if size(ty) < 2 { return true; };
-        vname = textAt(ty, 1);
-        if (*seen).contains(&vname) { return false; };
-        (*seen).insert(vname);
-        fr = fieldsOfRef(&penv.table, ty);
-        if !fr.found { return true; };
-        for fi in 0..size(fr.fields) {
-            if fi < size(fr.fields) && typeContainsCellOrPermGo(penv, &get(*fr.fields, fi).ty, seen) { return true; };
-        };
-        return false;
-    };
-    return true;
+    if wordIs(ty, 0, "addr") || wordIs(ty, 0, "block") || wordIs(ty, 0, "blockr") || wordIs(ty, 0, "fnc") { return false; };
+    if isCellOrPermName(penv, ty) { return true; };
+    k = typeKey(ty);
+    if (*seen).contains(&k) { return false; };
+    (*seen).insert(k);
+    held = heldTypes(penv, ty);
+    for h in &held.types { if typeContainsCellOrPermGo(penv, &h, seen) { return true; }; };
+    return !held.known;
+};
+fn isCellOrPermName(penv: &ProgramEnv, ty: &List<Token>) -> Bool ~ {
+    if !wordIs(ty, 0, "named") { return false; };
+    base = textStrAt(ty, 1);
+    return (size(&penv.storage.rawCellName.bytes) > 0 && base.sameString(&penv.storage.rawCellName))
+        || (size(&penv.storage.cellPermName.bytes) > 0 && base.sameString(&penv.storage.cellPermName));
 };
 fn typeContainsCellOrPerm(penv: &ProgramEnv, ty: &List<Token>) -> Bool ~ {
     let seen: HashSet<String> = HashSet::new();
@@ -1036,7 +899,7 @@ fn localMustBeObserved(penv: &ProgramEnv, fnInfo: &FnInfo, local: Int) -> Bool ~
     ltVal = (lt as Option::Some).value;
     if isRefAt(&ltVal, 0) { return false; };
     let seen: HashSet<String> = HashSet::new();
-    return typeHasDropMode(penv, &ltVal, &mut seen, true);
+    return typeHasDropMode(penv, &ltVal, &mut seen, true, opaqueIn(penv, fnInfo));
 };
 fn localMustBeObservedAt(penv: &ProgramEnv, fnInfo: &FnInfo, b: &BuildState, local: Int) -> Bool ~ {
     if local = 0 || intListHas(&fnInfo.mutBorrowed, local) || paramHoldsMutRef(penv, fnInfo, local) { return true; };
@@ -1125,110 +988,40 @@ fn observed(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, b: &BuildState
     closed = closeLive(penv, ctx, fnInfo, b, &b.live);
     return closed.contains(&local);
 };
-fn invariantFree(penv: &ProgramEnv, startTy: &List<Token>) -> Bool ~ {
-    return invariantFreeGo(penv, startTy, true);
+// Whether a value of a type parameter can change in this function only as a whole. It cannot reach inside one itself, but
+// a trait function can lend it a `&mut` to a part, and writing through that can break an invariant unseen here.
+fn opaqueIn(penv: &ProgramEnv, fnInfo: &FnInfo) -> Bool ~ { return !penv.aux.lentInside.contains(&fnInfo.name); };
+fn invariantFree(penv: &ProgramEnv, startTy: &List<Token>, opaque: Bool) -> Bool ~ {
+    return invariantFreeGo(penv, startTy, opaque, true);
 };
-fn invariantFreeGo(penv: &ProgramEnv, startTy: &List<Token>, followSharedRef: Bool) -> Bool ~ {
+fn invariantFreeGo(penv: &ProgramEnv, startTy: &List<Token>, opaque: Bool, followSharedRef: Bool) -> Bool ~ {
     let seen: HashSet<String> = HashSet::new();
     work = [clone(startTy)];
     while size(&work) > 0 ~ {
         ty = clone(get(&work, size(&work) - 1));
         work.pop();
         if size(&ty) = 0 { return false; };
-        if scalarType(&ty) {
-            // invariant-free
-        } else if isRefAt(&ty, 0) {
-            if followSharedRef || isMutRef(&ty) {
-                work.push(unwrapRefTokens(&ty));
+        if isRefAt(&ty, 0) {
+            if followSharedRef || isMutRef(&ty) { work.push(unwrapRefTokens(&ty)); };
+        } else if !(wordIs(&ty, 0, "addr") || wordIs(&ty, 0, "fnc") || (opaque && isOpenTypeAt(&ty, 0))) {
+            if wordIs(&ty, 0, "named") || wordIs(&ty, 0, "variant") {
+                name = if wordIs(&ty, 0, "variant") { variantFamilyStr(textStrAt(&ty, 1)) } else { textAt(&ty, 1) };
+                if hasInvariantNamed(penv, name.asStr()) || hasInvariantNamed(penv, baseNameViewStr(name.asStr())) { return false; };
             };
-        } else if wordIs(&ty, 0, "uninit") {
-            work.push(sliceTokens(&ty, 1, size(&ty)));
-        } else if wordIs(&ty, 0, "fn") || wordIs(&ty, 0, "fnc") || wordIs(&ty, 0, "addr") {
-            // invariant-free
-        } else if wordIs(&ty, 0, "tuple") {
-            for et in tupleElemTypes(&ty) { work.push(clone(et)); };
-        } else if wordIs(&ty, 0, "array") {
-            end = typeEnd(&ty, 1);
-            if end <= 1 { return false; };
-            work.push(sliceTokens(&ty, 1, end));
-        } else {
             k = typeKey(&ty);
             if !seen.contains(&k) {
-                hasInv = false;
-                if wordIs(&ty, 0, "named") {
-                    base = textStrAt(&ty, 1);
-                    bname = baseNameViewStr(base);
-                    i1 = penv.invariants.lookupIndex(&base);
-                    if i1 >= 0 && size(penv.invariants.valueRefAt(i1)) > 0 {
-                        hasInv = true;
-                    } else {
-                        i2 = penv.invariants.lookupIndex(&bname);
-                        if i2 >= 0 && size(penv.invariants.valueRefAt(i2)) > 0 {
-                            hasInv = true;
-                        };
-                    };
-                };
-                if hasInv { return false; };
-                le = listElement(&penv.storage, &ty);
-                be = boxContent(&penv.storage, &ty);
-                if le is Option::Some {
-                    seen.insert(k);
-                    work.push((le as Option::Some).value);
-                } else if be is Option::Some {
-                    seen.insert(k);
-                    work.push((be as Option::Some).value);
-                } else if wordIs(&ty, 0, "named") {
-                    inst = instanceNameAt(&ty, 0);
-                    base = textStrAt(&ty, 1);
-                    di1 = penv.table.decls.lookupIndex(&inst);
-                    if di1 >= 0 {
-                        seen.insert(k);
-                        work = pushDeclFields(work, penv.table.decls.valueRefAt(di1));
-                    } else {
-                        di2 = penv.table.decls.lookupIndex(&base);
-                        if di2 >= 0 {
-                            seen.insert(k);
-                            work = pushDeclFields(work, penv.table.decls.valueRefAt(di2));
-                        } else {
-                            me1 = penv.table.modelElems.lookupIndex(&inst);
-                            if me1 >= 0 {
-                                seen.insert(k);
-                                work.push(clone(*penv.table.modelElems.valueRefAt(me1)));
-                            } else {
-                                me2 = penv.table.modelElems.lookupIndex(&base);
-                                if me2 >= 0 {
-                                    seen.insert(k);
-                                    work.push(clone(*penv.table.modelElems.valueRefAt(me2)));
-                                } else {
-                                    return false;
-                                };
-                            };
-                        };
-                    };
-                } else if wordIs(&ty, 0, "variant") {
-                    fam = variantFamilyStr(textStrAt(&ty, 1));
-                    bfam = baseNameView(&fam);
-                    fi1 = penv.invariants.lookupIndex(&fam);
-                    if fi1 >= 0 && size(penv.invariants.valueRefAt(fi1)) > 0 {
-                        return false;
-                    };
-                    fi2 = penv.invariants.lookupIndex(&bfam);
-                    if fi2 >= 0 && size(penv.invariants.valueRefAt(fi2)) > 0 {
-                        return false;
-                    };
-                    fo = fieldsOfRef(&penv.table, &ty);
-                    if !fo.found { return false; };
-                    seen.insert(k);
-                    for fi in 0..size(*fo.fields) {
-                        if fi < size(*fo.fields) { work.push(clone(get(*fo.fields, fi).ty)); };
-                    };
-                } else {
-                    return false;
-                };
+                seen.insert(k);
+                held = heldTypes(penv, &ty);
+                if !held.known { return false; };
+                for h in &held.types { work.push(clone(h)); };
             };
         };
     };
     return true;
+};
+fn hasInvariantNamed<'a>(penv: &ProgramEnv, name: Str<'a>) -> Bool ~ {
+    i = penv.invariants.lookupIndex(&name);
+    return i >= 0 && size(penv.invariants.valueRefAt(i)) > 0;
 };
 fn mayHoldInto(ctx: &RefContext, roots: &List<Int>, local: Int) -> Bool ~ {
     if !ctx.candidates.ok { return true; };
@@ -2378,14 +2171,98 @@ fn typeIsWholeMutHolder(penv: &ProgramEnv, ty: &List<Token>) -> Bool ~ {
     };
     return true;
 };
-fn collectHolderExtractedLocals(penv: &ProgramEnv, callee: &FnInfo, p0: Int) -> HolderExtracted ~ {
+// Whether every reference a type holds is a `&mut` to a declared type that holds no `&mut` of its own. What a type
+// parameter stands for may hold others, but a generic body cannot reach them.
+fn holdsOnlyWholeMut(penv: &ProgramEnv, ty: &List<Token>, seen: &mut HashSet<String>) -> Bool ~ {
+    if isMutRef(ty) {
+        target = unref(ty);
+        return wordIs(&target, 0, "named") && !holdsMutRef(&penv.storage, &penv.table, &target);
+    };
+    if !holdsRefStored(&penv.storage, &penv.table, ty) { return true; };
+    if !(wordIs(ty, 0, "named") || wordIs(ty, 0, "variant")) || listElement(&penv.storage, ty) is Option::Some || boxContent(&penv.storage, ty) is Option::Some { return false; };
+    k = typeKey(ty);
+    if seen.contains(&k) { return true; };
+    seen.insert(k);
+    held = heldTypes(penv, ty);
+    for h in &held.types { if !holdsOnlyWholeMut(penv, &h, seen) { return false; }; };
+    return held.known;
+};
+struct HeldTypes { known: Bool, types: List<List<Token>> };
+// The types of what a value holds or can change through a `&mut` it holds, one level down. What a shared reference or a
+// function points to is left out.
+fn heldTypes(penv: &ProgramEnv, ty: &List<Token>) -> HeldTypes ~ {
+    types = [];
+    known = true;
+    if isMutRef(ty) {
+        types.push(unref(ty));
+    } else if scalarType(ty) || wordIs(ty, 0, "fn") || isRefAt(ty, 0) {
+        // holds nothing that can change here
+    } else if wordIs(ty, 0, "uninit") {
+        types.push(sliceTokens(ty, 1, size(ty)));
+    } else if wordIs(ty, 0, "array") {
+        types.push(sliceTokens(ty, 1, typeEnd(ty, 1)));
+    } else if wordIs(ty, 0, "tuple") {
+        elems = completeTupleElemTypes(ty);
+        known = elems is Option::Some;
+        if elems is Option::Some { types = (elems as Option::Some).value; };
+    } else {
+        content = listElement(&penv.storage, ty);
+        if content is Option::None { content = boxContent(&penv.storage, ty); };
+        fr = fieldsOfRef(&penv.table, ty);
+        if content is Option::Some {
+            types.push((content as Option::Some).value);
+        } else if fr.found {
+            for f in fr.fields { types.push(clone(f.ty)); };
+        } else {
+            known = false;
+            if wordIs(ty, 0, "named") {
+                for key in [instanceNameAt(ty, 0), textAt(ty, 1)] {
+                    di = penv.table.decls.lookupIndex(&key);
+                    if !known && di >= 0 { known = true; types = pushDeclFields([], penv.table.decls.valueRefAt(di)); };
+                };
+                for key in [instanceNameAt(ty, 0), textAt(ty, 1)] {
+                    mi = penv.table.modelElems.lookupIndex(&key);
+                    if !known && mi >= 0 { known = true; types.push(clone(*penv.table.modelElems.valueRefAt(mi))); };
+                };
+            };
+        };
+    };
+    return HeldTypes { known: known, types: types };
+};
+// Whether a `&mut` to a value of type `x` may point to something a value of type `ty` holds, other than what is in a
+// cell. Types are compared by their first name, and an unknown one may be any, so this errs towards yes.
+fn mayHoldOutsideCell(penv: &ProgramEnv, ty: &List<Token>, x: &List<Token>, seen: &mut HashSet<String>) -> Bool ~ {
+    if isCellOrPermName(penv, ty) { return false; };
+    if isOpenTypeAt(ty, 0) || mayBeSameHead(ty, x) { return true; };
+    k = typeKey(ty);
+    if seen.contains(&k) { return false; };
+    seen.insert(k);
+    held = heldTypes(penv, ty);
+    for h in &held.types {
+        shared = isRefAt(&h, 0) && !isMutRef(&h);
+        if !shared && !isCellOrPermName(penv, &h) && (isOpenTypeAt(x, 0) || mayHoldOutsideCell(penv, &h, x, seen)) { return true; };
+    };
+    return !held.known;
+};
+fn mayBeSameHead(a: &List<Token>, b: &List<Token>) -> Bool ~ {
+    namedA = wordIs(a, 0, "named") || wordIs(a, 0, "variant");
+    namedB = wordIs(b, 0, "named") || wordIs(b, 0, "variant");
+    if namedA && namedB { return wordIs(a, 0, "variant") || wordIs(b, 0, "variant") || textStrAt(a, 1).same(textStrAt(b, 1)); };
+    return size(a) > 0 && size(b) > 0 && get(a, 0) = get(b, 0);
+};
+fn isWholeMutHolder(penv: &ProgramEnv, ty: &List<Token>) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    return holdsOnlyWholeMut(penv, ty, &mut seen);
+};
+// `opaque`: read a type parameter as `holdsOnlyWholeMut` does, rather than as a reference it may stand for.
+fn collectHolderExtractedLocals(penv: &ProgramEnv, callee: &FnInfo, p0: Int, opaque: Bool) -> HolderExtracted ~ {
     let holderLocs: HashSet<Int> = HashSet::new();
     let holderTypes: List<List<Token>> = [];
     let mutLeafLocs: HashMap<Int, List<Token>> = HashMap::new();
     p0TyOpt = localTypeOf(callee, p0);
     if p0TyOpt is Option::None { return HolderExtracted { holderLocs: holderLocs, holderTypes: holderTypes, mutLeafLocs: mutLeafLocs }; };
     p0TyVal = (p0TyOpt as Option::Some).value;
-    if !typeIsWholeMutHolder(penv, &p0TyVal) {
+    if !(typeIsWholeMutHolder(penv, &p0TyVal) || (opaque && isWholeMutHolder(penv, &p0TyVal))) {
         return HolderExtracted { holderLocs: holderLocs, holderTypes: holderTypes, mutLeafLocs: mutLeafLocs };
     };
     holderLocs.insert(p0);
@@ -2436,7 +2313,7 @@ fn collectHolderExtractedLocals(penv: &ProgramEnv, callee: &FnInfo, p0: Int) -> 
                                 if isMutRef(&dstTy) && wordIs(&dstInner, 0, "named") {
                                     mutLeafLocs.insert(dst, dstInner);
                                     changed = true;
-                                } else if holderLocs.contains(&src) && typeIsWholeMutHolder(penv, &dstTy) {
+                                } else if holderLocs.contains(&src) && (typeIsWholeMutHolder(penv, &dstTy) || (opaque && isWholeMutHolder(penv, &dstTy))) {
                                     holderLocs.insert(dst);
                                     holderTypes.push(dstTy);
                                     changed = true;
@@ -2449,6 +2326,107 @@ fn collectHolderExtractedLocals(penv: &ProgramEnv, callee: &FnInfo, p0: Int) -> 
         };
     };
     return HolderExtracted { holderLocs: holderLocs, holderTypes: holderTypes, mutLeafLocs: mutLeafLocs };
+};
+// Whether a holder taken by value is done with, and all it lent out are the whole `&mut` it was given. What takes
+// one of those hands back a valid value, so no caller can see the holder's stale view. A pointer into the value it
+// refers to is another matter: that one can break the value's invariant.
+fn lendsOnlyWhole(penv: &ProgramEnv, fnInfo: &FnInfo, b: &BuildState, holder: Int, lent: &List<Int>) -> Bool ~ {
+    if size(lent) = 0 || !b.hasLive || b.live.contains(&holder) || !intListHas(&fnInfo.params, holder)
+        || intListHas(&fnInfo.borrowed, holder) || intListHas(&fnInfo.mutBorrowed, holder) { return false; };
+    lt = localTypeOf(fnInfo, holder);
+    if lt is Option::None { return false; };
+    ty = (lt as Option::Some).value;
+    let seen: HashSet<String> = HashSet::new();
+    if isRefAt(&ty, 0) || !opaqueIn(penv, fnInfo) || typeHasDropMode(penv, &ty, &mut seen, true, true) || !isWholeMutHolder(penv, &ty) { return false; };
+    whole = collectHolderExtractedLocals(penv, fnInfo, holder, true);
+    for l in lent { if !whole.mutLeafLocs.contains(&l) { return false; }; };
+    return true;
+};
+// Whether a call to a known function lends nothing back out of the `&mut` it is given. What it returns of an unknown
+// type holds none of them unless something it calls can lend it one.
+fn callKeepsMut(penv: &ProgramEnv, caller: &FnInfo, callee: &String, dest: Int) -> Bool ~ {
+    fi = fnTableIndex(&penv.functions, callee);
+    if fi < 0 || fi >= size(&penv.functions.items) { return false; };
+    c = &get(penv.functions.items, fi);
+    if (*c).meta.kind = FnKind::ExternFn || (*c).meta.kind = FnKind::TraitStub { return false; };
+    dt = localTypeOf(caller, dest);
+    if dt is Option::None { return false; };
+    destTy = (dt as Option::Some).value;
+    if holdsMutRef(&penv.storage, &penv.table, &destTy) { return false; };
+    return !mentionsParameter(&destTy) || !(hasFrom(c) || penv.aux.lentInside.contains(&(*c).name));
+};
+fn hasFrom(f: &FnInfo) -> Bool ~ { return size(&f.fromLocals) > 0 || size(&f.fromThroughLocals) > 0 || size(&f.specFrom) > 0 || size(&f.specFromThrough) > 0; };
+// Whether a call is given a `&mut`, itself or in a value that holds one.
+fn callGivesMut(storage: &StorageInfo, table: &TypeTable, caller: &FnInfo, pc: &ParsedCall) -> Bool ~ {
+    for a in &pc.args {
+        l = operandLocalTok(&a);
+        if l is Option::Some {
+            id = (l as Option::Some).value;
+            if intListHas(&caller.mutBorrowed, id) || carriesMut(storage, table, caller, id) { return true; };
+        };
+    };
+    return false;
+};
+fn takesMut(storage: &StorageInfo, table: &TypeTable, f: &FnInfo) -> Bool ~ {
+    if size(&f.mutBorrowed) > 0 { return true; };
+    for p in &f.params { if carriesMut(storage, table, f, p) { return true; }; };
+    return false;
+};
+fn carriesMut(storage: &StorageInfo, table: &TypeTable, f: &FnInfo, local: Int) -> Bool ~ {
+    lt = localTypeOf(f, local);
+    if lt is Option::None { return true; };
+    ty = (lt as Option::Some).value;
+    return isMutRef(&ty) || holdsMutRef(storage, table, &ty);
+};
+// The functions that can come to hold a `&mut` to a part of a value whose type they do not know: a trait function or an
+// unknown callee lends them one, or a function that is itself one of these does.
+fn lentInsideNames(storage: &StorageInfo, table: &TypeTable, fns: &FnTable) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    let edges: List<(String, String)> = [];
+    for f in &fns.items {
+        open = size(&f.typeParams) > 0;
+        for p in &f.params {
+            pt = localTypeOf(&f, p);
+            if !open && pt is Option::Some && mentionsParameter(&(pt as Option::Some).value) { open = true; };
+        };
+        if open {
+            for blk in &f.blocks {
+                for line in &blk.lines {
+                    if wordIs(&line, 0, "call") {
+                        pc = parseCallTerm(&line);
+                        lender = lentInsideBy(storage, table, fns, &f, &pc);
+                        if lender = f.name { out.insertBorrowed(&f.name); }
+                        else if size(&lender.bytes) > 0 { edges.push((clone(f.name), lender)); };
+                    };
+                };
+            };
+        };
+    };
+    changed = true;
+    while changed ~ {
+        changed = false;
+        for e in &edges {
+            if !out.contains(&e.0) && out.contains(&e.1) { out.insertBorrowed(&e.0); changed = true; };
+        };
+    };
+    return out;
+};
+// What decides whether a call lends its caller a `&mut` inside an unknown value: "" when it cannot, the caller itself
+// when it can, or the function called when that depends on the function.
+fn lentInsideBy(storage: &StorageInfo, table: &TypeTable, fns: &FnTable, f: &FnInfo, pc: &ParsedCall) -> String ~ {
+    dt = localTypeOf(f, pc.dest);
+    if dt is Option::None { return clone(f.name); };
+    destTy = (dt as Option::Some).value;
+    // A result of an unknown type can be one that holds a loan, whether or not the signature says what it is from.
+    holdsMut = holdsMutRef(storage, table, &destTy);
+    if !holdsMut && !mentionsParameter(&destTy) { return String::new(); };
+    given = holdsMut || callGivesMut(storage, table, f, pc);
+    fi = if pc.isDirectFn { fnTableIndex(fns, &pc.calleeName) } else { 0 - 1 };
+    if fi < 0 || fi >= size(&fns.items) { return if given || pc.isDirectFn { clone(f.name) } else { String::new() }; };
+    c = &get(fns.items, fi);
+    if !given && !hasFrom(c) && !takesMut(storage, table, c) { return String::new(); };
+    if (*c).meta.kind = FnKind::ExternFn || (*c).meta.kind = FnKind::TraitStub { return clone(f.name); };
+    return clone((*c).name);
 };
 fn safeInvMutProjectorInfo(penv: &ProgramEnv, fnName: &String, depth: Int) -> SafeProjResult ~ {
     if depth > 6 { return badSafeProj(); };
@@ -2464,7 +2442,7 @@ fn safeInvMutProjectorInfo(penv: &ProgramEnv, fnName: &String, depth: Int) -> Sa
     p0IsDirectMut = isMutRef(&p0Ty) || intListHas(&(*callee).mutBorrowed, p0);
     structTy = unref(&p0Ty);
     p0IsDirectStruct = p0IsDirectMut && wordIs(&structTy, 0, "named");
-    extracted = collectHolderExtractedLocals(penv, callee, p0);
+    extracted = collectHolderExtractedLocals(penv, callee, p0, false);
     p0IsHolder = extracted.holderLocs.contains(&p0);
     if !p0IsDirectStruct && !p0IsHolder { return badSafeProj(); };
     borrows = trackedBorrows(&penv.storage, &penv.table, &penv.functions, callee);
@@ -2927,7 +2905,7 @@ fn checkedWhenStale(penv: &ProgramEnv, ctx: &RefContext, fnInfo: &FnInfo, hasDef
     lt = localTypeOf(fnInfo, local);
     if lt is Option::None { return false; };
     ty = (lt as Option::Some).value;
-    if invariantFree(penv, &ty) { return true; };
+    if invariantFree(penv, &ty, opaqueIn(penv, fnInfo)) { return true; };
     if isImmutableParamDisjointFromLocals(penv, fnInfo, roots, local) { return true; };
     plainOwned = !isRefAt(&ty, 0) && !holdsRef(&penv.storage, &penv.table, &ty) && !holdsInteriorMut(&penv.storage, &penv.table, &ty);
     if fnHasDynMutBorrow(penv, fnInfo) && escapedOnlyWholeValue(&ctx.alias, local) && ((!holdsRef(&penv.storage, &penv.table, &ty) && !holdsInteriorMut(&penv.storage, &penv.table, &ty)) || !mayHoldInto(ctx, roots, local)) { return true; };

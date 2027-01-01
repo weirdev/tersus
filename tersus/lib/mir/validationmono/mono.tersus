@@ -1,9 +1,9 @@
-import std::core::storage { listPopValue };
+import std::core::storage { listPopValue, listReplace };
 import std::core::types { Option };
 import std::word { toByte, toInt };
 
 import data::arena::arena { remapNode };
-import data::ast::ast { AstBuiltin, AstName, AstNode };
+import data::ast::ast { AstBuiltin, AstExpression, AstName, AstNode, AstProof, AstValue };
 import data::codec::codec {
     Token,
     isRegionParamName,
@@ -15,14 +15,16 @@ import data::defs::defs {
     DefKind,
     LangItem,
     defFnIndexMap,
+    defIsLangTraitMethod,
     defIsModelStruct,
     defKindFromFnKind,
     defNameByLangItem,
     parseRegionAllocCall,
     registerMonoFnDef,
+    DefEntry,
     ModelKind
 };
-import data::meta::meta { FnMeta, hasMirModelAttr };
+import data::meta::meta { FnMeta, hasMirModelAttr, FnKind };
 import data::reader::reader { nameValue, nodeRefs };
 
 import mir::full::environments { baseIndex, replaceEnvBase };
@@ -66,12 +68,15 @@ import mir::full::tokens {
     typeEnd,
     unwrapRefTokens,
     word,
-    wordIs
+    wordIs,
+    quotedAt,
+    wordS
 };
 import mir::full::write { sortFunctions };
 import mir::instances::complete {
     completeInstances,
     completeInstanceTypesFromSeeds,
+    instantiateFieldsAt,
     namedInFieldsSeen,
     namedInLocals,
     namedInLocalsSeen,
@@ -84,18 +89,18 @@ import mir::mono::functions {
     MonoCall,
     MonoRedirect,
     monoArgumentType,
-    monoFind,
     monoFunctionIndex,
     monoInstanceTieBreak,
     monoKept,
+    monoLends,
     monoLocal,
     monoLowerSystemAllocCall,
     monoRenameLine,
     monoReturn,
     monoSection,
-    monoSectionContains,
     monoSectionTokens
 };
+import mir::mono::mono { monoBaseView, monoEnsureRegionOwnership };
 import mir::mono::tokens {
     MonoBinding,
     monoBind,
@@ -176,33 +181,17 @@ fn originalNames(p: &FullProgram) -> HashMap<String, List<Token>> ~ {
     for b in &named { result.insert(clone(b.name), clone(b.tokens)); };
     return result;
 };
-fn headerHasParamIn<'a, 'b>(header: &List<Token>, sec: Str<'a>, pid: Str<'b>) -> Bool ~ {
-    p = monoFind(header, sec);
-    if p < 0 { return false; };
-    n = numberAt(header, p +| 1);
-    return monoSectionContains(header, p, n, pid);
-};
 fn callTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<Token>>, dest: &String, parameters: &List<String>) -> List<List<Token>> ~ {
     found = []; params = monoSection(&target.header, "params");
     for i in 0..size(params) {
         if i < size(args) {
             pid = get(&params, i);
             arg = get(args, i);
-            pView = pid.asStr();
-            pBorr = headerHasParamIn(&target.header, "borrowed", pView) || headerHasParamIn(&target.header, "mutborrowed", pView);
             aTy = monoArgumentType(caller, arg);
-            aIsMut = false;
-            aIsBorr = false;
-            if wordIs(arg, 0, "copy") || wordIs(arg, 0, "move") {
-                aView = textStrAt(arg, 1);
-                aIsMut = headerHasParamIn(&caller.header, "mutborrowed", aView);
-                aIsBorr = aIsMut || headerHasParamIn(&caller.header, "borrowed", aView);
-            };
-            if pBorr && !aIsBorr && isRefAt(&aTy, 0) {
+            isLocal = wordIs(arg, 0, "copy") || wordIs(arg, 0, "move");
+            // As native code picks it: a lent argument to a by-value parameter is copied, and keeps its type.
+            if isLocal && isRefAt(&aTy, 0) && monoLends(&target.header, pid.asStr()) && !monoLends(&caller.header, textStrAt(arg, 1)) {
                 aTy = unwrapRefTokens(&aTy);
-            } else if !pBorr && aIsBorr {
-                tag = if aIsMut { String::fromStr("mutref") } else { String::fromStr("ref") };
-                aTy = appendTokens([word(tag)], &aTy);
             };
             found = typeMatch(found, monoLocal(target, &pid), &aTy);
         };
@@ -211,7 +200,7 @@ fn callTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<Toke
     types = [];
     for parameter in parameters {
         ty = monoLookup(&found, parameter);
-        if size(ty) = 0 { ty = [word(String::fromStr("int"))]; };
+        if size(ty) = 0 { ty = [wordS("int")]; };
         types.push(ty);
     };
     return types;
@@ -246,9 +235,9 @@ fn redirectCall(caller: &FullFunction, originals: &List<FullFunction>, fnIdx: &H
     };
     key = MonoKey { name: callee.toString(), types: callTypes(caller, target, &args, textAt(line, at), &typeParams), sizes: sizes };
     out = [
-        word(String::fromStr("call")),
-        word(String::fromStr("const")),
-        word(String::fromStr("fn")),
+        wordS("call"),
+        wordS("const"),
+        wordS("fn"),
         name(instanceLabel(&key)),
         intToken(kept),
     ];
@@ -271,7 +260,7 @@ fn redirectPackClosure(caller: &FullFunction, originals: &List<FullFunction>, fn
     if ns = 0 && size(typeParams) = 0 { return unchanged; };
     capId = textAt(line, 4);
     capTy = monoLocal(caller, &capId);
-    params = monoSection(&tail, "params");
+    params = monoSection(&(*target).header, "params");
     found = [];
     if size(&params) > 0 {
         p0 = get(&params, 0);
@@ -307,38 +296,41 @@ fn redirectPackClosure(caller: &FullFunction, originals: &List<FullFunction>, fn
     types = [];
     for parameter in &typeParams {
         ty = monoLookup(&found, parameter);
-        if size(ty) = 0 { ty = [word(String::fromStr("int"))]; };
+        if size(ty) = 0 { ty = [wordS("int")]; };
         types.push(ty);
     };
     key = MonoKey { name: callee.toString(), types: types, sizes: [] };
     out = clone(line); out.set(7, name(instanceLabel(&key)));
     return MonoCall { line: out, needs: [key], originComplete: false, error: String::new() };
 };
-fn redirect(f: FullFunction, originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>) -> MonoRedirect ~ {
-    blocks = []; needs = [];
-    for bi in 0..size(&f.blocks) {
-        b = &get(f.blocks, bi);
-        n = size(&(*b).lines);
-        if n = 0 { blocks.push(clone(*b)); }
-        else {
-            rows = [];
-            for i in 0..n - 1 {
-                row = &get((*b).lines, i);
-                if wordIs(row, 0, "assign") && wordIs(row, 2, "packclosure") {
-                    pr = redirectPackClosure(&f, originals, fnIdx, row);
-                    for k in &pr.needs { needs.push(clone(k)); };
-                    rows.push(pr.line);
-                } else {
-                    rows.push(clone(*row));
+// Whether a use is at a type of the function it is in, so that no single instance answers for it.
+fn atOpenType(use: &MonoCall) -> Bool ~ { return size(&(*use).needs) > 0 && anySymbolic(&get((*use).needs, 0).types); };
+// Points each use of a generic function at its instance. With `keepOpen`, a use at an open type stays as it is.
+fn redirect(f: FullFunction, originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, keepOpen: Bool) -> MonoRedirect ~ {
+    needs = [];
+    blocks = mem::replace(&mut f.blocks, []);
+    nBlocks = size(&blocks);
+    for bi in 0..nBlocks [{ affirm size(blocks) = nBlocks; }] {
+        (rest, b) = listReplace(blocks, bi, FullBlock { id: 0, lines: [] });
+        blocks = rest;
+        lines = mem::replace(&mut b.lines, []);
+        n = size(&lines);
+        for i in 0..n [{ affirm size(lines) = n; }] {
+            row = &get(lines, i);
+            packs = wordIs(row, 0, "assign") && wordIs(row, 2, "packclosure");
+            if packs || i = n - 1 {
+                made = if packs { redirectPackClosure(&f, originals, fnIdx, row) } else { redirectCall(&f, originals, fnIdx, row) };
+                if size(&made.needs) > 0 && !(keepOpen && atOpenType(&made)) {
+                    for k in &made.needs { needs.push(clone(k)); };
+                    lines.set(i, made.line);
                 };
             };
-            result = redirectCall(&f, originals, fnIdx, last(&(*b).lines));
-            for k in &result.needs { needs.push(clone(k)); };
-            rows.push(result.line);
-            blocks.push(FullBlock { id: (*b).id, lines: rows });
         };
+        b.lines = lines;
+        blocks.set(bi, b);
     };
-    return MonoRedirect { function: FullFunction { blocks: blocks, ..f }, needs: needs, unavailable: [], error: String::new() };
+    f.blocks = blocks;
+    return MonoRedirect { function: f, needs: needs, unavailable: [], error: String::new() };
 };
 fn rewritableEnvBases(shared: &List<List<Token>>) -> List<List<EnvEntry>> ~ {
     index = [];
@@ -378,10 +370,10 @@ fn renameEnv(ts: &List<Token>, values: &List<MonoBinding>, names: &List<MonoBind
 fn specializedHeader(f: &FullFunction, label: String, kept: &List<String>, removed: &List<String>, sizes: &List<MonoBinding>, types: &List<MonoBinding>) -> List<Token> ~ {
     p4t0 = sliceTokens(&f.header, 0, 1); p4t0.push(name(label)); header = p4t0;
     header = appendTokens(header, monoSectionTokens(String::fromStr("params"), kept, false));
-    header.push(word(String::fromStr("returns"))); ret = monoReturn(f);
-    if size(ret) = 0 { header.push(word(String::fromStr("none"))); }
-    else { p4t1 = header; p4t1.push(word(String::fromStr("some"))); header = appendTokens(p4t1, monoSubstitute(&ret, sizes, types)); };
-    header = appendTokens(header, [word(String::fromStr("sizeparams")), intToken(0), word(String::fromStr("typeparams")), intToken(0)]);
+    header.push(wordS("returns")); ret = monoReturn(f);
+    if size(ret) = 0 { header.push(wordS("none")); }
+    else { p4t1 = header; p4t1.push(wordS("some")); header = appendTokens(p4t1, monoSubstitute(&ret, sizes, types)); };
+    header = appendTokens(header, [wordS("sizeparams"), intToken(0), wordS("typeparams"), intToken(0)]);
     tail = headerTail(&f.header);
     header = appendTokens(header, monoSectionTokens(String::fromStr("borrowed"), monoKept(monoSection(&tail, "borrowed"), removed), false));
     updated = monoKept(monoSection(&tail, "mutborrowed"), removed); origins = monoKept(monoSection(&tail, "from"), removed); through = monoKept(monoSection(&tail, "fromthrough"), removed);
@@ -501,8 +493,8 @@ fn instantiate(f: FullFunction, key: &MonoKey, shared: &List<List<EnvEntry>>, ar
     };
     kept = []; removed = []; types = []; sizes = []; values = [];
     for rp in &regionParams {
-        if isLifetimeParamName(rp) { sizes.push(MonoBinding { name: clone(rp), tokens: [word(String::fromStr("lscoped"))] }); }
-        else { sizes.push(MonoBinding { name: clone(rp), tokens: [word(String::fromStr("rsys"))] }); };
+        if isLifetimeParamName(rp) { sizes.push(MonoBinding { name: clone(rp), tokens: [wordS("lscoped")] }); }
+        else { sizes.push(MonoBinding { name: clone(rp), tokens: [wordS("rsys")] }); };
     };
     for i in 0..size(params) {
         if i < size(params) -| size(sizeParams) { kept.push(clone(get(&params, i))); }
@@ -513,8 +505,8 @@ fn instantiate(f: FullFunction, key: &MonoKey, shared: &List<List<EnvEntry>>, ar
     };
     for i in 0..size(key.sizes) {
         s = get(&key.sizes, i);
-        if i < size(sizeParams) { sizes.push(MonoBinding { name: clone(get(&sizeParams, i)), tokens: [word(String::fromStr("c")), word(clone(s))] }); };
-        if i < size(removed) { values.push(MonoBinding { name: clone(get(&removed, i)), tokens: [word(String::fromStr("const")), word(String::fromStr("int")), word(clone(s))] }); };
+        if i < size(sizeParams) { sizes.push(MonoBinding { name: clone(get(&sizeParams, i)), tokens: [wordS("c"), word(clone(s))] }); };
+        if i < size(removed) { values.push(MonoBinding { name: clone(get(&removed, i)), tokens: [wordS("const"), wordS("int"), word(clone(s))] }); };
     };
     named = namedTypes(monoReturn(&f), 0, collectLocals(&f, []));
     renames = [];
@@ -569,7 +561,7 @@ fn build(originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, pending: 
             idx = fnIdx.lookup(&key.name, 0 - 1);
             if idx >= 0 && idx < size(originals) {
                 inst = instantiate(clone(*(&get(*originals, idx))), &key, shared, work.arena);
-                rewritten = redirect(inst.function, originals, fnIdx);
+                rewritten = redirect(inst.function, originals, fnIdx, false);
                 for k in &rewritten.needs { pending.push(clone(k)); };
                 work.seen.insert(id);
                 work.copies.push(ValidationInstance { key: key, function: rewritten.function }); p4t4 = mem::replace(&mut work.copies, []); work = Work { seen: work.seen, copies: p4t4, arena: inst.arena };
@@ -615,7 +607,7 @@ fn roleKey(originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, owned: 
     if nIdx >= 0 && size(named.valueRefAt(nIdx)) > 0 {
         return roleKeyFromActual(f, fname, &self, named.valueRefAt(nIdx));
     };
-    fallback = [word(String::fromStr("named")), name(clone(owned.name)), intToken(0)];
+    fallback = [wordS("named"), name(clone(owned.name)), intToken(0)];
     return roleKeyFromActual(f, fname, &self, &fallback);
 };
 fn pushValidationRole(m: &mut HashMap<String, List<ValidationRole>>, o: &ValidationRole) -> Int ~ {
@@ -739,16 +731,16 @@ fn eraseRegionTokens(ts: &List<Token>) -> List<Token> ~ {
     i = 0;
     while i < size(ts) [{ affirm i >= 0; affirm i <= size(ts); }] ~ {
         if wordIs(ts, i, "lref") && i + 1 < size(ts) {
-            out.push(word(String::fromStr("ref")));
+            out.push(wordS("ref"));
             i = i + 2;
         } else if wordIs(ts, i, "lmutref") && i + 1 < size(ts) {
-            out.push(word(String::fromStr("mutref")));
+            out.push(wordS("mutref"));
             i = i + 2;
         } else if wordIs(ts, i, "blockr") {
             innerEnd = typeEnd(ts, i + 1);
             regEnd = regionEnd(ts, innerEnd);
             if innerEnd > i + 1 && regEnd > innerEnd && regEnd <= size(ts) {
-                out.push(word(String::fromStr("block")));
+                out.push(wordS("block"));
                 out = appendTokens(out, eraseRegionTokens(sliceTokens(ts, i + 1, innerEnd)));
                 i = regEnd;
             } else {
@@ -794,7 +786,7 @@ fn eraseRegionTokens(ts: &List<Token>) -> List<Token> ~ {
                     sn = textAt(ts, i + 2 + k);
                     if !isRegionParamName(&sn) && !isLifetimeParamName(&sn) { kept.push(clone(get(ts, i + 2 + k))); };
                 };
-                out.push(word(String::fromStr("sizeparams"))); out.push(intToken(size(kept)));
+                out.push(wordS("sizeparams")); out.push(intToken(size(kept)));
                 for kt in &kept { out.push(clone(kt)); };
                 i = i + 2 + c;
             } else {
@@ -949,6 +941,41 @@ fn eraseRegionCallsInFn(allocTrait: &String, f: FullFunction, err: &mut String) 
     };
     return FullFunction { header: header, locals: locals, blocks: blocks, ..f };
 };
+fn regionMethodsIn(f: &FullFunction, allocTrait: &String, methods: &mut HashSet<String>) -> Int ~ {
+    for bi in 0..size(&f.blocks) {
+        lines = &get(f.blocks, bi).lines;
+        if size(lines) > 0 {
+            row = &get(*lines, size(lines) - 1);
+            if wordIs(row, 0, "call") && wordIs(row, 1, "const") && wordIs(row, 2, "fn") && textStrAt(row, 3).startsWith("<@") {
+                called = parseRegionAllocCall(allocTrait, textAt(row, 3));
+                if called.ok { methods.insert(called.method); };
+            };
+        };
+    };
+    return 0;
+};
+// The impl functions a region call can run. Erasing the regions loses these calls, so nothing else would select them.
+fn regionDispatched(p: &FullProgram) -> List<String> ~ {
+    out = [];
+    allocTrait = defNameByLangItem(&p.defs, LangItem::Allocator);
+    if size(&allocTrait.bytes) = 0 { return out; };
+    let methods: HashSet<String> = HashSet::new();
+    d0 = regionMethodsIn(&p.entry, &allocTrait, &mut methods);
+    for fi in 0..size(&p.functions) { d1 = regionMethodsIn(&get(p.functions, fi), &allocTrait, &mut methods); };
+    if methods.size() = 0 { return out; };
+    // A linked function does not carry its definition id yet.
+    ids = defFnIndexMap(&p.defs);
+    for fi in 0..size(&p.functions) {
+        fname = textAt(&get(p.functions, fi).header, 1);
+        did = ids.lookup(&fname, 0 - 1);
+        for mi in 0..methods.size() {
+            if mi < methods.size() && defIsLangTraitMethod(&p.defs, did, LangItem::Allocator, methods.elementRef(mi)) {
+                out.push(clone(fname));
+            };
+        };
+    };
+    return out;
+};
 fn eraseRegionsForValidation(p: FullProgram) -> ValidationMonoOut ~ {
     allocTrait = defNameByLangItem(&p.defs, LangItem::Allocator);
     any = fnHasRegionOrAllocCall(&allocTrait, &p.entry);
@@ -972,6 +999,10 @@ fn eraseRegionsForValidation(p: FullProgram) -> ValidationMonoOut ~ {
         (revFns2, f) = listPopValue(revFns);
         revFns = revFns2;
         ef = if fnHasRegionOrAllocCall(&allocTrait, &f) { eraseRegionCallsInFn(&allocTrait, f, &mut err) } else { f };
+        // Names lose their lifetimes here, so the names a trait call may reach do too.
+        reached = [];
+        for t in &ef.meta.dispatchTargets { reached.push(stripLifetimeFromName(t)); };
+        ef.meta.dispatchTargets = reached;
         fnm = textStrAt(&ef.header, 1);
         keepEf = seenFnNames.insertBorrowed(&fnm);
         if keepEf {
@@ -1122,9 +1153,197 @@ fn normalizeValidationProgramAssoc(p: FullProgram) -> FullProgram ~ {
 };
 fn monomorphizeForValidation(p: FullProgram) -> ValidationMonoOut ~ {
     normed = normalizeValidationProgramAssoc(p);
+    dispatched = regionDispatched(&normed);
     erased = eraseRegionsForValidation(normed);
     if size(&erased.error.bytes) > 0 { return erased; };
-    return monomorphizeForValidationErased(erased.program);
+    return monomorphizeForValidationErased(erased.program, dispatched);
+};
+fn anySymbolic(types: &List<List<Token>>) -> Bool ~ {
+    for t in types { if symbolic(t, 0) { return true; }; };
+    return false;
+};
+fn hasName<'a>(names: &List<String>, n: Str<'a>) -> Bool ~ {
+    for x in names { if x.eqStr(n) { return true; }; };
+    return false;
+};
+// The generic drop, clone and deref functions of each type, by the name of the type without its arguments.
+fn ownershipFunctions(p: &FullProgram, fnIdx: &HashMap<String, Int>) -> HashMap<String, List<String>> ~ {
+    let out: HashMap<String, List<String>> = HashMap::new();
+    for r in &p.ownership {
+        for role in 0..3 {
+            fname = textStrAt(&r.tokens, 4 +| 2 *| role);
+            if fnIdx.contains(&fname) {
+                owner = monoBaseView(&r.name);
+                oi = out.lookupIndex(&owner);
+                if oi < 0 { out.insert(owner.toString(), [fname.toString()]); }
+                else if !hasName(out.valueRefAt(oi), fname) { out.valueMutAt(oi).push(fname.toString()); };
+            };
+        };
+    };
+    return out;
+};
+// Whether an impl for the type `pat` could be the one for the type `ts` at `at`, by their outermost names.
+fn mayBeImplFor(pat: &List<Token>, patAt: Int, ts: &List<Token>, at: Int) -> Bool ~ {
+    tag = textStrAt(pat, patAt); other = textStrAt(ts, at);
+    if tag.same("param") || other.same("param") || other.same("proj") || isRefAt(pat, patAt) && isRefAt(ts, at) { return true; };
+    return tag.same(other) && (!tag.same("named") || textStrAt(pat, patAt +| 1).same(textStrAt(ts, at +| 1)));
+};
+// The types `ts` names. An associated type still open here can be what any impl that may apply says it is.
+fn heldIn(p: &FullProgram, ts: &List<Token>, out: List<MonoBinding>, seenAssoc: &mut HashSet<Int>) -> List<MonoBinding> ~ {
+    out = namedTypes(ts, 0, out);
+    if size(&p.assocTypes) = 0 { return out; };
+    for i in 0..size(ts) {
+        if !quotedAt(ts, i) && wordIs(ts, i, "proj") {
+            traitAt = typeEnd(ts, i +| 1);
+            traitName = textStrAt(ts, traitAt);
+            nArgs = numberAt(ts, traitAt +| 2);
+            at = traitAt +| 3;
+            if nArgs > 0 { for k in 0..nArgs { at = argEnd(ts, at); }; };
+            for ri in 0..size(&p.assocTypes) {
+                rec = &get(p.assocTypes, ri).tokens;
+                spec = textStrAt(rec, 2);
+                sameTrait = spec.startsWith(traitName) && (spec.bytes.len = traitName.bytes.len || spec.get(traitName.bytes.len) = toByte(60));
+                if sameTrait && !wordIs(rec, 0, "assocconst") && textStrAt(rec, 3).same(textStrAt(ts, at)) && mayBeImplFor(rec, 4, ts, i +| 1) && seenAssoc.insert(ri) {
+                    from = typeEnd(rec, 4);
+                    if wordIs(rec, 0, "assoctypegat") { from = from +| 1 +| numberAt(rec, from); };
+                    out = heldIn(p, sliceTokens(rec, from, size(rec)), out, seenAssoc);
+                };
+            };
+        };
+    };
+    return out;
+};
+// Each type a field of the type `item` holds, with its arguments in place of its parameters.
+fn heldInFields(p: &FullProgram, genericIdx: &HashMap<String, Int>, sysAlloc: &String, item: &MonoBinding, out: List<MonoBinding>, seenAssoc: &mut HashSet<Int>) -> List<MonoBinding> ~ {
+    owner = textStrAt(&item.tokens, 1);
+    d = instantiateFieldsAt(&p.generics, genericIdx.lookup(&owner, 0 - 1), &item.name, &item.tokens, false);
+    n = numberAt(&d.tokens, 2); at = 3;
+    if size(&d.tokens) = 0 || n < 0 { return out; };
+    if size(&p.assocTypes) > 0 { d = normalizeRecordAssocWithSys(d, &p.assocTypes, sysAlloc); };
+    if !wordIs(&d.tokens, 0, "enum") { n = 1; at = 1; };
+    for i in 0..n {
+        for field in monoFields(&d.tokens, at +| 2, numberAt(&d.tokens, at +| 1)) { out = heldIn(p, &field.tokens, out, seenAssoc); };
+        at = fieldsEnd(&d.tokens, at +| 1);
+    };
+    return out;
+};
+// Each generic impl of the trait method that `stub` stands for.
+fn implsOfStub(defs: &List<DefEntry>, defIdx: &HashMap<String, Int>, stub: &String, roots: List<String>) -> List<String> ~ {
+    id = defIdx.lookup(stub, 0 - 1);
+    if id < 0 || id >= size(defs) { return roots; };
+    method = get(defs, id).targetDef;
+    for d in defs {
+        if d.kind = DefKind::TraitImpl && d.targetDef = method && method >= 0 { roots.push(clone(d.canonicalName)); };
+    };
+    return roots;
+};
+// The node that holds the name of the function a call in a proof has at `at`, or -1.
+fn calleeNameNode(arena: &List<AstNode>, at: Int) -> Int ~ {
+    if at < 0 || at >= size(arena) { return 0 - 1; };
+    nd = &get(*arena, at);
+    value = 0 - 1;
+    if (*nd) is AstNode::Proof {
+        p = &((*nd) as AstNode::Proof).value;
+        if (*p) is AstProof::ATerm { return ((*p) as AstProof::ATerm).n; };
+        if (*p) is AstProof::CTerm { value = ((*p) as AstProof::CTerm).v; };
+    } else if (*nd) is AstNode::Expression {
+        e = &((*nd) as AstNode::Expression).value;
+        if (*e) is AstExpression::Var { return ((*e) as AstExpression::Var).n; };
+        if (*e) is AstExpression::Val { value = ((*e) as AstExpression::Val).v; };
+    };
+    if value < 0 || value >= size(arena) { return 0 - 1; };
+    vn = &get(*arena, value);
+    if (*vn) is AstNode::Value && ((*vn) as AstNode::Value).value is AstValue::VFnRef { return (((*vn) as AstNode::Value).value as AstValue::VFnRef).n; };
+    return 0 - 1;
+};
+// Each generic function a proof calls. A proof call carries no type, so what a proof reads of a function has to
+// hold for every type.
+fn calledInProofs(arena: &List<AstNode>, fnIdx: &HashMap<String, Int>, roots: List<String>) -> List<String> ~ {
+    for i in 0..size(arena) {
+        nd = &get(*arena, i);
+        at = 0 - 1;
+        if (*nd) is AstNode::Proof && ((*nd) as AstNode::Proof).value is AstProof::FApp { at = calleeNameNode(arena, (((*nd) as AstNode::Proof).value as AstProof::FApp).f); }
+        else if (*nd) is AstNode::Expression && ((*nd) as AstNode::Expression).value is AstExpression::F { at = calleeNameNode(arena, (((*nd) as AstNode::Expression).value as AstExpression::F).f); };
+        if at >= 0 && at < size(arena) {
+            nn = &get(*arena, at);
+            if (*nn) is AstNode::Name && ((*nn) as AstNode::Name).value is AstName::Part {
+                text = &(((*nn) as AstNode::Name).value as AstName::Part).text;
+                if fnIdx.contains(text) { roots.push(clone(*text)); };
+            };
+        };
+    };
+    return roots;
+};
+// Proves each root as written, for any type, with every generic function it can run at a type of its own: one
+// it calls, and the drop, clone and deref of what it holds, however deep in a field.
+// What it runs at known types is an ordinary instance, added to `needs`.
+fn proveAsWritten(p: &FullProgram, originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, roots: List<String>, needs: List<MonoKey>) -> (List<FullFunction>, List<MonoKey>) ~ {
+    out = [];
+    if size(&roots) = 0 { return (out, needs); };
+    ownedBy = ownershipFunctions(p, fnIdx);
+    genericIdx = emptyIntMap();
+    for gi in 0..size(&p.generics) { genericIdx.insertIfAbsentBorrowed(&get(p.generics, gi).name, gi); };
+    defIdx = defFnIndexMap(&p.defs);
+    sysAlloc = defNameByLangItem(&p.defs, LangItem::SystemAllocator);
+    let seen: HashSet<String> = HashSet::new();
+    let seenTypes: HashSet<String> = HashSet::new();
+    let seenAssoc: HashSet<Int> = HashSet::new();
+    let types: List<MonoBinding> = [];
+    let known: List<MonoKey> = [];
+    at = 0; typeAt = 0;
+    while at < size(&roots) [{ affirm at >= 0; affirm typeAt >= 0; }] ~ {
+        fname = clone(get(&roots, at)); at = at + 1;
+        idx = fnIdx.lookup(&fname, 0 - 1);
+        if idx >= 0 && idx < size(originals) && seen.insertBorrowed(&fname) {
+            f = &get(*originals, idx);
+            if (*f).meta.kind = FnKind::TraitStub { roots = implsOfStub(&p.defs, &defIdx, &fname, roots); };
+            made = redirect(clone(*f), originals, fnIdx, true);
+            for k in &made.needs { needs.push(clone(k)); };
+            body = made.function;
+            for b in &body.blocks {
+                for row in &b.lines {
+                    for i in 0..size(row) {
+                        if wordIs(row, i, "const") && wordIs(row, i +| 1, "fn") {
+                            callee = textStrAt(row, i +| 2);
+                            if fnIdx.contains(&callee) { roots.push(callee.toString()); };
+                        };
+                    };
+                };
+            };
+            for row in &(*f).locals { types = heldIn(p, localType(&row.tokens), types, &mut seenAssoc); };
+            types = heldIn(p, monoReturn(f), types, &mut seenAssoc);
+            // A @model function is kept, and proved, without being selected here.
+            if generic(f) && !hasMirModelAttr(&(*f).meta.attrs) {
+                // Both marks: a bounded function is generic too, but its copies answer for it.
+                body.meta.isGeneric = true;
+                body.meta.isMono = true;
+                out.push(body);
+            };
+        };
+        while typeAt < size(&types) [{ affirm typeAt >= 0; }] ~ {
+            item = clone(get(&types, typeAt)); typeAt = typeAt + 1;
+            if seenTypes.insertBorrowed(&item.name) {
+                owner = textStrAt(&item.tokens, 1);
+                oi = ownedBy.lookupIndex(&owner);
+                if oi >= 0 {
+                    for n in ownedBy.valueRefAt(oi) {
+                        if symbolic(&item.tokens, 0) { roots.push(clone(n)); }
+                        else {
+                            ri = fnIdx.lookup(n, 0 - 1);
+                            if ri >= 0 && ri < size(originals) {
+                                role = &get(*originals, ri);
+                                self = monoSection(&(*role).header, "params");
+                                if size(&self) > 0 { for key in roleKeyFromActual(role, clone(n), monoLocal(role, get(&self, 0)), &item.tokens) { known.push(clone(key)); }; };
+                            };
+                        };
+                    };
+                };
+                types = heldInFields(p, &genericIdx, &sysAlloc, &item, types, &mut seenAssoc);
+            };
+        };
+    };
+    for key in &known { if !seen.contains(&key.name) { needs.push(clone(key)); }; };
+    return (out, needs);
 };
 fn winnerCopyIndexMap(done: &List<ValidationInstance>, err: &mut String) -> HashMap<String, Int> ~ {
     let indexes: HashMap<String, Int> = HashMap::new();
@@ -1304,7 +1523,7 @@ fn originalNamesBorrowed(
     for item in &named { out.insertIfAbsentBorrowed(&item.name, clone(item.tokens)); };
     return out;
 };
-fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
+fn monomorphizeForValidationErased(p: FullProgram, dispatched: List<String>) -> ValidationMonoOut ~ {
     anyGeneric = false;
     fnIdx = emptyIntMap();
     let originals: List<FullFunction> = [];
@@ -1322,7 +1541,7 @@ fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
     named = originalNames(&p);
     shared = rewritableEnvBases(&p.shared);
     origEntry = mem::replace(&mut p.entry, noFunction());
-    main = redirect(origEntry, &originals, &fnIdx);
+    main = redirect(origEntry, &originals, &fnIdx, false);
     pending = main.needs;
     origAll = mem::replace(&mut p.functions, []);
     revAll = List::withCapacity(size(&origAll));
@@ -1336,38 +1555,44 @@ fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
         (revAll2, f) = listPopValue(revAll);
         revAll = revAll2;
         if !generic(&f) {
-            redirected = redirect(f, &originals, &fnIdx);
+            redirected = redirect(f, &originals, &fnIdx, false);
             for k in &redirected.needs { pending.push(clone(k)); };
             plain.push(redirected.function);
         } else if hasMirModelAttr(&f.meta.attrs) {
-            plain.push(f);
+            plain.push(redirect(f, &originals, &fnIdx, true).function);
         };
     };
+    let modelStructNames: HashSet<String> = HashSet::new();
+    for de in &p.defs {
+        if defIsModelStruct(de, ModelKind::Sequence) || defIsModelStruct(de, ModelKind::Box) {
+            modelStructNames.insertBorrowed(&de.canonicalName);
+        };
+    };
+    // Callers see a model type as its value, so no instance of its drop is made for them.
+    for r in &p.ownership { if modelStructNames.contains(monoBaseView(&r.name)) { dispatched.push(textAt(&r.tokens, 4)); }; };
+    // Nor are the calls and types of a generic @model function followed: only its own body is kept.
+    for f in &originals { if hasMirModelAttr(&f.meta.attrs) { dispatched.push(textAt(&f.header, 1)); }; };
+    dispatched = calledInProofs(&p.arena, &fnIdx, dispatched);
+    (written, writtenNeeds) = proveAsWritten(&p, &originals, &fnIdx, dispatched, pending);
+    pending = writtenNeeds;
     ownership = mem::replace(&mut p.ownership, []);
     startArena = mem::replace(&mut p.arena, []);
     p.entry = main.function;
     base = p;
     work = build(&originals, &fnIdx, pending, Work { seen: HashSet::new(), copies: [], arena: startArena }, &shared);
-    ownershipIdx = emptyIntMap();
-    nOwn = size(&ownership);
-    for i in 0..nOwn {
-        ow = &get(ownership, i);
-        ownershipIdx.insertIfAbsentBorrowed(&(*ow).name, i);
-    };
-    let modelStructNames: HashSet<String> = HashSet::new();
-    for de in &base.defs {
-        if defIsModelStruct(de, ModelKind::Sequence) || defIsModelStruct(de, ModelKind::Box) {
-            modelStructNames.insertBorrowed(&de.canonicalName);
-        };
-    };
     owners = []; let roleDone: HashSet<String> = HashSet::new(); roleTags = ["0", "1", "2"];
     round = 0;
-    while round < 5 [{ affirm round >= 0; affirm round <= 5; }] ~ {
+    while round < 64 [{ affirm round >= 0; affirm round <= 64; }] ~ {
         roundErr = String::new();
         winMap = winnerCopyIndexMap(&work.copies, &mut roundErr);
         curTypes = completedTypesBorrowed(&base, &plain, &work.copies, &winMap, &named);
         held = originalNamesBorrowed(&base.entry, &plain, &work.copies, &winMap, &curTypes);
         pending = [];
+        // An instance made here can hold a type the program had no ownership row for.
+        ownership = monoEnsureRegionOwnership(&base.defs, ownership, &curTypes, []);
+        ownershipIdx = emptyIntMap();
+        nOwn = size(&ownership);
+        for i in 0..nOwn { ownershipIdx.insertIfAbsentBorrowed(&get(ownership, i).name, i); };
         for d in &curTypes {
             at = ownershipIdx.lookup(&d.name, 0 - 1);
             if at >= 0 && at < nOwn {
@@ -1401,7 +1626,7 @@ fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
                 };
             };
         };
-        if size(pending) = 0 || round = 4 { round = 5; }
+        if size(pending) = 0 || round = 63 { round = 64; }
         else { work = build(&originals, &fnIdx, pending, work, &shared); round = round + 1; };
     };
     originals = [];
@@ -1462,6 +1687,7 @@ fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
     selectErr = String::new();
     winFns = winnersOwn(plain, taggedCopies, &mut selectErr);
     if size(&selectErr.bytes) > 0 { return ValidationMonoOut { program: base, error: selectErr }; };
+    for w in &written { winFns.push(clone(w)); };
     base.functions = winFns;
     if size(&base.assocTypes) = 0 { return ValidationMonoOut { program: completed(base, &named), error: String::new() }; };
     sysAlloc = defNameByLangItem(&base.defs, LangItem::SystemAllocator);

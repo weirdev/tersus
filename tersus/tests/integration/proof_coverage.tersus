@@ -1,0 +1,205 @@
+import std::set { HashSet };
+import std::sys::exit { rtEntryFinish };
+
+import compiler::coverage {
+    coverageError,
+    parseEmitted,
+    parseProved,
+    renderProved,
+    unprovedEmitted
+};
+import data::codec::codec { ClosureMode };
+import data::defs { DefKind, emptyDefEntry };
+import data::meta { FnKind };
+import data::reader { tokenizeMirStr };
+import mir::analysis::fninfo { buildFnTable, emptyFnInfo, emptyFnTable };
+import mir::encode::calls { mentionsParameter };
+import mir::encode::checks { FnConversion, VTableSlot, mayBeSameType, openIndirectTargets };
+import mir::encode::program {
+    isValidatedFunction,
+    narrowedCallees,
+    standsAlone,
+    unprovedContracts
+};
+import mir::encode::types { ruleProgramEnv };
+import mir::full::full { FullFunction };
+import mir::full::handoff { E0EncodedEntry };
+import mir::full::read { noFunction };
+import mir::instances::complete { namedInRecordTypeSeen };
+import mir::mono::functions { MonoKey };
+import mir::mono::mono { MonoNamedKey, monoKeyByName };
+import mir::reachability::prune { typePositions };
+import mir::validationmono::proved { needsProof, proofLabel };
+import mir::validationmono::types { namedTypes };
+
+// The comparison of what native code keeps with what was proved, on names no correct selection would produce.
+fn kept(name: Str<'static>, origin: Str<'static>) -> List<E0EncodedEntry> ~ {
+    return [E0EncodedEntry { name: String::fromStr(name), text: String::fromStr(origin) }];
+};
+fn covers(proved: Str<'static>, name: Str<'static>, origin: Str<'static>) -> Bool ~ {
+    names = [String::fromStr(proved)];
+    es = kept(name, origin);
+    return size(unprovedEmitted(&es, &names)) = 0;
+};
+fn check(ok: Bool, what: Str<'static>) -> Int ~ {
+    if ok { return 0; };
+    d1 = "FAIL proof_coverage: ".printError();
+    d2 = what.printError();
+    d3 = "\n".printError();
+    return 1;
+};
+fn reads(text: Str<'static>) -> Bool ~ { t = String::fromStr(text); return parseProved(&t) is Option::Some; };
+fn needs(defKind: DefKind, bodyKind: FnKind) -> Bool ~ {
+    d = emptyDefEntry();
+    d.kind = defKind;
+    defs = [d];
+    return needsProof(&defs, 0, bodyKind);
+};
+fn declared(name: Str<'static>, typeParams: Str<'static>, asWritten: Bool, isMono: Bool) -> FullFunction ~ {
+    f = noFunction();
+    row = String::fromStr("fn \"").concatStr(name).concatStr("\" params 0 returns some int sizeparams 0 typeparams ").concatStr(typeParams).concatStr(" borrowed 0");
+    f.header = tokenizeMirStr(row.asStr()).out.unwrapOr([]);
+    f.meta.kind = FnKind::Fn;
+    f.meta.isGeneric = asWritten;
+    f.meta.isMono = isMono;
+    return f;
+};
+// Whether a proof may read the contract of `asked` in a program of these functions.
+fn readable(fns: List<FullFunction>, asked: Str<'static>) -> Bool ~ {
+    generic = emptyDefEntry();
+    generic.kind = DefKind::Fn;
+    generic.canonicalName = String::fromStr("g");
+    made = emptyDefEntry();
+    made.kind = DefKind::Fn;
+    made.id = 1;
+    made.canonicalName = String::fromStr("g<Int>");
+    made.originDef = 0;
+    defs = [generic, made];
+    table = buildFnTable(&fns);
+    let noModels: HashSet<String> = HashSet::new();
+    unproved = unprovedContracts(&defs, &noModels, false, &table);
+    return !unproved.contains(&asked);
+};
+// Two types, each written as its tokens with spaces between.
+fn maySame(a: Str<'static>, b: Str<'static>) -> Bool ~ {
+    x = tokenizeMirStr(a).out.unwrapOr([]);
+    y = tokenizeMirStr(b).out.unwrapOr([]);
+    return mayBeSameType(&x, &y);
+};
+fn open(ty: Str<'static>) -> Bool ~ { ts = tokenizeMirStr(ty).out.unwrapOr([]); return mentionsParameter(&ts); };
+// Whether a call through a closure of the type `site` counts as running one made with the type `made`.
+fn canRun(site: Str<'static>, made: Str<'static>) -> Bool ~ {
+    conv = FnConversion { isBoxed: true, name: String::fromStr("c"), mode: ClosureMode::Ref, captureType: [], targetType: tokenizeMirStr(made).out.unwrapOr([]), vtableSlot: VTableSlot::None };
+    convs = [conv];
+    ty = tokenizeMirStr(site).out.unwrapOr([]);
+    return size(openIndirectTargets(&convs, &ty, Option::Some { value: ClosureMode::Ref }, [])) = 1;
+};
+// Whether a function with this one size parameter is checked, and whether that check alone is relied on.
+fn withSize(sizeParam: Str<'static>) -> (Bool, Bool) ~ {
+    f = emptyFnInfo();
+    f.name = String::fromStr("f");
+    f.sizeParams = [String::fromStr(sizeParam)];
+    let models: HashSet<String> = HashSet::new();
+    env = ruleProgramEnv([], HashMap::new());
+    fns = emptyFnTable();
+    narrowed = narrowedCallees(&fns);
+    return (isValidatedFunction(&env, &narrowed, &models, false, &f), standsAlone(&models, false, &f));
+};
+fn testAll() -> Int ~ {
+    bad = 0;
+    bad = bad +| check(!needs(DefKind::ExternFn, FnKind::ExternFn), "a foreign function has no body to prove");
+    bad = bad +| check(!needs(DefKind::BuiltinWrapper, FnKind::BuiltinWrapper), "a builtin wrapper is trusted");
+    bad = bad +| check(needs(DefKind::ExternFn, FnKind::Fn), "a body whose definition says it is foreign is still a body");
+    bad = bad +| check(needs(DefKind::BuiltinWrapper, FnKind::Fn), "nor does its definition alone make a body trusted");
+    key = MonoKey { name: String::fromStr("f"), types: [], sizes: [String::fromStr("'a"), String::fromStr("@r"), String::fromStr("3")] };
+    bad = bad +| check(proofLabel(&key).eqStr("f<3>"), "a proof names no lifetime and no region");
+    bare = MonoKey { name: String::fromStr("f"), types: [], sizes: [String::fromStr("'a"), String::fromStr("@r")] };
+    bad = bad +| check(proofLabel(&bare).eqStr("f"), "nor an empty list of arguments");
+    name = String::fromStr("f<3>");
+    shared = [MonoNamedKey { name: clone(name), key: clone(key) }, MonoNamedKey { name: clone(name), key: clone(bare) }];
+    flipped = [MonoNamedKey { name: clone(name), key: clone(bare) }, MonoNamedKey { name: clone(name), key: clone(key) }];
+    bad = bad +| check(monoKeyByName(&shared).lookup(&name, 5) +| monoKeyByName(&flipped).lookup(&name, 5) = 1, "keys that share a name have one winner in any order");
+    twice = [MonoNamedKey { name: clone(name), key: clone(key) }, MonoNamedKey { name: clone(name), key: clone(key) }];
+    bad = bad +| check(monoKeyByName(&twice).lookup(&name, 5) = 0, "and the first one wins a tie");
+    bad = bad +| check(covers("f<Int>", "f<Int>", "f"), "the instance's own proof covers it");
+    bad = bad +| check(covers("f", "f<Int>", "f"), "the proof of the generic function covers its instances");
+    bad = bad +| check(!covers("f<Bool>", "f<Int>", "f"), "another instance's proof does not");
+    bad = bad +| check(covers("f<Uninit<Int>>", "f<Int>", "f"), "native code holds an Uninit<Int> as an Int");
+    bad = bad +| check(covers("f<@boxed:7475706C65203220636C6F7375726520666E203120696E7420696E74206164647220756E696E697420696E74>", "f<@boxed:7475706C65203220636C6F7375726520666E203120696E7420696E74206164647220696E74>", "f"), "also inside a type named by its tokens");
+    bad = bad +| check(covers("f<@boxed:7475706C65203220636C6F7375726520666E203120696E7420696E74206164647220756E696E697420696E74, Int>", "f<@boxed:7475706C65203220636C6F7375726520666E203120696E7420696E74206164647220696E74, Int>", "f"), "wherever it is in the list");
+    bad = bad +| check(!covers("f<@boxed:7475706C65203220636C6F7375726520666E203120696E7420696E74206164647220756E696E697420696E74>", "f<@boxed:7475706C65203220636C6F7375726520666E203120696E7420696E74206164647220626F6F6C>", "f"), "but the rest of such a type counts");
+    bad = bad +| check(!covers("f<@boxed:6E616D65642022756E696E6974222030>", "f<@boxed:6E616D656420226F74686572222030>", "f"), "and so does a type that is called uninit");
+    bad = bad +| check(!covers("Uninit<other>", "other", "other"), "a function named Uninit does not cover its argument");
+    bad = bad +| check(!covers("Uninit<other>", "other<Int>", "other"), "nor the instances of a function of that name");
+    bad = bad +| check(!covers("Uninit<other<Int>>", "other<Int>", "other"), "nor an instance named as its argument");
+    bad = bad +| check(covers("Uninit<Uninit<Int>>", "Uninit<Int>", "Uninit"), "but it covers its own instances");
+    bad = bad +| check(!covers("Block<Int, Bool>", "Block<Int, Byte>", "Block"), "a function named Block keeps its arguments apart");
+    bad = bad +| check(!covers("", "main", ""), "an empty name covers nothing");
+    es = kept("main", "");
+    bad = bad +| check(size(coverageError(&es, []).bytes) > 0, "an empty proof covers nothing");
+    bad = bad +| check(size(coverageError([], [String::fromStr("main")]).bytes) > 0, "no list of kept functions is refused");
+
+    bad = bad +| check(readable([declared("f", "0", false, false)], "f"), "a proof may read the contract of a function at known types");
+    bad = bad +| check(!readable([declared("g", "1 \"T\"", false, false)], "g"), "but not of a generic function that was only kept");
+    bad = bad +| check(readable([declared("g", "1 \"T\"", true, true)], "g"), "unless it is proved as written");
+    bad = bad +| check(!readable([declared("g", "1 \"T\"", true, false)], "g"), "which the mark of a bounded function does not say");
+    bad = bad +| check(!readable([declared("g", "1 \"T\"", false, false), declared("g<Int>", "0", false, true)], "g<Int>"), "an instance does not answer for other types");
+    bad = bad +| check(readable([declared("g", "1 \"T\"", true, true), declared("g<Int>", "0", false, true)], "g<Int>"), "its generic function does");
+
+    // A call through a `fn(T)` can run whatever a `fn(Int)` was made from, so a cycle between them counts.
+    bad = bad +| check(maySame("fn 1 param \"T\" type int", "fn 1 int int"), "a parameter may be any type");
+    bad = bad +| check(maySame("fn 1 int int", "fn 1 param \"T\" type int"), "on either side");
+    bad = bad +| check(maySame("fn 2 addr param \"T\" type bool int", "fn 2 addr named \"L\" 1 type int bool int"), "with more after it");
+    bad = bad +| check(!maySame("fn 2 param \"T\" type bool int", "fn 2 int int int"), "but the rest has to agree");
+    bad = bad +| check(!maySame("fn 1 int int", "fn 1 bool int"), "and known types have to be equal");
+
+    bad = bad +| check(maySame("fnc 1 param \"T\" type int 1 \"\" 0 0", "fn 1 int int"), "and contracts do not count");
+
+    bad = bad +| check(maySame("fn 1 what int", "fn 1 int int"), "a type that cannot be read may be any type");
+
+    // Wherever a parameter is in a type, the type is open.
+    bad = bad +| check(open("fn 1 tuple 2 param \"T\" type int int"), "a tuple can hold a parameter");
+    bad = bad +| check(open("fn 1 named \"D\" 1 interface itrait \"Sh\" 1 param \"T\" type 0 int"), "so can the argument of an interface");
+    bad = bad +| check(open("fn 1 named \"D\" 1 interface itrait \"Sh\" 0 1 \"Out\" param \"T\" type int"), "and a type it fixes by name");
+    bad = bad +| check(open("forall 1 \"n\" 0 fn 1 param \"T\" type int"), "and the body of a forall");
+    bad = bad +| check(open("fn 1 array int p \"n\" int"), "and a size");
+    bad = bad +| check(open("fn 1 proj int \"Tr\" -1 0 \"Out\" 0 int"), "an associated type is open too");
+    bad = bad +| check(!open("fn 1 tuple 2 named \"param\" 0 int int"), "a type that is called param is not");
+    bad = bad +| check(!open("fnc 1 int int 1 \"\" 1 1 w p 0"), "nor is a word of a contract");
+    bad = bad +| check(canRun("fn 1 tuple 2 param \"U\" type int int", "fn 1 tuple 2 int int int"), "an open call can run a function value of a known type");
+    bad = bad +| check(canRun("fn 1 tuple 2 int int int", "fn 1 tuple 2 param \"T\" type int int"), "a call at a known type can run an open one");
+    bad = bad +| check(!canRun("fn 1 tuple 2 int int int", "fn 1 tuple 2 param \"T\" type bool int"), "but not one that cannot be of its type");
+
+    bad = bad +| check(withSize("n").0, "a size-generic function is checked for every size");
+    bad = bad +| check(!withSize("n").1, "but only its instances are relied on");
+    bad = bad +| check(withSize("'a").1 && withSize("@r").1, "a lifetime or a region does not make a function generic");
+
+    // A type inside the interface of another type is held like any type argument.
+    boxOf = tokenizeMirStr("named \"D\" 1 interface itrait \"Sh\" 1 named \"W\" 1 type int 1 \"Out\" named \"V\" 0").out.unwrapOr([]);
+    bad = bad +| check(size(namedTypes(&boxOf, 0, [])) = 3, "validation finds the types an interface names");
+    let seen: HashSet<String> = HashSet::new();
+    bad = bad +| check(size(namedInRecordTypeSeen(&boxOf, 0, [], &mut seen)) = 3, "and completes them");
+    // The same argument of a trait, then of its associated type.
+    projOf = tokenizeMirStr("proj int \"Tr\" -1 1 interface itrait \"Sh\" 1 named \"W\" 0 0 \"Out\" 1 interface itrait \"Sh\" 1 named \"V\" 0 0").out.unwrapOr([]);
+    let seenProj: HashSet<String> = HashSet::new();
+    bad = bad +| check(size(namedTypes(&projOf, 0, [])) = 2, "validation finds the types in the interfaces of an associated type");
+    bad = bad +| check(size(namedInRecordTypeSeen(&projOf, 0, [], &mut seenProj)) = 2, "and completes those");
+    bad = bad +| check(size(typePositions(&projOf, 0)) = 2, "and pruning keeps them");
+
+    names = [String::fromStr("main"), String::fromStr("f<Int>")];
+    whole = renderProved(&names);
+    bad = bad +| check(parseProved(&whole).unwrapOr([]) = names, "a verdict reads back as written");
+    bad = bad +| check(!reads("proved 2\nmain\n\nend\n"), "an empty name is refused");
+    bad = bad +| check(!reads("proved 2\nmain\nend\n"), "a missing name is refused");
+    bad = bad +| check(!reads("proved 1\nmain\nf\nend\n"), "an extra name is refused");
+    bad = bad +| check(!reads("proved 1\nmain\nend"), "a cut end mark is refused");
+    bad = bad +| check(!reads("proved 0\nend\n"), "an empty verdict is refused");
+    text = String::fromStr("functions 2\n\"main\" \"\"\n\"f<Int>\" \"f\"\ntersus-emit 1 hosted 0\n");
+    listed = parseEmitted(&text);
+    bad = bad +| check(listed.ok && size(&listed.emitted) = 2 && listed.next = 35, "the emitter's list is read up to the IR");
+    cut = String::fromStr("functions 2\n\"main\" \"\"\n");
+    bad = bad +| check(!parseEmitted(&cut).ok, "a cut list is refused");
+    if bad = 0 { d = "PROOF_COVERAGE_OK\n".print(); };
+    return bad;
+};
+rtEntryFinish(testAll());

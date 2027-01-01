@@ -5,6 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -57,8 +58,11 @@ def seed_isolated_cache(dest, entries):
     require(not dest.exists(), dest)
     dest.mkdir()
     for entry in entries:
-        os.symlink(entry.resolve(), dest / entry.name)
-    require(not list(dest.glob('verdicts*')), (dest, 'seed must not contain verdict caches'))
+        # A case writes verdicts, so each has its own copy of the ones std starts with.
+        if entry.name.startswith('verdicts'):
+            shutil.copytree(entry, dest / entry.name)
+        else:
+            os.symlink(entry.resolve(), dest / entry.name)
     require(not list(dest.glob('test-loop-observation-*')), (dest, 'seed must not contain observations'))
 
 
@@ -112,6 +116,10 @@ def main():
                 'seed warmup did not produce a validator certificate')
         require(any(e.name.startswith('std-cache-') and e.is_dir() for e in seed_entries),
                 'seed warmup did not produce a std-cache')
+        # Without these a case has more functions to check than the serial route takes, and only that one observes.
+        std_verdicts = sorted(prime.glob('verdicts*'))
+        require(std_verdicts, 'seed warmup did not produce verdicts')
+        seed_entries += std_verdicts
 
         def check(row):
             name, kind, expected, source = row

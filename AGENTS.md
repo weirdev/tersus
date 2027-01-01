@@ -37,7 +37,7 @@ Compiler, validator, and stdlib behavior must follow from typed identity, never 
 ## Project Structure & Module Organization
 Tersus is self-hosted in Tersus under `tersus/`. There is no Haskell implementation or MIR interpreter (`MirEval` and `TERSUS_PARSER=interpreted` are retired; the only non-lowered MIR evaluation is the validator in `lib/validation/`).
 
-- `tersus/compiler/`: the single freestanding native `tersus` compiler binary (`compiler.tersus` and root CLI/pipeline/proof-assistant sibling files `bootstrapcmd`, `cliargs`, `clioutput`, `corpus`, `fmt`, `nativetests`, `pipeline`, `proofassist`, `proofedit`, `proofreplay`, `selectedcheck`, `singlefile`, `stdcache`, `testbatch`, `testselection`, `validate`, plus submodules `backend`, `bootstrap`, `capture`, `elf`, `fixtures`, `handoff`, `nativeabi`, `os`, `proof`, `proofbatch`, `receipt`, `stddeps`, and `testrunner`). It embeds filesystem/package/stdin capture, SHA-256 seed verification, `prlimit64` stack raising, persistent `F0` and `E0` workers, proof gating with per-function verdict caching, 3-side validator self-certification, freestanding ELF64 static audit, sealed-`memfd` `execveat(AT_EMPTY_PATH)` execution, source formatting (`tersus fmt`), and the native test runner (`tersus test`).
+- `tersus/compiler/`: the single freestanding native `tersus` compiler binary (`compiler.tersus` and root CLI/pipeline/proof-assistant sibling files `bootstrapcmd`, `cliargs`, `clioutput`, `corpus`, `fmt`, `nativetests`, `pipeline`, `proofassist`, `proofedit`, `proofreplay`, `selectedcheck`, `singlefile`, `stdcache`, `testbatch`, `testselection`, `validate`, plus submodules `backend`, `bootstrap`, `capture`, `elf`, `fixtures`, `handoff`, `nativeabi`, `os`, `proof`, `coverage`, `proofbatch`, `receipt`, `stddeps`, and `testrunner`). It embeds filesystem/package/stdin capture, SHA-256 seed verification, `prlimit64` stack raising, persistent `F0` and `E0` workers, proof gating with per-function verdict caching, 3-side validator self-certification, freestanding ELF64 static audit, sealed-`memfd` `execveat(AT_EMPTY_PATH)` execution, source formatting (`tersus fmt`), and the native test runner (`tersus test`).
 - `tersus/lib/`:
   - `lib/std/`: the installed standard library package (`core`, `word`, `eq`, `prelude`, `string`, `map`, `set`, `thread`, and freestanding `sys/{mem,linux,console,alloc,io,sha256,directory,runtime}`).
   - `lib/validation/`: the formal validator written in Tersus (`driver.tersus` entry). Certified by a fresh 3-side self-check (physical `std::core` storage, validator's own unpruned source, and freestanding runtime support) before caching or trusting.
@@ -96,6 +96,7 @@ python3 scripts/check_format.py ./tersus origin/master
 python3 tests/integration/clone_elision.py ./tersus
 python3 tests/integration/opt_replay.py ./tersus
 python3 tests/integration/thread_launch_ir.py ./tersus
+python3 tests/integration/repr_c.py ./tersus
 ./tersus --freestanding-checked run tests/integration/freestanding_sys.tersus
 ./tersus --freestanding-checked run tests/integration/fs_freestanding.tersus
 ./tersus --freestanding-checked run tests/integration/pool_freestanding.tersus
@@ -118,6 +119,7 @@ python3 tests/integration/thread_launch_ir.py ./tersus
 ./tersus --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/mir_passes_and_cli_p2.tersus
 ./tersus --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/mir_passes_cli_subproc.tersus
 ./tersus --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/cache_and_seed_refusal.tersus
+./tersus --package-root data="$PWD/lib/data" --package-root mir="$PWD/lib/mir" --package-root compiler="$PWD/compiler" --freestanding-checked run tests/integration/proof_coverage.tersus
 bash scripts/check-out-serializer.sh ./tersus
 python3 scripts/perf_guard.py check-alloc ./tersus
 python3 scripts/perf_guard.py lint --base origin/master --strict-base

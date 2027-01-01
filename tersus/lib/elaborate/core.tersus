@@ -605,6 +605,10 @@ fn checkInstantiatedFieldTy(st: St, t: Int, root: Int, seen: &List<String>, dept
         elem = if sh.ok { sh.elem } else { nth(&x.args, 0) };
         st = noGhostIn(st, what, elem);
         if st.status != 0 { return st; };
+        if !sh.ok {
+            st = arrayOk(st, r);
+            if st.status != 0 { return st; };
+        };
     };
     if x.kind = TyKind::Named && size(&x.args) > 0 && !tyContainsVar(&st, r) {
         rn = rawInstanceName(&st, r);
@@ -871,24 +875,41 @@ fn ensureInstanceAtCore(st: St, t: Int, sourceUse: Bool) -> St ~ {
         };
         return st;
     };
-    provisional = declareWhileChecking(&mut st, t, &name, &g, &effArgs);
+    return declareInstance(st, t, &x, &name, &g, &effArgs);
+};
+fn declareInstance(st: St, t: Int, x: &Ty, name: &String, g: &Generic, effArgs: &List<Int>) -> St ~ {
+    if strictlyGrowingBaseSteps(&st.declaring, &x.name, size(&name.bytes)) >= 8 {
+        return typeErrorSStr(st, cat3S(clone(x.name), " expands infinitely during generic instantiation (", joinWith(&st.declaring, " -> ")), ")");
+    };
+    st.declaring.push(clone(name));
+    st = declareInstanceNow(st, t, x, name, g, effArgs);
+    d0 = dropLastName(&mut st.declaring);
+    return st;
+};
+fn dropLastName(names: &mut List<String>) -> Int writes(names) ~ {
+    if size(&*names) > 0 { d0 = names.pop(); };
+    return 0;
+};
+fn declareInstanceNow(st: St, t: Int, x: &Ty, name: &String, g: &Generic, effArgs: &List<Int>) -> St ~ {
+    if size(g.params) != size(effArgs) { return typeErrorStr(st, "internal error: an instance has another number of arguments than its generic type"); };
+    provisional = declareWhileChecking(&mut st, t, name, g, effArgs);
     i = 0;
     while i < size(g.params) [{ affirm i >= 0; affirm size(g.params) = size(effArgs); }] ~ {
         if i = 0 && isStorageTy(&st, t) {
             st = checkType(st, get(effArgs, i));
         } else {
-            st = argKnown(st, get(g.params, i), get(effArgs, i), &name);
+            st = argKnown(st, get(g.params, i), get(effArgs, i), name);
         };
-        if st.status != 0 { dU = undeclareAfterChecking(&mut st, &name, &provisional); return st; };
+        if st.status != 0 { dU = undeclareAfterChecking(&mut st, name, &provisional); return st; };
         i = i + 1;
     };
-    st = checkGenericBounds(st, &name, &g, &effArgs);
-    dU2 = undeclareAfterChecking(&mut st, &name, &provisional);
+    st = checkGenericBounds(st, name, g, effArgs);
+    dU2 = undeclareAfterChecking(&mut st, name, &provisional);
     if st.status != 0 { return st; };
     if g.isEnum {
-        return ensureEnumInstance(st, t, &x, &name, &g, &effArgs);
+        return ensureEnumInstance(st, t, x, name, g, effArgs);
     };
-    return ensureStructInstance(st, t, &x, &name, &g, &effArgs);
+    return ensureStructInstance(st, t, x, name, g, effArgs);
 };
 // Checking an instance's arguments can reach the instance again (Option<Box<N>> in a field of N). While
 // they are checked it is declared with its substituted fields, so that use sees them instead of declaring
@@ -1647,7 +1668,7 @@ fn declareTypeWith(st: St, name: &String, ctors: List<String>) -> St ~ {
         st.predeclared.remove(name);
         return typesChanged(st);
     };
-    if HashMap::contains(&st.types, name) || HashSet::contains(&st.traits, name) { return fail(st, catStrS("Type already defined: ", name)); };
+    if HashMap::contains(&st.types, name) || HashSet::contains(&st.traits, name) || HashMap::contains(&st.generics, name) { return fail(st, catStrS("Type already defined: ", name)); };
     st.types.insert(clone(name), ctors);
     return typesChanged(st);
 };
@@ -2244,7 +2265,8 @@ fn isDroppable(st: St, t: Int) -> St ~ {
     };
     let seenD: HashSet<String> = HashSet::new();
     let emptyStack: List<String> = [];
-    okD = isDroppableInStateEx(&mut st, t, 96, &mut seenD, &emptyStack, 8, true);
+    // 16 associated types in a row: each can double the name of the type it stands for, so more could take forever.
+    okD = isDroppableInStateEx(&mut st, t, 96, &mut seenD, &emptyStack, 16, true);
     st.ok = okD;
     return st;
 };
@@ -2276,7 +2298,7 @@ fn ghostGo(st: St, t0: Int) -> St ~ {
         TyKind::Tuple => {
             for a in x.args {
                 st = ghostGo(st, a);
-                if st.ok { return st; };
+                if st.ok || st.status != 0 { return st; };
             };
             st.ok = false;
             return st;
@@ -2314,7 +2336,7 @@ fn ghostGo(st: St, t0: Int) -> St ~ {
                 fts = clone((*st.ctors.valueRefAt(cIdx)).types);
                 for ft in &fts {
                     st = ghostGo(st, ft);
-                    if st.ok { return st; };
+                    if st.ok || st.status != 0 { return st; };
                 };
             };
             st.ok = false;
@@ -2333,10 +2355,29 @@ fn ghostGo(st: St, t0: Int) -> St ~ {
         _ => { st.ok = false; return st; },
     };
 };
+// Length of the strictly increasing key-length subsequence for `baseName` on the active stack below `keyLen`.
+fn strictlyGrowingBaseSteps(active: &List<String>, baseName: &String, keyLen: Int) -> Int ~ {
+    steps = 0;
+    minLen = 0 - 1;
+    for i in 0..size(active) {
+        entry = get(active, i);
+        if baseNameOf(&entry).same(baseName.asStr()) {
+            elen = size(&entry.bytes);
+            if elen < keyLen && (minLen < 0 || elen > minLen) {
+                steps = steps +| 1;
+                minLen = elen;
+            };
+        };
+    };
+    return steps;
+};
 fn ghostNamed(st: St, t: Int, x: &Ty, n: &String) -> St ~ {
     if HashSet::contains(&st.drops, &x.name) || HashSet::contains(&st.pendingDrops, &x.name) { st.ok = false; return st; };
     if HashSet::contains(&st.linearTypes, &x.name) { st.ok = true; return st; };
-    if size(x.args) > 0 && !HashMap::contains(&st.types, n) { st = ensureInstance(st, t); };
+    if size(x.args) > 0 && !HashMap::contains(&st.types, n) {
+        st = ensureInstance(st, t);
+        if st.status != 0 { st.ok = false; return st; };
+    };
     st.seen.push(clone(n));
     tIdx = st.types.lookupIndex(n);
     if tIdx >= 0 {
@@ -2347,7 +2388,7 @@ fn ghostNamed(st: St, t: Int, x: &Ty, n: &String) -> St ~ {
                 fts = clone((*st.ctors.valueRefAt(cIdx)).types);
                 for ft in &fts {
                     st = ghostGo(st, ft);
-                    if st.ok { return st; };
+                    if st.ok || st.status != 0 { return st; };
                 };
             };
         };
@@ -2702,7 +2743,7 @@ fn sizeInScope(st: St, s: Int) -> St ~ {
 fn arrayElement(st: &St, t: Int) -> Bool ~ {
     x = tyAt(st, t);
     if x.kind = TyKind::Fn || x.kind = TyKind::Forall || x.kind = TyKind::Ref || x.kind = TyKind::MutRef { return false; };
-    if x.kind = TyKind::Array { return arrayElement(st, nth(&x.args, 0)); };
+    if x.kind = TyKind::Array || x.kind = TyKind::Uninit { return arrayElement(st, nth(&x.args, 0)); };
     if x.kind = TyKind::Tuple {
         for a in &x.args { if !arrayElement(st, a) { return false; }; };
         return true;
@@ -2759,10 +2800,21 @@ fn typeWords(st: St, t0: Int, sizing: &mut HashSet<String>, holder: &String) -> 
     dP4v17 = zonk(&mut st, t0);
     t = st.ty;
     x = tyAt(st, t);
+    if x.kind = TyKind::Proj {
+        st = normalizeTy(st, t);
+        if st.status = 0 {
+            nt = resolve(&st, st.ty);
+            if kindOf(&st, nt) != TyKind::Proj { return typeWords(st, nt, sizing, holder); };
+        };
+        stu12p = bigOf(1); st.big = stu12p;
+        return st;
+    };
+    if x.kind = TyKind::Uninit { return typeWords(st, nth(&x.args, 0), sizing, holder); };
     if x.kind = TyKind::Array {
         sz = tyAt(st, resolve(st, nth(&x.args, 1)));
         if sz.kind = TyKind::SizeConst {
             st = typeWords(st, nth(&x.args, 0), sizing, holder);
+            if st.status != 0 { return st; };
             count = bigOf(sz.n);
             product = bigMul(&count, &st.big);
             st.big = product;
@@ -2775,6 +2827,7 @@ fn typeWords(st: St, t0: Int, sizing: &mut HashSet<String>, holder: &String) -> 
         total = bigOf(0);
         for a in x.args {
             st = typeWords(st, a, sizing, holder);
+            if st.status != 0 { return st; };
             total = bigAdd(&total, &st.big);
         };
         st.big = total;
@@ -2782,6 +2835,7 @@ fn typeWords(st: St, t0: Int, sizing: &mut HashSet<String>, holder: &String) -> 
     };
     if x.kind = TyKind::Named {
         st = ensureInstance(st, t);
+        if st.status != 0 { stu14n = bigOf(1); st.big = stu14n; return st; };
         n = instanceName(st, t);
         if sizing.contains(&n) {
             stu13 = bigOf(1); st.big = stu13;
@@ -2819,6 +2873,7 @@ fn wordsOfType(st: St, name: String, sizing: &mut HashSet<String>, holder: &Stri
             total = bigOf(0);
             for ft in &fts {
                 st = typeWords(st, ft, sizing, holder);
+                if st.status != 0 { return st; };
                 total = bigAdd(&total, &st.big);
             };
             st.big = total;
@@ -2833,6 +2888,7 @@ fn wordsOfType(st: St, name: String, sizing: &mut HashSet<String>, holder: &Stri
             fts = clone((*st.ctors.valueRefAt(cIdx)).types);
             for ft in &fts {
                 st = typeWords(st, ft, sizing, holder);
+                if st.status != 0 { return st; };
                 width = bigAdd(&width, &st.big);
             };
         };

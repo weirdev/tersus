@@ -196,8 +196,14 @@ import mir::encode::calls {
 };
 import mir::encode::checks { FnConversion, VTableSlot, collectStaticRefConversions, dynScanInit };
 import mir::encode::program { validAnnotation };
-import mir::encode::refstate { resolveAtomFn };
-import mir::encode::types { ProgramEnv, ProgramEnvAux, buildMonoByBase, emptyProofEnvSets };
+import mir::encode::refstate { mayHoldOutsideCell, resolveAtomFn };
+import mir::encode::types {
+    ProgramEnv,
+    ProgramEnvAux,
+    buildMonoByBase,
+    emptyProofEnvSets,
+    ruleProgramEnv
+};
 import mir::erase::erase { castLayoutAt, plainName };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt };
 import mir::full::read { noFull, noFunction };
@@ -1387,6 +1393,69 @@ fn testEncoderSignatureWalks() -> String ~ {
             return "encode: a tuple walk accepted malformed ".concatString(&mtText);
         };
     };
+    // A wrapper around a malformed tuple has to be refused too.
+    wrappedMalformed = [
+        mirRow("ref tuple 3 int int"),
+        mirRow("ref tuple 1 int block int"),
+        mirRow("lref \"'a\" tuple 3 int int"),
+        mirRow("uninit tuple 3 int int"),
+        mirRow("array tuple 3 int int c 2"),
+        mirRow("named \"W\" 1 type tuple 3 int int"),
+        mirRow("fn 1 ref tuple 3 int int int"),
+    ];
+    for wm in &wrappedMalformed {
+        if !mentionsParameter(wm) {
+            wmText = tokenLine(wm);
+            return "encode: mentionsParameter accepted malformed ".concatString(&wmText);
+        };
+    };
+    wrappedWhole = [
+        mirRow("ref tuple 2 int int"),
+        mirRow("array tuple 2 int int c 2"),
+        mirRow("named \"W\" 1 type tuple 2 int int"),
+        mirRow("fn 1 ref tuple 2 int int int"),
+    ];
+    for ww in &wrappedWhole {
+        if mentionsParameter(ww) {
+            wwText = tokenLine(ww);
+            return "encode: mentionsParameter found a parameter in ".concatString(&wwText);
+        };
+    };
+    return testCellHolders();
+};
+
+// A struct that holds a cell beside an ordinary field: a `&mut` to what may be that field's type may point to it.
+fn testCellHolders() -> String ~ {
+    penv = ruleProgramEnv([], HashMap::new());
+    penv.storage.rawCellName = String::fromStr("RawCell");
+    penv.storage.cellPermName = String::fromStr("CellPerm");
+    cell = FieldSpec { name: String::fromStr("cell"), ty: mirRow("named \"RawCell\" 1 type int") };
+    perm = FieldSpec { name: String::fromStr("perm"), ty: mirRow("named \"CellPerm\" 1 type int") };
+    owner = FieldSpec { name: String::fromStr("owner"), ty: mirRow("ref int") };
+    val = FieldSpec { name: String::fromStr("val"), ty: mirRow("int") };
+    penv.table.decls.insert(String::fromStr("Holder"), TypeDeclInfo { name: String::fromStr("Holder"), isStruct: true, structFields: [val, clone(cell), clone(perm)], enumVariants: [] });
+    penv.table.decls.insert(String::fromStr("Guard"), TypeDeclInfo { name: String::fromStr("Guard"), isStruct: true, structFields: [owner, cell, perm], enumVariants: [] });
+    holder = mirRow("named \"Holder\" 0");
+    guard = mirRow("named \"Guard\" 0");
+    rawCell = mirRow("named \"RawCell\" 1 type int");
+    for target in [mirRow("int"), mirRow("param \"T\" type"), mirRow("proj param \"U\" type \"Tr\" 0 0 \"Out\" 0")] {
+        text = tokenLine(&target);
+        let seen: HashSet<String> = HashSet::new();
+        if !mayHoldOutsideCell(&penv, &holder, &target, &mut seen) { return "encode: a struct with an Int beside its cell holds no ".concatString(&text); };
+        let seenGuard: HashSet<String> = HashSet::new();
+        if mayHoldOutsideCell(&penv, &guard, &target, &mut seenGuard) { return "encode: a struct that holds only cells and shared references holds ".concatString(&text); };
+        let seenCell: HashSet<String> = HashSet::new();
+        if mayHoldOutsideCell(&penv, &rawCell, &target, &mut seenCell) { return "encode: a cell holds outside itself ".concatString(&text); };
+    };
+    wholeTuple = mirRow("tuple 2 int int");
+    cutTuple = mirRow("tuple 1 int named \"RawCell\" 1 type int");
+    // Neither holds a Byte, but a tuple that cannot be read whole may hold anything.
+    byteTy = mirRow("byte");
+    let seenWhole: HashSet<String> = HashSet::new();
+    let seenCut: HashSet<String> = HashSet::new();
+    if mayHoldOutsideCell(&penv, &wholeTuple, &byteTy, &mut seenWhole) || !mayHoldOutsideCell(&penv, &cutTuple, &byteTy, &mut seenCut) {
+        return String::fromStr("encode: a malformed tuple is read as holding only what was read of it");
+    };
     return String::new();
 };
 
@@ -1503,7 +1572,7 @@ fn testTypeMayMutate() -> String ~ {
     ];
     for ty in &mutating {
         toks = mirRow(ty);
-        if !typeMayMutate(&storage, &table, &toks) {
+        if !typeMayMutate(&storage, &table, &toks, false) {
             tyText = ty.toString();
             return "typeMayMutate should flag: ".concatString(&tyText);
         };
@@ -1526,11 +1595,15 @@ fn testTypeMayMutate() -> String ~ {
     ];
     for ty in &inert {
         toks = mirRow(ty);
-        if typeMayMutate(&storage, &table, &toks) {
+        if typeMayMutate(&storage, &table, &toks, false) {
             tyText = ty.toString();
             return "typeMayMutate should not flag: ".concatString(&tyText);
         };
     };
+    once = mirRow("closureonce fn 0 int");
+    if typeMayMutate(&storage, &table, &once, true) { return String::fromStr("typeMayMutate should not flag a call-once closure that is lent"); };
+    twice = mirRow("closuremut fn 0 int");
+    if !typeMayMutate(&storage, &table, &twice, true) { return String::fromStr("typeMayMutate should flag a lent mutable closure"); };
     return String::new();
 };
 fn testPhase18b() -> String ~ {
@@ -1885,7 +1958,7 @@ fn proofHeadEnv(functions: FnTable, instanceTargets: HashMap<String, String>, mo
         baseArena: [], functions: functions, functionNames: [], callGraph: HashMap::new(), rules: HashMap::new(), sharedData: [],
         readers: HashSet::new(), inputReaders: HashSet::new(), mutRefParamFns: HashSet::new(), storage: noStorage(), table: emptyTypeTable(),
         invariants: HashMap::new(), checkToImpl: HashMap::new(), instanceTargets: instanceTargets, proofSets: emptyProofEnvSets(),
-        aux: ProgramEnvAux { stubBlankets: HashMap::new(), genericStructParams: HashMap::new(), dropByOwner: HashMap::new(), monoByBase: monoByBase }
+        aux: ProgramEnvAux { stubBlankets: HashMap::new(), genericStructParams: HashMap::new(), dropByOwner: HashMap::new(), monoByBase: monoByBase, lentInside: HashSet::new() }
     };
 };
 fn proofHeadTarget(head: &ProofHead) -> String ~ {
@@ -2638,7 +2711,7 @@ fn testFailureKinds(tool: &String, repo: &String, cacheDir: &String, tmpBase: &S
 fn monoOfSource<'a>(tool: &String, repo: &String, cacheDir: &String, dir: &String, name: Str<'a>, src: &String) -> (Bool, String, MonoResult) ~ {
     path = joinPath(dir, name.concat(".tersus"));
     dumpDir = joinPath(dir, name.concat(".dump"));
-    failed = MonoResult { ok: false, error: String::new(), program: noFull(), generatedFnDefs: [], origins: [] };
+    failed = MonoResult { ok: false, error: String::new(), program: noFull(), generatedFnDefs: [], origins: [], instances: [] };
     if !writeFileMode(&path, src, 420) { return (false, String::fromStr("could not write source"), failed); };
     let args: List<String> = [
         "TERSUS_DUMP_PASS_DIR=".concat(dumpDir.asStr()), clone(tool),

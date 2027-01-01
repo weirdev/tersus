@@ -2,6 +2,7 @@
 """Compare checked optimized emission with unoptimized emission of a captured production request."""
 import hashlib
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -44,6 +45,16 @@ NONRETURN = '''@noinline
 fn spin(n: Int) -> Int ~ { while n > 0 ~ { }; return 0; };
 return spin(3);
 '''
+
+
+def emitted_ir(out, what):
+    """The IR after the list of kept functions and the emission metadata."""
+    listed = re.match(rb'functions (\d+)\n', out)
+    assert listed and int(listed[1]) > 0, f'{what}: no list of kept functions'
+    *functions, rest = out[listed.end():].split(b'\n', int(listed[1]))
+    assert all(re.fullmatch(rb'"[^"]+" "[^"]*"', line) for line in functions), f'{what}: malformed list of kept functions'
+    assert b'"main" ""' in functions and rest.startswith(META), f'{what}: wrong emission metadata'
+    return rest[len(META):]
 
 
 def command(args, *, env=None, timeout=240):
@@ -133,11 +144,10 @@ def exercise(tersus, clang, root, *, extra_cases=()):
                 assert proc.returncode == 0, proc.stderr
                 check_borrow_work(proc.stderr, borrow_work if mode == 'replay-check-opt' else None)
                 out = proc.stdout
-            assert out.startswith(META), f'{name}/{mode}: wrong emission metadata'
-            return out[len(META):]
+            return emitted_ir(out, f'{name}/{mode}')
 
         out = succeed([tersus, 'replay-pass', 'em', req, '-o', '-'], env=env)
-        assert out == META + normal, f'{name}: normal replay differs from llvm'
+        assert emitted_ir(out, name) == normal, f'{name}: normal replay differs from llvm'
         optimized = replay('replay-check-opt')
         assert optimized == normal, f'{name}: verification changed LLVM'
         plain = replay('replay-no-opt')

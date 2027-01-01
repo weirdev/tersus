@@ -121,7 +121,8 @@ class ManifestTest(unittest.TestCase):
              'validator_observation_launcher', 'loop_observation'],
         ])
         self.assertEqual([s.name for s in heavy_b1.lanes[0].suites],
-                         ['native_declarations', 'opt_replay', 'counted_loops', 'hrtb-pr1', 'hrtb-pr2'])
+                         ['native_declarations', 'proof_coverage:checked', 'opt_replay', 'counted_loops',
+                          'hrtb-pr1', 'hrtb-pr2'])
         self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
                          ['selected_imports:fast'])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_b2.lanes], [
@@ -159,7 +160,7 @@ class ManifestTest(unittest.TestCase):
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
             ['worker_pack_origins:checked', 'raw-task-source', 'test_supervisor'],
-            ['cache_and_seed_refusal:checked', 'failure_stages', 'test_reports', 'test_schedule:checked',
+            ['cache_and_seed_refusal:checked', 'failure_stages', 'repr_c', 'test_reports', 'test_schedule:checked',
              'test_weights', 'test_integration_worker', 'layout_offsets_step1'],
         ])
         self.assertEqual(runtime_a.lanes[0].suites[1].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
