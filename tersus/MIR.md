@@ -298,6 +298,46 @@ same body; otherwise both passes stop with a collision error. Both lower
 refuses a result local that is not `tuple _ addr T ...` instead of assuming
 `Int` elements.
 
+Both passes discover implicit drops to a fixed point: an instantiated drop can
+hold values of types no earlier round named (a drop of `A1<T>` that makes an
+`A2<T>`), whose drops are instantiated in the next round, until a round finds
+nothing new. Each round must instantiate at least one new drop, and discovery
+that has not settled after 32 rounds (a drop of `P<T>` that makes a
+`P<Option<T>>` names a new type forever) is refused with an error rather than
+cut short. An earlier cap of four rounds silently left the fifth level of such a
+chain undropped.
+
+## Closed-world admission
+
+A program that calls `std::core::ownership::requestClosedWorld()` (a body sealed
+as `admission`) asks for closed-world admission; `lib/mir/verify/sealed.tersus`
+checks it after ownership and verification, before emission, and an ordinary
+program is not walked. Admission reaches every body the entry can run: direct
+calls, every function whose address is taken (callbacks, closures, packed
+closures, task and thread entries, vtables), and the drop functions of every
+type a body holds. Each operation is classified by its typed `MirIntrinsic`
+through one exhaustive table (`effectClassOf` in `lib/mir/verify/intrinsics`).
+A raw operation (raw loads and stores, `addrCopy`, integer-address atomics,
+byte output, `refAddr`, `Addr::fromInt`, reconstructed or retired permissions,
+system calls, raw thread spawn and join, legacy ghost atomics), an `assume`, a
+use of an axiom, an `extern fn`, a runtime-provided body, `Waker::fromRaw` and
+an indirect call that no function value of the program can reach are refused
+unless the body is sealed and its descriptor admits the operation.
+
+The sealed runtime interface is `@sealed("word")` on individual reviewed bodies
+of the installed std (accepted only there, never by module), plus the methods
+the compiler generates for an `atomic_invariant`, which act on their own word
+through `&self`. The words form one table (`SealedBoundary` in
+`lib/data/meta/meta`). An entry (`lock`, `invariant_word`, `file_read`) may be
+reached from any body; an internal helper (`lock_word`, `park`, `syscall`,
+`memory`, `exit`) takes raw addresses and may be reached only from sealed
+bodies, so a direct call from unsealed code is refused; `raw_origin` is never
+admitted. Each descriptor lists the operation classes its body may use: a
+`park` helper only reads its key word, so a parking key grants no write.
+`tests/integration/sync_baseline.py` pins every sealed body by name, descriptor
+and body digest and checks its operations against the same lists. Registration
+itself stays inert until storage registration invokes this admission.
+
 Without a generic function, the pass preserves the complete original program.
 Otherwise it removes function specifications and ghosts, completes erased
 instances and drops symbolic declarations; program invariants and the remaining

@@ -169,6 +169,7 @@ import mir::full::read { noFull, noFunction };
 import mir::full::write { outputFull, writeFull, writeProgram };
 import mir::moves::base { buildMoveProgram, lookupFieldInType, mayHoldReference, ownerOfStr };
 import mir::reader::reader { Field, TypeDecl, Variant, ghostProgramAt, programAt, typeDeclDefId };
+import mir::verify::sealed { ClosedWorldAssumes, closedWorldAdmission };
 import mir::verify::verify { verifyProgram };
 import mir::writer::writer { writeProgramWithGhosts };
 
@@ -1275,6 +1276,87 @@ fn testReplyBatch(mir: &String, rows: Int, keep: Bool, scenario: &String) -> Int
     return 0;
 };
 
+// Hand-written MIR for closed-world admission: `main` asks (calls the `admission` marker) or not, and calls either
+// the sealed lock entry or the internal park helper directly; the park helper's one operation is `parkOp`.
+fn closedWorldRows<'a, 'b, 'c>(parkOp: Str<'a>, target: Str<'b>, asks: Bool, entryPkg: Str<'c>) -> List<List<Token>> ~ {
+    rows = [
+        mirRow("tersus-mir 1"),
+        mirRow("defs 4"),
+        mirRow(String::fromStr("def 0 fn \"entry\" \"entry\" \"").concatStr(entryPkg).concatStr("\" \"sync\" \"locks\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"sealed\" str \"lock\"").asStr()),
+        mirRow("def 1 fn \"park\" \"park\" \"std\" \"sync\" \"park\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"sealed\" str \"park\""),
+        mirRow("def 2 fn \"marker\" \"marker\" \"std\" \"core\" \"ownership\" 1 1 -1 -1 -1 \"\" 0 0 0 1 \"sealed\" str \"admission\""),
+        mirRow("def 3 entry \"main\" \"main\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0"),
+        mirRow("function \"park\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind fn span 1 1 extern none flags 0 0 attrs 1 \"sealed\" str \"park\" def 1"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"k\" int"),
+        mirRow("block 0"),
+        mirRow(String::fromStr("assign 0 listop ").concatStr(parkOp).asStr()),
+        mirRow("return"),
+        mirRow("end"),
+        mirRow("function \"entry\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind fn span 1 1 extern none flags 0 0 attrs 1 \"sealed\" str \"lock\" def 0"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 user some \"k\" int"),
+        mirRow("block 0"),
+        mirRow("call const fn \"park\" 1 copy 1 0 1"),
+        mirRow("block 1"),
+        mirRow("return"),
+        mirRow("end"),
+        mirRow("function \"marker\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind fn span 1 1 extern none flags 0 0 attrs 1 \"sealed\" str \"admission\" def 2"),
+        mirRow("local 0 return none int"),
+        mirRow("block 0"),
+        mirRow("assign 0 use const int 0"),
+        mirRow("return"),
+        mirRow("end"),
+        mirRow("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0"),
+        mirRow("fnmeta kind entry span 0 0 extern none flags 0 0 attrs 0 def 3"),
+        mirRow("local 0 return none int"),
+        mirRow("local 1 temp none int"),
+        mirRow("local 2 temp none int"),
+        mirRow("block 0"),
+    ];
+    if asks { rows.push(mirRow("call const fn \"marker\" 0 1 1")); } else { rows.push(mirRow("goto 1")); };
+    rows.push(mirRow("block 1"));
+    rows.push(mirRow(String::fromStr("call const fn \"").concatStr(target).concatStr("\" 1 const int 4096 2 2").asStr()));
+    rows.push(mirRow("block 2"));
+    rows.push(mirRow("assign 0 use copy 2"));
+    rows.push(mirRow("return"));
+    rows.push(mirRow("end"));
+    return rows;
+};
+fn closedWorldVerdictOf<'a, 'b, 'c>(parkOp: Str<'a>, target: Str<'b>, asks: Bool, entryPkg: Str<'c>) -> (Bool, Bool, String) ~ {
+    rows = closedWorldRows(parkOp, target, asks, entryPkg);
+    parsed = programAt(&rows);
+    if parsed.out is Option::None { return (false, false, String::fromStr("PARSE: closed-world rows")); };
+    assumes = ClosedWorldAssumes { ok: true, sites: HashMap::new(), axioms: HashMap::new() };
+    v = closedWorldAdmission(&(parsed.out as Option::Some).value, &assumes);
+    return (v.requested, v.admitted, v.refusal);
+};
+fn testClosedWorldAdmission() -> String ~ {
+    load = "atomicLoad32 2 copy 1 const int 1";
+    store = "atomicStore32 3 copy 1 const int 1 const int 2";
+    (askedA, okA, whyA) = closedWorldVerdictOf(load, "entry", true, "std");
+    if !askedA || !okA { return "closed world: a sealed entry over a reading park helper was refused: ".concatString(&whyA); };
+    // A parking key grants no write: the park descriptor admits only reads of the key word.
+    (askedB, okB, whyB) = closedWorldVerdictOf(store, "entry", true, "std");
+    if okB || !whyB.contains("park is sealed as park, which does not allow atomicStore32") {
+        return "closed world: a park helper writing through its key was not refused: ".concatString(&whyB);
+    };
+    (askedC, okC, whyC) = closedWorldVerdictOf(load, "park", true, "std");
+    if okC || !whyC.contains("main reaches the internal sealed helper park directly") {
+        return "closed world: a direct call of an internal helper was not refused: ".concatString(&whyC);
+    };
+    (askedD, okD, whyD) = closedWorldVerdictOf(load, "entry", true, "");
+    if okD || !whyD.contains("entry is sealed but is not a body of the installed std") {
+        return "closed world: a sealed body outside the installed std was not refused: ".concatString(&whyD);
+    };
+    // Without the request nothing is analysed, even a raw write through a key from unsealed code.
+    (askedE, okE, whyE) = closedWorldVerdictOf(store, "park", false, "std");
+    if askedE || !okE { return "closed world: a program that does not ask was analysed: ".concatString(&whyE); };
+    return String::new();
+};
 fn testAll() -> Int ~ {
     sampleMir3 = String::fromStr("tersus-mir 4\ndefs 1\ndef 0 entry \"main\" \"main\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\nmain \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0\nfnmeta kind entry span 1 1 extern none flags 0 0 attrs 0 copy mono def 0\nspec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0\nenv none 0\nlocal 0 return none int\nlocal 1 user some \"x\" int\nblock 0\nassign 1 use const int 42\nghost dissolve none 0 1\nassign 0 use copy 1\nreturn\nend\ncopies 0\nlinear 0\ndrops 0\nstubs 0\ndeclared 0\nnested 0\nassumes 0\ndata 9\ntersus-ast 2 mir\nStatementsEnd\nStatementsEnd\nBlock 1\nStatementsCons 2 0\nStatementsEnd\nBlock 4\nStatementsCons 5 3\nroot 6\n");
     sLines = splitLines(&sampleMir3);
@@ -1318,6 +1400,8 @@ fn testAll() -> Int ~ {
     if size(&abiLifetimeErr.bytes) > 0 { return fail(&abiLifetimeErr); };
     ltOpErr = testLifetimeProofOpDecoding();
     if size(&ltOpErr.bytes) > 0 { return fail(&ltOpErr); };
+    closedWorldErr = testClosedWorldAdmission();
+    if size(&closedWorldErr.bytes) > 0 { return fail(&closedWorldErr); };
     repo = findRepo();
     stdRoot = joinPath(&repo, String::fromStr("lib/std"));
     evCache = getEnv(String::fromStr("TERSUS_CACHE_DIR"));

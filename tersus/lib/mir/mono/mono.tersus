@@ -1096,6 +1096,13 @@ fn monoRegisterNormalizedTypeDef(
     return NormTypeDefOut { ok: true, defId: newId, error: String::new() };
 };
 
+// Each round instantiates at least one drop nothing named before, so a program whose drops keep naming fresh
+// types (a drop of P<T> that makes a P<Option<T>>) never settles; past this many rounds it is refused.
+fn monoDropRoundLimit() -> Int [{}] [{ affirm return = 32; }] { return 32; };
+fn monoDropLimitError() -> String ~ {
+    return String::fromStr("implicit drop discovery did not reach a fixed point within 32 rounds: a drop keeps requiring drops of new types");
+};
+
 fn monomorphize(program: FullProgram) -> MonoResult ~ {
     return monomorphizeWith(program, false, true);
 };
@@ -1197,10 +1204,15 @@ fn monomorphizeWith(program: FullProgram, observe: Bool, eraseBlocks: Bool) -> M
     program.entry = mainFn;
     program.functions = [];
     rewritten = program;
-    // MirMono discovers implicit drops in at most four rounds; preserve that boundary.
+    // An instantiated drop can name types whose own drops are new, so discovery runs to a fixed point: a
+    // missed round would leave a value that is never dropped. Discovery that does not settle is refused.
     owners = []; let roleDone: HashSet<String> = HashSet::new(); roleTags = ["0", "1", "2"];
     round = 0;
-    while round < 4 [{ affirm round >= 0; affirm round <= 4; }] ~ {
+    settled = false;
+    while !settled ~ {
+        if round >= monoDropRoundLimit() {
+            return MonoResult { ok: false, error: monoDropLimitError(), program: rewritten, generatedFnDefs: [], origins: [] };
+        };
         acc = monoNamedClone(&baseLocalsAcc);
         for ii in 0..size(&done.items) { acc = monoNamedAddFnLocals(&(*(&get(done.items, ii))).function, acc); };
         acc = monoNamedAddFnReturn(&rewritten.entry, acc);
@@ -1243,9 +1255,14 @@ fn monomorphizeWith(program: FullProgram, observe: Bool, eraseBlocks: Bool) -> M
                 };
             };
         };
-        if size(keys) = 0 { round = 4; }
+        if size(keys) = 0 { settled = true; }
         else {
+            before = size(&done.items);
             done = monoBuild(&rewritten.defs, &genericsOnly, &genericIdx, &genericsOnly, &genericIdx, &dropCtx, keys, done, observe);
+            if size(&done.error.bytes) > 0 { settled = true; }
+            else if size(&done.items) = before {
+                return MonoResult { ok: false, error: String::fromStr("implicit drop discovery requested drops that it could not instantiate"), program: rewritten, generatedFnDefs: [], origins: [] };
+            };
             round = round + 1;
         };
     };

@@ -1,0 +1,436 @@
+// Closed-world admission (tersus-synchronization.plan.md, D2a2): a program that asks for it (it reaches a body
+// sealed as `admission`) is admitted only when every body it can run — from the entry, through direct calls, every
+// function whose address is taken (callbacks, closures, task and thread entries), and the drops of every type it
+// holds — is classified, and every raw effect sits in a reviewed body of the sealed runtime interface. An ordinary
+// program does not ask and is not analysed.
+//
+// A body is sealed by `@sealed("word")` on that one body of the installed std (data::meta::meta's SealedBoundary
+// table), never by its module. A method the compiler generates for an atomic_invariant (role attribute
+// `$atomicInvariantGen`, which source cannot write) is sealed as `invariant_word` by its generator,
+// lib/elaborate/invariants: it acts on its own word through `&self`, and a role that forges an address from an
+// integer fails that descriptor's operation check. An entry may be reached from any body. An internal helper takes raw addresses, so it
+// may be reached only from sealed bodies: a direct call from unsealed code gets no exemption. Each descriptor lists
+// the operation classes its body may use (a park helper reads its key word and never writes through it), and an
+// operation outside that list is refused even in a sealed body.
+import std::core::types { Option, Result };
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+
+import data::codec::codec { GenericArg, Token, Type, typeNamedKey };
+import data::intrinsics::intrinsics { MirIntrinsic, mirIntrinsicWord };
+import data::meta::meta { FnKind, MirAttr, SealedAttr, hasMirAttr, SealedBoundary, isRuntimeProvidedAttrs, sealedAttrOf, sealedBoundaryWord };
+import data::ast::ast { AstNode, AstStatement };
+
+import mir::full::full { FullFunction, FullProgram };
+import mir::full::records { payloadSlots, statementRef };
+import mir::full::tokens { textStrAt, wordIs, integerAt };
+import mir::copies::ghostelision { validationIdIsAssume };
+import mir::reader::reader { Constant, Operand, Rvalue, Statement, Terminator, Function, Program, TypeDecl, declIndex, dropOf };
+import mir::verify::intrinsics { EffectClass, effectClassOf };
+import mir::verify::verify { indexLocals, localTy, functionTypeOf, typeEq, operandFunctions, rvalueOperands, refStepOperands };
+
+// How far a sealed body may be reached: an `Entry` from any body, an `Internal` helper only from sealed bodies,
+// an `Origin` never, and the `Marker` only asks for admission.
+enum SealedTier { Marker, Entry, Internal, Origin };
+impl Clone for SealedTier {
+    fn clone(self: &Self) -> Self [{}] [{ affirm return === self; }] { return *self; };
+};
+impl Copy for SealedTier { };
+impl Eq for SealedTier { };
+fn sealedTier(b: SealedBoundary) -> SealedTier [{}] [{}] {
+    match b {
+        SealedBoundary::Admission => { return SealedTier::Marker; },
+        SealedBoundary::Lock | SealedBoundary::InvariantWord | SealedBoundary::FileRead => { return SealedTier::Entry; },
+        SealedBoundary::LockWord | SealedBoundary::Park | SealedBoundary::Syscall | SealedBoundary::Memory
+        | SealedBoundary::Exit => { return SealedTier::Internal; },
+        SealedBoundary::RawOrigin => { return SealedTier::Origin; },
+    };
+};
+// The operation classes a sealed body may use. Checked operations and checked task spawns are open to every body.
+fn sealedAllows(b: SealedBoundary, c: EffectClass) -> Bool [{}] [{}] {
+    if c = EffectClass::Checked || c = EffectClass::Task { return true; };
+    atomicWord = c = EffectClass::AtomicRead || c = EffectClass::AtomicWrite || c = EffectClass::Fence;
+    match b {
+        SealedBoundary::Admission | SealedBoundary::RawOrigin => { return false; },
+        SealedBoundary::Lock | SealedBoundary::LockWord => { return atomicWord; },
+        SealedBoundary::InvariantWord => { return atomicWord || c = EffectClass::GhostAtomic; },
+        // A key grants no write: the wait only reads the word it sleeps on.
+        SealedBoundary::Park => { return c = EffectClass::AtomicRead; },
+        SealedBoundary::Syscall => {
+            return c = EffectClass::Syscall || c = EffectClass::RawRead || c = EffectClass::RawWrite || c = EffectClass::AddressForge;
+        },
+        SealedBoundary::Memory => {
+            return c = EffectClass::RawRead || c = EffectClass::RawWrite || c = EffectClass::AtomicRead
+                || c = EffectClass::AtomicWrite || c = EffectClass::AddressForge;
+        },
+        SealedBoundary::Exit => {
+            return atomicWord || c = EffectClass::RawRead || c = EffectClass::RawThread || c = EffectClass::AddressForge;
+        },
+        SealedBoundary::FileRead => {
+            return c = EffectClass::AddressForge || c = EffectClass::RawRead || c = EffectClass::Reconstruct;
+        },
+    };
+};
+// Only the whole-file read states facts it cannot prove (its fresh buffer's base and index).
+fn sealedAllowsAssume(b: SealedBoundary) -> Bool [{}] [{}] {
+    return b = SealedBoundary::FileRead;
+};
+
+// The unproved assumptions each function of a monomorphized program holds, by name: its `assume` statements and
+// its uses of an axiom (`rewrite`). They are read from the functions' ghost rows, which emission still carries (the
+// linked `assumes` record is emptied by erasure before emission). `ok` is false when there was nothing to read.
+struct ClosedWorldAssumes { pub ok: Bool, pub sites: HashMap<String, Int>, pub axioms: HashMap<String, Int> };
+impl Clone for ClosedWorldAssumes { };
+fn noClosedWorldAssumes() -> ClosedWorldAssumes ~ {
+    return ClosedWorldAssumes { ok: false, sites: HashMap::new(), axioms: HashMap::new() };
+};
+fn countGhostRows<'a>(f: &FullFunction, arena: &List<AstNode>, kind: Str<'a>) -> Int ~ {
+    n = 0;
+    for b in &f.blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "ghost") && wordIs(row, 1, kind) {
+                for slot in payloadSlots(row) {
+                    idOpt = integerAt(row, slot);
+                    if idOpt is Option::Some {
+                        id = (idOpt as Option::Some).value;
+                        if kind.same("axiom") {
+                            st = statementRef(arena, id);
+                            if st is Option::Some && (*((st as Option::Some).value)) is AstStatement::AxiomDef { n = n +| 1; };
+                        } else if validationIdIsAssume(arena, id) { n = n +| 1; };
+                    };
+                };
+            };
+        };
+    };
+    return n;
+};
+fn recordGhostSites(f: &FullFunction, arena: &List<AstNode>, sites: &mut HashMap<String, Int>, axioms: &mut HashMap<String, Int>) -> Int writes(sites, axioms) ~ {
+    a = countGhostRows(f, arena, "validation");
+    if a > 0 { (*sites).insert(textStrAt(&f.header, 1).toString(), a); };
+    x = countGhostRows(f, arena, "axiom");
+    if x > 0 { (*axioms).insert(textStrAt(&f.header, 1).toString(), x); };
+    return 0;
+};
+fn closedWorldAssumesOf(p: &FullProgram) -> ClosedWorldAssumes ~ {
+    let sites: HashMap<String, Int> = HashMap::new();
+    let axioms: HashMap<String, Int> = HashMap::new();
+    for f in &p.functions { d = recordGhostSites(f, &p.arena, &mut sites, &mut axioms); };
+    d = recordGhostSites(&p.entry, &p.arena, &mut sites, &mut axioms);
+    return ClosedWorldAssumes { ok: true, sites: sites, axioms: axioms };
+};
+
+// Whether the program holds a body sealed as `admission`, the cheap first test; closedWorldAdmission then decides
+// whether the entry reaches it.
+fn closedWorldRequested(p: &Program) -> Bool ~ {
+    if isAdmissionMarker(&p.entry) { return true; };
+    for f in &p.functions {
+        if isAdmissionMarker(f) { return true; };
+    };
+    return false;
+};
+// The same question of the monomorphized linked program, before ownership.
+fn closedWorldRequestedFull(p: &FullProgram) -> Bool ~ {
+    if isAdmissionAttrs(&p.entry.meta.attrs) { return true; };
+    for f in &p.functions {
+        if isAdmissionAttrs(&f.meta.attrs) { return true; };
+    };
+    return false;
+};
+fn isAdmissionAttrs(attrs: &List<MirAttr>) -> Bool ~ {
+    a = sealedAttrOf(attrs);
+    return a is SealedAttr::Sealed && (a as SealedAttr::Sealed).boundary = SealedBoundary::Admission;
+};
+// The seal of a body: its own `@sealed` descriptor, or `invariant_word` for a generated atomic_invariant method.
+fn sealOf(attrs: &List<MirAttr>) -> SealedAttr ~ {
+    a = sealedAttrOf(attrs);
+    if a is SealedAttr::Unsealed && hasMirAttr(attrs, "$atomicInvariantGen") {
+        return SealedAttr::Sealed { boundary: SealedBoundary::InvariantWord };
+    };
+    return a;
+};
+fn isAdmissionMarker(f: &Function) -> Bool ~ {
+    a = sealedAttrOf(&f.meta.attrs);
+    return a is SealedAttr::Sealed && (a as SealedAttr::Sealed).boundary = SealedBoundary::Admission;
+};
+
+// What one body does: its raw operations (in order), every function it names (called, address-taken or dropped),
+// the functions whose address it takes, and the types of the values it calls indirectly.
+struct EffectSite { pub class: EffectClass, pub op: MirIntrinsic };
+impl Clone for EffectSite { };
+struct BodyScan { pub effects: List<EffectSite>, pub refs: List<String>, pub taken: List<String>, pub takenTypes: List<Type>, pub indirect: List<Type> };
+impl Clone for BodyScan { };
+
+fn operandLocal(o: &Operand) -> Int [{}] [{}] {
+    if o is Operand::Copy { return (o as Operand::Copy).local; };
+    if o is Operand::Move { return (o as Operand::Move).local; };
+    return 0 - 1;
+};
+fn pushTaken(scan: &mut BodyScan, o: &Operand) -> Int writes(scan) ~ {
+    fns = operandFunctions(o);
+    for n in &fns {
+        (*scan).refs.push(clone(n));
+        (*scan).taken.push(clone(n));
+    };
+    return 0;
+};
+fn scanRvalue(scan: &mut BodyScan, f: &Function, locals: &HashMap<Int, Int>, resized: &HashSet<Int>, dest: Int, rv: &Rvalue) -> Int writes(scan) ~ {
+    if rv is Rvalue::ListOp {
+        lo = rv as Rvalue::ListOp;
+        c = effectClassOf(lo.op);
+        // Addr::resize's permission is checked: its blockResized takes the address the resize returned.
+        if lo.op is MirIntrinsic::BlockResized {
+            for a in &lo.args {
+                al = operandLocal(a);
+                if al >= 0 && resized.contains(&al) { c = EffectClass::Checked; };
+            };
+        };
+        // A checked task spawn or join is open to every body; its closure is reached through its operands.
+        if c != EffectClass::Checked && c != EffectClass::Task { (*scan).effects.push(EffectSite { class: c, op: lo.op }); };
+    };
+    fnOperand = false;
+    if rv is Rvalue::Use {
+        used = (rv as Rvalue::Use).o;
+        if used is Operand::Const {
+            fns = operandFunctions(&used);
+            fnOperand = size(&fns) > 0;
+        };
+    };
+    if fnOperand || rv is Rvalue::PackClosure {
+        lt = localTy(f, locals, dest);
+        if lt.ok { (*scan).takenTypes.push(lt.ty); };
+    };
+    for o in rvalueOperands(rv) { d = pushTaken(scan, &o); };
+    return 0;
+};
+fn scanBody(p: &Program, f: &Function) -> BodyScan ~ {
+    locals = indexLocals(f);
+    scan = BodyScan { effects: [], refs: [], taken: [], takenTypes: [], indirect: [] };
+    let resized: HashSet<Int> = HashSet::new();
+    for b in &f.blocks {
+        for st in &b.stmts {
+            match st {
+                Statement::Assign { local: l, rv: rv } => {
+                    if rv is Rvalue::ListOp && (rv as Rvalue::ListOp).op is MirIntrinsic::AddrResize { resized.insert(l); };
+                    d = scanRvalue(&mut scan, f, &locals, &resized, l, rv);
+                },
+                Statement::Peek { local: l, rv: rv } => { d = scanRvalue(&mut scan, f, &locals, &resized, l, rv); },
+                Statement::AssignRef { local: l, steps: steps, rv: rv } => {
+                    for o in refStepOperands(steps) { d0 = pushTaken(&mut scan, &o); };
+                    d = scanRvalue(&mut scan, f, &locals, &resized, 0 - 1, rv);
+                },
+                Statement::Drop => { },
+                Statement::Ghost => { },
+                Statement::Source => { },
+                Statement::Dissolve => { },
+                Statement::ScopeEnd => { },
+            };
+        };
+        match b.term {
+            Terminator::Call { callee: callee, args: args, dest: dest, next: next } => {
+                direct = operandFunctions(&callee);
+                if callee is Operand::Const && size(&direct) = 1 {
+                    scan.refs.push(clone(get(&direct, 0)));
+                } else {
+                    lt = localTy(f, &locals, operandLocal(&callee));
+                    scan.indirect.push(if lt.ok { lt.ty } else { Type::TVar { n: 0 } });
+                };
+                for a in &args { d = pushTaken(&mut scan, a); };
+            },
+            Terminator::Switch { cond: cond, yes: y, no: n } => { d = pushTaken(&mut scan, &cond); },
+            Terminator::Goto => { },
+            Terminator::Return => { },
+            Terminator::Unreachable => { },
+        };
+    };
+    // Every value this body holds may be dropped here, running the drops of its type and of the types it owns.
+    let seen: HashSet<String> = HashSet::new();
+    for l in &f.locals { d = dropTargets(p, &l.ty, &mut seen, &mut scan.refs); };
+    return scan;
+};
+// The drop functions a value of type `t` can run: its own and those of every type it owns, walked with an explicit
+// `seen` set of named types.
+fn dropTargets(p: &Program, t: &Type, seen: &mut HashSet<String>, out: &mut List<String>) -> Int writes(seen, out) ~ {
+    match t {
+        Type::TArray { elem: e, size: s } => { return dropTargets(p, Box::unbox(e), seen, out); },
+        Type::TUninit { inner: i } => { return dropTargets(p, Box::unbox(i), seen, out); },
+        Type::TTuple { elems: es } => {
+            for e in es { d = dropTargets(p, e, seen, out); };
+            return 0;
+        },
+        Type::TNamed { defId: defId, base: base, args: args } => {
+            key = typeNamedKey(t);
+            if !(*seen).insertBorrowed(&key) { return 0; };
+            dn = dropOf(p, &key);
+            if size(&dn.bytes) > 0 { (*out).push(dn); };
+            for ga in args {
+                if ga is GenericArg::TypeArg { d = dropTargets(p, &(ga as GenericArg::TypeArg).ty, seen, out); };
+            };
+            di = declIndex(p, &key);
+            if di >= 0 && di < size(&p.types) {
+                td = &get(p.types, di);
+                if (*td) is TypeDecl::DStruct {
+                    for fld in &((*td) as TypeDecl::DStruct).fields { d = dropTargets(p, &fld.ty, seen, out); };
+                } else if (*td) is TypeDecl::DEnum {
+                    for vr in &((*td) as TypeDecl::DEnum).variants {
+                        for fld in &vr.fields { d = dropTargets(p, &fld.ty, seen, out); };
+                    };
+                };
+            };
+            return 0;
+        },
+        _ => { return 0; },
+    };
+};
+
+// The outcome of closed-world admission: the first refusal (empty when admitted), how many bodies it reached, and
+// the sealed entries reached from unsealed code, in the order reached.
+struct ClosedWorldVerdict { pub requested: Bool, pub admitted: Bool, pub refusal: String, pub reached: Int, pub crossings: List<String> };
+impl Clone for ClosedWorldVerdict { };
+fn refused(why: String, reached: Int) -> ClosedWorldVerdict ~ {
+    return ClosedWorldVerdict { requested: true, admitted: false, refusal: "closed-world admission refused: ".concatString(&why), reached: reached, crossings: [] };
+};
+fn fnAt(p: &Program, i: Int) -> &Function from p [{}] [{}] {
+    if i >= 0 && i < size(&p.functions) { return &get(p.functions, i); };
+    return &p.entry;
+};
+fn definedInStd(p: &Program, f: &Function) -> Bool ~ {
+    id = f.defId;
+    if id < 0 || id >= size(&p.defs) { return false; };
+    d = &get(p.defs, id);
+    return (*d).id = id && (*d).pkg.eqStr("std");
+};
+
+// Every body reached from the entry, each scanned once, in the order reached; `missing` names a target that is
+// not a function of the program.
+struct Reached { pub order: List<Int>, pub scans: List<BodyScan>, pub missing: String };
+fn reachBodies(p: &Program, byName: &HashMap<String, Int>, entry: Int) -> Reached ~ {
+    order = [entry];
+    let reachedSet: HashSet<Int> = HashSet::new();
+    reachedSet.insert(entry);
+    scans = [];
+    missing = String::new();
+    qi = 0;
+    while qi < size(&order) ~ {
+        fi = get(&order, qi);
+        scan = scanBody(p, fnAt(p, fi));
+        for r in &scan.refs {
+            ti = (*byName).lookup(r, 0 - 1);
+            if ti < 0 {
+                if size(&missing.bytes) = 0 { missing = clone(r); };
+            } else if reachedSet.insert(ti) { order.push(ti); };
+        };
+        scans.push(scan);
+        qi = qi + 1;
+    };
+    return Reached { order: order, scans: scans, missing: missing };
+};
+// A program asks for admission when its entry reaches a body sealed as `admission`. A program without such a body
+// is not walked at all; one whose entry does not reach it is not analysed further.
+fn closedWorldAdmission(p: &Program, assumes: &ClosedWorldAssumes) -> ClosedWorldVerdict ~ {
+    notAsked = ClosedWorldVerdict { requested: false, admitted: true, refusal: String::new(), reached: 0, crossings: [] };
+    if !closedWorldRequested(p) { return notAsked; };
+    nFns = size(&p.functions);
+    let byName: HashMap<String, Int> = HashMap::new();
+    for i in 0..nFns { byName.insertIfAbsentBorrowed(&(*(&get(p.functions, i))).name, i); };
+    byName.insertIfAbsentBorrowed(&p.entry.name, nFns);
+    walk = reachBodies(p, &byName, nFns);
+    missing = walk.missing;
+    order = walk.order;
+    scans = walk.scans;
+    reached = size(&order);
+    asked = false;
+    for oi in 0..reached {
+        if oi < size(&order) && isAdmissionMarker(fnAt(p, get(&order, oi))) { asked = true; };
+    };
+    if !asked { return notAsked; };
+    if !assumes.ok { return refused(String::fromStr("the program's assumptions could not be read"), reached); };
+    if size(&missing.bytes) > 0 { return refused(named("the call target ", &missing, " is not a function of the program"), reached); };
+    // The types of every function value the program makes: an indirect call with none of them has no target here.
+    let candidates: List<Type> = [];
+    for si in 0..size(&scans) {
+        sc = &get(scans, si);
+        for t in &(*sc).takenTypes { candidates.push(clone(t)); };
+        for n in &(*sc).taken {
+            tf = fnAt(p, byName.lookup(n, 0 - 1));
+            tfLocals = indexLocals(tf);
+            candidates.push(functionTypeOf(p, tf, &tfLocals));
+        };
+    };
+    crossings = [];
+    let crossed: HashSet<String> = HashSet::new();
+    for oi in 0..reached {
+        if oi >= size(&order) || oi >= size(&scans) {
+            return refused(String::fromStr("the reached bodies and their scans disagree"), reached);
+        };
+        fi = get(&order, oi);
+        f = fnAt(p, fi);
+        sc = &get(scans, oi);
+        attr = sealOf(&(*f).meta.attrs);
+        generated = hasMirAttr(&(*f).meta.attrs, "$atomicInvariantGen");
+        sites = assumes.sites.lookup(&(*f).name, 0);
+        if assumes.axioms.lookup(&(*f).name, 0) > 0 { return refused(named("", &(*f).name, " depends on an axiom"), reached); };
+        if attr is SealedAttr::Malformed { return refused(named("", &(*f).name, " has a malformed @sealed descriptor"), reached); };
+        sealed = attr is SealedAttr::Sealed;
+        if sealed {
+            b = (attr as SealedAttr::Sealed).boundary;
+            word = sealedBoundaryWord(b);
+            if !generated && !definedInStd(p, f) { return refused(named("", &(*f).name, " is sealed but is not a body of the installed std"), reached); };
+            if sealedTier(b) = SealedTier::Origin {
+                return refused(named("", &(*f).name, " is a raw trust origin outside the sealed runtime interface"), reached);
+            };
+            for e in &(*sc).effects {
+                if !sealedAllows(b, e.class) {
+                    m = named("", &(*f).name, " is sealed as ");
+                    d0 = m.pushStrView(word);
+                    d1 = m.pushStrView(", which does not allow ");
+                    d2 = m.pushStrView(mirIntrinsicWord(e.op));
+                    return refused(m, reached);
+                };
+            };
+            if sites > 0 && !sealedAllowsAssume(b) {
+                m = named("", &(*f).name, " is sealed as ");
+                d0 = m.pushStrView(word);
+                d1 = m.pushStrView(" but depends on an unproved assume");
+                return refused(m, reached);
+            };
+        } else {
+            if size(&(*sc).effects) > 0 {
+                e = &get((*sc).effects, 0);
+                m = named("", &(*f).name, " uses the raw operation ");
+                d0 = m.pushStrView(mirIntrinsicWord((*e).op));
+                d1 = m.pushStrView(" outside the sealed runtime interface");
+                return refused(m, reached);
+            };
+            if sites > 0 { return refused(named("", &(*f).name, " depends on an unproved assume"), reached); };
+            if (*f).meta.kind = FnKind::ExternFn || (*f).meta.hasExtern { return refused(named("", &(*f).name, " is an extern fn, whose body is outside the program"), reached); };
+            if isRuntimeProvidedAttrs(&(*f).meta.attrs) { return refused(named("", &(*f).name, " is provided by the runtime outside the sealed runtime interface"), reached); };
+        };
+        for r in &(*sc).refs {
+            tf = fnAt(p, byName.lookup(r, 0 - 1));
+            // (every name was found: a missing one was refused above)
+            ta = sealOf(&(*tf).meta.attrs);
+            if ta is SealedAttr::Sealed {
+                tier = sealedTier((ta as SealedAttr::Sealed).boundary);
+                if !sealed && tier = SealedTier::Internal {
+                    m = named("", &(*f).name, " reaches the internal sealed helper ");
+                    d0 = m.pushStr(r);
+                    d1 = m.pushStrView(" directly; raw helpers are reached only through sealed entries");
+                    return refused(m, reached);
+                };
+                if !sealed && tier = SealedTier::Entry && crossed.insertBorrowed(r) { crossings.push(clone(r)); };
+            };
+        };
+        for t in &(*sc).indirect {
+            matched = false;
+            for c in &candidates { if !matched && typeEq(t, c) { matched = true; }; };
+            if !matched { return refused(named("", &(*f).name, " makes an indirect call that no function value of the program can reach"), reached); };
+        };
+    };
+    return ClosedWorldVerdict { requested: true, admitted: true, refusal: String::new(), reached: reached, crossings: crossings };
+};
+fn named<'a, 'b>(pre: Str<'a>, name: &String, post: Str<'b>) -> String ~ {
+    out = pre.toString();
+    d0 = out.pushStr(name);
+    d1 = out.pushStrView(post);
+    return out;
+};

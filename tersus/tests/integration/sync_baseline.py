@@ -237,17 +237,58 @@ PLAIN = frozenset((
     'dynMutToAddr', 'dynMutWitnessNew', 'dynCheckMut', 'dynMutAsShared', 'dynMutReborrow', 'dynUpcastMut',
     'dynAttachSharedLoan', 'dynQuery'))
 WAKER = '<std$task$task$Waker>::fromRaw'
+EFFECT_CLASS = {
+    **{w: 'RawRead' for w in ('rawLoadInt', 'rawLoadByte')},
+    **{w: 'RawWrite' for w in ('rawStoreInt', 'rawStoreByte', 'addrCopy', 'addrFillRaw')},
+    **{f'atomicLoad{w}': 'AtomicRead' for w in (32, 64)},
+    **{f'atomic{op}{w}': 'AtomicWrite' for op in ('Store', 'Rmw', 'CmpXchg') for w in (32, 64)},
+    'atomicFence': 'Fence',
+    **{w: 'AddressForge' for w in ('addrFromInt', 'refAddr', 'runtimeState')},
+    **{w: 'ByteOutput' for w in ('writeBytes', 'writeErrorBytes')},
+    **{w: 'Reconstruct' for w in BLOCK},
+    **{f'syscall{i}': 'Syscall' for i in range(7)},
+    **{w: 'RawThread' for w in ('threadSpawn', 'threadJoin')},
+    **{w: 'Task' for w in ('spawnTask', 'joinTask')},
+    **{w: 'GhostAtomic' for w in ('atomicGhostDeposit', 'atomicGhostSwap', 'atomicGhostRead')},
+}
+# The operation classes each sealed descriptor admits (lib/mir/verify/sealed sealedAllows), and whether it may hold
+# an assume. A sealed body whose own operations leave its descriptor fails here as it fails admission.
+ATOMIC_WORD = {'AtomicRead', 'AtomicWrite', 'Fence'}
+SEALED_ALLOWS = {
+    'admission': set(), 'raw_origin': set(),
+    'lock': ATOMIC_WORD, 'lock_word': ATOMIC_WORD, 'invariant_word': ATOMIC_WORD | {'GhostAtomic'},
+    'park': {'AtomicRead'}, 'syscall': {'Syscall', 'RawRead', 'RawWrite', 'AddressForge'},
+    'memory': {'RawRead', 'RawWrite', 'AtomicRead', 'AtomicWrite', 'AddressForge'},
+    'exit': ATOMIC_WORD | {'RawRead', 'RawThread', 'AddressForge'},
+    'file_read': {'AddressForge', 'RawRead', 'Reconstruct'},
+}
 
 
 def check_classification():
     text = (ROOT / 'lib/data/intrinsics/intrinsics.tersus').read_text()
     table = text[text.index('fn mirIntrinsicWord('):text.index('fn mirIntrinsicFromStr')]
-    words = re.findall(r'MirIntrinsic::\w+ => \{ out = "(\w+)"; \}', table)
+    pairs = re.findall(r'MirIntrinsic::(\w+) => \{ out = "(\w+)"; \}', table)
+    words = [word for _, word in pairs]
     require(len(words) == len(set(words)), 'duplicate MIR operation words')
     require(not (TRUST.keys() & PLAIN), f'classified twice: {sorted(TRUST.keys() & PLAIN)}')
     require(set(words) == TRUST.keys() | PLAIN,
             f'unclassified MIR operations {sorted(set(words) - TRUST.keys() - PLAIN)}; '
             f'stale {sorted(TRUST.keys() | PLAIN - set(words))}')
+    # Closed-world admission classifies with its own table (lib/mir/verify/intrinsics effectClassOf): every operation
+    # in exactly one arm, the checked arm exactly the reviewed plain set, each trust origin in the class given here.
+    verify = (ROOT / 'lib/mir/verify/intrinsics.tersus').read_text()
+    match = verify[verify.index('fn effectClassOf('):]
+    match = match[:match.index('\n};\n')]
+    word_of = dict(pairs)
+    classes = {}
+    for arm, cls in re.findall(r'((?:\|?\s*MirIntrinsic::\w+\s*)+)=> \{ return EffectClass::(\w+); \}', match):
+        for variant in re.findall(r'MirIntrinsic::(\w+)', arm):
+            require(variant in word_of and word_of[variant] not in classes, f'effect table lists {variant} twice or unknown')
+            classes[word_of[variant]] = cls
+    require(set(classes) == set(words), f'effect table misses {sorted(set(words) - set(classes))}')
+    require({w for w, c in classes.items() if c == 'Checked'} == PLAIN, 'effect table and PLAIN disagree')
+    wrong = {w: c for w, c in classes.items() if w in TRUST and EFFECT_CLASS[w] != c}
+    require(not wrong, f'effect table classes disagree: {wrong}')
 
 
 class Audit:
@@ -257,6 +298,8 @@ class Audit:
         self.generated = {}
         self.units = {}
         self.creators = defaultdict(set)
+        self.sealed = {}
+        self.sealed_text = {}
 
     def link(self):
         # An uninstantiated library has calls such as spawn[$closure$42]
@@ -286,9 +329,13 @@ class Audit:
             idx = int(prev)
         closures = set(re.findall(r'^def \d+ closure_struct "([^"]+)"', code, re.M))
         current = None
+        body = []
         for line in code.splitlines():
+            if current is not None:
+                body.append(line)
             if line.startswith(('function ', 'main ')):
                 current = line.split('"')[1]
+                body = [line]
                 # Imported stubs can precede their definitions in another unit.
                 if current not in self.units or current not in self.sites:
                     self.units[current] = module
@@ -302,9 +349,15 @@ class Audit:
                     else:
                         require(row.startswith(('ValidationStatement ', 'Return ')), f'unclassified assumption: {row}')
             elif line == 'end':
+                if current in self.sealed and current not in self.sealed_text:
+                    self.sealed_text[current] = body
                 current = None
             elif current is not None:
                 if line.startswith('fnmeta '):
+                    sealed = re.findall(r'"sealed" str "(\w+)"', line)
+                    if sealed:
+                        require(len(sealed) == 1 and sealed[0] in SEALED_ALLOWS, f'malformed sealed descriptor: {line}')
+                        self.sealed[current] = sealed[0]
                     gen = re.search(r'"\$(atomic|local)InvariantGen" ident "(\w+)"', line)
                     if gen:
                         self.generated[current] = gen.groups()
@@ -556,6 +609,36 @@ def inventory(cache, modules, compiler_audit, verbose):
     require('std$sys$linux$sysFutexWait' in audit.origins(f'<{LOCK}Mutex>::withLock'), 'lost imported wait')
     require('Block::assumeResized' in audit.sites['<std$core$ownership$System as std$core$ownership$Allocator>::resize'],
             'missing allocator reconstruction')
+    check_sealed(audit, names)
+
+
+def sealed_digest(lines):
+    # Declaration numbers shift with unrelated edits to the module; the body's own text does not.
+    text = '\n'.join(re.sub(r' def \d+$', '', llvm_name(line)) for line in lines)
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def check_sealed(audit, names):
+    """The sealed runtime interface: each sealed body by name, descriptor and body digest, and its own trust
+    operations inside what its descriptor admits. A new, removed, renamed or edited sealed body fails."""
+    sealed = {}
+    for name, word in audit.sealed.items():
+        require(name in audit.sealed_text, f'sealed body without text: {name}')
+        ops = audit.sites.get(name, Counter())
+        for op in ops:
+            if op.endswith('_invariant') or op == 'indirect call':
+                continue
+            if op == 'assume':
+                require(word == 'file_read', f'{name} is sealed as {word} but holds an assume')
+                continue
+            wire = next((k for k, v in TRUST.items() if v == op), op)
+            require(wire in EFFECT_CLASS, f'{name} is sealed as {word} but holds {op}')
+            require(EFFECT_CLASS[wire] in SEALED_ALLOWS[word] | {'Task'}, f'{name} is sealed as {word} but uses {op}')
+        sealed[names.get(name, name)] = (word, sealed_digest(audit.sealed_text[name]))
+    if PRINT_TABLES:
+        print('SEALED_BODIES = ' + pformat(sealed, width=120, sort_dicts=True))
+    report_diff('sealed body', sealed, SEALED_BODIES, review=PRINT_TABLES)
+    print(f'Sealed runtime interface: {len(sealed)} bodies, {dict(Counter(w for w, _ in sealed.values()))}')
 
 
 # Reviewed per-body identities. Regenerate with --print-tables only after reviewing each change.
@@ -1009,6 +1092,8 @@ LIBRARY_BODIES = {'<std$alloc$alloc$Arena as std$core$ownership$Allocator>::allo
  'std$sys$sha256$sha256UpdateRawWith': {'rawLoadByte': 1},
  'std$sys$sha256$writeWordHex': {'rawStoreByte': 1},
  'std$testing$tempdir$tempDir': {'atomicRmw64': 1}}
+SEALED_BODIES = {}
+
 COMPILER_BODIES = {'callE0Direct': {'threadJoin': 1},
  'compiler$os$os$bufToString': {'rawLoadByte': 1},
  'compiler$os$os$callDirectOneShot': {'atomicStore32': 1, 'rawLoadInt': 5, 'rawStoreInt': 8, 'threadJoin': 1},
