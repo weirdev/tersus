@@ -56,11 +56,12 @@ import mir::analysis::rows { blockTermLine, parseCallTerm, parseRefSteps, termSu
 import mir::analysis::types { TypeDeclInfo, TypeTable, baseNameOf, buildTypeTable, listElement };
 import mir::encode::analysis {
     aliasingOfWithConflicted, candidateModelled, candidatePlaces,
-    definitelyAssigned, intListHas, invariantParents, loopRegions, mutRefParamFnsOf,
+    collectAllocMethodImpls, collectProgramClosureDropDeps,
+    definitelyAssigned, dropDepsOfFnInfo, intListHas, invariantParents, loopRegions, mutRefParamFnsOf,
     predecessorEdges, pushIntMapEntry, resolveRef, swapRefRootTok, validationLivenessWithFlag, worldReadersByMapWithSelected
 };
 import mir::encode::calls {
-    TermInfo, applyIndexInstances, callProof, dedupOperands, entryVariantSteps, proofIndexes
+    TermInfo, applyIndexInstances, callProof, calleeMayAbort, dedupOperands, entryVariantSteps, isGhostFnInfo, proofIndexes
 };
 import mir::encode::checks { buildCallGraph, buildDropByOwner, localTypeOf };
 import mir::encode::composites {
@@ -111,6 +112,7 @@ import mir::encode::variants { variantPredicate };
 import mir::encode::wire {
     ArenaStepsResult,
     BuildState,
+    validatorSymbol,
     EncBlock,
     EncStep,
     LambdaInfo,
@@ -2801,6 +2803,24 @@ fn encodeFunctionWire(
     info: &FnInfo
 ) -> FunctionWireEncoding ~ {
     if !validEncodedFunction(&penv.storage, physical, info) { return badFunctionWire(extra); };
+    if !physical && isGhostFnInfo(penv, info) {
+        let dummyOpaqueG = false;
+        dropDepsG = dropDepsOfFnInfo(&penv.table.decls, &penv.table.variantOwners, &penv.aux.dropByOwner, &penv.aux.closureDropDeps, false, info, false, &mut dummyOpaqueG);
+        if dummyOpaqueG { return badFunctionWire(extra); };
+        for ddG in &dropDepsG {
+            dfiG = fnTableIndex(&penv.functions, ddG);
+            if dfiG < 0 || dfiG >= size(&penv.functions.items) {
+                vSymG = validatorSymbol(&penv.checkToImpl, ddG);
+                dfiG = fnTableIndex(&penv.functions, &vSymG);
+                if (dfiG < 0 || dfiG >= size(&penv.functions.items)) && (penv.inputReaders.contains(ddG) || penv.inputReaders.contains(&vSymG)) {
+                    return badFunctionWire(extra);
+                };
+            };
+            if dfiG >= 0 && dfiG < size(&penv.functions.items) && calleeMayAbort(penv, &get(penv.functions.items, dfiG)) {
+                return badFunctionWire(extra);
+            };
+        };
+    };
     builtCtx = buildScalarContextFrom(prog, penv, &extra, info);
     if !builtCtx.ok { return badFunctionWire(extra); };
     ctx = builtCtx.ctx;
@@ -2940,14 +2960,6 @@ fn encodeScalarFnInfo(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<S
     allFns = if size(&prog.selected) > 0 { buildFnTableWithSelected(&prog.functions, &prog.selected) } else { ownedFns };
     sharedData = buildSharedEnvData(&prog.shared);
     ghostFnSet = buildGhostFnSet(&prog.ghostFns);
-    worldReaders = worldReadersByMapWithSelected(&prog.defs, &sharedData, &allFns, &fnNames, &prog.selected, &ghostFnSet, true);
-    inputReaders = worldReadersByMapWithSelected(&prog.defs, &sharedData, &allFns, &fnNames, &prog.selected, &ghostFnSet, false);
-    callGraph = buildCallGraph(prog, &allFns, &fnNames);
-    baseArena = clone(prog.arena);
-    for node in &extra { baseArena.push(clone(node)); };
-    mutRefParamFns = mutRefParamFnsOf(&baseArena, &storage, &table, &allFns);
-    stubBlankets = buildStubBlanketSpecs(&prog.defs, &allFns);
-    genStructParams = buildGenericStructParams(prog);
     for gi in 0..size(&allFns.items) {
         fi0 = &get(allFns.items, gi);
         gFlag = ((*fi0).meta.defId >= 0 && defIsGhost(&prog.defs, (*fi0).meta.defId)) || HashSet::contains(&ghostFnSet, &(*fi0).name);
@@ -2957,8 +2969,20 @@ fn encodeScalarFnInfo(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<S
         };
         if gFlag { ghostFnSet.insert(clone((*fi0).name)); };
     };
+    dropByOwner = buildDropByOwner(prog);
+    mainInfo = parseFnInfo(&prog.entry);
+    closureDropDeps = collectProgramClosureDropDeps(&table.decls, &table.variantOwners, &dropByOwner, &allFns.items, &mainInfo);
     monoByBase = buildMonoByBase(&fnNames);
     checkToImpl = refineCheckToImplMono(&allFns, &table, &monoByBase, defImplNameForCheckNameMap(&prog.defs));
+    allocMethodImpls = collectAllocMethodImpls(&prog.defs, &table.decls, &table.variantOwners, &dropByOwner, &closureDropDeps, &checkToImpl, &allFns.items);
+    worldReaders = worldReadersByMapWithSelected(&prog.defs, &sharedData, &table.decls, &table.variantOwners, &dropByOwner, &closureDropDeps, &allocMethodImpls, &checkToImpl, &allFns, &fnNames, &prog.selected, &ghostFnSet, true);
+    inputReaders = worldReadersByMapWithSelected(&prog.defs, &sharedData, &table.decls, &table.variantOwners, &dropByOwner, &closureDropDeps, &allocMethodImpls, &checkToImpl, &allFns, &fnNames, &prog.selected, &ghostFnSet, false);
+    callGraph = buildCallGraph(prog, &allFns, &fnNames);
+    baseArena = clone(prog.arena);
+    for node in &extra { baseArena.push(clone(node)); };
+    mutRefParamFns = mutRefParamFnsOf(&baseArena, &storage, &table, &allFns);
+    stubBlankets = buildStubBlanketSpecs(&prog.defs, &allFns);
+    genStructParams = buildGenericStructParams(prog);
     penv = ProgramEnv {
         baseArena: baseArena,
         functions: allFns,
@@ -2978,7 +3002,9 @@ fn encodeScalarFnInfo(prog: &FullProgram, extra: List<AstNode>, rules: HashMap<S
         aux: ProgramEnvAux {
             stubBlankets: stubBlankets,
             genericStructParams: genStructParams,
-            dropByOwner: buildDropByOwner(prog),
+            dropByOwner: dropByOwner,
+            closureDropDeps: closureDropDeps,
+            allocMethodImpls: allocMethodImpls,
             monoByBase: monoByBase
         }
     };

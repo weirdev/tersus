@@ -80,6 +80,10 @@ import mir::analysis::types {
 };
 import mir::copies::keys { copyFind, sameTokens };
 import mir::encode::analysis {
+    addAllocIntrinsicDeps,
+    allocMethodImplsFor,
+    dropDepsOfFnInfo,
+    isDynDropOwnedStmt,
     isSeqPushModelTag,
     isTrapStmt,
     isUncheckedSeqGrowStmt,
@@ -1031,7 +1035,7 @@ fn isGhostFnInfo(penv: &ProgramEnv, info: &FnInfo) -> Bool ~ {
     return HashSet::contains(&penv.ghostFns, &bn);
 };
 fn fnInfoDirectlyAborts(penv: &ProgramEnv, info: &FnInfo) -> Bool ~ {
-    if info.meta.kind = FnKind::ExternFn { return true; };
+    if info.meta.kind = FnKind::ExternFn || info.meta.hasExtern { return true; };
     if isVerifiedStorageCloneHelper(&info.name) { return false; };
     isGhost = isGhostFnInfo(penv, info);
     if isGhost {
@@ -1039,7 +1043,8 @@ fn fnInfoDirectlyAborts(penv: &ProgramEnv, info: &FnInfo) -> Bool ~ {
             n = size(&blk.lines);
             if n > 0 {
                 for i in 0..n - 1 {
-                    if isTrapStmt(get(&blk.lines, i)) { return true; };
+                    line = get(&blk.lines, i);
+                    if isTrapStmt(line) || isDynDropOwnedStmt(line) { return true; };
                 };
             };
         };
@@ -1065,7 +1070,7 @@ fn fnInfoDirectlyAborts(penv: &ProgramEnv, info: &FnInfo) -> Bool ~ {
             };
             for i in 0..n - 1 {
                 line = get(&blk.lines, i);
-                if isTrapStmt(line) || isUncheckedSeqGrowStmt(line) { return true; };
+                if isTrapStmt(line) || isUncheckedSeqGrowStmt(line) || isDynDropOwnedStmt(line) { return true; };
             };
         };
     };
@@ -1073,10 +1078,14 @@ fn fnInfoDirectlyAborts(penv: &ProgramEnv, info: &FnInfo) -> Bool ~ {
 };
 fn calleeMayAbort(penv: &ProgramEnv, callee: &FnInfo) -> Bool ~ {
     // Fast O(1) pre-filter: every aborting fn is in penv.inputReaders.
-    if !HashSet::contains(&penv.inputReaders, &callee.name) { return false; };
+    vSym0 = validatorSymbol(&penv.checkToImpl, &callee.name);
+    if !HashSet::contains(&penv.inputReaders, &callee.name) && !HashSet::contains(&penv.inputReaders, &vSym0) { return false; };
     let seen: HashSet<String> = HashSet::new();
     seen.insertBorrowed(&callee.name);
     let queue: List<String> = [clone(callee.name)];
+    if vSym0 != callee.name && seen.insertBorrowed(&vSym0) {
+        queue.push(vSym0);
+    };
     head = 0;
     limit = size(&penv.functions.items) + 4;
     while head < size(&queue) && head < limit [{ affirm head >= 0; affirm head <= limit; }] ~ {
@@ -1091,18 +1100,46 @@ fn calleeMayAbort(penv: &ProgramEnv, callee: &FnInfo) -> Bool ~ {
         isSimpleClone = isSimpleCloneImpl(penv, info);
         deps = callNamesOf(info);
         for dep in &deps {
-            dfi = fnTableIndex(&penv.functions, dep);
-            skipDep = false;
-            if isCloneHelper {
-                // Verified storage clone helpers only need element Clone::clone checked.
-                skipDep = !isCloneMethodName(dep);
-            } else if (isGhost || isSimpleClone) && dfi >= 0 && dfi < size(&penv.functions.items) {
-                dm = mirModelAttr(&get(penv.functions.items, dfi).meta.attrs);
-                if isSeqPushModelTag(&dm) { skipDep = true; };
+            rac = parseRegionAllocCall(&penv.storage.allocTraitName, dep);
+            if rac.ok {
+                for imp in allocMethodImplsFor(&penv.aux.allocMethodImpls, &rac.method) {
+                    if seen.insertBorrowed(imp) {
+                        queue.push(clone(imp));
+                    };
+                };
+            } else {
+                dfi = fnTableIndex(&penv.functions, dep);
+                skipDep = false;
+                if isCloneHelper {
+                    // Verified storage clone helpers only need element Clone::clone checked.
+                    skipDep = !isCloneMethodName(dep);
+                } else if (isGhost || isSimpleClone) && dfi >= 0 && dfi < size(&penv.functions.items) {
+                    dm = mirModelAttr(&get(penv.functions.items, dfi).meta.attrs);
+                    if isSeqPushModelTag(&dm) { skipDep = true; };
+                };
+                if !skipDep && seen.insertBorrowed(dep) {
+                    queue.push(clone(dep));
+                };
             };
-            if !skipDep && seen.insertBorrowed(dep) {
-                queue.push(clone(dep));
+        };
+        let dummyOpaque = false;
+        dropDeps = dropDepsOfFnInfo(&penv.table.decls, &penv.table.variantOwners, &penv.aux.dropByOwner, &penv.aux.closureDropDeps, false, info, !isGhost, &mut dummyOpaque);
+        if dummyOpaque { return true; };
+        for dd in &dropDeps {
+            if seen.insertBorrowed(dd) {
+                queue.push(clone(dd));
             };
+        };
+        let allocDeps: List<String> = [];
+        dAi = addAllocIntrinsicDeps(&penv.aux.allocMethodImpls, info, &mut allocDeps);
+        for ad in &allocDeps {
+            if seen.insertBorrowed(ad) {
+                queue.push(clone(ad));
+            };
+        };
+        implSym = validatorSymbol(&penv.checkToImpl, &(*info).name);
+        if implSym != (*info).name && seen.insertBorrowed(&implSym) {
+            queue.push(implSym);
         };
         if !isCloneHelper {
             for target in &(*info).meta.dispatchTargets {
@@ -2506,7 +2543,7 @@ fn conversionWitnessFor(
     conv: &FnConversion,
     sig: FnValueSigResult
 ) -> WitnessResult ~ {
-    if callee.meta.kind = FnKind::ExternFn || callee.meta.kind = FnKind::TraitStub || (mayDivergeFn(base, &sig.extra, callee) && !(conv.isBoxed && closureModeConsumes(conv.mode))) {
+    if callee.meta.kind = FnKind::ExternFn || callee.meta.hasExtern || callee.meta.kind = FnKind::TraitStub || (mayDivergeFn(base, &sig.extra, callee) && !(conv.isBoxed && closureModeConsumes(conv.mode))) {
         return badWitness(sig.extra);
     };
     if size(&callee.sizeParams) != 0 || size(&callee.typeParams) != 0 {
@@ -3429,8 +3466,8 @@ fn addHeldPost(
     };
 };
 struct ReaderTagStep { pub ok: Bool, pub argRefs: List<ValueRef>, pub state: BuildState };
-fn maybeTagReaderCall(penv: &ProgramEnv, calleeName: &String, argRefs: List<ValueRef>, state: BuildState) -> ReaderTagStep ~ {
-    if !penv.readers.contains(calleeName) {
+fn maybeTagReaderCall(penv: &ProgramEnv, calleeName: &String, vSym: &String, argRefs: List<ValueRef>, state: BuildState) -> ReaderTagStep ~ {
+    if !penv.readers.contains(calleeName) && !penv.readers.contains(vSym) {
         return ReaderTagStep { ok: true, argRefs: argRefs, state: state };
     };
     tag = fresh(state);
@@ -3699,7 +3736,7 @@ fn directCall(
     stCall = exactEqRes.state;
     vSym = validatorSymbol(&penv.checkToImpl, &callee.name);
     namedId = internSymbol(ValidatorSymbol::Call { name: vSym.asStr() }, &mut stCall);
-    tagged = maybeTagReaderCall(penv, &callee.name, snapRefs, stCall);
+    tagged = maybeTagReaderCall(penv, &callee.name, &vSym, snapRefs, stCall);
     if !tagged.ok { return badCallProof(expExtra, tagged.state); };
     argRefs = tagged.argRefs;
     afterCall = tagged.state;
