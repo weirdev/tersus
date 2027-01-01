@@ -2,9 +2,14 @@ import std::core::types { Option };
 import std::set::set { HashSet };
 
 import data::ast::ast { AstNode, AstOptTermination, AstStatement, AstTermination };
-import data::codec::codec { Lifetime, Token, Type, wordKindName };
+import data::codec::codec { Lifetime, Size, Token, Type, wordKindWire };
 
-import mir::abi::nativecalls { NativeMode };
+import mir::abi::nativecalls {
+    NativeMode,
+    isSupportedNativeBoundaryValueType,
+    isSystemListIntType,
+    sameBoundaryType
+};
 
 struct SelectedParam {
     pub local: Int,
@@ -57,40 +62,86 @@ fn selWordTok(text: String) -> Token ~ {
     return Token { text: text, quoted: false };
 };
 
+fn selQuotedTok(text: String) -> Token ~ {
+    return Token { text: text, quoted: true };
+};
+
 fn sameNativeMode(a: &NativeMode, b: &NativeMode) -> Bool ~ {
     if (*a) is NativeMode::Owned { return (*b) is NativeMode::Owned; };
     if (*a) is NativeMode::Shared { return (*b) is NativeMode::Shared; };
     return (*b) is NativeMode::Update;
 };
 
-fn isSelectedScalarType(ty: &Type) -> Bool ~ {
-    return (*ty) is Type::TInt || (*ty) is Type::TBool || (*ty) is Type::TByte || (*ty) is Type::TWord;
+fn isSelectedBoundaryType(ty: &Type) -> Bool ~ {
+    return isSupportedNativeBoundaryValueType(ty);
+};
+
+fn selectedTypeTokensInto(ty: &Type, out: &mut List<Token>) -> Int writes(out) ~ {
+    if (*ty) is Type::TInt { out.push(selWordTok(String::fromStr("int"))); return 0; };
+    if (*ty) is Type::TBool { out.push(selWordTok(String::fromStr("bool"))); return 0; };
+    if (*ty) is Type::TByte { out.push(selWordTok(String::fromStr("byte"))); return 0; };
+    if (*ty) is Type::TWord {
+        out.push(selWordTok(wordKindWire(((*ty) as Type::TWord).kind).toString()));
+        return 0;
+    };
+    if (*ty) is Type::TAddr {
+        out.push(selWordTok(String::fromStr("addr")));
+        return selectedTypeTokensInto(Box::unbox(((*ty) as Type::TAddr).inner), out);
+    };
+    if (*ty) is Type::TTuple {
+        es = &((*ty) as Type::TTuple).elems;
+        out.push(selWordTok(String::fromStr("tuple")));
+        out.push(selWordTok(String::fromInt(size(es))));
+        for i in 0..size(es) {
+            d = selectedTypeTokensInto(&get(*es, i), out);
+        };
+        return 0;
+    };
+    if (*ty) is Type::TArray {
+        arr = (*ty) as Type::TArray;
+        if arr.size is Size::SConst {
+            out.push(selWordTok(String::fromStr("array")));
+            d = selectedTypeTokensInto(Box::unbox(arr.elem), out);
+            out.push(selWordTok(String::fromStr("c")));
+            out.push(selWordTok(String::fromInt((arr.size as Size::SConst).n)));
+        };
+        return 0;
+    };
+    if isSystemListIntType(ty) {
+        out.push(selWordTok(String::fromStr("named")));
+        out.push(selQuotedTok(String::fromStr("std$core$types$List")));
+        out.push(selWordTok(String::fromStr("2")));
+        out.push(selWordTok(String::fromStr("type")));
+        out.push(selWordTok(String::fromStr("int")));
+        out.push(selWordTok(String::fromStr("region")));
+        out.push(selWordTok(String::fromStr("rsys")));
+        return 0;
+    };
+    return 0;
 };
 
 fn selectedScalarTokens(ty: &Type) -> List<Token> ~ {
-    if (*ty) is Type::TInt { return [selWordTok(String::fromStr("int"))]; };
-    if (*ty) is Type::TBool { return [selWordTok(String::fromStr("bool"))]; };
-    if (*ty) is Type::TByte { return [selWordTok(String::fromStr("byte"))]; };
-    if (*ty) is Type::TWord {
-        return [selWordTok(wordKindName(((*ty) as Type::TWord).kind).toString())];
-    };
-    return [];
+    let out: List<Token> = [];
+    d = selectedTypeTokensInto(ty, &mut out);
+    return out;
 };
 
 fn selectedResultTokens(ty: &Type) -> List<Token> ~ {
+    let out: List<Token> = [];
     if (*ty) is Type::TRef {
         inner = Box::unbox(((*ty) as Type::TRef).inner);
-        out = [selWordTok(String::fromStr("ref"))];
-        for t in selectedScalarTokens(inner) { out.push(clone(t)); };
+        out.push(selWordTok(String::fromStr("ref")));
+        d = selectedTypeTokensInto(inner, &mut out);
         return out;
     };
     if (*ty) is Type::TMutRef {
         inner = Box::unbox(((*ty) as Type::TMutRef).inner);
-        out = [selWordTok(String::fromStr("mutref"))];
-        for t in selectedScalarTokens(inner) { out.push(clone(t)); };
+        out.push(selWordTok(String::fromStr("mutref")));
+        d = selectedTypeTokensInto(inner, &mut out);
         return out;
     };
-    return selectedScalarTokens(ty);
+    d = selectedTypeTokensInto(ty, &mut out);
+    return out;
 };
 
 fn selectedFnType(s: &SelectedBinding) -> Type ~ {
@@ -131,7 +182,7 @@ fn selectedMayDiverge(arena: &List<AstNode>, s: &SelectedBinding) -> Bool ~ {
 
 fn validSelectedResult(params: &List<SelectedParam>, result: &Type, origins: &List<Int>) -> Bool ~ {
     if !((*result) is Type::TRef) && !((*result) is Type::TMutRef) {
-        return isSelectedScalarType(result) && size(origins) = 0;
+        return isSelectedBoundaryType(result) && size(origins) = 0;
     };
     if size(origins) != 1 { return false; };
     slot = get(origins, 0);
@@ -141,13 +192,13 @@ fn validSelectedResult(params: &List<SelectedParam>, result: &Type, origins: &Li
         ref = (*result) as Type::TRef;
         if !(ref.lt is Lifetime::LScoped) { return false; };
         if !(param.mode is NativeMode::Shared) && !(param.mode is NativeMode::Update) { return false; };
-        return isSelectedScalarType(Box::unbox(ref.inner)) && Box::unbox(ref.inner) = param.ty;
+        return isSelectedBoundaryType(Box::unbox(ref.inner)) && sameBoundaryType(Box::unbox(ref.inner), &param.ty);
     };
     if (*result) is Type::TMutRef {
         ref = (*result) as Type::TMutRef;
         if !(ref.lt is Lifetime::LScoped) { return false; };
         if !(param.mode is NativeMode::Update) { return false; };
-        return isSelectedScalarType(Box::unbox(ref.inner)) && Box::unbox(ref.inner) = param.ty;
+        return isSelectedBoundaryType(Box::unbox(ref.inner)) && sameBoundaryType(Box::unbox(ref.inner), &param.ty);
     };
     return false;
 };
@@ -161,7 +212,7 @@ fn validSelectedBindingShape(s: &SelectedBinding) -> Bool ~ {
     for p in &s.params {
         if p.local <= 0 || seenLocals.contains(&p.local) { return false; };
         if size(&p.name.bytes) = 0 || p.name.eqStr("return") || seenNames.contains(&p.name) { return false; };
-        if !isSelectedScalarType(&p.ty) { return false; };
+        if !isSelectedBoundaryType(&p.ty) { return false; };
         seenLocals.insert(p.local);
         seenNames.insert(clone(p.name));
     };
