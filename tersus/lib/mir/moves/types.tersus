@@ -502,6 +502,129 @@ fn holdsDropDecl(mp: &MoveProgram, drops: &HashSet<String>, seen: HashSet<String
 fn holdsDrop(mp: &MoveProgram, drops: &HashSet<String>, ty: &List<Token>) -> Bool ~ {
     return holdsDropGo(mp, drops, HashSet::new(), ty);
 };
+// The constructor of a type, classified once for the conditional Drop evidence walk
+enum TyTag { Leaf, Param, Permission, Proj, Array, Tuple, Uninit, Named, Variant, Unknown };
+impl Clone for TyTag { };
+impl Copy for TyTag { };
+fn tyTagAt(ty: &List<Token>, at: Int) -> TyTag ~ {
+    if at < 0 || at >= size(ty) || get(ty, at).quoted { return TyTag::Unknown; };
+    tag = textStrAt(ty, at);
+    if isNonLinearLeafTag(tag) || isClosureTypeTag(tag) { return TyTag::Leaf; };
+    if tag.same("param") { return TyTag::Param; };
+    if tag.same("block") || tag.same("blockr") { return TyTag::Permission; };
+    if tag.same("proj") { return TyTag::Proj; };
+    if tag.same("array") { return TyTag::Array; };
+    if tag.same("tuple") { return TyTag::Tuple; };
+    if tag.same("uninit") { return TyTag::Uninit; };
+    if tag.same("named") { return TyTag::Named; };
+    if tag.same("variant") { return TyTag::Variant; };
+    return TyTag::Unknown;
+};
+// Unconditional: the owner has no conditional Drop. Selected: its custom drop may run. Absent: a Drop slot has no
+// evidence, so the whole value must be consumed. Malformed and Recursive are explicit errors: the evidence is missing
+// or ill-formed, or it depends on itself.
+enum DropVerdict { Unconditional, Selected, Absent, Malformed, Recursive };
+impl Clone for DropVerdict { };
+impl Copy for DropVerdict { };
+
+fn dropVerdictFault(v: DropVerdict) -> Bool ~ { return v is DropVerdict::Malformed || v is DropVerdict::Recursive; };
+fn joinDropVerdict(a: DropVerdict, b: DropVerdict) -> DropVerdict ~ {
+    if dropVerdictFault(a) { return a; };
+    if dropVerdictFault(b) || b is DropVerdict::Absent { return b; };
+    return a;
+};
+// The owner definition of the conditional Drop family of the named (or else variant) type at `at`, or -1
+fn dropFamilyDefAt(mp: &MoveProgram, ty: &List<Token>, at: Int, named: Bool) -> Int ~ {
+    if !mp.hasDropFamilies { return 0 - 1; };
+    name = textStrAt(ty, at +| 1);
+    did = mp.typeDefIds.lookup(&name, 0 - 1);
+    if !named {
+        own = ownerOfStr(mp, name);
+        base = baseNameOf(&own);
+        did = mp.typeDefIds.lookup(&base, 0 - 1);
+    };
+    if did >= 0 && mp.dropFamilies.contains(&did) { return did; };
+    return 0 - 1;
+};
+// Whether a value of the type may be dropped, from typed evidence only. `seen` holds the declarations and family
+// instances being decided on the current path; meeting one again is Recursive, never assumed droppable.
+fn dropEvidenceGo(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, seen: &mut HashSet<String>, ty: &List<Token>) -> DropVerdict writes(seen) ~ {
+    if size(ty) = 0 || typeEnd(ty, 0) != size(ty) { return DropVerdict::Malformed; };
+    t = tyTagAt(ty, 0);
+    match t {
+        TyTag::Leaf => { return DropVerdict::Selected; },
+        TyTag::Param => {
+            if isLinearParam(linearTypes, textStrAt(ty, 1)) { return DropVerdict::Absent; };
+            return DropVerdict::Selected;
+        },
+        // A projection carries no Drop evidence in MIR.
+        TyTag::Permission | TyTag::Proj => { return DropVerdict::Absent; },
+        TyTag::Array => {
+            elem = sliceTokens(ty, 1, typeEnd(ty, 1));
+            return dropEvidenceGo(mp, linearTypes, drops, seen, &elem);
+        },
+        TyTag::Tuple => {
+            out = DropVerdict::Selected;
+            for et in tupleElementTypes(ty) { out = joinDropVerdict(out, dropEvidenceGo(mp, linearTypes, drops, seen, &et)); };
+            return out;
+        },
+        TyTag::Uninit => {
+            inner = sliceTokens(ty, 1, size(ty));
+            if ownsHeap(mp, &inner) || holdsDrop(mp, drops, &inner) { return DropVerdict::Absent; };
+            return dropEvidenceGo(mp, linearTypes, drops, seen, &inner);
+        },
+        TyTag::Named | TyTag::Variant => { return dropEvidenceNamed(mp, linearTypes, drops, seen, ty, t is TyTag::Named); },
+        TyTag::Unknown => { return DropVerdict::Malformed; },
+    };
+};
+fn dropEvidenceNamed(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, seen: &mut HashSet<String>, ty: &List<Token>, named: Bool) -> DropVerdict writes(seen) ~ {
+    if dropFamilyDefAt(mp, ty, 0, named) >= 0 { return familyDropVerdictAt(mp, linearTypes, drops, seen, ty, 0, named); };
+    inst = if named { instanceNameAt(ty, 0) } else { ownerOfStr(mp, textStrAt(ty, 1)) };
+    base = baseNameOf(&inst);
+    if linearTypes.contains(&base) { return DropVerdict::Absent; };
+    // A custom drop consumes the value itself; its type arguments must still have evidence.
+    custom = drops.contains(&base);
+    di = mp.table.decls.lookupIndex(&inst);
+    if size(&inst.bytes) = 0 || (!custom && di < 0) || (custom && base != inst && mp.instTypeArgs.lookupIndex(&inst) < 0) { return DropVerdict::Malformed; };
+    if seen.contains(&inst) { return DropVerdict::Recursive; };
+    seen.insert(clone(inst));
+    out = DropVerdict::Selected;
+    parts = ownerTypeArgs(mp, &inst);
+    if !custom && di >= 0 { parts = declFieldTypes(mp.table.decls.valueRefAt(di)); };
+    for pt in &parts { out = joinDropVerdict(out, dropEvidenceGo(mp, linearTypes, drops, seen, pt)); };
+    seen.remove(&inst);
+    return out;
+};
+// The verdict for the family instance at `at`, from its slot arguments, never its family's name
+fn familyDropVerdictAt(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, seen: &mut HashSet<String>, ty: &List<Token>, at: Int, named: Bool) -> DropVerdict writes(seen) ~ {
+    did = dropFamilyDefAt(mp, ty, at, named);
+    fi = mp.dropFamilies.lookupIndex(&did);
+    inst = if named { instanceNameAt(ty, at) } else { ownerOfStr(mp, textStrAt(ty, at +| 1)) };
+    key = "?".concatString(&inst);
+    if fi < 0 || size(&inst.bytes) = 0 { return DropVerdict::Malformed; };
+    if seen.contains(&key) { return DropVerdict::Recursive; };
+    targs = if named { namedTypeArgTokensAt(ty, at) } else { ownerTypeArgs(mp, &inst) };
+    if size(&targs) != mp.dropFamilyArity.lookup(&did, 0 - 1) { return DropVerdict::Malformed; };
+    seen.insert(clone(key));
+    out = DropVerdict::Selected;
+    for s in mp.dropFamilies.valueRefAt(fi) {
+        ev = if s >= 0 && s < size(&targs) { dropEvidenceGo(mp, linearTypes, drops, seen, &get(targs, s)) } else { DropVerdict::Malformed };
+        out = joinDropVerdict(out, ev);
+    };
+    seen.remove(&key);
+    return out;
+};
+fn typeDropVerdictAt(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, seen: &mut HashSet<String>, ty: &List<Token>, at: Int) -> DropVerdict writes(seen) ~ {
+    t = tyTagAt(ty, at);
+    named = t is TyTag::Named;
+    if !mp.hasDropFamilies || !(named || t is TyTag::Variant) || dropFamilyDefAt(mp, ty, at, named) < 0 { return DropVerdict::Unconditional; };
+    return familyDropVerdictAt(mp, linearTypes, drops, seen, ty, at, named);
+};
+fn typeDropVerdict(mp: &MoveProgram, linearTypes: &HashSet<String>, drops: &HashSet<String>, ty: &List<Token>) -> DropVerdict ~ {
+    if !mp.hasDropFamilies { return DropVerdict::Unconditional; };
+    let seen: HashSet<String> = HashSet::new();
+    return typeDropVerdictAt(mp, linearTypes, drops, &mut seen, ty, 0);
+};
 fn isNonLinearLeafTag<'a>(tag: Str<'a>) -> Bool ~ {
     return isPrimitiveTypeTag(tag) || isRefTag(tag) || tag.same("lref") || tag.same("lmutref") || tag.same("addr") || tag.same("fn") || tag.same("fnc");
 };

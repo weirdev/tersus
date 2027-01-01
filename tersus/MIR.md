@@ -367,6 +367,25 @@ ordinary row. The fixture synthesizes a second input by adding the suffix
 and removing the nominal Drop mark, then replays both through the direct
 dispatcher.
 
+MirMoves computes a verdict for each instance of a candidate family from its
+typed type arguments, never from the family's name or an instance row. Each
+slot becomes the ordinal of its type binder, so region and lifetime
+arguments cannot shift it. The verdict is `Selected` when every slot's
+argument has Drop evidence. It is `Absent` when one has none: a `?Drop`
+parameter of the checked function, a block, a projection (MIR carries no
+associated-type Drop bound), a nominal linear type, an absent instance, or a
+type reaching one of these through its fields or a custom drop's type
+arguments. It is `Malformed` when the evidence is not well formed: an
+unknown type or field type, a variant whose owner's arguments are unknown,
+an inference variable, or the wrong number of type arguments. It is
+`Recursive` when deciding it needs the verdict itself, through any
+declaration or family on the path. `Malformed` and `Recursive` are errors,
+never assumptions. Until the move sites enforce verdicts, `finishLowered`
+and `check-spawns` refuse every program that has candidates, and report
+malformed metadata as such. `python3 scripts/check_conditional_drop.py
+./tersus` checks the verdicts of named locals in real producer MIR with
+synthesized candidates, four undecidable shapes, and both refusals.
+
 The production transformations are `insertOwnership` and `expandRefWrites` in
 `lib/mir/ownership/`, dispatched by `compiler/backend/` through
 `lib/mir/emit/emit.tersus` (`pass expand`, `pass ownership`, `pass mono-ownership`,
