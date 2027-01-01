@@ -2,7 +2,9 @@ import std::async::block { blockOn };
 import std::core::storage { sliceGetByte };
 import std::env { arg };
 import std::io { Cursor, IoError, IoErrorKind, Write };
+import std::map::map { HashMap };
 import std::process { id };
+import std::set::set { HashSet };
 import std::sys::exit { rtEntryFinish };
 import std::sys::mem {
     threadModeAuto,
@@ -119,6 +121,7 @@ import data::defs::defs {
     langTypeOf,
     modelTypeOf
 };
+import data::meta::meta { FnKind, FnMeta };
 import data::reader::reader { parseAstLines, parseAstStr, tokenizeMir };
 import data::validator::decimal { viParseDecimalStr };
 import data::validator::validator {
@@ -186,13 +189,41 @@ import mir::abi::nativecalls {
     NativeValueShape,
     nativeCallShape
 };
+import mir::analysis::fninfo { FnInfo, parseFnInfo };
+import mir::analysis::liveness { LocalBlockLiveness };
 import mir::analysis::types { TypeTable, buildTypeTable, buildTypeTableFiltered, fieldPaths };
 import mir::copies::keys { sameTokens };
 import mir::encode::lifetimes { parseLifetimeProofOp };
-import mir::full::full { FullBlock, FullRecord, fullAt };
+import mir::full::full { FullBlock, FullFunction, FullRecord, fullAt };
 import mir::full::read { noFull, noFunction };
 import mir::full::write { outputFull, writeFull, writeProgram };
-import mir::moves::base { buildMoveProgram, lookupFieldInType, mayHoldReference, ownerOfStr };
+import mir::moves::base {
+    MoveCache,
+    MoveProgram,
+    Place,
+    buildMoveCache,
+    buildMoveProgram,
+    lookupFieldInType,
+    mayHoldReference,
+    mayHoldThreadHandle,
+    noPos,
+    ownerOfStr,
+    samePlace,
+    samePlaceSet,
+    Step
+};
+import mir::moves::domain {
+    BoundaryHolder,
+    emptyMoveState,
+    FnCx,
+    Loan,
+    loanRows,
+    MoveState,
+    returnedArgumentLoans
+};
+import mir::moves::engine { liveWithDrops, localsDropUses, runBlock, transferGhostPermLoans };
+import mir::moves::engineassign { destinationLoanConflict };
+import mir::moves::enginecalls { needsDestinationLoans, unmergedGhostTransfers };
 import mir::reader::reader { Field, TypeDecl, Variant, ghostProgramAt, programAt, typeDeclDefId };
 import mir::verify::verify { verifyProgram };
 import mir::writer::writer { writeProgramWithGhosts };
@@ -852,6 +883,171 @@ fn hasEncoderFacts(table: &TypeTable, name: &String, expected: Bool) -> Bool ~ {
         table.declHoldsRef.lookup(name, !expected) = expected &&
         table.declHoldsRefStored.lookup(name, !expected) = expected &&
         table.declContainsRefs.lookup(name, !expected) = expected;
+};
+
+fn testCallDestinationLoans(sample: &String) -> Int ~ {
+    src = replaceFirst(sample, String::fromStr("block 0"), String::fromStr("local 2 ghost none block int\nlocal 3 temp none ref int\nlocal 4 temp none ref int\nlocal 5 temp none mutref ref int\nlocal 6 temp none fn 2 mutref ref int ref int int\nblock 0"));
+    parsed = fullAt(tokenizeMirText(&src));
+    if parsed.out is Option::None { return fail(String::fromStr("call loan fixture did not decode")); };
+    prog = (parsed.out as Option::Some).value;
+    mp = buildMoveProgram(&prog);
+    fns = [parseFnInfo(&prog.entry)];
+    info = &get(fns, 0);
+    let names: HashSet<String> = HashSet::new();
+    cache = buildMoveCache(&mp, &names, &names, &names, &fns);
+    let none: HashSet<Int> = HashSet::new();
+    live = clone(none); live.insert(3); live.insert(4);
+    before = emptyMoveState();
+    before.loans.insert(3, Loan { place: Place { root: 2, steps: [] }, mutable: false, pos: noPos() });
+    extraOnly = emptyMoveState();
+    extraOnly.extraLoans.insert(3, [Place { root: 2, steps: [] }]);
+    destOnly = clone(none); destOnly.insert(2);
+    holderOnly = clone(none); holderOnly.insert(3);
+    both = clone(destOnly); both.insert(3);
+    sets = [clone(none), destOnly, holderOnly, both];
+    for state in [emptyMoveState(), clone(before), extraOnly] {
+        snapshot = clone(state);
+        unfiltered = loanRows(&mp, &cache, info, &snapshot);
+        for drops in &sets {
+            snapshot.mayLiveDrop = clone(drops);
+            for successor in &sets {
+                conflict = false;
+                for row in &unfiltered {
+                    if destinationLoanConflict(row, 2, successor, drops, &none, []) { conflict = true; };
+                };
+                if needsDestinationLoans(&snapshot, successor, 2) != conflict {
+                    return fail(String::fromStr("call destination fast path disagrees with the single-holder loan check"));
+                };
+            };
+        };
+    };
+    after = clone(before);
+    after.loans.insert(4, Loan { place: Place { root: 2, steps: [] }, mutable: false, pos: noPos() });
+    rows = loanRows(&mp, &cache, info, &after);
+    receiver = clone(after);
+    transferred = transferGhostPermLoans(&mp, &cache, info, &live, &before, &mut after, [2], 2);
+    if size(&rows) != 2 || size(&transferred) != 1 || !after.extraLoans.contains(3) || after.extraLoans.contains(4) {
+        return fail(String::fromStr("permission transfer did not match the pre-call loans"));
+    };
+    targets = after.extraLoans.lookupRef(3);
+    if size(targets) != 1 || get(*targets, 0).root != 2 || size(&get(*targets, 0).steps) != 0 {
+        return fail(String::fromStr("permission transfer did not point to the whole destination"));
+    };
+    prior = &get(transferred, 0);
+    boundary = [BoundaryHolder { holder: 3, from: [2], places: [clone((*prior).place)] }];
+    merged = unmergedGhostTransfers(clone(transferred), &boundary, false);
+    // Local 5 updates holder 3. Argument 4 can store the very place already borrowed by 3.
+    receiver.loans.insert(5, Loan { place: Place { root: 3, steps: [] }, mutable: true, pos: noPos() });
+    if receiver.extraLoans.size() != 0 { return fail(String::fromStr("unexpected pre-call receiver loans")); };
+    mayMerge = returnedArgumentLoans(&mp, &cache, info, &mut receiver, mirRow("copy 6"), [mirRow("copy 5"), mirRow("copy 4")], [true, true], [true, false]);
+    expected = [Place { root: 3, steps: [] }, Place { root: 2, steps: [] }];
+    if !mayMerge || receiver.extraLoans.size() != 1 || !receiver.extraLoans.contains(3) || !samePlaceSet(receiver.extraLoans.lookupRef(3), &expected) {
+        return fail(String::fromStr("returned arguments lost the coincident receiver loan"));
+    };
+    received = unmergedGhostTransfers(clone(transferred), [], mayMerge);
+    if !destinationLoanConflict(prior, 2, &live, &none, &none, &merged) || !destinationLoanConflict(prior, 2, &live, &none, &none, &received) {
+        return fail(String::fromStr("a coincident stored loan inherited the transfer exemption"));
+    };
+    forwarded = unmergedGhostTransfers(clone(transferred), [], false);
+    for row in &rows {
+        if destinationLoanConflict(row, 2, &live, &none, &none, &forwarded) != (row.refLocal = 4) {
+            return fail(String::fromStr("only the forwarded loan is exempt"));
+        };
+        after.mayLiveDrop.insert(row.refLocal);
+        if !destinationLoanConflict(row, 2, &live, &after.mayLiveDrop, &none, []) || !destinationLoanConflict(row, 2, &none, &after.mayLiveDrop, &none, []) {
+            return fail(String::fromStr("a pending drop keeps the loan live with or without a later use"));
+        };
+        after.mayLiveDrop.remove(&row.refLocal);
+        if !destinationLoanConflict(row, 2, &live, &after.mayLiveDrop, &none, []) || destinationLoanConflict(row, 2, &none, &after.mayLiveDrop, &none, []) {
+            return fail(String::fromStr("discharging a drop must not erase a successor use"));
+        };
+    };
+    projected = clone(get(&transferred, 0));
+    projected.place.steps.push(Step::SSlot);
+    if !destinationLoanConflict(&projected, 2, &live, &none, &none, &transferred) { return fail(String::fromStr("permission transfer exempted a different place")); };
+    return 0;
+};
+fn intSetIs(s: &HashSet<Int>, want: &List<Int>) -> Bool ~ {
+    if s.size() != size(want) { return false; };
+    for w in want { if !s.contains(&w) { return false; }; };
+    return true;
+};
+fn intSetOf(xs: &List<Int>) -> HashSet<Int> ~ {
+    let out: HashSet<Int> = HashSet::new();
+    for x in xs { out.insert(x); };
+    return out;
+};
+// A function without a body, as a call sees it.
+fn calleeOf(like: &FullFunction, header: List<Token>, param: List<Token>) -> FullFunction ~ {
+    return FullFunction {
+        defId: 0 - 1, header: header, meta: FnMeta { kind: FnKind::Fn, ..clone(like.meta) }, spec: clone(like.spec), env: clone(like.env),
+        locals: [FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: param }], loops: [], blocks: []
+    };
+};
+// Whether `holder` borrows `owner` at a point where nothing reads it later, so only a drop can still use it.
+fn borrowedWhileLive(mp: &MoveProgram, cache: &MoveCache, f: &FnInfo, st: &MoveState, owner: &Place, holder: Int) -> Bool ~ {
+    live = liveWithDrops(st, HashSet::new(), 0 - 1);
+    for row in loanRows(mp, cache, f, st) {
+        if row.refLocal = holder && samePlace(&row.place, owner) && live.contains(&holder) { return true; };
+    };
+    return false;
+};
+// `W` keeps a thread handle in block storage and has a destructor, and so does what holds a `W`. `R` holds a reference and
+// `D` nothing borrowed; `N` keeps a handle too but has no destructor.
+fn testDropLiveness(sample: &String) -> Int ~ {
+    types = String::fromStr("def 1 struct \"T\" \"T\" \"\" \"\" \"\" 0 0 -1 -1 -1 \"\" 0 1 0 1 \"lang\" str \"thread\" lang thread\nstruct \"T\" 1 \"id\" int\nstruct \"W\" 1 \"blk\" block named \"T\" 0\nstruct \"L\" 1 \"w\" named \"W\" 0\nstruct \"R\" 1 \"r\" ref int\nstruct \"D\" 1 \"k\" int\nstruct \"N\" 1 \"blk\" block named \"T\" 0\nmain ");
+    locals = String::fromStr("local 1 user some \"x\" int\nlocal 2 temp none named \"T\" 0\nlocal 3 temp none named \"W\" 0\nlocal 4 temp none named \"L\" 0\nlocal 5 temp none named \"R\" 0\nlocal 6 temp none named \"D\" 0\nlocal 7 temp none named \"N\" 0\nlocal 8 temp none mutref named \"W\" 0\nlocal 9 temp none named \"W\" 0\nlocal 10 temp none named \"W\" 0\nlocal 11 temp none int\n");
+    withModel = replaceFirst(sample, String::fromStr("defs 1"), String::fromStr("defs 2"));
+    src = replaceFirst(replaceFirst(&withModel, String::fromStr("main "), &types), String::fromStr("local 1 user some \"x\" int\n"), &locals);
+    parsed = fullAt(tokenizeMirText(&src));
+    if parsed.out is Option::None { return fail(String::fromStr("drop liveness fixture did not decode")); };
+    prog = clone((parsed.out as Option::Some).value);
+    prog.functions.push(calleeOf(&prog.entry, mirRow("function \"mk\" params 1 1 returns some named \"W\" 0 sizeparams 0 typeparams 0 borrowed 0"), mirRow("local 1 temp none named \"T\" 0")));
+    prog.functions.push(calleeOf(&prog.entry, mirRow("function \"pass\" params 1 1 returns some named \"W\" 0 sizeparams 0 typeparams 0 borrowed 0"), mirRow("local 1 temp none named \"W\" 0")));
+    prog.functions.push(calleeOf(&prog.entry, mirRow("function \"finish\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0"), mirRow("local 1 temp none named \"W\" 0")));
+    mp = buildMoveProgram(&prog);
+    f = parseFnInfo(&prog.entry);
+    let none: HashSet<String> = HashSet::new();
+    let drops: HashSet<String> = HashSet::new();
+    for d in [String::fromStr("W"), String::fromStr("R"), String::fromStr("D")] { drops.insert(clone(d)); };
+    cache = buildMoveCache(&mp, &none, &none, &drops, &mp.fns.items);
+    if !intSetIs(localsDropUses(&mp, &cache, &f, intSetOf([]), &drops), [3, 4, 5, 9, 10]) { return fail(String::fromStr("the wrong locals use what they borrow when dropped")); };
+    if !intSetIs(localsDropUses(&mp, &cache, &f, intSetOf([9]), &drops), [3, 4, 5, 10]) { return fail(String::fromStr("a lent local counts as dropped here")); };
+
+    cx = FnCx {
+        copies: HashSet::new(), baseCopies: true, nonCopyLocals: intSetOf([2, 3, 4, 5, 6, 7, 9, 10]), nonLinearGhostLocals: HashSet::new(),
+        ghostSnapUnsafeLocals: HashSet::new(), mayHoldUpdateLocals: HashSet::new(), mayHoldRefLocals: intSetOf([5]), linearTypes: HashSet::new(),
+        drops: clone(drops), dropRefLocals: localsDropUses(&mp, &cache, &f, intSetOf([]), &drops), lent: HashSet::new(), hasDropSelf: false, dropSelf: 0 - 1,
+        isGhostFn: false, defsCount: HashMap::new(), takes: HashSet::new(), allViewLocals: HashSet::new(), fusedCasts: HashSet::new(),
+        fusedProjs: HashSet::new(), ghostOriginLocals: HashSet::new(), consumingBoxBlocks: HashSet::new()
+    };
+    live = LocalBlockLiveness { afters: [], liveOut: HashSet::new() };
+    st = emptyMoveState();
+    let errs: List<String> = [];
+    steps = [
+        (String::fromStr("assign 3 use move 9"), [3]),
+        (String::fromStr("assign 10 use move 3"), [10]),
+        (String::fromStr("assign 11 use const int 0"), [10]),
+        (String::fromStr("scopeend -1 2 10 6"), []),
+    ];
+    for s in &steps {
+        d0 = runBlock(&mp, &cache, &f, &cx, &live, false, &mut st, &mut errs, FullBlock { id: 0, lines: [mirRow(s.0.asStr()), mirRow("return")] });
+        if !intSetIs(&st.mayLiveDrop, &s.1) { return fail(String::fromStr("wrong locals wait for a drop after ").concat(&s.0)); };
+    };
+    // The loan itself: a call that is given a thread borrowing local 1 gives a wrapper that keeps it borrowed until it is
+    // used up, though no later statement reads the wrapper.
+    if mayHoldThreadHandle(&mp, mirRow("named \"W\" 0")) { return fail(String::fromStr("block storage changed what counts as a thread handle")); };
+    calls = emptyMoveState();
+    owner = Place { root: 1, steps: [] };
+    calls.extraLoans.insert(2, [clone(owner)]);
+    d1 = runBlock(&mp, &cache, &f, &cx, &live, false, &mut calls, &mut errs, FullBlock { id: 0, lines: [mirRow("call const fn \"mk\" 1 move 2 3 1")] });
+    if !borrowedWhileLive(&mp, &cache, &f, &calls, &owner, 3) { return fail(String::fromStr("a wrapper lost the loan of the thread it was given")); };
+    // A call that is given the wrapper and gives one back passes the loan on.
+    d2 = runBlock(&mp, &cache, &f, &cx, &live, false, &mut calls, &mut errs, FullBlock { id: 1, lines: [mirRow("call const fn \"pass\" 1 move 3 9 2")] });
+    if borrowedWhileLive(&mp, &cache, &f, &calls, &owner, 3) || !borrowedWhileLive(&mp, &cache, &f, &calls, &owner, 9) { return fail(String::fromStr("a forwarded wrapper lost its loan")); };
+    d3 = runBlock(&mp, &cache, &f, &cx, &live, false, &mut calls, &mut errs, FullBlock { id: 2, lines: [mirRow("call const fn \"finish\" 1 move 9 11 3")] });
+    if borrowedWhileLive(&mp, &cache, &f, &calls, &owner, 9) || calls.mayLiveDrop.size() != 0 { return fail(String::fromStr("a finished wrapper kept its loan")); };
+    return 0;
 };
 
 fn testMoveDeclarations(sample: &String, zFirst: Bool) -> Int ~ {
@@ -1967,7 +2163,12 @@ fn testAll() -> Int ~ {
     wireRc = testWireLoopRoundTrip(&bigDec);
     if wireRc != 0 { return wireRc; };
 
+    rcDl = testDropLiveness(&sampleMir3);
+    if rcDl != 0 { return rcDl; };
+
     // 7. Test std::io::Write MIR printers via Cursor + failing Write error propagation
+    loanRc = testCallDestinationLoans(&sampleMir3);
+    if loanRc != 0 { return loanRc; };
     for zFirst in [true, false] {
         rc = testMoveDeclarations(&sampleMir3, zFirst);
         if rc != 0 { return rc; };

@@ -69,6 +69,7 @@ import mir::moves::base {
     fnTableIndexStr,
     cacheFlagsIndex,
     cachedMayHoldRef,
+    cachedDropsThreadHandle,
     cachedHoldsDrop,
     cachedHasLinearParts,
     cachedRefContents,
@@ -102,6 +103,7 @@ import mir::moves::domain {
     ancestorsOrSelf,
     descendsFrom,
     loansOfState,
+    LoanRow,
     loanRows,
     localKindOf,
     localSource,
@@ -607,13 +609,14 @@ fn transferGhostPermLoans(
     out: &mut MoveState,
     movedLocals: &List<Int>,
     dest: Int
-) -> Int ~ {
+) -> List<LoanRow> ~ {
     hasAny = false;
     for ml in movedLocals {
         mlTy = localTypeRefOr(fnInfo, ml, &mp.intTy);
         if isGhostPermType(mp, mlTy) { hasAny = true; };
     };
-    if !hasAny { return 0; };
+    if !hasAny { return []; };
+    inPlace = [];
     lrows = loanRows(mp, cache, fnInfo, stBefore);
     for ml in movedLocals {
         mlTy = localTypeRefOr(fnInfo, ml, &mp.intTy);
@@ -624,12 +627,13 @@ fn transferGhostPermLoans(
                     if HashSet::contains(liveNow, &row.refLocal) && !row.mutable && row.refLocal != ml && row.refLocal != dest && overlaps(q, &row.place) {
                         dp = Place { root: dest, steps: [] };
                         d0 = pushUniqueExtraLoan(&mut (*out).extraLoans, row.refLocal, dp);
+                        if ml = dest && row.place.root = dest { inPlace.push(clone(row)); };
                     };
                 };
             };
         };
     };
-    return 0;
+    return inPlace;
 };
 fn accessTakeState(
     mp: &MoveProgram,
@@ -1616,6 +1620,29 @@ fn checkScopeEndLiveBorrows(
     return 0;
 };
 
+// The locals whose drop at the end of a scope can use what they borrow: it runs a destructor, and the value holds a
+// reference, or a thread handle, which borrows what its thread uses until it is joined.
+fn localsDropUses(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, lent: &HashSet<Int>, drops: &HashSet<String>) -> HashSet<Int> ~ {
+    let out: HashSet<Int> = HashSet::new();
+    for lid in &fnInfo.localIds {
+        if lid != 0 && !lent.contains(&lid) && !isReferenceLocal(fnInfo, lid) {
+            ty = localTypeRefOr(fnInfo, lid, &mp.intTy);
+            if (cachedMayHoldRef(mp, cache, ty) && cachedHoldsDrop(mp, cache, drops, ty)) || cachedDropsThreadHandle(mp, cache, drops, ty) { out.insert(lid); };
+        };
+    };
+    return out;
+};
+// The locals still in use after a statement: those read later, and those a drop will use, but for the one it gives a value.
+fn liveWithDrops(st: &MoveState, live: &HashSet<Int>, given: Int) -> HashSet<Int> ~ {
+    out = clone(*live);
+    for i in 0..st.mayLiveDrop.size() {
+        if i < st.mayLiveDrop.size() {
+            l = *st.mayLiveDrop.elementRef(i);
+            if l != given { out.insert(l); };
+        };
+    };
+    return out;
+};
 fn runBlock(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -1669,13 +1696,7 @@ fn runBlock(
                         dAsg = assignStmt(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &callArgs, &pos, collectErrs, &mut *st, &mut *errs, block.id, i, d, row, 2, &deferredLiveRefs);
                     };
                 } else {
-                    effLiveA = if i < size(&liveInfo.afters) { clone(get(&liveInfo.afters, i)) } else { clone(liveInfo.liveOut) };
-                    for mli in 0..(*st).mayLiveDrop.size() {
-                        if mli < (*st).mayLiveDrop.size() {
-                            mlv = *(*st).mayLiveDrop.elementRef(mli);
-                            if mlv != d { effLiveA.insert(mlv); };
-                        };
-                    };
+                    effLiveA = if i < size(&liveInfo.afters) { liveWithDrops(&*st, get(&liveInfo.afters, i), d) } else { liveWithDrops(&*st, &liveInfo.liveOut, d) };
                     dAsg = assignStmt(mp, cache, fnInfo, cx0, &effLiveA, &callArgs, &pos, collectErrs, &mut *st, &mut *errs, block.id, i, d, row, 2, &deferredLiveRefs);
                 };
                 if HashSet::contains(&cx0.dropRefLocals, &d) {
@@ -1707,10 +1728,7 @@ fn runBlock(
                         dUpd = updatePlace(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &pos, collectErrs, &mut *st, &mut *errs, root, &pr.steps, row, pr.next);
                     };
                 } else {
-                    effLiveU = if i < size(&liveInfo.afters) { clone(get(&liveInfo.afters, i)) } else { clone(liveInfo.liveOut) };
-                    for mli in 0..(*st).mayLiveDrop.size() {
-                        if mli < (*st).mayLiveDrop.size() { effLiveU.insert(*(*st).mayLiveDrop.elementRef(mli)); };
-                    };
+                    effLiveU = if i < size(&liveInfo.afters) { liveWithDrops(&*st, get(&liveInfo.afters, i), 0 - 1) } else { liveWithDrops(&*st, &liveInfo.liveOut, 0 - 1) };
                     dUpd = updatePlace(mp, cache, fnInfo, cx0, &effLiveU, &pos, collectErrs, &mut *st, &mut *errs, root, &pr.steps, row, pr.next);
                 };
             } else if wordIs(row, 0, "scopeend") {
@@ -1784,13 +1802,10 @@ fn runBlock(
     };
 
     if (*st).mayLiveDrop.size() = 0 {
-        dTrm1 = checkTerminator(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &pos, collectErrs, &mut *st, &mut *errs, block.id, term, &deferredLiveRefs);
+        dTrm1 = checkTerminator(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &pos, collectErrs, &mut *st, &mut *errs, block.id, term, &deferredLiveRefs, &liveInfo.liveOut);
     } else {
-        effLiveT = clone(liveInfo.liveOut);
-        for mli in 0..(*st).mayLiveDrop.size() {
-            if mli < (*st).mayLiveDrop.size() { effLiveT.insert(*(*st).mayLiveDrop.elementRef(mli)); };
-        };
-        dTrm2 = checkTerminator(mp, cache, fnInfo, cx0, &effLiveT, &pos, collectErrs, &mut *st, &mut *errs, block.id, term, &deferredLiveRefs);
+        effLiveT = liveWithDrops(&*st, &liveInfo.liveOut, 0 - 1);
+        dTrm2 = checkTerminator(mp, cache, fnInfo, cx0, &effLiveT, &pos, collectErrs, &mut *st, &mut *errs, block.id, term, &deferredLiveRefs, &liveInfo.liveOut);
     };
     if wordIs(term, 0, "call") {
         ct0 = parseCallTerm(term);
@@ -2385,19 +2400,7 @@ fn checkFunction(
             };
         };
     };
-    let dropRefLocals: HashSet<Int> = HashSet::new();
-    for li in 0..size(&fnInfo.localIds) {
-        lid = get(&fnInfo.localIds, li);
-        if lid != 0 && !HashSet::contains(&lent, &lid) && !isReferenceLocal(fnInfo, lid) && HashSet::contains(&mayHoldRefLocals, &lid) {
-            lIdx2 = fnInfo.locals.lookupIndex(&lid);
-            if lIdx2 >= 0 {
-                lTy2 = &(*fnInfo.locals.valueRefAt(lIdx2)).ty;
-                if cachedHoldsDrop(mp, cache, drops, lTy2) {
-                    dropRefLocals.insert(lid);
-                };
-            };
-        };
-    };
+    dropRefLocals = localsDropUses(mp, cache, fnInfo, &lent, drops);
     cx = FnCx {
         copies: clone(copies),
         baseCopies: baseCopies,

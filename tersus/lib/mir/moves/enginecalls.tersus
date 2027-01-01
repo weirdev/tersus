@@ -42,6 +42,7 @@ import mir::moves::base {
     cachedHasLinearParts,
     cachedRefFieldNamesIndex,
     cachedMayHoldThreadHandle,
+    cachedDropsThreadHandle,
     cachedHoldsPermRefs,
     localTypeRefOr,
     placeTypeOf
@@ -66,6 +67,7 @@ import mir::moves::domain {
     ancestorsOrSelf,
     loansOfState,
     mutableHolderLoan,
+    LoanRow,
     loanRows,
     loanPlacesOf,
     lentArguments,
@@ -112,7 +114,12 @@ import mir::moves::engine {
     take1Err,
     transferGhostPermLoans
 };
-import mir::moves::engineassign { readOutLoanRule, readOutParents, setExtrasIn };
+import mir::moves::engineassign {
+    destinationLoanErrors,
+    readOutLoanRule,
+    readOutParents,
+    setExtrasIn
+};
 import mir::moves::operands { AccessItem, refStepConst };
 import mir::moves::types {
     isCopyType,
@@ -363,7 +370,7 @@ fn callApplyResultState(
             for i in 1..size(&resultPlaces) { more.push(clone(get(&resultPlaces, i))); };
             dEx = setExtrasIn(&mut (*st).extraLoans, dest, more);
             (*st).loans.insert(dest, Loan { place: p0, mutable: isMutRef(resultType), pos: clone(pos) });
-        } else if cachedMayHoldRef(mp, cache, resultType) || size(declared) > 0 || cachedMayHoldThreadHandle(mp, cache, resultType) || isLinearFutureOutputProjType(mp, resultType) {
+        } else if cachedMayHoldRef(mp, cache, resultType) || size(declared) > 0 || cachedMayHoldThreadHandle(mp, cache, resultType) || isLinearFutureOutputProjType(mp, resultType) || cachedDropsThreadHandle(mp, cache, &cx.drops, resultType) {
             (*st).loans.remove(&dest); (*st).extraLoans.insert(dest, clone(resultPlaces));
         } else {
             (*st).loans.remove(&dest); (*st).extraLoans.remove(&dest);
@@ -733,11 +740,14 @@ fn computeCallSources(
     calleeOp: &List<Token>,
     args: &List<List<Token>>,
     lent: &List<Bool>,
-    resultType: &List<Token>
+    resultType: &List<Token>,
+    drops: &HashSet<String>
 ) -> CallSourcesRes ~ {
     declared = resultFromArgs(mp, cache, fnInfo, stPrime, calleeOp, args, resultType);
     isPollCall = HashSet::contains(&mp.futurePollBoundCalls, callNameEarly) || HashSet::contains(&mp.futurePollFns, callNameEarly);
     defaultSources = [];
+    // A wrapper that joins its thread when it is dropped borrows, as a bare handle does, what the call was given.
+    givesDropHandle = cachedDropsThreadHandle(mp, cache, drops, resultType);
     nDef = size(args);
     if size(lent) < nDef { nDef = size(lent); };
     if isPollCall && nDef >= 1 {
@@ -746,7 +756,7 @@ fn computeCallSources(
         ol0 = operandLocalTok(a0Op);
         if ol0 is Option::Some {
             arg0Ty = localTypeRefOr(fnInfo, (ol0 as Option::Some).value, &mp.intTy);
-            if b0 || cachedMayHoldRef(mp, cache, arg0Ty) || cachedMayHoldThreadHandle(mp, cache, arg0Ty) || (wordIs(arg0Ty, 0, "param") && HashSet::contains(&mp.boundCalls, callNameEarly)) {
+            if b0 || cachedMayHoldRef(mp, cache, arg0Ty) || cachedMayHoldThreadHandle(mp, cache, arg0Ty) || (givesDropHandle && cachedDropsThreadHandle(mp, cache, drops, arg0Ty)) || (wordIs(arg0Ty, 0, "param") && HashSet::contains(&mp.boundCalls, callNameEarly)) {
                 defaultSources.push(SourceArg { op: clone(a0Op), borrowed: b0, throughOnly: false, throughFields: [], carriedOnly: true });
             };
         };
@@ -757,7 +767,7 @@ fn computeCallSources(
             ol = operandLocalTok(aOp);
             if (ol is Option::Some) {
                 argTy = localTypeRefOr(fnInfo, (ol as Option::Some).value, &mp.intTy);
-                if b || cachedMayHoldRef(mp, cache, argTy) || cachedMayHoldThreadHandle(mp, cache, argTy) || (wordIs(argTy, 0, "param") && HashSet::contains(&mp.boundCalls, callNameEarly)) {
+                if b || cachedMayHoldRef(mp, cache, argTy) || cachedMayHoldThreadHandle(mp, cache, argTy) || (givesDropHandle && cachedDropsThreadHandle(mp, cache, drops, argTy)) || (wordIs(argTy, 0, "param") && HashSet::contains(&mp.boundCalls, callNameEarly)) {
                     defaultSources.push(SourceArg { op: clone(aOp), borrowed: b, throughOnly: false, throughFields: [], carriedOnly: false });
                 };
             };
@@ -765,7 +775,7 @@ fn computeCallSources(
     };
     sources = [];
     for da in &declared { sources.push(clone(da)); };
-    if (size(&declared) = 0 && (cachedMayHoldRef(mp, cache, resultType) || cachedMayHoldThreadHandle(mp, cache, resultType) || isLinearFutureOutputProjType(mp, resultType))) || cachedHoldsPermRefs(mp, cache, resultType) {
+    if (size(&declared) = 0 && (givesDropHandle || cachedMayHoldRef(mp, cache, resultType) || cachedMayHoldThreadHandle(mp, cache, resultType) || isLinearFutureOutputProjType(mp, resultType))) || cachedHoldsPermRefs(mp, cache, resultType) {
         for ds in &defaultSources { sources.push(clone(ds)); };
     };
     return CallSourcesRes { declared: declared, sources: sources };
@@ -779,6 +789,20 @@ fn markForwardedPackIn(moved: &mut HashMap<String, MovedEntry>, pk: &String) -> 
     };
     return 0;
 };
+fn unmergedGhostTransfers(transferred: List<LoanRow>, boundary: &List<BoundaryHolder>, receivedLoans: Bool) -> List<LoanRow> ~ {
+    // A merged place no longer distinguishes an existing loan from a coincident store by the callee.
+    if receivedLoans { return []; };
+    for bh in boundary { if size(&bh.places) > 0 { return []; }; };
+    return transferred;
+};
+fn hasOtherLiveLocal(live: &HashSet<Int>, dest: Int) -> Bool {
+    return live.size() > 1 || (live.size() = 1 && *live.elementRef(0) != dest);
+};
+fn needsDestinationLoans(st: &MoveState, liveOut: &HashSet<Int>, dest: Int) -> Bool {
+    // Even carried rows start in one of these maps and keep the original holder.
+    if st.loans.size() = 0 && st.extraLoans.size() = 0 { return false; };
+    return hasOtherLiveLocal(liveOut, dest) || hasOtherLiveLocal(&st.mayLiveDrop, dest);
+};
 fn checkCallTerminator(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -791,7 +815,8 @@ fn checkCallTerminator(
     errsOut: &mut List<String>,
     blockId: Int,
     term: &List<Token>,
-    deferredLiveRefs: &HashSet<Int>
+    deferredLiveRefs: &HashSet<Int>,
+    liveOut: &HashSet<Int>
 ) -> Int ~ {
     call = parseCallTerm(term);
     callName0 = knownCallee(&*stIn, &call.calleeOp);
@@ -880,7 +905,7 @@ fn checkCallTerminator(
         let errsF: List<String> = [];
         for a in &accItems { dAsF = accessStep(mp, cache, fnInfo, cx, liveNow, pos, false, true, &call.args, false, &mut *stIn, &mut errsF, a); };
         resultTypeF = localTypeRefOr(fnInfo, call.dest, &mp.intTy);
-        csF = computeCallSources(mp, cache, fnInfo, &*stIn, &callNameEarly, &call.calleeOp, &call.args, &lent, resultTypeF);
+        csF = computeCallSources(mp, cache, fnInfo, &*stIn, &callNameEarly, &call.calleeOp, &call.args, &lent, resultTypeF, &cx.drops);
         declaredF = csF.declared;
         sourcesF = csF.sources;
         for al in &argLocals {
@@ -900,7 +925,7 @@ fn checkCallTerminator(
     for a in &accItems { dAsC = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, true, &call.args, isGhostCallee, &mut *stIn, &mut accErrs, a); };
 
     resultType = localTypeRefOr(fnInfo, call.dest, &mp.intTy);
-    csS = computeCallSources(mp, cache, fnInfo, &*stIn, &callNameEarly, &call.calleeOp, &call.args, &lent, resultType);
+    csS = computeCallSources(mp, cache, fnInfo, &*stIn, &callNameEarly, &call.calleeOp, &call.args, &lent, resultType, &cx.drops);
     declared = csS.declared;
     sources = csS.sources;
 
@@ -956,8 +981,9 @@ fn checkCallTerminator(
             dMs = markForwardedPackIn(&mut (*stIn).moved, &pk);
         };
     };
+    receivedLoans = false;
     if storingCallee(mp, cache, &callName) {
-        dRal = returnedArgumentLoans(mp, cache, fnInfo, &mut *stIn, &call.calleeOp, &call.args, &lent, &updFlags);
+        receivedLoans = returnedArgumentLoans(mp, cache, fnInfo, &mut *stIn, &call.calleeOp, &call.args, &lent, &updFlags);
     };
     dCa = callApplyResultState(mp, cache, fnInfo, cx, pos, &mut *stIn, call.dest, resultType, &declared, &sources, &boundary, &boundaryKeep);
     if isReadOutModel && size(&call.args) >= 1 {
@@ -1054,10 +1080,18 @@ fn checkCallTerminator(
             };
         };
     };
+    // A callee may store a loan in another holder before returning. Ghost transfer adds new roots afterwards.
+    checkDest = collectErrs && size(&accErrs) = 0 && needsDestinationLoans(&*stIn, liveOut, call.dest);
+    rows = if checkDest { loanRows(mp, cache, fnInfo, &*stIn) } else { [] };
+    inPlace = [];
     if isGhostCallee {
         movedCallArgs = [];
         for al in &argLocals { if !al.borrowed { movedCallArgs.push(al.local); }; };
-        dTgpC = transferGhostPermLoans(mp, cache, fnInfo, liveNow, &st, &mut *stIn, &movedCallArgs, call.dest);
+        transferred = transferGhostPermLoans(mp, cache, fnInfo, liveNow, &st, &mut *stIn, &movedCallArgs, call.dest);
+        if checkDest && !isCopyLocal(mp, cache, fnInfo, cx, call.dest) { inPlace = unmergedGhostTransfers(transferred, &boundary, receivedLoans); };
+    };
+    if checkDest {
+        outErrs = appendErrs(outErrs, destinationLoanErrors(fnInfo, pos, call.dest, &rows, liveOut, &(*stIn).mayLiveDrop, deferredLiveRefs, &inPlace));
     };
     for oe in &outErrs { (*errsOut).push(clone(oe)); };
     return 0;
@@ -1181,7 +1215,8 @@ fn checkTerminator(
     errs: &mut List<String>,
     blockId: Int,
     term: &List<Token>,
-    deferredLiveRefs: &HashSet<Int>
+    deferredLiveRefs: &HashSet<Int>,
+    liveOut: &HashSet<Int>
 ) -> Int ~ {
     if wordIs(term, 0, "switch") {
         if !collectErrs { return 0; };
@@ -1193,7 +1228,7 @@ fn checkTerminator(
         return 0;
     };
     if wordIs(term, 0, "call") {
-        return checkCallTerminator(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, &mut *st, &mut *errs, blockId, term, deferredLiveRefs);
+        return checkCallTerminator(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, &mut *st, &mut *errs, blockId, term, deferredLiveRefs, liveOut);
     };
     if wordIs(term, 0, "return") {
         return checkReturnTerminator(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, &*st, &mut *errs);
