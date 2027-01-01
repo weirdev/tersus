@@ -51,9 +51,11 @@ import data::ast::ast {
     AstBounds,
     AstElaborated,
     AstNode,
-    AstProgram
+    AstProgram,
+    pushNode
 };
-import data::reader::reader { nodeConsPair, nodeRefs };
+import data::codec::codec { pushInt, pushName, pushNewLine };
+import data::reader::reader { appendNodeRefs, nodeConsPair, nodeRefs };
 
 // An arena's records reachable from a root, renumbered into the order AstData writes them: each record after the
 // records it refers to, and a list as its end record and then each element (with its records) and its link, last
@@ -245,6 +247,150 @@ fn reorderArenaMapped(nodes: &List<AstNode>, root: Int, stage: String) -> Reorde
 };
 fn reorderArena(nodes: &List<AstNode>, root: Int, stage: String) -> AstProgram ~ {
     return reorderArenaMapped(nodes, root, stage).program;
+};
+struct StreamState { pub buf: String, pub nextId: Int, pub work: List<Int> };
+fn streamEmit(old: &List<AstNode>, st: &mut StreamState, map: &mut List<Int>, id: Int) -> Int writes(st, map) ~ {
+    if id < 0 || id >= size(old) {
+        d0 = (*st).buf.pushStrView("NameEnd");
+        d1 = pushNewLine(&mut (*st).buf);
+        (*st).nextId = (*st).nextId +| 1;
+        return 0;
+    };
+    return streamEmitNode(old, st, map, id, &get(old, id));
+};
+fn streamEmitNode(old: &List<AstNode>, st: &mut StreamState, map: &mut List<Int>, id: Int, node: &AstNode) -> Int writes(st, map) ~ {
+    if node is AstNode::Name {
+        nv = (node as AstNode::Name).value;
+        match nv {
+            AstName::End => {
+                newId = (*st).nextId;
+                d0 = (*st).buf.pushStrView("NameEnd");
+                d1 = pushNewLine(&mut (*st).buf);
+                (*st).nextId = newId +| 1;
+                if id >= 0 && id < size(map) { (*map).set(id, newId); };
+                return 0;
+            },
+            AstName::Part { text: text, tail: tail } => {
+                d0 = streamEmit(old, st, map, tail);
+                newTail = intAtOr(map, tail, tail);
+                newId = (*st).nextId;
+                d1 = (*st).buf.pushStrView("NamePart");
+                d2 = pushName(&mut (*st).buf, text);
+                d3 = pushInt(&mut (*st).buf, newTail);
+                d4 = pushNewLine(&mut (*st).buf);
+                (*st).nextId = newId +| 1;
+                if id >= 0 && id < size(map) { (*map).set(id, newId); };
+                return 0;
+            },
+        };
+    };
+    if node is AstNode::Type || node is AstNode::Size || node is AstNode::Region || node is AstNode::Lifetime {
+        newId = (*st).nextId;
+        d0 = pushNode(&mut (*st).buf, node);
+        (*st).nextId = newId +| 1;
+        if id >= 0 && id < size(map) { (*map).set(id, newId); };
+        return 0;
+    };
+    if isListNode(node) { return streamEmitList(old, st, map, id); };
+    mark = size(&(*st).work);
+    w0 = mem::replace(&mut (*st).work, []);
+    (*st).work = appendNodeRefs(node, w0);
+    end = size(&(*st).work);
+    ci = mark;
+    while ci < end [{ affirm ci >= 0; }] ~ {
+        ch = if ci < size(&(*st).work) { get(&(*st).work, ci) } else { 0 - 1 };
+        d0 = streamEmit(old, st, map, ch);
+        if ci < 9223372036854775807 { ci = ci + 1; };
+    };
+    while size(&(*st).work) > mark ~ { (*st).work.pop(); };
+    newNode = remapNode(node, map);
+    newId = (*st).nextId;
+    d1 = pushNode(&mut (*st).buf, &newNode);
+    (*st).nextId = newId +| 1;
+    if id >= 0 && id < size(map) { (*map).set(id, newId); };
+    return 0;
+};
+fn streamEmitList(old: &List<AstNode>, st: &mut StreamState, map: &mut List<Int>, id: Int) -> Int writes(st, map) ~ {
+    mark = size(&(*st).work);
+    endId = id;
+    cur = id;
+    while true ~ {
+        if cur < 0 || cur >= size(old) { break; };
+        nd = &get(old, cur);
+        pr = nodeConsPair(nd);
+        if pr.0 >= 0 {
+            (*st).work.push(pr.0);
+            (*st).work.push(cur);
+            cur = pr.1;
+        } else {
+            if isListNode(nd) { endId = cur; };
+            break;
+        };
+    };
+    endPos = size(&(*st).work);
+    newEnd = (*st).nextId;
+    if endId >= 0 && endId < size(old) {
+        d0 = pushNode(&mut (*st).buf, &get(old, endId));
+    } else {
+        d0 = (*st).buf.pushStrView("NameEnd");
+        d1 = pushNewLine(&mut (*st).buf);
+    };
+    (*st).nextId = newEnd +| 1;
+    if endId >= 0 && endId < size(map) { (*map).set(endId, newEnd); };
+    j = endPos -| 2;
+    while j >= mark && j +| 1 < endPos ~ {
+        elemId = if j >= 0 && j < size(&(*st).work) { get(&(*st).work, j) } else { 0 - 1 };
+        consId = if j +| 1 >= 0 && j +| 1 < size(&(*st).work) { get(&(*st).work, j +| 1) } else { 0 - 1 };
+        d0 = streamEmit(old, st, map, elemId);
+        newId = (*st).nextId;
+        if consId >= 0 && consId < size(old) {
+            remapped = remapNode(&get(old, consId), map);
+            d1 = pushNode(&mut (*st).buf, &remapped);
+        } else {
+            d1 = (*st).buf.pushStrView("NameEnd");
+            d2 = pushNewLine(&mut (*st).buf);
+        };
+        (*st).nextId = newId +| 1;
+        if consId >= 0 && consId < size(map) { (*map).set(consId, newId); };
+        if j < 2 { break; };
+        j = j -| 2;
+    };
+    while size(&(*st).work) > mark ~ { (*st).work.pop(); };
+    return 0;
+};
+// Stream-serialize the sub-AST reachable from `roots` directly to text in exact `reorderArenaFromRoots` order,
+// returning `(text, nodeCount)` without allocating an intermediate `List<AstNode>`, child lists, or name/type clones.
+fn streamAstFromRoots(nodes: &List<AstNode>, roots: &List<Int>, stage: Str<'static>, map: &mut List<Int>) -> (String, Int) writes(map) ~ {
+    n = size(nodes);
+    while size(map) < n ~ { (*map).push(0 - 1); };
+    while size(map) > n ~ { (*map).pop(); };
+    initCap = size(roots) *| 256 +| 128;
+    initBuf = if initCap > 0 { String { bytes: List::withCapacity(initCap) } } else { String::new() };
+    d0 = initBuf.pushStrView("tersus-ast 2 ");
+    d1 = initBuf.pushStrView(stage);
+    d2 = pushNewLine(&mut initBuf);
+    d3 = initBuf.pushStrView("StatementsEnd");
+    d4 = pushNewLine(&mut initBuf);
+    st = StreamState { buf: initBuf, nextId: 1, work: List::withCapacity(256) };
+    tail = 0;
+    ri = size(roots);
+    while ri > 0 [{ affirm ri >= 0; affirm ri <= size(roots); }] shrinks ri {
+        ri = ri - 1;
+        headId = get(roots, ri);
+        d5 = streamEmit(nodes, &mut st, map, headId);
+        mappedHead = intAtOr(map, headId, headId);
+        nextId = st.nextId;
+        d6 = st.buf.pushStrView("StatementsCons");
+        d7 = pushInt(&mut st.buf, mappedHead);
+        d8 = pushInt(&mut st.buf, tail);
+        d9 = pushNewLine(&mut st.buf);
+        st.nextId = nextId +| 1;
+        tail = nextId;
+    };
+    d10 = st.buf.pushStrView("root");
+    d11 = pushInt(&mut st.buf, tail);
+    d12 = pushNewLine(&mut st.buf);
+    return (st.buf, st.nextId);
 };
 fn reorderArenaFromRoots(nodes: &List<AstNode>, roots: &List<Int>, stage: String) -> AstProgram ~ {
     n = size(nodes);

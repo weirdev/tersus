@@ -4,7 +4,7 @@ import std::core::storage { listReplace };
 import std::core::types { Option };
 import std::map { findEntryMap };
 
-import data::arena::arena { reorderArenaFromRoots };
+import data::arena::arena { reorderArenaFromRoots, streamAstFromRoots };
 import data::ast::ast {
     rawInvariantNode,
     rawPatternNode,
@@ -518,7 +518,9 @@ pub fn lowerUnit(out: &mut AstProgram, ifaces: &List<Arc<AstProgram>>, table: &A
     if !u.ok { return noMir(clone(u.msg)); };
     shared = sharedOf(&u.ls, &u.names);
     ud = buildUnitDefs(&u.ls, &u.names, providers);
-    return writeLoweredOutputInCtx(&u.ls, &u.names, &shared, &ud, &u.baseNodes, &u.declared, &u.nested, &u.assumes, &u.assumeTail, boundedFactLines);
+    o = writeLoweredOutputLinesInCtx(&u.ls, &u.names, &shared, &ud, &u.declared, &u.nested, &u.assumes, &u.assumeTail, boundedFactLines);
+    if o.bad { return noMir(String::fromStr("Lowering: a block holds a statement the function does not")); };
+    return MirOut { ok: true, msg: String::new(), lines: o.lines, payload: reorderArenaFromRoots(&u.baseNodes, &o.payloads, String::fromStr("mir")) };
 };
 fn boundedOutLine(n: &String, b: &BoundedRec) -> String ~ {
     line = String::fromStr("bounded ");
@@ -552,7 +554,7 @@ fn taggedQuotedLine<'a>(tag: Str<'a>, n: &String) -> String ~ {
     return line;
 };
 // The joined nodes stay in the caller's region without choosing the output region for lines and payload.
-fn writeLoweredOutputInCtx(ls: &LowSt, names: &List<String>, shared: &SharedEnvs, ud: &UnitDefs, nodes: &List<AstNode>, declared: &List<String>, nested: &List<String>, assumes: &List<Int>, assumeTail: &String, boundedFactLines: &List<String>) -> MirOut ~ {
+fn writeLoweredOutputLinesInCtx(ls: &LowSt, names: &List<String>, shared: &SharedEnvs, ud: &UnitDefs, declared: &List<String>, nested: &List<String>, assumes: &List<Int>, assumeTail: &String, boundedFactLines: &List<String>) -> Out ~ {
     initLines = List::withCapacity(size(&ud.defs) + size(names) * 64 + 64);
     initLines.push(String::fromStr(proofMirHeader()));
     o = Out { lines: initLines, payloads: [], bad: false };
@@ -614,8 +616,7 @@ fn writeLoweredOutputInCtx(ls: &LowSt, names: &List<String>, shared: &SharedEnvs
     };
     dA3 = text.pushStr(assumeTail);
     o = outLine(o, text);
-    if o.bad { return noMir(String::fromStr("Lowering: a block holds a statement the function does not")); };
-    return MirOut { ok: true, msg: String::new(), lines: o.lines, payload: reorderArenaFromRoots(nodes, &o.payloads, String::fromStr("mir")) };
+    return o;
 };
 fn lowerUnitAndPrintReady(u: LoweredUnit, providers: &LangProviders, boundedFactLines: &List<String>, ar: Arena) -> Arena ~ {
     if !u.ok {
@@ -624,28 +625,74 @@ fn lowerUnitAndPrintReady(u: LoweredUnit, providers: &LangProviders, boundedFact
         dNl = "\n".print();
         return ar;
     };
-    ud = buildUnitDefs(&u.ls, &u.names, providers);
+    let sysPayloads: List<Int> = [];
     with ar {
         shared = sharedOf(&u.ls, &u.names);
-        m = writeLoweredOutputInCtx(&u.ls, &u.names, &shared, &ud, &u.baseNodes, &u.declared, &u.nested, &u.assumes, &u.assumeTail, boundedFactLines);
-        if !m.ok {
+        ud = buildUnitDefs(&u.ls, &u.names, providers);
+        o = writeLoweredOutputLinesInCtx(&u.ls, &u.names, &shared, &ud, &u.declared, &u.nested, &u.assumes, &u.assumeTail, boundedFactLines);
+        if o.bad {
+            badMsg = String::fromStr("Lowering: a block holds a statement the function does not");
             d4 = "mir refused ".print();
-            dQ4 = quote(&m.msg).print();
+            dQ4 = quote(&badMsg).print();
             dN4 = "\n".print();
         } else {
-            count = size(m.payload.nodes) + 2;
-            d5 = "mir ".print();
-            d5b = intText(size(m.lines) + 1 +| count).print();
-            d5c = "\n".print();
-            for l in &m.lines { d6 = l.print(); d6b = "\n".print(); };
-            d7 = "data ".print();
-            d7b = intText(count).print();
-            d7c = "\n".print();
-            d7d = printAst(&m.payload);
+            for pid in &o.payloads { sysPayloads.push(pid); };
+            with System {
+                let pmap: List<Int> = List::withCapacity(size(&u.baseNodes));
+                (astText, nodeCount) = streamAstFromRoots(&u.baseNodes, &sysPayloads, "mir", &mut pmap);
+                count = nodeCount +| 2;
+                d5 = "mir ".print();
+                d5b = intText(size(o.lines) +| 1 +| count).print();
+                d5c = "\n".print();
+                for l in &o.lines { d6 = l.print(); d6b = "\n".print(); };
+                d7 = "data ".print();
+                d7b = intText(count).print();
+                d7c = "\n".print();
+                d7d = astText.print();
+            };
         };
     };
     dRst = ar.reset();
     return ar;
+};
+pub struct LoweredMirText { pub ok: Bool, pub header: String, pub lines: String, pub data: String };
+pub fn noMirText(msg: String) -> LoweredMirText ~ { return LoweredMirText { ok: false, header: msg, lines: String::new(), data: String::new() }; };
+pub fn lowerUnitToText(out: &mut AstProgram, ifaces: &List<Arc<AstProgram>>, table: &AstProgram, providers: &LangProviders, unitKey: &String, boundedFactLines: &List<String>, ordinaryFrames: &List<String>, unitMeta: &UnitMeta, ar: Arena, pmap: &mut List<Int>) -> (LoweredMirText, Arena) writes(out, pmap) ~ {
+    u = prepareLoweredUnit(out, ifaces, table, providers, unitKey, ordinaryFrames, unitMeta);
+    if !u.ok { return (noMirText(clone(u.msg)), ar); };
+    ok = false;
+    lineCount = 0;
+    let sysPayloads: List<Int> = [];
+    linesText = String::new();
+    with ar {
+        shared = sharedOf(&u.ls, &u.names);
+        ud = buildUnitDefs(&u.ls, &u.names, providers);
+        o = writeLoweredOutputLinesInCtx(&u.ls, &u.names, &shared, &ud, &u.declared, &u.nested, &u.assumes, &u.assumeTail, boundedFactLines);
+        if !o.bad {
+            ok = true;
+            lineCount = size(o.lines);
+            for pid in &o.payloads { sysPayloads.push(pid); };
+            estBytes = lineCount *| 48 +| 64;
+            buf = if estBytes > 0 { String { bytes: List::withCapacity(estBytes) } } else { String::new() };
+            for l in &o.lines {
+                d3 = buf.pushStr(l);
+                d4 = buf.pushByte(toByte(10));
+            };
+            dCopy = linesText.pushStrView(buf.asStr());
+        };
+    };
+    dRst = ar.reset();
+    if !ok { return (noMirText(String::fromStr("Lowering: a block holds a statement the function does not")), ar); };
+    (astText, nodeCount) = streamAstFromRoots(&u.baseNodes, &sysPayloads, "mir", pmap);
+    count = nodeCount +| 2;
+    totalLines = lineCount +| 1 +| count;
+    hdr = String::fromStr("mir ");
+    d1 = pushIntDigits(&mut hdr, totalLines);
+    d2 = hdr.pushByte(toByte(10));
+    d6 = linesText.pushStrView("data ");
+    d7 = pushIntDigits(&mut linesText, count);
+    d8 = linesText.pushByte(toByte(10));
+    return (LoweredMirText { ok: true, header: hdr, lines: linesText, data: astText }, ar);
 };
 pub fn lowerUnitAndPrint(out: &mut AstProgram, ifaces: &List<Arc<AstProgram>>, table: &AstProgram, providers: &LangProviders, unitKey: &String, boundedFactLines: &List<String>, ordinaryFrames: &List<String>, unitMeta: &UnitMeta, ar: Arena) -> Arena ~ {
     u = prepareLoweredUnit(out, ifaces, table, providers, unitKey, ordinaryFrames, unitMeta);
