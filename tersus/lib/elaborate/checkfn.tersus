@@ -46,7 +46,8 @@ import elaborate::calls {
 };
 import elaborate::checkghost { isGhostFnInSt };
 import elaborate::common::common { TyKind, pushStrLit };
-import elaborate::consteval { ConstVal, emitConstValExpr, emitConstValProof, evalConstExpr };
+import elaborate::consteval { ConstVal, emitConstValExpr, emitConstValProofIn };
+import elaborate::staticquery { StaticQueryStatus, queryConstExpr, sqTypeHasUserDrop };
 import elaborate::core { baseNameOf, checkType, holdsRef, readField, splitVariantName, unrefOf };
 import elaborate::dyn { isDynRefMutTy };
 import elaborate::expr { derefExpr, inferAssignLhs, inferExpected, inferExpr, inferExpectedStr };
@@ -163,121 +164,57 @@ import elaborate::state {
 };
 
 fn typeMayHaveUserDrop(st: &St, t0: Int, depth: Int) -> Bool ~ {
-    if depth > 12 || t0 < 0 { return true; };
-    t = resolve(st, t0);
-    x = tyAt(st, t);
-    if x.kind = TyKind::Param { return true; };
-    if x.kind = TyKind::Array || x.kind = TyKind::Uninit { return typeMayHaveUserDrop(st, nth(&x.args, 0), depth +| 1); };
-    if x.kind = TyKind::Fn {
-        for a in &x.args { if typeMayHaveUserDrop(st, a, depth +| 1) { return true; }; };
-        return false;
-    };
-    shD = storageShape(st, t);
-    if shD.ok {
-        return typeMayHaveUserDrop(st, shD.elem, depth +| 1);
-    };
-    if x.kind = TyKind::Named {
-        if HashSet::contains(&st.drops, &x.name) { return true; };
-        inst = rawInstanceName(st, t);
-        if HashSet::contains(&st.drops, &inst) { return true; };
-        tIdx = st.types.lookupIndex(&x.name);
-        if tIdx >= 0 {
-            csRef = st.types.valueRefAt(tIdx);
-            for ci in 0..size(csRef) {
-                if ci < size(csRef) {
-                    cName = &get(*csRef, ci);
-                    ciIdx = st.ctors.lookupIndex(cName);
-                    if ciIdx >= 0 {
-                        ciRef = st.ctors.valueRefAt(ciIdx);
-                        for fi in 0..size(&(*ciRef).types) { if fi < size(&(*ciRef).types) && typeMayHaveUserDrop(st, get((*ciRef).types, fi), depth +| 1) { return true; }; };
-                    };
-                };
-            };
-        };
-        if size(&x.args) > 0 {
-            for a in &x.args {
-                if !isSize(st, a) && !isRegion(st, a) && typeMayHaveUserDrop(st, a, depth +| 1) { return true; };
-            };
-        };
-        return false;
-    };
-    return false;
+    let seen: HashSet<Int> = HashSet::new();
+    return sqTypeHasUserDrop(st, t0, false, &mut seen);
 };
 
 // Emit a hidden terminating function `$const_init$<name>() -> ty [{ }] [{ affirm return = <val>; <extraEns> }] { return <expr>; }`
 // so `lib/validation/` formally re-proves every compile-time evaluated constant (zero TCB expansion).
 fn emitConstInitFn(st: St, initName: String, cty: Int, exprNode: Int, exprTypes: &List<Int>, cv: &ConstVal, extraEnsIds: &List<Int>) -> St ~ {
-    dP4v4 = emitName(&mut st, clone(initName));
-    fnNameNode = st.nid;
+    fnNameNode = emitName(&mut st, clone(initName));
     noNames = [];
-    dP4v5 = emitNames(&mut st, &noNames);
-    emptyNames = st.nid;
+    emptyNames = emitNames(&mut st, &noNames);
     noTys = [];
-    dP4v6 = emitTypes(&mut st, &noTys);
-    emptyTys = st.nid;
-    dP4v7 = emitType(&mut st, cty);
-    retTyNode = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Signature { value: AstSignature { ts: emptyTys, ret: retTyNode, ss: emptyNames, ps: emptyNames, ws: emptyNames, fs: emptyNames } });
-    sigNode = st.nid;
+    emptyTys = emitTypes(&mut st, &noTys);
+    retTyNode = emitType(&mut st, cty);
+    sigNode = emitIn(&mut st, AstNode::Signature { value: AstSignature { ts: emptyTys, ret: retTyNode, ss: emptyNames, ps: emptyNames, ws: emptyNames, fs: emptyNames } });
     noIns = [];
-    dP4v8 = emitValidations(&mut st, &noIns);
-    emptyIns = st.nid;
+    emptyIns = emitValidations(&mut st, &noIns);
     noProofs = [];
-    dP4v9 = emitProofs(&mut st, &noProofs);
-    emptyExports = st.nid;
+    emptyExports = emitProofs(&mut st, &noProofs);
     ensIds = [];
-    st = emitConstValProof(st, cv);
-    valProof = st.nid;
+    valProof = emitConstValProofIn(&mut st, cv);
     if valProof >= 0 {
-        dP4v10 = emitNameS(&mut st, "return");
-        retTerm = st.nid;
-        dEm9 = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: retTerm } });
-        retProof = st.nid;
-        dEm9 = emitIn(&mut st, AstNode::Builtin { value: AstBuiltin::Rel { r: AstRel::Eq } });
-        relB = st.nid;
-        dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::BuiltinFunct { b: relB } });
-        relBody = st.nid;
+        retTerm = emitNameS(&mut st, "return");
+        retProof = emitIn(&mut st, AstNode::Proof { value: AstProof::ATerm { n: retTerm } });
+        relB = emitIn(&mut st, AstNode::Builtin { value: AstBuiltin::Rel { r: AstRel::Eq } });
+        relBody = emitIn(&mut st, AstNode::Body { value: AstBody::BuiltinFunct { b: relB } });
         pnames = [String::fromStr("a"), String::fromStr("b")];
-        dP4v11 = emitNames(&mut st, &pnames);
-        relPs = st.nid;
-        dP4v12 = emitValidations(&mut st, &noIns);
-        relIns = st.nid;
-        dP4v13 = emitValidations(&mut st, &noIns);
-        relOuts = st.nid;
-        dP4v14 = emitProofs(&mut st, &noProofs);
-        relExports = st.nid;
-        dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: relPs, ins: relIns, outs: relOuts, body: relBody, exports: relExports } });
-        ndEm9 = AstNode::Proof { value: AstProof::CTerm { v: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
-        relHead = st.nid;
+        relPs = emitNames(&mut st, &pnames);
+        relIns = emitValidations(&mut st, &noIns);
+        relOuts = emitValidations(&mut st, &noIns);
+        relExports = emitProofs(&mut st, &noProofs);
+        relFn = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: relPs, ins: relIns, outs: relOuts, body: relBody, exports: relExports } });
+        relHead = emitIn(&mut st, AstNode::Proof { value: AstProof::CTerm { v: relFn } });
         pargs = [retProof, valProof];
-        dP4v15 = emitProofs(&mut st, &pargs);
-        ndEm9 = AstNode::Proof { value: AstProof::FApp { f: relHead, xs: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
-        ndEm9 = AstNode::Validation { value: AstValidation::ProofAssert { p: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
-        ensIds.push(st.nid);
+        pargsId = emitProofs(&mut st, &pargs);
+        fappId = emitIn(&mut st, AstNode::Proof { value: AstProof::FApp { f: relHead, xs: pargsId } });
+        ensIds.push(emitIn(&mut st, AstNode::Validation { value: AstValidation::ProofAssert { p: fappId } }));
     };
     for eid in extraEnsIds { ensIds.push(eid); };
-    dP4v16 = emitValidations(&mut st, &ensIds);
-    outsNode = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
-    noTerm = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Return { e: exprNode } });
-    retStmt = st.nid;
+    outsNode = emitValidations(&mut st, &ensIds);
+    noTerm = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+    retStmt = emitIn(&mut st, AstNode::Statement { value: AstStatement::Return { e: exprNode } });
     bodyStmts = [retStmt];
-    dP4v17 = emitStatements(&mut st, &bodyStmts);
-    bodyNode = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: noTerm, stmts: bodyNode } });
-    bodyRef = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: emptyNames, ins: emptyIns, outs: outsNode, body: bodyRef, exports: emptyExports } });
-    pr4a18 = st.nid; dP4v19 = emitVal(&mut st, pr4a18);
-    fnExpr = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: fnNameNode, e: fnExpr } });
-    assignNode = st.nid;
+    bodyNode = emitStatements(&mut st, &bodyStmts);
+    bodyRef = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: noTerm, stmts: bodyNode } });
+    fnVal = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: emptyNames, ins: emptyIns, outs: outsNode, body: bodyRef, exports: emptyExports } });
+    fnExpr = emitVal(&mut st, fnVal);
+    assignNode = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: fnNameNode, e: fnExpr } });
     st = fnTy(st, [], cty);
-    fnTyId = st.ty;
-    st.fns.insert(initName, fnTyId);
-    allTypes = [];
-    for t in exprTypes { allTypes.push(t); };
-    st.nid = assignNode; stu28 = TE { node: assignNode, types: allTypes }; st.te = stu28;
+    st.fns.insert(initName, st.ty);
+    st.nid = assignNode;
+    st.te = TE { node: assignNode, types: clone(*exprTypes) };
     return st;
 };
 fn checkConstDefItem(st: St, top: Bool, n: Int, tyNode: Int, eNode: Int, isPub: Bool) -> St ~ {
@@ -303,8 +240,8 @@ fn checkConstDefItem(st: St, top: Bool, n: Int, tyNode: Int, eNode: Int, isPub: 
     st = inferExpectedStr(st, "const initializer", cty, eNode, false);
     if st.status != 0 { return st; };
     texpr = takeTE(&mut st);
-    ev = evalConstExpr(&st, texpr.node);
-    if !ev.ok {
+    ev = queryConstExpr(&st, texpr.node);
+    if !(ev.status is StaticQueryStatus::Known) {
         return typeErrorCat(st, catStrS("const ", cname), catStrS(": ", ev.err));
     };
     st = emitConstValExpr(st, &ev.val);
