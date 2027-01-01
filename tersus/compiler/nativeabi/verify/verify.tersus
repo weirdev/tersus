@@ -1,62 +1,72 @@
-// Two-role contract encoding verification (provider + caller) delegating to shared mir::encode::nativeabi.
+// Full D4b.2 contract verification, digest, projection, and manifest reader helpers for integration tests.
+// Delegates directly to mir::nativeabi::contract + mir::encode::nativeabi (identical to E0 op 12).
 // Kept in a dedicated submodule so `compiler` CLI units never import `mir::encode::*`.
 import std::core::storage { listPopValue };
 import std::core::types { Option, Result };
 
-import data::ast::ast { AstNode, AstValidation };
+import data::arena::arena { remapNode };
+import data::ast::ast { AstNode, AstProgram, AstValidation };
+import data::defs::defs { DefEntry };
+import mir::abi::nativecalls { NativeMode };
+import mir::abi::selected { SelectedBinding, SelectedParam };
 import mir::abi::selected { SelectedImport };
 import mir::encode::nativeabi {
-    checkNativeCallerContractEncoding, checkNativeContractEncodingWithExpected, checkNativeProviderContractEncoding
+    checkNativeCallerContractEncoding,
+    checkNativeContractEncodingWithExpected,
+    checkNativeProviderContractEncoding
 };
 import mir::full::handoff { E0DirectUnit };
-import mir::nativeabi::contract { strictBlockClauses, strictNameValue };
-import mir::nativeabi::interfaces {
-    CheckedInterface, NativeProjectionUnit, ProjectedInterface, checkedContractData,
-    computeUnitGraphReaders, makeNativeProjectionUnit, projectNativeInterfaceWithoutEncode
+import mir::nativeabi::contract {
+    CheckedContractData,
+    checkedContractDataSelected,
+    preflightAndSerializeClauses,
+    projectNativeShapeAndSupportSelected,
+    verifySelectedExportAndEncode
 };
+import mir::nativeabi::contract {
+    ContractErr,
+    strictBlockClauses,
+    strictNameValue
+};
+import mir::nativeabi::interfaces {
+    CheckedInterface,
+    ImportExpectation,
+    NativeInterface,
+    NativeProjectionUnit,
+    ProjectedHeaderOut,
+    ProjectedInterface,
+    VerifiedSourceHeaderOut,
+    projectNativeInterfaceHeaderBoxed,
+    toSelectedBinding,
+    verifySourceHeaderSt
+};
+import mir::nativeabi::interfaces { computeUnitGraphReaders, makeNativeProjectionUnit };
+import mir::nativeabi::records { serializeCheckedExportFields };
 
 import compiler::handoff { parsePackageReplyTextWithIface };
+import compiler::nativeabi::store {
+    LoadedNativeExport,
+    PublishInputs,
+    PublishResult,
+    parseCheckedExportRaw,
+    parseShapeSupportWire,
+    publishLibraryArtifact,
+
+    verifyLoadedExportWithE0Bytes
+};
 import compiler::os { Worker, callF0Worker, sha256String };
-
-fn loadNativeProjectionUnitWithSelected<'a, 'b>(
-    w: &Worker,
-    request: &String,
-    pkg: &Str<'a>,
-    modu: &Str<'b>,
-    selected: &List<SelectedImport>
-) -> Result<NativeProjectionUnit, String> ~ {
-    reply = callF0Worker(w, request);
-    if !reply.ok || reply.code != 0 { return Result::Err { error: reply.stderr }; };
-    parsed = parsePackageReplyTextWithIface(&reply.stdout, true);
-    if !parsed.ok { return Result::Err { error: parsed.error }; };
-    rawUnits = parsed.units;
-    let revU: List<E0DirectUnit> = [];
-    while size(&rawUnits) > 0 [{}] shrinks size(&rawUnits) {
-        (rawUnits, u) = listPopValue(rawUnits);
-        revU.push(E0DirectUnit { pkg: u.pkg, modu: u.sub, hasModule: u.hasSub, program: u.program, ifaceLines: u.ifaceLines });
-    };
-    let dirUnits: List<E0DirectUnit> = [];
-    while size(&revU) > 0 [{}] shrinks size(&revU) {
-        (revU, du) = listPopValue(revU);
-        dirUnits.push(du);
-    };
-    wr = computeUnitGraphReaders(&dirUnits, selected, true);
-    ir = computeUnitGraphReaders(&dirUnits, selected, false);
-    for unit in &dirUnits {
-        if unit.pkg.eqStr(pkg) && unit.modu.eqStr(modu) {
-            return Result::Ok { value: makeNativeProjectionUnit(clone(unit), wr, ir) };
-        };
-    };
-    return Result::Err { error: String::fromStr("native interface: F0 did not return the selected unit") };
-};
-
-fn loadNativeProjectionUnit<'a, 'b>(w: &Worker, request: &String, pkg: &Str<'a>, modu: &Str<'b>) -> Result<NativeProjectionUnit, String> ~ {
-    let emptySel: List<SelectedImport> = [];
-    return loadNativeProjectionUnitWithSelected(w, request, pkg, modu, &emptySel);
-};
 
 fn verifyErr<T>(msg: &Str<'static>) -> Result<T, String> ~ {
     return Result::Err { error: "native interface: ".concat(*msg) };
+};
+
+fn checkedToSelectedParams(c: &CheckedInterface) -> List<SelectedParam> ~ {
+    let ps: List<SelectedParam> = [];
+    for p in &c.params {
+        m = if p.mode is NativeMode::Shared { NativeMode::Shared } else if p.mode is NativeMode::Update { NativeMode::Update } else { NativeMode::Owned };
+        ps.push(SelectedParam { local: p.local, name: clone(p.name), ty: clone(p.ty), mode: m, lt: clone(p.lt) });
+    };
+    return ps;
 };
 
 fn checkProviderContractEncoding(
@@ -64,7 +74,8 @@ fn checkProviderContractEncoding(
     expectedReqDefs: &List<String>,
     expectedEnsDefs: &List<String>
 ) -> Result<(), String> ~ {
-    return checkNativeProviderContractEncoding(&c.arena, &c.params, c.requiresNode, c.ensuresNode, expectedReqDefs, expectedEnsDefs);
+    ps = checkedToSelectedParams(c);
+    return checkNativeProviderContractEncoding(&c.arena, &ps, c.requiresNode, c.ensuresNode, expectedReqDefs, expectedEnsDefs);
 };
 
 fn checkCallerContractEncoding(
@@ -72,7 +83,8 @@ fn checkCallerContractEncoding(
     expectedReqDefs: &List<String>,
     expectedEnsDefs: &List<String>
 ) -> Result<(), String> ~ {
-    return checkNativeCallerContractEncoding(&c.arena, &c.params, c.requiresNode, c.ensuresNode, expectedReqDefs, expectedEnsDefs);
+    ps = checkedToSelectedParams(c);
+    return checkNativeCallerContractEncoding(&c.arena, &ps, c.requiresNode, c.ensuresNode, expectedReqDefs, expectedEnsDefs);
 };
 
 fn checkContractEncodingWithExpected(
@@ -80,7 +92,8 @@ fn checkContractEncodingWithExpected(
     expectedReqDefs: &List<String>,
     expectedEnsDefs: &List<String>
 ) -> Result<(), String> ~ {
-    return checkNativeContractEncodingWithExpected(&c.arena, &c.params, c.requiresNode, c.ensuresNode, expectedReqDefs, expectedEnsDefs);
+    ps = checkedToSelectedParams(c);
+    return checkNativeContractEncodingWithExpected(&c.arena, &ps, c.requiresNode, c.ensuresNode, expectedReqDefs, expectedEnsDefs);
 };
 
 fn collectClauseDefNames(arena: &List<AstNode>, clauseIds: &List<Int>) -> Result<List<String>, String> ~ {
@@ -115,11 +128,17 @@ fn checkContractEncoding(c: &CheckedInterface) -> Result<(), String> ~ {
     return checkContractEncodingWithExpected(c, &reqDefNames, &ensDefNames);
 };
 
+fn checkedContractData(c: &CheckedInterface) -> Result<CheckedContractData, String> ~ {
+    sb = toSelectedBinding(c);
+    return checkedContractDataSelected(&c.arena, &sb);
+};
+
 fn checkedDigest(c: &CheckedInterface) -> Result<String, String> ~ {
-    dataRes = checkedContractData(c);
+    sb = toSelectedBinding(c);
+    dataRes = checkedContractDataSelected(&c.arena, &sb);
     if dataRes is Result::Err { return Result::Err { error: (dataRes as Result::Err).error }; };
     data = (dataRes as Result::Ok).value;
-    encRes = checkContractEncodingWithExpected(c, &data.reqDefs, &data.ensDefs);
+    encRes = checkNativeContractEncodingWithExpected(&c.arena, &sb.params, sb.requiresNode, sb.ensuresNode, &data.reqDefs, &data.ensDefs);
     if encRes is Result::Err { return Result::Err { error: (encRes as Result::Err).error }; };
     full = data.headerBytes;
     d = full.pushStr(&data.contractBytes);
@@ -134,16 +153,168 @@ fn checkedFingerprint(c: &CheckedInterface) -> Option<String> ~ {
     return Option::None;
 };
 
+fn verifySourceEntryCorrespondence(source: &AstProgram, d: &DefEntry, checked: &CheckedInterface) -> Result<(), String> ~ {
+    st = ContractErr { ok: true, error: String::new() };
+    vsh = VerifiedSourceHeaderOut { srcParams: [], srcInsNode: -1, srcOutsNode: -1 };
+    dv = verifySourceHeaderSt(&mut st, source, d, checked, &mut vsh);
+    if !st.ok { return Result::Err { error: st.error }; };
+    sb = toSelectedBinding(checked);
+    arena = clone(checked.arena);
+    base = size(&arena);
+    nSrc = size(&source.nodes);
+    let shift: List<Int> = List::withCapacity(nSrc);
+    for k in 0..nSrc { shift.push(base +| k); };
+    for k in 0..nSrc { arena.push(remapNode(clone(*(&get(source.nodes, k))), &shift)); };
+    srcSb = SelectedBinding {
+        declaration: clone(checked.declaration),
+        lifetimeParams: [],
+        outlives: [],
+        structs: [],
+        params: vsh.srcParams,
+        result: clone(checked.result),
+        from: [],
+        writes: [],
+        bindings: [],
+        requiresNode: base +| vsh.srcInsNode,
+        ensuresNode: base +| vsh.srcOutsNode,
+        terminationNode: 0 - 1,
+        readsWorld: false,
+        readsInput: false
+    };
+    sym = String::fromStr("check");
+    rt = String::fromStr("0000000000000000000000000000000000000000000000000000000000000000");
+    vRes = verifySelectedExportAndEncode(&arena, &sb, true, &srcSb, &sym, &rt);
+    if vRes is Result::Err { return Result::Err { error: (vRes as Result::Err).error }; };
+    return Result::Ok { value: () };
+};
+
 fn projectNativeInterface(
     input: &NativeProjectionUnit,
     declaration: &String,
     symbol: &String,
     runtime: &String
 ) -> Result<ProjectedInterface, String> ~ {
-    res = projectNativeInterfaceWithoutEncode(input, declaration, symbol, runtime);
-    if res is Result::Err { return res; };
-    proj = (res as Result::Ok).value;
-    enc = checkContractEncoding(&proj.checked);
-    if enc is Result::Err { return Result::Err { error: (enc as Result::Err).error }; };
-    return Result::Ok { value: proj };
+    hdrRes = projectNativeInterfaceHeaderBoxed(input, declaration, symbol, runtime);
+    if hdrRes is Result::Err { return Result::Err { error: (hdrRes as Result::Err).error }; };
+    ProjectedHeaderOut {
+        checked: checked,
+        srcArena: srcArena,
+        srcParams: srcParams,
+        srcInsNode: srcInsNode,
+        srcOutsNode: srcOutsNode
+    } = Box::unbox((hdrRes as Result::Ok).value);
+    sb = toSelectedBinding(&checked);
+    arena = clone(checked.arena);
+    base = size(&arena);
+    nSrc = size(&srcArena);
+    let shift: List<Int> = List::withCapacity(nSrc);
+    for k in 0..nSrc { shift.push(base +| k); };
+    for k in 0..nSrc { arena.push(remapNode(clone(*(&get(srcArena, k))), &shift)); };
+    srcSb = SelectedBinding {
+        declaration: clone(checked.declaration),
+        lifetimeParams: [],
+        outlives: [],
+        structs: [],
+        params: srcParams,
+        result: clone(checked.result),
+        from: [],
+        writes: [],
+        bindings: [],
+        requiresNode: base +| srcInsNode,
+        ensuresNode: base +| srcOutsNode,
+        terminationNode: 0 - 1,
+        readsWorld: false,
+        readsInput: false
+    };
+    vRes = verifySelectedExportAndEncode(&arena, &sb, true, &srcSb, symbol, runtime);
+    if vRes is Result::Err { return Result::Err { error: (vRes as Result::Err).error }; };
+    vb = (vRes as Result::Ok).value;
+    cFp = sha256String(&vb.checkedBytes);
+    nFp = sha256String(&vb.nativeBytes);
+    if size(&cFp.bytes) != 64 || size(&nFp.bytes) != 64 { return verifyErr("could not hash interface"); };
+    ssRes = parseShapeSupportWire(&vb.shapeSupportWire, declaration);
+    if ssRes is Result::Err { return Result::Err { error: (ssRes as Result::Err).error }; };
+    ss = (ssRes as Result::Ok).value;
+    native = NativeInterface {
+        declaration: clone(*declaration),
+        symbol: clone(*symbol),
+        runtime: clone(*runtime),
+        shape: ss.shape,
+        support: ss.support
+    };
+    exp = ImportExpectation { declaration: clone(*declaration), contractFingerprint: cFp, nativeFingerprint: nFp };
+    return Result::Ok { value: ProjectedInterface { checked: checked, native: native, expectation: exp } };
+};
+
+fn parseAndVerifyCheckedExport(data: &String, expectedRuntimeSha: &String) -> Result<Box<LoadedNativeExport>, String> ~ {
+    rawRes = parseCheckedExportRaw(data, expectedRuntimeSha);
+    let Result::Ok { value: exBox } = rawRes else {
+        return Result::Err { error: (rawRes as Result::Err).error };
+    };
+    ex = Box::unbox(exBox);
+    sb = toSelectedBinding(&ex.checked);
+    vRes = verifySelectedExportAndEncode(&ex.checked.arena, &sb, false, &sb, &ex.native.symbol, expectedRuntimeSha);
+    if vRes is Result::Err {
+        reErr = (vRes as Result::Err).error;
+        return Result::Err { error: "native package reader: checked contract re-verification failed for ".concatString(&ex.checked.declaration).concatStr(": ").concat(&reErr) };
+    };
+    vb = (vRes as Result::Ok).value;
+    chkRes = verifyLoadedExportWithE0Bytes(&ex, &vb.checkedBytes, &vb.nativeBytes, &vb.shapeSupportWire);
+    if chkRes is Result::Err { return Result::Err { error: (chkRes as Result::Err).error }; };
+    ex.native.shape = (chkRes as Result::Ok).value;
+    return Result::Ok { value: Box::new(ex) };
+};
+
+fn publishLibraryArtifactVerified(storeRoot: &String, inp: &PublishInputs, objectBytes: &String) -> PublishResult ~ {
+    for chkEncoded in &inp.exportCheckedLines {
+        rtRes = parseAndVerifyCheckedExport(chkEncoded, &inp.runtimeSha);
+        if rtRes is Result::Err {
+            return PublishResult {
+                ok: false,
+                error: "publish refused: checked export failed reader round-trip verification: ".concatString(&(rtRes as Result::Err).error),
+                artifactKey: String::new(),
+                recordDir: String::new(),
+                objectPath: String::new(),
+                manifestPath: String::new(),
+                alreadyPresent: false
+            };
+        };
+    };
+    return publishLibraryArtifact(storeRoot, inp, objectBytes);
+};
+
+fn loadNativeProjectionUnitWithSelected<'a, 'b>(
+    w: &Worker,
+    request: &String,
+    pkg: &Str<'a>,
+    modu: &Str<'b>,
+    selected: &List<SelectedImport>
+) -> Result<NativeProjectionUnit, String> ~ {
+    reply = callF0Worker(w, request);
+    if !reply.ok || reply.code != 0 { return Result::Err { error: reply.stderr }; };
+    parsed = parsePackageReplyTextWithIface(&reply.stdout, true);
+    if !parsed.ok { return Result::Err { error: parsed.error }; };
+    rawUnits = parsed.units;
+    let revU: List<E0DirectUnit> = [];
+    while size(&rawUnits) > 0 [{}] shrinks size(&rawUnits) {
+        (rawUnits, u) = listPopValue(rawUnits);
+        revU.push(E0DirectUnit { pkg: u.pkg, modu: u.sub, hasModule: u.hasSub, ifaceLines: u.ifaceLines, program: u.program });
+    };
+    let units: List<E0DirectUnit> = [];
+    while size(&revU) > 0 [{}] shrinks size(&revU) {
+        (revU, u) = listPopValue(revU);
+        units.push(u);
+    };
+    worldReaders = computeUnitGraphReaders(&units, selected, true);
+    inputReaders = computeUnitGraphReaders(&units, selected, false);
+    for u in &units {
+        if u.pkg.eqStr(*pkg) && u.modu.eqStr(*modu) {
+            return Result::Ok { value: makeNativeProjectionUnit(clone(u), worldReaders, inputReaders) };
+        };
+    };
+    return Result::Err { error: String::fromStr("native interface: target module not found in elaborated package") };
+};
+
+fn loadNativeProjectionUnit<'a, 'b>(w: &Worker, request: &String, pkg: &Str<'a>, modu: &Str<'b>) -> Result<NativeProjectionUnit, String> ~ {
+    return loadNativeProjectionUnitWithSelected(w, request, pkg, modu, []);
 };

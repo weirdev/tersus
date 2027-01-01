@@ -557,13 +557,42 @@ fn emitLocatedStatement(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool
     };
     return emitStatement(g, pool, cx, entry, f, st);
 };
-fn emitBlock(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, b: &MirBlock, dbg: &mut DebugInfo, scope: Int, unknown: Int, loops: &LoopPlans) -> Int ~ {
+fn emitBlock(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, entry: Bool, f: &Function, b: &MirBlock, dbg: &mut DebugInfo, scope: Int, unknown: Int, loops: &LoopPlans, skipLabel: Bool) -> Int ~ {
     g.debugLoc = unknown;
     ci = HashMap::lookup(&loops.edges, &b.id, -1);
     if ci >= 0 && ci < size(&loops.plans) { return emitCountedBlock(g, pool, cx, entry, f, &get(loops.plans, ci), b); };
-    dl = label(g, blockLabel(b.id));
+    if !skipLabel { dl = label(g, blockLabel(b.id)); };
     for st in &b.stmts { ds = emitLocatedStatement(g, pool, cx, entry, f, st, dbg, scope); };
     return emitTerminator(g, pool, cx, entry, f, &b.term);
+};
+fn isFallthroughBrTo(line: &String, id: Int) -> Bool ~ {
+    // Match exact `"    br label %bb<id>"` (no trailing `, !dbg` metadata) with zero allocation.
+    pfx = "    br label %bb";
+    plen = pfx.bytes.len;
+    n = size(&line.bytes);
+    if id < 0 || n <= plen { return false; };
+    if !line.sub(0, plen).same(pfx) { return false; };
+    // Parse exact canonical decimal digits of id without leading zeros.
+    i = plen;
+    acc = 0;
+    first = toInt(get(&line.bytes, i));
+    if first < 48 || first > 57 { return false; };
+    if first = 48 && n != plen + 1 { return false; };
+    while i < n [{ affirm i >= plen; affirm i <= n; }] shrinks n - i {
+        ch = toInt(get(&line.bytes, i));
+        if ch < 48 || ch > 57 { return false; };
+        if acc > 900000000000000000 { return false; };
+        acc = acc *| 10 +| (ch - 48);
+        i = i + 1;
+    };
+    return acc = id;
+};
+fn isLoopPlanBlock(loops: &LoopPlans, id: Int) -> Bool ~ {
+    if HashMap::lookup(&loops.edges, &id, 0 - 1) >= 0 { return true; };
+    for pl in &loops.plans {
+        if pl.header = id || pl.body = id || pl.exit = id || pl.latch = id || pl.update = id || pl.test = id { return true; };
+    };
+    return false;
 };
 fn blockPredCounts(f: &Function, bspan: Int) -> List<Int> [{ affirm bspan >= 1; }] [{}] ~ {
     preds = makeInts(bspan, 0);
@@ -975,6 +1004,18 @@ fn emitBodyWithDebug(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool, 
 
     for b in &f.blocks {
         if !boolAt(&absorbed, b.id) {
+            skipLabel = false;
+            nLines = size(&g.lines);
+            if (!cx.internalizeExports || cx.libraryMode)
+                && b.id > 0
+                && nLines > 0
+                && intAtDef(&preds, b.id, 0) = 1
+                && !isLoopPlanBlock(&loopEdges, b.id) {
+                if isFallthroughBrTo(&get(g.lines, nLines - 1), b.id) {
+                    dPop = g.lines.pop();
+                    skipLabel = true;
+                };
+            };
             emittedSwitch = false;
             el = intAtDef(&tagEnum, b.id, 0 - 1);
             if el >= 0 && !boolAt(&isMid, b.id) && b.term is Terminator::Switch && size(b.stmts) > 0 {
@@ -1011,7 +1052,7 @@ fn emitBodyWithDebug(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool, 
                             } else { steps = 128; };
                         };
                         if size(armTags) >= 3 {
-                            dl = label(&mut g, blockLabel(b.id));
+                            if !skipLabel { dl = label(&mut g, blockLabel(b.id)); };
                             g.debugLoc = unknown;
                             for i in 0..(size(b.stmts) - 1) {
                                 ds = emitLocatedStatement(&mut g, pool, cx, entry, f, get(&b.stmts, i), dbg, scope);
@@ -1033,7 +1074,7 @@ fn emitBodyWithDebug(cx: &Ctx, entry: Bool, f: &Function, pool: &mut ConstPool, 
                     };
                 };
             };
-            if !emittedSwitch { db = emitBlock(&mut g, pool, cx, entry, f, b, dbg, scope, unknown, &loopEdges); };
+            if !emittedSwitch { db = emitBlock(&mut g, pool, cx, entry, f, b, dbg, scope, unknown, &loopEdges, skipLabel); };
         };
     };
     return g;

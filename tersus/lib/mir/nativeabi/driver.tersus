@@ -1,28 +1,26 @@
-// E0 op 12 unified native ABI interface projection, two-role contract encoding verification,
+// E0 op 12 unified native ABI interface projection, D4b.2 contract + ABI verification,
 // consumer conversion extraction, validation monomorphization, and pre-filter obligation enumeration.
 import std::core::types { Option, Result };
 
+import data::arena::arena { remapNode };
 import data::codec::codec { pushIntDigits };
 
-import mir::abi::nativecalls {
-    NativeParam, boundaryTypesWithSystemList, nativeCallShape, resolveBoundaryTypeDefIds,
-    supportEdgesForBoundary
-};
-import mir::encode::nativeabi { checkNativeContractEncodingWithExpected };
+import mir::abi::selected { SelectedBinding };
 import mir::encode::request {
     enumerateConsumerConversionsDirect, enumerateLibObligationsDirect, prepareValidationProgDirect
 };
 import mir::full::full { fnIndex };
-import mir::full::handoff { E0DirectReq, E0DirectResp, E0DirectUnit, emptyE0DirectResp };
+import mir::full::handoff {
+    E0DirectReq, E0DirectResp, E0DirectUnit, E0EncodedEntry, emptyE0DirectResp
+};
+import mir::nativeabi::contract {
+    projectNativeShapeAndSupportSelected, verifySelectedExportAndEncode
+};
 import mir::nativeabi::interfaces {
-    CheckedInterface, NativeInterface, checkedContractData, computeUnitGraphReadersForUnits,
-    nativeFingerprint, projectNativeInterfaceWithReaders, trailerHas
+    ProjectedHeaderOut, computeUnitGraphReadersForUnits, makeNativeProjectionUnit,
+    projectNativeInterfaceHeaderBoxed, toSelectedBinding, trailerHas
 };
-import mir::nativeabi::records {
-    serializeCheckedExportFields,
-    serializeSupportEdges,
-    sha256HexString
-};
+import mir::nativeabi::records { serializeCheckedExportFields, sha256HexString };
 
 fn libNativeErr(msg: String) -> E0DirectResp ~ {
     resp = emptyE0DirectResp();
@@ -54,32 +52,69 @@ fn projectAndFormatLibExports(
         for u in srcUnits {
             if !foundUnit && u.pkg = *pkgName && trailerHas(&u.program, "declared", decl) && fnIndex(&u.program.functions, decl) >= 0 {
                 foundUnit = true;
-                projRes = projectNativeInterfaceWithReaders(u, &worldReaders, &inputReaders, decl, sym, runtimeSha);
-                if projRes is Result::Err {
-                    return Result::Err { error: (projRes as Result::Err).error };
+                projUnit = makeNativeProjectionUnit(clone(u), clone(worldReaders), clone(inputReaders));
+                hdrRes = projectNativeInterfaceHeaderBoxed(&projUnit, decl, sym, runtimeSha);
+                if hdrRes is Result::Err {
+                    return Result::Err { error: (hdrRes as Result::Err).error };
                 };
-                pi = (projRes as Result::Ok).value;
-                cRes = checkNativeContractEncodingWithExpected(
-                    &pi.checked.arena, &pi.checked.params, pi.checked.requiresNode, pi.checked.ensuresNode, &pi.reqDefs, &pi.ensDefs
-                );
-                if cRes is Result::Err {
-                    return Result::Err { error: (cRes as Result::Err).error };
+                ProjectedHeaderOut {
+                    checked: checked,
+                    srcArena: srcArena,
+                    srcParams: srcParams,
+                    srcInsNode: srcInsNode,
+                    srcOutsNode: srcOutsNode
+                } = Box::unbox((hdrRes as Result::Ok).value);
+                sb = toSelectedBinding(&checked);
+                arena = clone(checked.arena);
+                base = size(&arena);
+                nSrc = size(&srcArena);
+                let shift: List<Int> = List::withCapacity(nSrc);
+                for k in 0..nSrc { shift.push(base +| k); };
+                for k in 0..nSrc { arena.push(remapNode(clone(*(&get(srcArena, k))), &shift)); };
+                srcSb = SelectedBinding {
+                    declaration: clone(checked.declaration),
+                    lifetimeParams: [],
+                    outlives: [],
+                    structs: [],
+                    params: srcParams,
+                    result: clone(checked.result),
+                    from: [],
+                    writes: [],
+                    bindings: [],
+                    requiresNode: base +| srcInsNode,
+                    ensuresNode: base +| srcOutsNode,
+                    terminationNode: 0 - 1,
+                    readsWorld: false,
+                    readsInput: false
                 };
-                d2 = out.pushStr(&pi.expectation.declaration);
+                vRes = verifySelectedExportAndEncode(&arena, &sb, true, &srcSb, sym, runtimeSha);
+                if vRes is Result::Err {
+                    return Result::Err { error: (vRes as Result::Err).error };
+                };
+                vb = (vRes as Result::Ok).value;
+                nsRes = projectNativeShapeAndSupportSelected(&checked.structs, &checked.params, &checked.result);
+                if nsRes is Result::Err {
+                    return Result::Err { error: (nsRes as Result::Err).error };
+                };
+                ns = (nsRes as Result::Ok).value;
+                cfp = sha256HexString(&vb.checkedBytes);
+                nfp = sha256HexString(&vb.nativeBytes);
+                if size(&cfp.bytes) != 64 || size(&nfp.bytes) != 64 {
+                    return Result::Err { error: String::fromStr("native interface: could not hash interface") };
+                };
+                d2 = out.pushStr(&checked.declaration);
                 d3 = out.pushByte(toByte(32));
-                d4 = out.pushStr(&pi.native.symbol);
+                d4 = out.pushStr(sym);
                 d5 = out.pushByte(toByte(32));
-                d6 = out.pushStr(&pi.expectation.contractFingerprint);
+                d6 = out.pushStr(&cfp);
                 d7 = out.pushByte(toByte(32));
-                d8 = out.pushStr(&pi.expectation.nativeFingerprint);
+                d8 = out.pushStr(&nfp);
                 d9 = out.pushByte(toByte(32));
-                d10 = out.pushByte(toByte(if pi.checked.readsWorld { 49 } else { 48 }));
+                d10 = out.pushByte(toByte(if checked.readsWorld { 49 } else { 48 }));
                 d11 = out.pushByte(toByte(32));
-                d12 = out.pushByte(toByte(if pi.checked.readsInput { 49 } else { 48 }));
+                d12 = out.pushByte(toByte(if checked.readsInput { 49 } else { 48 }));
                 d13 = out.pushByte(toByte(10));
-                chkEncoded = serializeCheckedExportFields(
-                    &pi.checked, &pi.native.symbol, &pi.expectation.contractFingerprint, &pi.expectation.nativeFingerprint, &pi.native.support
-                );
+                chkEncoded = serializeCheckedExportFields(&checked, sym, &cfp, &nfp, &ns.support);
                 d14 = out.pushStr(&chkEncoded);
                 d15 = out.pushByte(toByte(10));
             };
@@ -91,87 +126,35 @@ fn projectAndFormatLibExports(
     return Result::Ok { value: out };
 };
 
-fn verifyConsumerNativeContractsDirect(
+fn verifyNativeExportsDirect(
     srcUnits: &List<E0DirectUnit>,
-    runtimeSha: &String,
-    syms: &List<String>,
-    supportRaws: &List<String>
-) -> Result<(), String> ~ {
-    if size(srcUnits) != size(syms) || size(srcUnits) != size(supportRaws) {
-        return Result::Err { error: String::fromStr("native package reader: mismatched contract unit, symbol, and support counts") };
+    symbols: &List<String>,
+    runtimeSha: &String
+) -> Result<List<E0EncodedEntry>, String> ~ {
+    nUnits = size(srcUnits);
+    if nUnits != size(symbols) {
+        return Result::Err { error: String::fromStr("native interface: mismatched export count in E0 verification request") };
     };
-    shapeTypes = boundaryTypesWithSystemList([]);
-    for ui in 0..size(srcUnits) {
-        u = &get(*srcUnits, ui);
-        sym = get(syms, ui);
-        supRaw = get(supportRaws, ui);
-        if size(&(*u).program.selected) != 1 {
-            return Result::Err { error: String::fromStr("native package reader: malformed contract verification unit") };
+    let outEntries: List<E0EncodedEntry> = [];
+    for ui in 0..nUnits {
+        du = &get(*srcUnits, ui);
+        if size(&(*du).program.selected) = 0 {
+            return Result::Err { error: String::fromStr("native interface: missing selected binding in E0 verification request") };
         };
-        sb = &get((*u).program.selected, 0);
-        checked = CheckedInterface {
-            declaration: clone((*sb).declaration),
-            params: clone((*sb).params),
-            result: clone((*sb).result),
-            from: clone((*sb).from),
-            writes: clone((*sb).writes),
-            bindings: clone((*sb).bindings),
-            arena: clone((*u).program.arena),
-            requiresNode: (*sb).requiresNode,
-            ensuresNode: (*sb).ensuresNode,
-            terminationNode: (*sb).terminationNode,
-            readsWorld: (*sb).readsWorld,
-            readsInput: (*sb).readsInput
+        sel = &get((*du).program.selected, 0);
+        hasSrc = size(&(*du).program.selected) > 1;
+        srcIdx = if hasSrc { 1 } else { 0 };
+        srcSel = &get((*du).program.selected, srcIdx);
+        vRes = verifySelectedExportAndEncode(&(*du).program.arena, sel, hasSrc, srcSel, &get(*symbols, ui), runtimeSha);
+        if vRes is Result::Err {
+            return Result::Err { error: (vRes as Result::Err).error };
         };
-        cdRes = checkedContractData(&checked);
-        if cdRes is Result::Err {
-            cdErr = (cdRes as Result::Err).error;
-            return Result::Err { error: "native package reader: checked contract re-verification failed for ".concatString(&checked.declaration).concatStr(": ").concat(&cdErr) };
-        };
-        cd = (cdRes as Result::Ok).value;
-        fullBytes = cd.headerBytes.concat(&cd.contractBytes);
-        reDigest = sha256HexString(&fullBytes);
-        if reDigest != (*u).pkg {
-            return Result::Err { error: "native package reader: checked contract fingerprint mismatch for ".concatString(&checked.declaration) };
-        };
-        let nParams: List<NativeParam> = [];
-        for sp in &checked.params {
-            nParams.push(NativeParam { ty: resolveBoundaryTypeDefIds(&shapeTypes, &sp.ty), mode: clone(sp.mode) });
-        };
-        resolvedRes = resolveBoundaryTypeDefIds(&shapeTypes, &checked.result);
-        resOpt = Option::Some { value: resolvedRes };
-        shaped = nativeCallShape(&shapeTypes, &nParams, clone(resOpt));
-        if shaped is Result::Err {
-            shErr = (shaped as Result::Err).error;
-            return Result::Err { error: "native package reader: native call shape failed for ".concatString(&checked.declaration).concatStr(": ").concat(&shErr) };
-        };
-        supRes = supportEdgesForBoundary(&shapeTypes, &nParams, &resOpt);
-        if supRes is Result::Err {
-            supErr = (supRes as Result::Err).error;
-            return Result::Err { error: "native package reader: support convention failed for ".concatString(&checked.declaration).concatStr(": ").concat(&supErr) };
-        };
-        expectedSupport = (supRes as Result::Ok).value;
-        if serializeSupportEdges(&expectedSupport) != *supRaw {
-            return Result::Err { error: "native package reader: support convention mismatch for ".concatString(&checked.declaration) };
-        };
-        native = NativeInterface {
-            declaration: clone(checked.declaration),
-            symbol: clone(*sym),
-            runtime: clone(*runtimeSha),
-            shape: (shaped as Result::Ok).value,
-            support: expectedSupport
-        };
-        if nativeFingerprint(&native) != (*u).modu {
-            return Result::Err { error: "native package reader: native ABI fingerprint mismatch for ".concatString(&checked.declaration) };
-        };
-        encRes = checkNativeContractEncodingWithExpected(
-            &checked.arena, &checked.params, checked.requiresNode, checked.ensuresNode, &cd.reqDefs, &cd.ensDefs
-        );
-        if encRes is Result::Err {
-            return Result::Err { error: (encRes as Result::Err).error };
-        };
+        vb = (vRes as Result::Ok).value;
+        outEntries.push(E0EncodedEntry { name: String::fromStr("checked"), text: vb.checkedBytes });
+        outEntries.push(E0EncodedEntry { name: String::fromStr("native"), text: vb.nativeBytes });
+        outEntries.push(E0EncodedEntry { name: String::fromStr("shape"), text: vb.shapeSupportWire });
     };
-    return Result::Ok { value: () };
+    return Result::Ok { value: outEntries };
 };
 
 fn prepareLibNativeAbiDirect(reqIn: E0DirectReq) -> E0DirectResp ~ {
@@ -182,7 +165,7 @@ fn prepareLibNativeAbiDirect(reqIn: E0DirectReq) -> E0DirectResp ~ {
         flagA: mono,
         flagB: isConsumerOp,
         flagC: isConvOp,
-        flagD: dFd,
+        flagD: isVerifyExports,
         flagE: dFe,
         modeInt: dMi,
         strA: pkgName,
@@ -192,24 +175,26 @@ fn prepareLibNativeAbiDirect(reqIn: E0DirectReq) -> E0DirectResp ~ {
         strsA: decls,
         strsB: syms
     } = reqIn;
-    if isConsumerOp {
+    if isVerifyExports {
+        vRes = verifyNativeExportsDirect(&srcUnits, &decls, &pkgName);
+        if vRes is Result::Err { return libNativeErr((vRes as Result::Err).error); };
         resp = emptyE0DirectResp();
-        if isConvOp {
-            ccRes = enumerateConsumerConversionsDirect(&view);
-            resp.program = view;
-            if ccRes is Result::Err {
-                resp.ok = false;
-                resp.code = 1;
-                resp.error = (ccRes as Result::Err).error;
-                return resp;
-            };
-            resp.text = (ccRes as Result::Ok).value;
-            resp.ok = true;
-            resp.code = 0;
+        resp.entries = (vRes as Result::Ok).value;
+        resp.ok = true;
+        resp.code = 0;
+        return resp;
+    };
+    if isConsumerOp && isConvOp {
+        resp = emptyE0DirectResp();
+        ccRes = enumerateConsumerConversionsDirect(&view);
+        resp.program = view;
+        if ccRes is Result::Err {
+            resp.ok = false;
+            resp.code = 1;
+            resp.error = (ccRes as Result::Err).error;
             return resp;
         };
-        vRes = verifyConsumerNativeContractsDirect(&srcUnits, &pkgName, &decls, &syms);
-        if vRes is Result::Err { return libNativeErr((vRes as Result::Err).error); };
+        resp.text = (ccRes as Result::Ok).value;
         resp.ok = true;
         resp.code = 0;
         return resp;

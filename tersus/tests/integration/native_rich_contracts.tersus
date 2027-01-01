@@ -1,0 +1,1948 @@
+// Phase 1 D4b.2 integration suite: richer contracts across the source-free native ABI boundary.
+// Compares EVERY positive and negative case between ordinary source import and source-free
+// --native-package import (after deleting all provider source & MIR) for exact pass/fail parity,
+// asserting out.ok && !out.exitedZero AND expected stderr diagnostics on every negative/fail-closed case,
+// plus direct unit checks on erased NativeCallShape, stubMatchesSelectedImport, checkedDigest,
+// tampered manifests, freestanding ET_EXEC audit, and --freestanding-checked consumer execution.
+import std::core::types { Option, Result };
+import std::fs::fs { removeFile };
+import std::io::io { SeekFrom, readAll };
+import std::os::linux { Memfd };
+import std::process { Command, Stdio, id };
+import std::sys::exit { rtEntryFinish };
+
+import compiler::elf { auditElfPath };
+import compiler::handoff { ResolverInventory };
+import compiler::nativeabi::obligations { GlobalContributions, ObligationSummary };
+import compiler::nativeabi::store {
+    PublishInputs, nativeExportSymbol, publishLibraryArtifact
+};
+import compiler::nativeabi::verify { checkedDigest, parseAndVerifyCheckedExport };
+import compiler::os {
+    ExecOut, ensureDir, execOutFromStatus, getEnvStr, isDir, isFile, joinPath, joinPathStr, readFileAll,
+    removeTree, sha256String, writeFileMode
+};
+import data::ast::ast {
+    AstBody, AstBuiltin, AstName, AstNames, AstNode, AstProof, AstProofs, AstRel, AstStatement,
+    AstStatements, AstValidation, AstValidations, AstValue
+};
+import data::codec::codec { FloatKind, GenericArg, Lifetime, Region, Token, Type };
+import data::intrinsics::intrinsics { AstPrim };
+import data::meta::meta { FnKind, defaultFnMeta };
+import mir::abi::nativecalls {
+    BoundaryField, BoundaryStruct, LifetimeOutlives, NativeMode, NativeParam, NativePass, WriteTarget,
+    boundaryTypesWithStructs, eraseBoundaryReturnType, erasedNativeParams, nativeCallShape,
+    resolveBoundaryTypeDefIds
+};
+import mir::abi::selected {
+    SelectedBinding,
+    SelectedImport,
+    SelectedParam,
+    SelectedParamBinding,
+    validSelectedBindingShape
+};
+import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord };
+import mir::full::read { noFull };
+import mir::full::selected { bindSelectedImports };
+import mir::full::tokens { intToken, name, word };
+import mir::nativeabi::interfaces {
+    CheckedInterface, ImportExpectation, NativeInterface, ProjectedInterface, nativeFingerprint
+};
+import mir::nativeabi::records { serializeCheckedExportFields };
+
+fn fail(msg: &Str<'static>) -> Int ~ {
+    d0 = "FAIL native_rich_contracts: ".printError();
+    d1 = msg.printError();
+    d2 = "\n".printError();
+    return 1;
+};
+
+fn failDetail(msg: &Str<'static>, out: &ExecOut) -> Int ~ {
+    d0 = fail(msg);
+    d1 = "--- stdout ---\n".printError();
+    d2 = out.stdout.printError();
+    d3 = "--- stderr ---\n".printError();
+    d4 = out.stderr.printError();
+    return 1;
+};
+
+fn writeStr<'a>(path: &String, text: &Str<'a>) -> Bool ~ {
+    return writeFileMode(path, text.toString(), 420);
+};
+
+fn runCmd(exe: &String, args: &List<String>) -> ExecOut ~ {
+    bad = ExecOut { ok: false, exitedZero: false, signaled: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    outR = Memfd::create("nr-out", false);
+    if outR is Result::Err { return bad; };
+    outM = outR.unwrap();
+    errR = Memfd::create("nr-err", false);
+    if errR is Result::Err { return bad; };
+    errM = errR.unwrap();
+    cmd = Command::new(exe.asStr())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::fromRawFd(outM.asRawFd()))
+        .stderr(Stdio::fromRawFd(errM.asRawFd()));
+    sr = cmd.status();
+    if sr is Result::Err { return bad; };
+    st = (sr as Result::Ok).value;
+    if (outM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) || (errM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) {
+        return bad;
+    };
+    outRead = readAll(&mut outM, 67108864);
+    errRead = readAll(&mut errM, 16777216);
+    if (outRead is Result::Err) || (errRead is Result::Err) { return bad; };
+    return execOutFromStatus(st, String::fromBytes((outRead as Result::Ok).value), String::fromBytes((errRead as Result::Ok).value));
+};
+
+fn lineValue<'a>(text: &String, prefix: &Str<'a>) -> String ~ {
+    n = size(&text.bytes);
+    pos = 0;
+    while pos < n [{ affirm pos >= 0; affirm pos <= n; }] ~ {
+        nl = text.find(toByte(10), pos);
+        line = text.sub(pos, nl);
+        rest = line.stripPrefix(prefix);
+        if rest is Option::Some {
+            return (rest as Option::Some).value.toString();
+        };
+        pos = if nl < n { nl + 1 } else { n };
+    };
+    return String::new();
+};
+
+fn libBuildArgs(
+    repoRoot: &String,
+    cacheDir: &String,
+    pkgDir: &String,
+    pkgName: String,
+    exports: List<String>
+) -> List<String> ~ {
+    let args: List<String> = [
+        String::fromStr("--repo-root"), clone(*repoRoot),
+        String::fromStr("--cache-dir"), clone(*cacheDir),
+        String::fromStr("lib-build"), clone(*pkgDir),
+        String::fromStr("--package"), pkgName
+    ];
+    for ex in &exports {
+        args.push(String::fromStr("--export"));
+        args.push(clone(ex));
+    };
+    return args;
+};
+
+fn sourceCheckArgs(repoRoot: &String, cacheDir: &String, pkgName: &Str<'static>, pkgDir: &String, file: &String) -> List<String> ~ {
+    return [
+        String::fromStr("--repo-root"),
+        clone(*repoRoot),
+        String::fromStr("--cache-dir"),
+        clone(*cacheDir),
+        String::fromStr("--package-root"),
+        pkgName.toString().concatStr("=").concat(pkgDir),
+        String::fromStr("check"),
+        clone(*file),
+    ];
+};
+
+fn sourceRunArgs(repoRoot: &String, cacheDir: &String, pkgName: &Str<'static>, pkgDir: &String, file: &String, checked: Bool) -> List<String> ~ {
+    let args: List<String> = [
+        String::fromStr("--repo-root"), clone(*repoRoot),
+        String::fromStr("--cache-dir"), clone(*cacheDir),
+        String::fromStr("--package-root"), pkgName.toString().concatStr("=").concat(pkgDir)
+    ];
+    if checked { args.push(String::fromStr("--freestanding-checked")); };
+    args.push(String::fromStr("run"));
+    args.push(clone(*file));
+    return args;
+};
+
+fn nativeArgs(repoRoot: &String, cacheDir: &String, nativeSpec: &String, subcmd: &Str<'static>, file: &String, extra: &List<String>, checked: Bool) -> List<String> ~ {
+    let args: List<String> = [
+        String::fromStr("--repo-root"), clone(*repoRoot),
+        String::fromStr("--cache-dir"), clone(*cacheDir),
+        String::fromStr("--native-package"), clone(*nativeSpec)
+    ];
+    if checked { args.push(String::fromStr("--freestanding-checked")); };
+    args.push(subcmd.toString());
+    args.push(clone(*file));
+    for e in extra { args.push(clone(e)); };
+    return args;
+};
+
+fn assertRejectedWith<'a, 'b>(out: &ExecOut, expect: &Str<'a>, label: &Str<'b>, phase: &Str<'static>) -> Int ~ {
+    if !out.ok || out.exitedZero {
+        dP = phase.printError();
+        dL = label.printError();
+        return failDetail("expected clean non-zero rejection", out);
+    };
+    if !out.stderr.contains(expect) {
+        dP = phase.printError();
+        dL = label.printError();
+        dE = " expected stderr substring: ".printError();
+        dS = expect.printError();
+        dN = "\n".printError();
+        return failDetail("rejection diagnostic did not match expected substring", out);
+    };
+    return 0;
+};
+
+fn emptyBlockArena() -> (List<AstNode>, Int) ~ {
+    let arena: List<AstNode> = [];
+    endSt = size(&arena); arena.push(AstNode::Statements { value: AstStatements::End });
+    blk = size(&arena); arena.push(AstNode::Statement { value: AstStatement::Block { xs: endSt } });
+    return (arena, blk);
+};
+
+// Direct unit verification: ghost parameters and ghost tuple components occupy 0 machine ABI slots!
+fn testGhostErasedMachineShapes() -> Int ~ {
+    shapeTypes = boundaryTypesWithStructs([], []);
+    blkInt = Type::TBlock { inner: Box::new(Type::TInt), region: Region::RSystem };
+    addrInt = Type::TAddr { inner: Box::new(Type::TInt) };
+
+    allocTuple = Type::TTuple { elems: [clone(addrInt), clone(blkInt)] };
+    allocRet = eraseBoundaryReturnType(&allocTuple);
+    allocShapeRes = nativeCallShape(&shapeTypes, [], Option::Some { value: resolveBoundaryTypeDefIds(&shapeTypes, &allocRet) });
+    if allocShapeRes is Result::Err { return fail("unit: allocOne nativeCallShape failed"); };
+    allocShape = (allocShapeRes as Result::Ok).value;
+    if size(&allocShape.params) != 0 { return fail("unit: allocOne must have 0 machine params"); };
+    if !(allocShape.result is Option::Some) { return fail("unit: allocOne missing result shape"); };
+    allocPass = (allocShape.result as Option::Some).value.pass;
+    if !(allocPass is NativePass::Direct) || !(allocPass as NativePass::Direct).llvm.eqStr("{ ptr }") {
+        return fail("unit: allocOne erased return shape must be Direct({ ptr })");
+    };
+
+    writeParams = erasedNativeParams(&shapeTypes, [
+        NativeParam { ty: clone(addrInt), mode: NativeMode::Owned },
+        NativeParam { ty: clone(blkInt), mode: NativeMode::Owned },
+        NativeParam { ty: Type::TInt, mode: NativeMode::Owned }
+    ]);
+    writeRet = eraseBoundaryReturnType(&blkInt);
+    writeShapeRes = nativeCallShape(&shapeTypes, &writeParams, Option::Some { value: resolveBoundaryTypeDefIds(&shapeTypes, &writeRet) });
+    if writeShapeRes is Result::Err { return fail("unit: writeOne nativeCallShape failed"); };
+    writeShape = (writeShapeRes as Result::Ok).value;
+    if size(&writeShape.params) != 2 { return fail("unit: writeOne ghost param must occupy 0 machine slots"); };
+    wp0 = get(&writeShape.params, 0).pass;
+    wp1 = get(&writeShape.params, 1).pass;
+    if !(wp0 is NativePass::Direct) || !(wp0 as NativePass::Direct).llvm.eqStr("ptr")
+        || !(wp1 is NativePass::Direct) || !(wp1 as NativePass::Direct).llvm.eqStr("i64") {
+        return fail("unit: writeOne machine params must be (ptr, i64)");
+    };
+    if !(writeShape.result is Option::Some) { return fail("unit: writeOne missing result shape"); };
+    wRetPass = (writeShape.result as Option::Some).value.pass;
+    if !(wRetPass is NativePass::Direct) || !(wRetPass as NativePass::Direct).llvm.eqStr("i64") {
+        return fail("unit: writeOne pure ghost return must erase to Direct(i64)");
+    };
+
+    readParams = erasedNativeParams(&shapeTypes, [
+        NativeParam { ty: clone(addrInt), mode: NativeMode::Owned },
+        NativeParam { ty: clone(blkInt), mode: NativeMode::Shared }
+    ]);
+    readShapeRes = nativeCallShape(&shapeTypes, &readParams, Option::Some { value: Type::TInt });
+    if readShapeRes is Result::Err { return fail("unit: readOne nativeCallShape failed"); };
+    readShape = (readShapeRes as Result::Ok).value;
+    if size(&readShape.params) != 1 { return fail("unit: readOne shared ghost param must occupy 0 machine slots"); };
+
+    fParams = erasedNativeParams(&shapeTypes, [
+        NativeParam { ty: Type::TFloat { kind: FloatKind::F64 }, mode: NativeMode::Owned },
+        NativeParam { ty: Type::TFloat { kind: FloatKind::F32 }, mode: NativeMode::Owned }
+    ]);
+    fShapeRes = nativeCallShape(&shapeTypes, &fParams, Option::Some { value: Type::TFloat { kind: FloatKind::F64 } });
+    if fShapeRes is Result::Err { return fail("unit: float nativeCallShape failed"); };
+    fShape = (fShapeRes as Result::Ok).value;
+    if size(&fShape.params) != 2 { return fail("unit: float param count mismatch"); };
+    fp0 = get(&fShape.params, 0).pass;
+    fp1 = get(&fShape.params, 1).pass;
+    if !(fp0 is NativePass::Direct) || !(fp0 as NativePass::Direct).llvm.eqStr("double")
+        || !(fp1 is NativePass::Direct) || !(fp1 as NativePass::Direct).llvm.eqStr("float") {
+        return fail("unit: float machine params must be (double, float)");
+    };
+    return 0;
+};
+
+fn stubProgramFor(decl: &Str<'static>, header: List<Token>, locals: List<FullRecord>, spec: List<Token>, arena: List<AstNode>) -> FullProgram ~ {
+    p = noFull();
+    p.arena = arena;
+    p.trailer = [
+        [word(String::fromStr("declared")), intToken(0)],
+        [word(String::fromStr("copies")), intToken(0)],
+        [word(String::fromStr("externs")), intToken(0)],
+        [word(String::fromStr("stubs")), intToken(1), name(decl.toString())]
+    ];
+    p.functions = [FullFunction {
+        defId: 0 - 1,
+        header: header,
+        meta: defaultFnMeta(FnKind::Fn),
+        spec: spec,
+        env: [word(String::fromStr("env")), word(String::fromStr("none")), intToken(0)],
+        locals: locals,
+        loops: [],
+        blocks: [FullBlock { id: 0, lines: [[word(String::fromStr("unreachable"))]] }]
+    }];
+    return p;
+};
+
+fn assertStubMismatch(res: Result<FullProgram, String>, msg: &Str<'static>) -> Int ~ {
+    if res is Result::Ok { return fail(msg); };
+    err = (res as Result::Err).error;
+    if !err.contains("consumer stub signature mismatch") {
+        dE = err.printError();
+        dN = "\n".printError();
+        return fail(msg);
+    };
+    return 0;
+};
+
+// Unit tests for Fix 2 & Fix 3: stubMatchesSelectedImport rejects ghost-position, ghost-omission,
+// lifetime, and writes-path mismatches, while accepting reversed multi-origin from(b, a) sets!
+fn testStubMatchingUnit() -> Int ~ {
+    (arena, blk) = emptyBlockArena();
+    addrInt = Type::TAddr { inner: Box::new(Type::TInt) };
+    blkInt = Type::TBlock { inner: Box::new(Type::TInt), region: Region::RSystem };
+    specEmpty = [
+        word(String::fromStr("spec")),
+        word(String::fromStr("requires")),
+        intToken(blk),
+        word(String::fromStr("ensures")),
+        intToken(blk),
+        word(String::fromStr("termination")),
+        word(String::fromStr("none")),
+        word(String::fromStr("writes")),
+        intToken(0),
+        word(String::fromStr("mutparams")),
+        intToken(0),
+        word(String::fromStr("from")),
+        intToken(0),
+    ];
+
+    // 1. Ghost tuple position/omission mismatch + positive control
+    allocHdr = [
+        word(String::fromStr("function")),
+        name(String::fromStr("p$m$f$alloc")),
+        word(String::fromStr("params")),
+        intToken(0),
+        word(String::fromStr("returns")),
+        word(String::fromStr("some")),
+        word(String::fromStr("tuple")),
+        intToken(2),
+        word(String::fromStr("addr")),
+        word(String::fromStr("int")),
+        word(String::fromStr("block")),
+        word(String::fromStr("int")),
+        word(String::fromStr("sizeparams")),
+        intToken(0),
+        word(String::fromStr("typeparams")),
+        intToken(0),
+        word(String::fromStr("borrowed")),
+        intToken(0),
+        word(String::fromStr("mutborrowed")),
+        intToken(0),
+        word(String::fromStr("from")),
+        intToken(0),
+    ];
+    allocImpOk = SelectedImport {
+        declaration: String::fromStr("p$m$f$alloc"),
+        lifetimeParams: [], outlives: [], structs: [], params: [],
+        result: Type::TTuple { elems: [clone(addrInt), clone(blkInt)] },
+        from: [], writes: [], bindings: [], arena: clone(arena),
+        requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if bindSelectedImports(stubProgramFor("p$m$f$alloc", clone(allocHdr), [], clone(specEmpty), clone(arena)), [allocImpOk]) is Result::Err {
+        return fail("unit: positive control alloc stub must bind cleanly");
+    };
+    allocImpSwap = SelectedImport {
+        declaration: String::fromStr("p$m$f$alloc"),
+        lifetimeParams: [], outlives: [], structs: [], params: [],
+        result: Type::TTuple { elems: [clone(blkInt), clone(addrInt)] },
+        from: [], writes: [], bindings: [], arena: clone(arena),
+        requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    rSw = assertStubMismatch(bindSelectedImports(stubProgramFor("p$m$f$alloc", clone(allocHdr), [], clone(specEmpty), clone(arena)), [allocImpSwap]), "unit: stubMatchesSelectedImport must reject swapped ghost tuple positions");
+    if rSw != 0 { return rSw; };
+    allocImpOmit = SelectedImport {
+        declaration: String::fromStr("p$m$f$alloc"),
+        lifetimeParams: [], outlives: [], structs: [], params: [],
+        result: Type::TTuple { elems: [clone(addrInt)] },
+        from: [], writes: [], bindings: [], arena: clone(arena),
+        requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    rOm = assertStubMismatch(bindSelectedImports(stubProgramFor("p$m$f$alloc", allocHdr, [], clone(specEmpty), clone(arena)), [allocImpOmit]), "unit: stubMatchesSelectedImport must reject omitted ghost tuple component");
+    if rOm != 0 { return rOm; };
+
+    // 2. Lifetime mismatch + positive control
+    ltHdr = [
+        word(String::fromStr("function")),
+        name(String::fromStr("p$m$f$idLt")),
+        word(String::fromStr("params")),
+        intToken(1),
+        intToken(1),
+        word(String::fromStr("returns")),
+        word(String::fromStr("some")),
+        word(String::fromStr("lref")),
+        name(String::fromStr("'a")),
+        word(String::fromStr("int")),
+        word(String::fromStr("sizeparams")),
+        intToken(1),
+        name(String::fromStr("'a")),
+        word(String::fromStr("typeparams")),
+        intToken(0),
+        word(String::fromStr("borrowed")),
+        intToken(1),
+        intToken(1),
+        word(String::fromStr("mutborrowed")),
+        intToken(0),
+        word(String::fromStr("from")),
+        intToken(1),
+        intToken(1),
+    ];
+    ltLocs = [FullRecord {
+        name: String::fromStr("1"), defId: 0 - 1,
+        tokens: [word(String::fromStr("local")), intToken(1), word(String::fromStr("user")), word(String::fromStr("some")), name(String::fromStr("x")), word(String::fromStr("lref")), name(String::fromStr("'a")), word(String::fromStr("int"))]
+    }];
+    ltImpOk = SelectedImport {
+        declaration: String::fromStr("p$m$f$idLt"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [], structs: [],
+        params: [SelectedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'a") } }],
+        result: Type::TRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'a") } },
+        from: [0], writes: [], bindings: [SelectedParamBinding { name: String::fromStr("x"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if bindSelectedImports(stubProgramFor("p$m$f$idLt", clone(ltHdr), clone(ltLocs), clone(specEmpty), clone(arena)), [clone(ltImpOk)]) is Result::Err {
+        return fail("unit: positive control idLt stub must bind cleanly");
+    };
+    ltImpBad = SelectedImport {
+        declaration: String::fromStr("p$m$f$idLt"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [], structs: [],
+        params: [SelectedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Shared, lt: Lifetime::LStatic }],
+        result: Type::TRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'a") } },
+        from: [0], writes: [], bindings: [SelectedParamBinding { name: String::fromStr("x"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    rLt = assertStubMismatch(bindSelectedImports(stubProgramFor("p$m$f$idLt", clone(ltHdr), ltLocs, clone(specEmpty), clone(arena)), [ltImpBad]), "unit: stubMatchesSelectedImport must reject parameter lifetime mismatch ('a vs 'static)");
+    if rLt != 0 { return rLt; };
+
+    // 3. Writes-path mismatch + positive control
+    pairStruct = BoundaryStruct {
+        name: String::fromStr("p$m$f$Pair"), displayName: String::fromStr("Pair"),
+        pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+        lifetimeParams: [], outlives: [],
+        fields: [
+            BoundaryField { name: String::fromStr("x"), ty: Type::TInt, isPub: true },
+            BoundaryField { name: String::fromStr("y"), ty: Type::TInt, isPub: true }
+        ],
+        isCopy: false
+    };
+    pairTy = Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$Pair"), args: [] };
+    wrHdr = [
+        word(String::fromStr("function")),
+        name(String::fromStr("p$m$f$bump")),
+        word(String::fromStr("params")),
+        intToken(1),
+        intToken(1),
+        word(String::fromStr("returns")),
+        word(String::fromStr("some")),
+        word(String::fromStr("int")),
+        word(String::fromStr("sizeparams")),
+        intToken(0),
+        word(String::fromStr("typeparams")),
+        intToken(0),
+        word(String::fromStr("borrowed")),
+        intToken(0),
+        word(String::fromStr("mutborrowed")),
+        intToken(1),
+        intToken(1),
+        word(String::fromStr("from")),
+        intToken(0),
+    ];
+    wrLocs = [FullRecord {
+        name: String::fromStr("1"), defId: 0 - 1,
+        tokens: [word(String::fromStr("local")), intToken(1), word(String::fromStr("user")), word(String::fromStr("some")), name(String::fromStr("p")), word(String::fromStr("mutref")), word(String::fromStr("named")), name(String::fromStr("p$m$f$Pair")), intToken(0)]
+    }];
+    wrSpecX = [
+        word(String::fromStr("spec")),
+        word(String::fromStr("requires")),
+        intToken(blk),
+        word(String::fromStr("ensures")),
+        intToken(blk),
+        word(String::fromStr("termination")),
+        word(String::fromStr("none")),
+        word(String::fromStr("writes")),
+        intToken(1),
+        name(String::fromStr("p.x")),
+        word(String::fromStr("mutparams")),
+        intToken(1),
+        name(String::fromStr("p")),
+        word(String::fromStr("from")),
+        intToken(0),
+    ];
+    wrImpOk = SelectedImport {
+        declaration: String::fromStr("p$m$f$bump"),
+        lifetimeParams: [], outlives: [], structs: [clone(pairStruct)],
+        params: [SelectedParam { local: 1, name: String::fromStr("p"), ty: clone(pairTy), mode: NativeMode::Update, lt: Lifetime::LScoped }],
+        result: Type::TInt, from: [],
+        writes: [WriteTarget { param: 0, field: String::fromStr("x") }],
+        bindings: [SelectedParamBinding { name: String::fromStr("p"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if bindSelectedImports(stubProgramFor("p$m$f$bump", clone(wrHdr), clone(wrLocs), clone(wrSpecX), clone(arena)), [wrImpOk]) is Result::Err {
+        return fail("unit: positive control writes(p.x) stub must bind cleanly");
+    };
+    wrImpBad = SelectedImport {
+        declaration: String::fromStr("p$m$f$bump"),
+        lifetimeParams: [], outlives: [], structs: [pairStruct],
+        params: [SelectedParam { local: 1, name: String::fromStr("p"), ty: pairTy, mode: NativeMode::Update, lt: Lifetime::LScoped }],
+        result: Type::TInt, from: [],
+        writes: [WriteTarget { param: 0, field: String::fromStr("y") }],
+        bindings: [SelectedParamBinding { name: String::fromStr("p"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    rWr = assertStubMismatch(bindSelectedImports(stubProgramFor("p$m$f$bump", wrHdr, wrLocs, wrSpecX, clone(arena)), [wrImpBad]), "unit: stubMatchesSelectedImport must reject writes(p.x) vs writes(p.y) mismatch");
+    if rWr != 0 { return rWr; };
+
+    // 4. Reversed multi-origin from(b, a): stub h.from = [1, 2], import from = [1, 0] -> MUST ACCEPT!
+    revHdr = [
+        word(String::fromStr("function")),
+        name(String::fromStr("p$m$f$pickRev")),
+        word(String::fromStr("params")),
+        intToken(2),
+        intToken(1),
+        intToken(2),
+        word(String::fromStr("returns")),
+        word(String::fromStr("some")),
+        word(String::fromStr("lref")),
+        name(String::fromStr("'a")),
+        word(String::fromStr("int")),
+        word(String::fromStr("sizeparams")),
+        intToken(1),
+        name(String::fromStr("'a")),
+        word(String::fromStr("typeparams")),
+        intToken(0),
+        word(String::fromStr("borrowed")),
+        intToken(2),
+        intToken(1),
+        intToken(2),
+        word(String::fromStr("mutborrowed")),
+        intToken(0),
+        word(String::fromStr("from")),
+        intToken(2),
+        intToken(1),
+        intToken(2),
+    ];
+    revLocs = [
+        FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: [word(String::fromStr("local")), intToken(1), word(String::fromStr("user")), word(String::fromStr("some")), name(String::fromStr("a")), word(String::fromStr("lref")), name(String::fromStr("'a")), word(String::fromStr("int"))] },
+        FullRecord { name: String::fromStr("2"), defId: 0 - 1, tokens: [word(String::fromStr("local")), intToken(2), word(String::fromStr("user")), word(String::fromStr("some")), name(String::fromStr("b")), word(String::fromStr("lref")), name(String::fromStr("'a")), word(String::fromStr("int"))] }
+    ];
+    revImp = SelectedImport {
+        declaration: String::fromStr("p$m$f$pickRev"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [], structs: [],
+        params: [
+            SelectedParam { local: 1, name: String::fromStr("a"), ty: Type::TInt, mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'a") } },
+            SelectedParam { local: 2, name: String::fromStr("b"), ty: Type::TInt, mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'a") } }
+        ],
+        result: Type::TRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'a") } },
+        from: [1, 0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("a"), param: 0 }, SelectedParamBinding { name: String::fromStr("b"), param: 1 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    revRes = bindSelectedImports(stubProgramFor("p$m$f$pickRev", revHdr, revLocs, clone(specEmpty), clone(arena)), [revImp]);
+    if revRes is Result::Err {
+        dE = (revRes as Result::Err).error.printError();
+        dN = "\n".printError();
+        return fail("unit: stubMatchesSelectedImport must accept reversed multi-origin from(b, a)");
+    };
+
+    // 5. Bare non-reference stub local for Shared &'a Int / &'static Int MUST be rejected (no bare-local fallback)!
+    bareLocs = [FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: [word(String::fromStr("local")), intToken(1), word(String::fromStr("user")), word(String::fromStr("some")), name(String::fromStr("x")), word(String::fromStr("int"))] }];
+    rBareA = assertStubMismatch(bindSelectedImports(stubProgramFor("p$m$f$idLt", ltHdr, clone(bareLocs), clone(specEmpty), clone(arena)), [ltImpOk]), "unit: stubMatchesSelectedImport must reject bare Int stub local for Shared &'a Int");
+    if rBareA != 0 { return rBareA; };
+    staticHdr = [
+        word(String::fromStr("function")),
+        name(String::fromStr("p$m$f$stfn")),
+        word(String::fromStr("params")),
+        intToken(1),
+        intToken(1),
+        word(String::fromStr("returns")),
+        word(String::fromStr("some")),
+        word(String::fromStr("sref")),
+        word(String::fromStr("int")),
+        word(String::fromStr("sizeparams")),
+        intToken(0),
+        word(String::fromStr("typeparams")),
+        intToken(0),
+        word(String::fromStr("borrowed")),
+        intToken(1),
+        intToken(1),
+        word(String::fromStr("mutborrowed")),
+        intToken(0),
+        word(String::fromStr("from")),
+        intToken(1),
+        intToken(1),
+    ];
+    staticImp = SelectedImport {
+        declaration: String::fromStr("p$m$f$stfn"),
+        lifetimeParams: [], outlives: [], structs: [],
+        params: [SelectedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Shared, lt: Lifetime::LStatic }],
+        result: Type::TRef { inner: Box::new(Type::TInt), lt: Lifetime::LStatic },
+        from: [0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("x"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    rBareS = assertStubMismatch(bindSelectedImports(stubProgramFor("p$m$f$stfn", staticHdr, bareLocs, specEmpty, arena), [staticImp]), "unit: stubMatchesSelectedImport must reject bare Int stub local for Shared &'static Int");
+    if rBareS != 0 { return rBareS; };
+    return 0;
+};
+
+fn pushSimpleName(arena: &mut List<AstNode>, s: &Str<'static>) -> Int writes(arena) ~ {
+    e = size(arena); arena.push(AstNode::Name { value: AstName::End });
+    p = size(arena); arena.push(AstNode::Name { value: AstName::Part { text: s.toString(), tail: e } });
+    return p;
+};
+
+// Unit tests for Fix 4 & Fix 5: empty non-static aggregate from, cyclic struct, ghost struct field,
+// struct provenance digest binding, and non-canonical BlockFrac export refusal!
+fn testDigestAndStructHardeningUnit() -> Int ~ {
+    (arena, blk) = emptyBlockArena();
+    viewStruct = BoundaryStruct {
+        name: String::fromStr("p$m$f$View"), displayName: String::fromStr("View"),
+        pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [],
+        fields: [BoundaryField { name: String::fromStr("ptr"), ty: Type::TRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'a") } }, isPub: true }],
+        isCopy: false
+    };
+    viewTy = Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$View"), args: [GenericArg::LifetimeArg { lt: Lifetime::LParam { name: String::fromStr("'a") } }] };
+
+    // 1. Empty `from` on non-static aggregate View<'a> MUST be rejected by checkedDigest!
+    badAgg = CheckedInterface {
+        declaration: String::fromStr("p$m$f$makeView"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [], structs: [clone(viewStruct)],
+        params: [SelectedParam { local: 1, name: String::fromStr("a"), ty: Type::TInt, mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'a") } }],
+        result: clone(viewTy), from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("a"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&badAgg) is Result::Ok {
+        return fail("unit: checkedDigest must reject empty from on non-static ref-holding View<'a>");
+    };
+
+    // 2. Empty `from` on non-static ref tuple (&'a Int, &'b Int) MUST be rejected!
+    badTup = CheckedInterface {
+        declaration: String::fromStr("p$m$f$pairRefs"),
+        lifetimeParams: [String::fromStr("'a"), String::fromStr("'b")], outlives: [], structs: [],
+        params: [
+            SelectedParam { local: 1, name: String::fromStr("a"), ty: Type::TInt, mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'a") } },
+            SelectedParam { local: 2, name: String::fromStr("b"), ty: Type::TInt, mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'b") } }
+        ],
+        result: Type::TTuple { elems: [
+            Type::TRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'a") } },
+            Type::TRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'b") } }
+        ] },
+        from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("a"), param: 0 }, SelectedParamBinding { name: String::fromStr("b"), param: 1 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&badTup) is Result::Ok {
+        return fail("unit: checkedDigest must reject empty from on non-static ref tuple");
+    };
+
+    // 2b. Single missing origin on (&'a Int, &'b Int) with independent 'a and 'b (from = [0] only) MUST be rejected,
+    //     while from = [0, 1] passes! Also top-level &'b Int from 'a WITHOUT 'a: 'b MUST fail, WITH 'a: 'b MUST pass!
+    partialTup = CheckedInterface {
+        declaration: String::fromStr("p$m$f$pairRefs"),
+        lifetimeParams: [String::fromStr("'a"), String::fromStr("'b")], outlives: [], structs: [],
+        params: [
+            SelectedParam { local: 1, name: String::fromStr("a"), ty: Type::TInt, mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'a") } },
+            SelectedParam { local: 2, name: String::fromStr("b"), ty: Type::TInt, mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'b") } }
+        ],
+        result: Type::TTuple { elems: [
+            Type::TRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'a") } },
+            Type::TRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'b") } }
+        ] },
+        from: [0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("a"), param: 0 }, SelectedParamBinding { name: String::fromStr("b"), param: 1 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&partialTup) is Result::Ok {
+        return fail("unit: checkedDigest must reject (&'a Int, &'b Int) with missing 'b origin (from = [0])");
+    };
+    fullTup = CheckedInterface { from: [0, 1], ..partialTup };
+    if checkedDigest(&fullTup) is Result::Err {
+        return fail("unit: checkedDigest must accept (&'a Int, &'b Int) with both origins (from = [0, 1])");
+    };
+    badOutlive = CheckedInterface {
+        declaration: String::fromStr("p$m$f$outlive"),
+        lifetimeParams: [String::fromStr("'a"), String::fromStr("'b")], outlives: [], structs: [],
+        params: [
+            SelectedParam { local: 1, name: String::fromStr("a"), ty: Type::TInt, mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'a") } },
+            SelectedParam { local: 2, name: String::fromStr("b"), ty: Type::TInt, mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'b") } }
+        ],
+        result: Type::TRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'b") } },
+        from: [0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("a"), param: 0 }, SelectedParamBinding { name: String::fromStr("b"), param: 1 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&badOutlive) is Result::Ok {
+        return fail("unit: checkedDigest must reject &'b Int from &'a Int without 'a: 'b outlives");
+    };
+    goodOutlive = CheckedInterface {
+        outlives: [LifetimeOutlives { lhs: Lifetime::LParam { name: String::fromStr("'a") }, rhs: Lifetime::LParam { name: String::fromStr("'b") } }],
+        ..badOutlive
+    };
+    if checkedDigest(&goodOutlive) is Result::Err {
+        return fail("unit: checkedDigest must accept &'b Int from &'a Int with 'a: 'b outlives");
+    };
+
+    // 2c. &'static View<'a> with from = [] MUST be rejected (nested non-static 'a needs origin),
+    //     while &'static View<'static> with from = [] MUST pass!
+    staticViewNonStatic = CheckedInterface {
+        declaration: String::fromStr("p$m$f$staticViewBad"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [], structs: [clone(viewStruct)],
+        params: [SelectedParam { local: 1, name: String::fromStr("a"), ty: Type::TInt, mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'a") } }],
+        result: Type::TRef { inner: Box::new(clone(viewTy)), lt: Lifetime::LStatic },
+        from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("a"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&staticViewNonStatic) is Result::Ok {
+        return fail("unit: checkedDigest must reject &'static View<'a> with empty from");
+    };
+    viewStaticTy = Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$View"), args: [GenericArg::LifetimeArg { lt: Lifetime::LStatic }] };
+    staticViewAllStatic = CheckedInterface {
+        declaration: String::fromStr("p$m$f$staticViewOk"),
+        lifetimeParams: [], outlives: [], structs: [clone(viewStruct)],
+        params: [],
+        result: Type::TRef { inner: Box::new(clone(viewStaticTy)), lt: Lifetime::LStatic },
+        from: [], writes: [], bindings: [],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&staticViewAllStatic) is Result::Err {
+        return fail("unit: checkedDigest must accept &'static View<'static> with empty from");
+    };
+
+    // 2d. Mutable-pointee invariance: &'a mut View<'static> -> &'a mut View<'a> MUST be rejected,
+    //     while &'a mut View<'a> -> &'a mut View<'a> MUST pass!
+    mutInvBad = CheckedInterface {
+        declaration: String::fromStr("p$m$f$mutInvBad"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [], structs: [clone(viewStruct)],
+        params: [SelectedParam { local: 1, name: String::fromStr("v"), ty: clone(viewStaticTy), mode: NativeMode::Update, lt: Lifetime::LParam { name: String::fromStr("'a") } }],
+        result: Type::TMutRef { inner: Box::new(clone(viewTy)), lt: Lifetime::LParam { name: String::fromStr("'a") } },
+        from: [0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("v"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&mutInvBad) is Result::Ok {
+        return fail("unit: checkedDigest must reject &'a mut View<'static> -> &'a mut View<'a> (mutable-pointee invariance)");
+    };
+    mutInvOk = CheckedInterface {
+        declaration: String::fromStr("p$m$f$mutInvOk"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [], structs: [clone(viewStruct)],
+        params: [SelectedParam { local: 1, name: String::fromStr("v"), ty: clone(viewTy), mode: NativeMode::Update, lt: Lifetime::LParam { name: String::fromStr("'a") } }],
+        result: Type::TMutRef { inner: Box::new(clone(viewTy)), lt: Lifetime::LParam { name: String::fromStr("'a") } },
+        from: [0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("v"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&mutInvOk) is Result::Err {
+        return fail("unit: checkedDigest must accept &'a mut View<'a> -> &'a mut View<'a>");
+    };
+
+    // 2e. Shared-path descent: &'a Holder<'a> (holding &'a mut Int) -> &'a mut Int MUST be rejected,
+    //     while owned Holder<'a> -> &'a mut Int MUST pass!
+    holderStruct = BoundaryStruct {
+        name: String::fromStr("p$m$f$Holder"), displayName: String::fromStr("Holder"),
+        pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [],
+        fields: [BoundaryField { name: String::fromStr("m"), ty: Type::TMutRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'a") } }, isPub: true }],
+        isCopy: false
+    };
+    holderTy = Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$Holder"), args: [GenericArg::LifetimeArg { lt: Lifetime::LParam { name: String::fromStr("'a") } }] };
+    sharedMutBad = CheckedInterface {
+        declaration: String::fromStr("p$m$f$sharedMutBad"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [], structs: [clone(holderStruct)],
+        params: [SelectedParam { local: 1, name: String::fromStr("h"), ty: clone(holderTy), mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'a") } }],
+        result: Type::TMutRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'a") } },
+        from: [0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("h"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&sharedMutBad) is Result::Ok {
+        return fail("unit: checkedDigest must reject &'a Holder<'a> -> &'a mut Int (shared-path descent)");
+    };
+    ownedMutOk = CheckedInterface {
+        declaration: String::fromStr("p$m$f$ownedMutOk"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [], structs: [holderStruct],
+        params: [SelectedParam { local: 1, name: String::fromStr("h"), ty: holderTy, mode: NativeMode::Owned, lt: Lifetime::LScoped }],
+        result: Type::TMutRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'a") } },
+        from: [0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("h"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&ownedMutOk) is Result::Err {
+        return fail("unit: checkedDigest must accept owned Holder<'a> -> &'a mut Int");
+    };
+
+    // 2f. 30-level acyclic binary diamond BoundaryStruct (S0 -> (S1, S1), ..., S29 -> Int)
+    //     MUST pass checkedDigest in O(structs) time without exponential blowup!
+    let diamStructs: List<BoundaryStruct> = [];
+    for di in 0..30 {
+        diStr = String::fromInt(di);
+        sn = String::fromStr("p$m$f$S").concat(&diStr);
+        sd = String::fromStr("S").concat(&diStr);
+        let fs: List<BoundaryField> = [];
+        if di + 1 < 30 {
+            nxtStr = String::fromInt(di + 1);
+            nxt = String::fromStr("p$m$f$S").concat(&nxtStr);
+            fs.push(BoundaryField { name: String::fromStr("l"), ty: Type::TNamed { defId: 0 - 1, base: clone(nxt), args: [] }, isPub: true });
+            fs.push(BoundaryField { name: String::fromStr("r"), ty: Type::TNamed { defId: 0 - 1, base: nxt, args: [] }, isPub: true });
+        } else {
+            fs.push(BoundaryField { name: String::fromStr("x"), ty: Type::TInt, isPub: true });
+        };
+        diamStructs.push(BoundaryStruct {
+            name: sn, displayName: sd,
+            pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+            lifetimeParams: [], outlives: [], fields: fs, isCopy: true
+        });
+    };
+    diamCheck = CheckedInterface {
+        declaration: String::fromStr("p$m$f$useDiam"),
+        lifetimeParams: [], outlives: [], structs: diamStructs,
+        params: [SelectedParam { local: 1, name: String::fromStr("d"), ty: Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$S0"), args: [] }, mode: NativeMode::Shared, lt: Lifetime::LScoped }],
+        result: Type::TInt, from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("d"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&diamCheck) is Result::Err {
+        return fail("unit: checkedDigest must accept 30-level acyclic binary diamond BoundaryStruct without exponential blowup");
+    };
+
+    // 2g. Shared-referent nested lifetime extension: &'a View<'a> -> &'a View<'static> MUST be rejected,
+    //     while &'a View<'static> -> &'a View<'static> MUST pass!
+    sharedExtBad = CheckedInterface {
+        declaration: String::fromStr("p$m$f$sharedExtBad"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [], structs: [clone(viewStruct)],
+        params: [SelectedParam { local: 1, name: String::fromStr("v"), ty: clone(viewTy), mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'a") } }],
+        result: Type::TRef { inner: Box::new(clone(viewStaticTy)), lt: Lifetime::LParam { name: String::fromStr("'a") } },
+        from: [0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("v"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&sharedExtBad) is Result::Ok {
+        return fail("unit: checkedDigest must reject &'a View<'a> -> &'a View<'static> (nested lifetime extension)");
+    };
+    sharedExtOk = CheckedInterface {
+        declaration: String::fromStr("p$m$f$sharedExtOk"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [], structs: [clone(viewStruct)],
+        params: [SelectedParam { local: 1, name: String::fromStr("v"), ty: clone(viewStaticTy), mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'a") } }],
+        result: Type::TRef { inner: Box::new(clone(viewStaticTy)), lt: Lifetime::LParam { name: String::fromStr("'a") } },
+        from: [0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("v"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&sharedExtOk) is Result::Err {
+        return fail("unit: checkedDigest must accept &'a View<'static> -> &'a View<'static>");
+    };
+
+    // 2h. Enclosing borrow lifetime preservation during mutable descent:
+    //     &'a mut Holder<'b> -> &'b mut Int with 'b: 'a (no 'a: 'b) MUST be rejected,
+    //     while with 'a: 'b MUST pass!
+    holderStructB = BoundaryStruct {
+        name: String::fromStr("p$m$f$HolderB"), displayName: String::fromStr("HolderB"),
+        pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+        lifetimeParams: [String::fromStr("'x")], outlives: [],
+        fields: [BoundaryField { name: String::fromStr("m"), ty: Type::TMutRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'x") } }, isPub: true }],
+        isCopy: false
+    };
+    holderBTy = Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$HolderB"), args: [GenericArg::LifetimeArg { lt: Lifetime::LParam { name: String::fromStr("'b") } }] };
+    mutEncBad = CheckedInterface {
+        declaration: String::fromStr("p$m$f$mutEncBad"),
+        lifetimeParams: [String::fromStr("'a"), String::fromStr("'b")],
+        outlives: [LifetimeOutlives { lhs: Lifetime::LParam { name: String::fromStr("'b") }, rhs: Lifetime::LParam { name: String::fromStr("'a") } }],
+        structs: [clone(holderStructB)],
+        params: [SelectedParam { local: 1, name: String::fromStr("h"), ty: clone(holderBTy), mode: NativeMode::Update, lt: Lifetime::LParam { name: String::fromStr("'a") } }],
+        result: Type::TMutRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'b") } },
+        from: [0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("h"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&mutEncBad) is Result::Ok {
+        return fail("unit: checkedDigest must reject &'a mut Holder<'b> -> &'b mut Int without 'a: 'b");
+    };
+    mutEncOk = CheckedInterface {
+        declaration: String::fromStr("p$m$f$mutEncOk"),
+        lifetimeParams: [String::fromStr("'a"), String::fromStr("'b")],
+        outlives: [LifetimeOutlives { lhs: Lifetime::LParam { name: String::fromStr("'a") }, rhs: Lifetime::LParam { name: String::fromStr("'b") } }],
+        structs: [holderStructB],
+        params: [SelectedParam { local: 1, name: String::fromStr("h"), ty: holderBTy, mode: NativeMode::Update, lt: Lifetime::LParam { name: String::fromStr("'a") } }],
+        result: Type::TMutRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'b") } },
+        from: [0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("h"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&mutEncOk) is Result::Err {
+        return fail("unit: checkedDigest must accept &'a mut Holder<'b> -> &'b mut Int with 'a: 'b");
+    };
+
+    // 2i. Order-independent depth check: shared Leaf at depth 32 (D0 -> ... -> D31 -> Leaf { x: Int }, height 33 > 32)
+    //     MUST be rejected in BOTH parameter orders (Leaf, D0) and (D0, Leaf)!
+    let deepStructs: List<BoundaryStruct> = [];
+    for ci in 0..32 {
+        ciStr = String::fromInt(ci);
+        cn = String::fromStr("p$m$f$D").concat(&ciStr);
+        cd = String::fromStr("D").concat(&ciStr);
+        nextBase = if ci + 1 < 32 {
+            nxtCStr = String::fromInt(ci + 1);
+            String::fromStr("p$m$f$D").concat(&nxtCStr)
+        } else {
+            String::fromStr("p$m$f$Leaf")
+        };
+        deepStructs.push(BoundaryStruct {
+            name: cn, displayName: cd,
+            pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+            lifetimeParams: [], outlives: [],
+            fields: [BoundaryField { name: String::fromStr("next"), ty: Type::TNamed { defId: 0 - 1, base: nextBase, args: [] }, isPub: true }],
+            isCopy: true
+        });
+    };
+    deepStructs.push(BoundaryStruct {
+        name: String::fromStr("p$m$f$Leaf"), displayName: String::fromStr("Leaf"),
+        pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+        lifetimeParams: [], outlives: [],
+        fields: [BoundaryField { name: String::fromStr("x"), ty: Type::TInt, isPub: true }],
+        isCopy: true
+    });
+    leafTy = Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$Leaf"), args: [] };
+    d0Ty = Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$D0"), args: [] };
+    deepOrder1 = CheckedInterface {
+        declaration: String::fromStr("p$m$f$deep1"),
+        lifetimeParams: [], outlives: [], structs: clone(deepStructs),
+        params: [
+            SelectedParam { local: 1, name: String::fromStr("a"), ty: clone(leafTy), mode: NativeMode::Shared, lt: Lifetime::LScoped },
+            SelectedParam { local: 2, name: String::fromStr("b"), ty: clone(d0Ty), mode: NativeMode::Shared, lt: Lifetime::LScoped }
+        ],
+        result: Type::TInt, from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("a"), param: 0 }, SelectedParamBinding { name: String::fromStr("b"), param: 1 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&deepOrder1) is Result::Ok {
+        return fail("unit: checkedDigest must reject depth-33 chain even when Leaf is visited first at shallow depth");
+    };
+    deepOrder2 = CheckedInterface {
+        declaration: String::fromStr("p$m$f$deep2"),
+        lifetimeParams: [], outlives: [], structs: deepStructs,
+        params: [
+            SelectedParam { local: 1, name: String::fromStr("a"), ty: d0Ty, mode: NativeMode::Shared, lt: Lifetime::LScoped },
+            SelectedParam { local: 2, name: String::fromStr("b"), ty: leafTy, mode: NativeMode::Shared, lt: Lifetime::LScoped }
+        ],
+        result: Type::TInt, from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("a"), param: 0 }, SelectedParamBinding { name: String::fromStr("b"), param: 1 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&deepOrder2) is Result::Ok {
+        return fail("unit: checkedDigest must reject depth-33 chain when D0 is visited first");
+    };
+
+    // 2j. Forwarding stored shared references: copyShared<'a, 'b>(r: &'b View<'a>) -> &'a Int
+    //     and &'a View<'b> -> &'a View<'b> MUST pass WITHOUT requiring 'b: 'a or 'a: 'b!
+    viewBTy = Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$View"), args: [GenericArg::LifetimeArg { lt: Lifetime::LParam { name: String::fromStr("'b") } }] };
+    copySharedOk = CheckedInterface {
+        declaration: String::fromStr("p$m$f$copyShared"),
+        lifetimeParams: [String::fromStr("'a"), String::fromStr("'b")], outlives: [], structs: [clone(viewStruct)],
+        params: [SelectedParam { local: 1, name: String::fromStr("r"), ty: clone(viewTy), mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'b") } }],
+        result: Type::TRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'a") } },
+        from: [0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("r"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&copySharedOk) is Result::Err {
+        return fail("unit: checkedDigest must accept copyShared<'a, 'b>(r: &'b View<'a>) -> &'a Int without 'b: 'a");
+    };
+    fwdViewOk = CheckedInterface {
+        declaration: String::fromStr("p$m$f$fwdView"),
+        lifetimeParams: [String::fromStr("'a"), String::fromStr("'b")], outlives: [], structs: [clone(viewStruct)],
+        params: [SelectedParam { local: 1, name: String::fromStr("r"), ty: clone(viewBTy), mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'a") } }],
+        result: Type::TRef { inner: Box::new(viewBTy), lt: Lifetime::LParam { name: String::fromStr("'a") } },
+        from: [0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("r"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&fwdViewOk) is Result::Err {
+        return fail("unit: checkedDigest must accept &'a View<'b> -> &'a View<'b> without 'a: 'b");
+    };
+
+    // 2k. Substituted struct field & outlives validation:
+    //     - Owned Holder<'static> (substituting &'static mut Int) MUST be rejected!
+    //     - Struct with outlives bound `'x: 'y` instantiated as OutStruct<'a, 'b> MUST fail without 'a: 'b and pass with 'a: 'b!
+    holderStaticStruct = BoundaryStruct {
+        name: String::fromStr("p$m$f$HolderS"), displayName: String::fromStr("HolderS"),
+        pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+        lifetimeParams: [String::fromStr("'x")], outlives: [],
+        fields: [BoundaryField { name: String::fromStr("m"), ty: Type::TMutRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'x") } }, isPub: true }],
+        isCopy: false
+    };
+    holderStaticTy = Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$HolderS"), args: [GenericArg::LifetimeArg { lt: Lifetime::LStatic }] };
+    holderStaticBad = CheckedInterface {
+        declaration: String::fromStr("p$m$f$takeStaticMut"),
+        lifetimeParams: [], outlives: [], structs: [holderStaticStruct],
+        params: [SelectedParam { local: 1, name: String::fromStr("h"), ty: holderStaticTy, mode: NativeMode::Owned, lt: Lifetime::LScoped }],
+        result: Type::TInt, from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("h"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&holderStaticBad) is Result::Ok {
+        return fail("unit: checkedDigest must reject owned Holder<'static> substituting &'static mut Int");
+    };
+    outStruct = BoundaryStruct {
+        name: String::fromStr("p$m$f$OutStruct"), displayName: String::fromStr("OutStruct"),
+        pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+        lifetimeParams: [String::fromStr("'x"), String::fromStr("'y")],
+        outlives: [LifetimeOutlives { lhs: Lifetime::LParam { name: String::fromStr("'x") }, rhs: Lifetime::LParam { name: String::fromStr("'y") } }],
+        fields: [
+            BoundaryField { name: String::fromStr("p"), ty: Type::TRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'x") } }, isPub: true },
+            BoundaryField { name: String::fromStr("q"), ty: Type::TRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'y") } }, isPub: true }
+        ],
+        isCopy: true
+    };
+    outStructAB = Type::TNamed {
+        defId: 0 - 1, base: String::fromStr("p$m$f$OutStruct"),
+        args: [GenericArg::LifetimeArg { lt: Lifetime::LParam { name: String::fromStr("'a") } }, GenericArg::LifetimeArg { lt: Lifetime::LParam { name: String::fromStr("'b") } }]
+    };
+    outStructBad = CheckedInterface {
+        declaration: String::fromStr("p$m$f$useOutBad"),
+        lifetimeParams: [String::fromStr("'a"), String::fromStr("'b")], outlives: [], structs: [clone(outStruct)],
+        params: [SelectedParam { local: 1, name: String::fromStr("s"), ty: clone(outStructAB), mode: NativeMode::Owned, lt: Lifetime::LScoped }],
+        result: Type::TInt, from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("s"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&outStructBad) is Result::Ok {
+        return fail("unit: checkedDigest must reject OutStruct<'a, 'b> when function lacks 'a: 'b");
+    };
+    outStructOk = CheckedInterface {
+        outlives: [LifetimeOutlives { lhs: Lifetime::LParam { name: String::fromStr("'a") }, rhs: Lifetime::LParam { name: String::fromStr("'b") } }],
+        ..outStructBad
+    };
+    if checkedDigest(&outStructOk) is Result::Err {
+        return fail("unit: checkedDigest must accept OutStruct<'a, 'b> when function provides 'a: 'b");
+    };
+
+    // 2l. Reader bound parity before publication: 256-field BoundaryStruct MUST pass; 257-field MUST be rejected!
+    let f256: List<BoundaryField> = [];
+    for fi in 0..256 {
+        fiStr = String::fromInt(fi);
+        f256.push(BoundaryField { name: String::fromStr("f").concat(&fiStr), ty: Type::TInt, isPub: true });
+    };
+    s256 = BoundaryStruct {
+        name: String::fromStr("p$m$f$Big256"), displayName: String::fromStr("Big256"),
+        pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+        lifetimeParams: [], outlives: [], fields: clone(f256), isCopy: true
+    };
+    chk256 = CheckedInterface {
+        declaration: String::fromStr("p$m$f$use256"),
+        lifetimeParams: [], outlives: [], structs: [s256],
+        params: [SelectedParam { local: 1, name: String::fromStr("x"), ty: Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$Big256"), args: [] }, mode: NativeMode::Shared, lt: Lifetime::LScoped }],
+        result: Type::TInt, from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("x"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&chk256) is Result::Err {
+        return fail("unit: checkedDigest must accept 256-field BoundaryStruct (exact reader bound)");
+    };
+    f257 = f256;
+    f257.push(BoundaryField { name: String::fromStr("f256"), ty: Type::TInt, isPub: true });
+    s257 = BoundaryStruct {
+        name: String::fromStr("p$m$f$Big257"), displayName: String::fromStr("Big257"),
+        pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+        lifetimeParams: [], outlives: [], fields: f257, isCopy: true
+    };
+    chk257 = CheckedInterface {
+        declaration: String::fromStr("p$m$f$use257"),
+        lifetimeParams: [], outlives: [], structs: [s257],
+        params: [SelectedParam { local: 1, name: String::fromStr("x"), ty: Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$Big257"), args: [] }, mode: NativeMode::Shared, lt: Lifetime::LScoped }],
+        result: Type::TInt, from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("x"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&chk257) is Result::Ok {
+        return fail("unit: checkedDigest must reject 257-field BoundaryStruct (exceeds reader bound 256)");
+    };
+
+    // 2m. Direct validSelectedBindingShape check: OuterBad<'x, 'y> containing OutStruct<'x, 'y>
+    //     without declaring `'x: 'y` on OuterBad MUST fail validSelectedBindingShape even when
+    //     the enclosing function declares `'a: 'b`; OuterGood<'x, 'y> declaring `'x: 'y` MUST pass!
+    outStructRef = Type::TNamed {
+        defId: 0 - 1, base: String::fromStr("p$m$f$OutStruct"),
+        args: [GenericArg::LifetimeArg { lt: Lifetime::LParam { name: String::fromStr("'x") } }, GenericArg::LifetimeArg { lt: Lifetime::LParam { name: String::fromStr("'y") } }]
+    };
+    outerBadStruct = BoundaryStruct {
+        name: String::fromStr("p$m$f$OuterBad"), displayName: String::fromStr("OuterBad"),
+        pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+        lifetimeParams: [String::fromStr("'x"), String::fromStr("'y")], outlives: [],
+        fields: [BoundaryField { name: String::fromStr("inner"), ty: clone(outStructRef), isPub: true }],
+        isCopy: true
+    };
+    outerBadAB = Type::TNamed {
+        defId: 0 - 1, base: String::fromStr("p$m$f$OuterBad"),
+        args: [GenericArg::LifetimeArg { lt: Lifetime::LParam { name: String::fromStr("'a") } }, GenericArg::LifetimeArg { lt: Lifetime::LParam { name: String::fromStr("'b") } }]
+    };
+    selBad = SelectedBinding {
+        declaration: String::fromStr("p$m$f$useOuterBad"),
+        lifetimeParams: [String::fromStr("'a"), String::fromStr("'b")],
+        outlives: [LifetimeOutlives { lhs: Lifetime::LParam { name: String::fromStr("'a") }, rhs: Lifetime::LParam { name: String::fromStr("'b") } }],
+        structs: [clone(outStruct), outerBadStruct],
+        params: [SelectedParam { local: 1, name: String::fromStr("o"), ty: outerBadAB, mode: NativeMode::Owned, lt: Lifetime::LScoped }],
+        result: Type::TInt, from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("o"), param: 0 }],
+        requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if validSelectedBindingShape(&selBad) {
+        return fail("unit: validSelectedBindingShape must reject OuterBad<'x, 'y> missing OutStruct's 'x: 'y bound even when fn has 'a: 'b");
+    };
+    outerGoodStruct = BoundaryStruct {
+        name: String::fromStr("p$m$f$OuterGood"), displayName: String::fromStr("OuterGood"),
+        pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+        lifetimeParams: [String::fromStr("'x"), String::fromStr("'y")],
+        outlives: [LifetimeOutlives { lhs: Lifetime::LParam { name: String::fromStr("'x") }, rhs: Lifetime::LParam { name: String::fromStr("'y") } }],
+        fields: [BoundaryField { name: String::fromStr("inner"), ty: outStructRef, isPub: true }],
+        isCopy: true
+    };
+    outerGoodAB = Type::TNamed {
+        defId: 0 - 1, base: String::fromStr("p$m$f$OuterGood"),
+        args: [GenericArg::LifetimeArg { lt: Lifetime::LParam { name: String::fromStr("'a") } }, GenericArg::LifetimeArg { lt: Lifetime::LParam { name: String::fromStr("'b") } }]
+    };
+    selGood = SelectedBinding {
+        declaration: String::fromStr("p$m$f$useOuterGood"),
+        lifetimeParams: [String::fromStr("'a"), String::fromStr("'b")],
+        outlives: [LifetimeOutlives { lhs: Lifetime::LParam { name: String::fromStr("'a") }, rhs: Lifetime::LParam { name: String::fromStr("'b") } }],
+        structs: [outStruct, outerGoodStruct],
+        params: [SelectedParam { local: 1, name: String::fromStr("o"), ty: outerGoodAB, mode: NativeMode::Owned, lt: Lifetime::LScoped }],
+        result: Type::TInt, from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("o"), param: 0 }],
+        requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if !validSelectedBindingShape(&selGood) {
+        return fail("unit: validSelectedBindingShape must accept OuterGood<'x, 'y> carrying OutStruct's 'x: 'y bound");
+    };
+
+    // 2n. Pre-publication reader round-trip check: cumulative atom count > 65,536
+    //     (120 structs x 200 Int fields = 72,000+ atoms, each individual count <= 256)
+    //     MUST be refused by BOTH parseAndVerifyCheckedExport AND publishLibraryArtifact
+    //     before creating any staging or record files!
+    let f200: List<BoundaryField> = [];
+    for fi in 0..200 {
+        fiStr = String::fromInt(fi);
+        f200.push(BoundaryField { name: String::fromStr("f").concat(&fiStr), ty: Type::TInt, isPub: true });
+    };
+    let bigStructs: List<BoundaryStruct> = [];
+    for si in 0..120 {
+        siStr = String::fromInt(si);
+        bigStructs.push(BoundaryStruct {
+            name: String::fromStr("p$m$f$B").concat(&siStr),
+            displayName: String::fromStr("B").concat(&siStr),
+            pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+            lifetimeParams: [], outlives: [], fields: clone(f200), isCopy: true
+        });
+    };
+    bigChecked = CheckedInterface {
+        declaration: String::fromStr("p$m$f$bigAtomFn"),
+        lifetimeParams: [], outlives: [], structs: bigStructs,
+        params: [SelectedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned, lt: Lifetime::LScoped }],
+        result: Type::TInt, from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("x"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    rtShaUnit = String::fromStr("0000000000000000000000000000000000000000000000000000000000000002");
+    bigShapeRes = nativeCallShape([], [NativeParam { ty: Type::TInt, mode: NativeMode::Owned }], Option::Some { value: Type::TInt });
+    if bigShapeRes is Result::Err { return fail("unit: nativeCallShape(Int -> Int) failed"); };
+    bigDecl = String::fromStr("p$m$f$bigAtomFn");
+    bigNative = NativeInterface {
+        declaration: clone(bigDecl),
+        symbol: nativeExportSymbol(&bigDecl),
+        runtime: clone(rtShaUnit),
+        shape: (bigShapeRes as Result::Ok).value,
+        support: []
+    };
+    bigNfp = nativeFingerprint(&bigNative);
+    bigProj = ProjectedInterface {
+        checked: bigChecked,
+        native: bigNative,
+        expectation: ImportExpectation {
+            declaration: String::fromStr("p$m$f$bigAtomFn"),
+            contractFingerprint: String::fromStr("0000000000000000000000000000000000000000000000000000000000000006"),
+            nativeFingerprint: bigNfp
+        }
+    };
+    bigWire = serializeCheckedExportFields(&bigProj.checked, &bigProj.native.symbol, &bigProj.expectation.contractFingerprint, &bigProj.expectation.nativeFingerprint, &bigProj.native.support);
+    rtAtomRes = parseAndVerifyCheckedExport(&bigWire, &rtShaUnit);
+    if !(rtAtomRes is Result::Err) || !((rtAtomRes as Result::Err).error.contains("record step limit exceeded")) {
+        return fail("unit: parseAndVerifyCheckedExport must reject >65536 cumulative atoms with record step limit diagnostic");
+    };
+    dummyObj = String::fromStr("ELF");
+    dummyObjSha = sha256String(&dummyObj);
+    pidStr = String::fromInt(id());
+    atomStoreDir = String::fromStr("/tmp/tersus-rich-atom-cap-").concat(&pidStr);
+    bigPubInp = PublishInputs {
+        packageName: String::fromStr("p"),
+        compilerSha: String::fromStr("0000000000000000000000000000000000000000000000000000000000000001"),
+        validatorHash: String::fromStr("0123456789abcdef"),
+        verdictNs: String::fromStr("verdicts-v2-test"),
+        runtimeSha: rtShaUnit,
+        clangPath: String::fromStr("/usr/bin/clang"),
+        clangSha: String::fromStr("0000000000000000000000000000000000000000000000000000000000000009"),
+        compileFlags: String::fromStr("-O2 -fno-lto"),
+        objectSha: dummyObjSha,
+        objectSize: size(&dummyObj.bytes),
+        definedGlobals: [], undefinedSymbols: [],
+        exportLines: [clone(bigProj.expectation.declaration).concatStr(" ").concat(&bigProj.native.symbol).concatStr(" ").concat(&bigProj.expectation.contractFingerprint).concatStr(" ").concat(&bigProj.expectation.nativeFingerprint).concatStr(" 0 0")],
+        exportCheckedLines: [serializeCheckedExportFields(&bigProj.checked, &bigProj.native.symbol, &bigProj.expectation.contractFingerprint, &bigProj.expectation.nativeFingerprint, &bigProj.native.support)],
+        resolver: ResolverInventory { packages: [] },
+        resolverDigest: String::fromStr("0000000000000000000000000000000000000000000000000000000000000003"),
+        contributions: GlobalContributions {
+            langItems: [], types: [], impls: [], ownership: [], instances: [],
+            conversions: [], specializations: [], depGenerations: [],
+            digest: String::fromStr("0000000000000000000000000000000000000000000000000000000000000004")
+        },
+        assumptions: [],
+        obligations: ObligationSummary {
+            exportCount: 1, bodyCount: 1, coveredCount: 0, genericCount: 0,
+            ruleCount: 0, witnessCount: 0, bridgeCount: 0, checkedFrameCount: 1,
+            ledgerDigest: String::fromStr("0000000000000000000000000000000000000000000000000000000000000005")
+        }
+    };
+    bigPubRes = publishLibraryArtifact(&atomStoreDir, &bigPubInp, &dummyObj);
+    if bigPubRes.ok || !bigPubRes.error.contains("reader round-trip verification") || isDir(&atomStoreDir) {
+        dCleanAtom = removeTree(&atomStoreDir, 4);
+        return fail("unit: publishLibraryArtifact must refuse >65536 cumulative atoms before creating store dirs");
+    };
+
+    // 3. Struct provenance fields (displayName / pkg / modu / fileStem) MUST change checkedDigest!
+    goodAgg = CheckedInterface {
+        declaration: String::fromStr("p$m$f$makeView"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [], structs: [clone(viewStruct)],
+        params: [SelectedParam { local: 1, name: String::fromStr("a"), ty: Type::TInt, mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'a") } }],
+        result: clone(viewTy), from: [0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("a"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    dGood = checkedDigest(&goodAgg);
+    if dGood is Result::Err { return fail("unit: valid makeView checkedDigest unexpectedly failed"); };
+    tamperedStruct = BoundaryStruct {
+        name: String::fromStr("p$m$f$View"), displayName: String::fromStr("View"),
+        pkg: String::fromStr("otherpkg"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [],
+        fields: [BoundaryField { name: String::fromStr("ptr"), ty: Type::TRef { inner: Box::new(Type::TInt), lt: Lifetime::LParam { name: String::fromStr("'a") } }, isPub: true }],
+        isCopy: false
+    };
+    tamperedAgg = CheckedInterface {
+        declaration: String::fromStr("p$m$f$makeView"),
+        lifetimeParams: [String::fromStr("'a")], outlives: [], structs: [tamperedStruct],
+        params: [SelectedParam { local: 1, name: String::fromStr("a"), ty: Type::TInt, mode: NativeMode::Shared, lt: Lifetime::LParam { name: String::fromStr("'a") } }],
+        result: clone(viewTy), from: [0], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("a"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    dTamp = checkedDigest(&tamperedAgg);
+    if dTamp is Result::Err || (dTamp as Result::Ok).value = (dGood as Result::Ok).value {
+        return fail("unit: changing BoundaryStruct pkg provenance must change checkedDigest");
+    };
+
+    // 4. Cyclic BoundaryStruct MUST be rejected!
+    cycStruct = BoundaryStruct {
+        name: String::fromStr("p$m$f$Node"), displayName: String::fromStr("Node"),
+        pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+        lifetimeParams: [], outlives: [],
+        fields: [BoundaryField { name: String::fromStr("next"), ty: Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$Node"), args: [] }, isPub: true }],
+        isCopy: false
+    };
+    cycCheck = CheckedInterface {
+        declaration: String::fromStr("p$m$f$idNode"),
+        lifetimeParams: [], outlives: [], structs: [cycStruct],
+        params: [SelectedParam { local: 1, name: String::fromStr("n"), ty: Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$Node"), args: [] }, mode: NativeMode::Owned, lt: Lifetime::LScoped }],
+        result: Type::TInt, from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("n"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&cycCheck) is Result::Ok {
+        return fail("unit: checkedDigest must reject cyclic BoundaryStruct");
+    };
+
+    // 5. BoundaryStruct with ghost TBlock field MUST be rejected!
+    ghostStruct = BoundaryStruct {
+        name: String::fromStr("p$m$f$GhostWrap"), displayName: String::fromStr("GhostWrap"),
+        pkg: String::fromStr("p"), modu: String::fromStr("m"), fileStem: String::fromStr("f"),
+        lifetimeParams: [], outlives: [],
+        fields: [BoundaryField { name: String::fromStr("b"), ty: Type::TBlock { inner: Box::new(Type::TInt), region: Region::RSystem }, isPub: true }],
+        isCopy: false
+    };
+    ghostCheck = CheckedInterface {
+        declaration: String::fromStr("p$m$f$idGhost"),
+        lifetimeParams: [], outlives: [], structs: [ghostStruct],
+        params: [SelectedParam { local: 1, name: String::fromStr("g"), ty: Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$GhostWrap"), args: [] }, mode: NativeMode::Owned, lt: Lifetime::LScoped }],
+        result: Type::TInt, from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("g"), param: 0 }],
+        arena: clone(arena), requiresNode: blk, ensuresNode: blk, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    if checkedDigest(&ghostCheck) is Result::Ok {
+        return fail("unit: checkedDigest must reject BoundaryStruct containing ghost TBlock field");
+    };
+
+    // 6. Non-canonical BlockFrac VFunct.exports (return = 0 instead of return = frac(a1)) MUST be rejected!
+    let ba: List<AstNode> = [];
+    endV = size(&ba); ba.push(AstNode::Validations { value: AstValidations::End });
+    endP = size(&ba); ba.push(AstNode::Proofs { value: AstProofs::End });
+    endN = size(&ba); ba.push(AstNode::Names { value: AstNames::End });
+    endS = size(&ba); ba.push(AstNode::Statements { value: AstStatements::End });
+    blkEmpty = size(&ba); ba.push(AstNode::Statement { value: AstStatement::Block { xs: endS } });
+    // Build bogus export proof: return = 0 (with Rel::Eq head)
+    eqB = size(&ba); ba.push(AstNode::Builtin { value: AstBuiltin::Rel { r: AstRel::Eq } });
+    eqBody = size(&ba); ba.push(AstNode::Body { value: AstBody::BuiltinFunct { b: eqB } });
+    eqVf = size(&ba); ba.push(AstNode::Value { value: AstValue::VFunct { ps: endN, ins: endV, outs: endV, body: eqBody, exports: endP } });
+    eqHead = size(&ba); ba.push(AstNode::Proof { value: AstProof::CTerm { v: eqVf } });
+    retNm = pushSimpleName(&mut ba, "return");
+    retAt = size(&ba); ba.push(AstNode::Proof { value: AstProof::ATerm { n: retNm } });
+    zNm = pushSimpleName(&mut ba, "0");
+    zVal = size(&ba); ba.push(AstNode::Value { value: AstValue::VInt { n: zNm } });
+    zTerm = size(&ba); ba.push(AstNode::Proof { value: AstProof::CTerm { v: zVal } });
+    exArgs1 = size(&ba); ba.push(AstNode::Proofs { value: AstProofs::Cons { head: zTerm, tail: endP } });
+    exArgs0 = size(&ba); ba.push(AstNode::Proofs { value: AstProofs::Cons { head: retAt, tail: exArgs1 } });
+    bogusEx = size(&ba); ba.push(AstNode::Proof { value: AstProof::FApp { f: eqHead, xs: exArgs0 } });
+    bogusExports = size(&ba); ba.push(AstNode::Proofs { value: AstProofs::Cons { head: bogusEx, tail: endP } });
+    // Build BlockFrac head carrying bogusExports
+    a1Nm = pushSimpleName(&mut ba, "a1");
+    ps1 = size(&ba); ba.push(AstNode::Names { value: AstNames::Cons { head: a1Nm, tail: endN } });
+    fracB = size(&ba); ba.push(AstNode::Builtin { value: AstBuiltin::Primitive { op: AstPrim::BlockFrac } });
+    fracBody = size(&ba); ba.push(AstNode::Body { value: AstBody::BuiltinFunct { b: fracB } });
+    fracVf = size(&ba); ba.push(AstNode::Value { value: AstValue::VFunct { ps: ps1, ins: endV, outs: endV, body: fracBody, exports: bogusExports } });
+    fracHead = size(&ba); ba.push(AstNode::Proof { value: AstProof::CTerm { v: fracVf } });
+    bNm = pushSimpleName(&mut ba, "b");
+    bAt = size(&ba); ba.push(AstNode::Proof { value: AstProof::ATerm { n: bNm } });
+    fArgs = size(&ba); ba.push(AstNode::Proofs { value: AstProofs::Cons { head: bAt, tail: endP } });
+    fCall = size(&ba); ba.push(AstNode::Proof { value: AstProof::FApp { f: fracHead, xs: fArgs } });
+    chkArgs1 = size(&ba); ba.push(AstNode::Proofs { value: AstProofs::Cons { head: zTerm, tail: endP } });
+    chkArgs0 = size(&ba); ba.push(AstNode::Proofs { value: AstProofs::Cons { head: fCall, tail: chkArgs1 } });
+    chkEq = size(&ba); ba.push(AstNode::Proof { value: AstProof::FApp { f: eqHead, xs: chkArgs0 } });
+    chkV = size(&ba); ba.push(AstNode::Validation { value: AstValidation::ProofAssert { p: chkEq } });
+    chkSt = size(&ba); ba.push(AstNode::Statement { value: AstStatement::ValidationStatement { v: chkV } });
+    chkList = size(&ba); ba.push(AstNode::Statements { value: AstStatements::Cons { head: chkSt, tail: endS } });
+    reqBlk = size(&ba); ba.push(AstNode::Statement { value: AstStatement::Block { xs: chkList } });
+    bogusFrac = CheckedInterface {
+        declaration: String::fromStr("p$m$f$badFrac"),
+        lifetimeParams: [], outlives: [], structs: [],
+        params: [SelectedParam { local: 1, name: String::fromStr("b"), ty: Type::TBlock { inner: Box::new(Type::TInt), region: Region::RSystem }, mode: NativeMode::Shared, lt: Lifetime::LScoped }],
+        result: Type::TInt, from: [], writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("b"), param: 0 }],
+        arena: ba, requiresNode: reqBlk, ensuresNode: blkEmpty, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    bRes = checkedDigest(&bogusFrac);
+    if bRes is Result::Ok || !(bRes as Result::Err).error.contains("non-canonical builtin VFunct exports payload") {
+        return fail("unit: checkedDigest must reject forged non-canonical BlockFrac VFunct.exports");
+    };
+    return 0;
+};
+
+fn writeCaseFile(dir: &String, name: &Str<'static>, src: &String) -> String ~ {
+    p = joinPathStr(dir, name);
+    d = writeFileMode(&p, clone(*src), 420);
+    return p;
+};
+
+fn testAll() -> Int ~ {
+    rUnit = testGhostErasedMachineShapes();
+    if rUnit != 0 { return rUnit; };
+    rStub = testStubMatchingUnit();
+    if rStub != 0 { return rStub; };
+    rDig = testDigestAndStructHardeningUnit();
+    if rDig != 0 { return rDig; };
+
+    rootEnv = getEnvStr("TERSUS_ROOT");
+    binEnv = getEnvStr("TERSUS_BIN");
+    if !rootEnv.ok || !binEnv.ok { return fail("TERSUS_ROOT and TERSUS_BIN must be set"); };
+    repoRoot = rootEnv.value;
+    tersusBin = binEnv.value;
+
+    work = "/tmp/tersus-rich-contracts-".concatString(String::fromInt(id()));
+    dClean0 = removeTree(&work, 8);
+    if !ensureDir(&work) { return fail("could not create temp workdir"); };
+    cacheDir = joinPathStr(&work, "cache");
+    srcCacheDir = joinPathStr(&work, "src_cache");
+    casesDir = joinPathStr(&work, "cases");
+    if !ensureDir(&cacheDir) || !ensureDir(&srcCacheDir) || !ensureDir(&casesDir) { return fail("create work subdirs"); };
+
+    // =========================================================================
+    // Build provider package `richpkg::api` covering ALL D4b.2 features!
+    // =========================================================================
+    provRoot = joinPathStr(&work, "prov_src");
+    provPkg = joinPathStr(&provRoot, "richpkg");
+    provApi = joinPathStr(&provPkg, "api");
+    if !ensureDir(&provApi) { return fail("create prov dirs"); };
+    if !writeStr(joinPathStr(&provPkg, "package.tersus"), "\n") { return fail("write package marker"); };
+    provCode = String::fromStr("import std::core::ownership { System };\n")
+        .concatStr("struct Pair { pub x: Int, pub y: Int };\n")
+        .concatStr("struct View<'a> { pub ptr: &'a Int };\n")
+        // 1. Source lifetimes, outlives ('a: 'b), and headOf
+        .concatStr("fn outlive<'a, 'b>(a: &'a Int, b: &'b Int) -> &'b Int where 'a: 'b {\n")
+        .concatStr("    return a;\n")
+        .concatStr("};\n")
+        .concatStr("fn outliveReq<'a, 'b>(a: &'a Int, b: &'b Int) -> &'b Int [{ affirm *a > 0; }] [{ affirm *return = *a; }] where 'a: 'b {\n")
+        .concatStr("    return a;\n")
+        .concatStr("};\n")
+        .concatStr("fn headOf(xs: &List<Int, System>) -> &Int from xs [{ affirm size(xs) > 0; }] [{ }] {\n")
+        .concatStr("    return &get(xs, 0);\n")
+        .concatStr("};\n")
+        // 2. Multi-origin results: both forward from (a, b) AND reversed from (b, a)!
+        .concatStr("fn pick<'a>(cond: Bool, a: &'a Int, b: &'a Int) -> &'a Int from (a, b) {\n")
+        .concatStr("    if cond { return a; };\n")
+        .concatStr("    return b;\n")
+        .concatStr("};\n")
+        .concatStr("fn pickRev<'a>(cond: Bool, a: &'a Int, b: &'a Int) -> &'a Int from (b, a) {\n")
+        .concatStr("    if cond { return b; };\n")
+        .concatStr("    return a;\n")
+        .concatStr("};\n")
+        // 3. Held loans: ref-holding struct View<'a> AND ref-holding tuple (&'a Int, &'b Int)
+        .concatStr("fn makeView<'a>(a: &'a Int) -> View<'a> {\n")
+        .concatStr("    return View { ptr: &a };\n")
+        .concatStr("};\n")
+        .concatStr("fn readView<'a>(v: View<'a>) -> &'a Int {\n")
+        .concatStr("    return v.ptr;\n")
+        .concatStr("};\n")
+        .concatStr("fn pairRefs<'a, 'b>(a: &'a Int, b: &'b Int) -> (&'a Int, &'b Int) {\n")
+        .concatStr("    return (&a, &b);\n")
+        .concatStr("};\n")
+        // 4. Field-scoped writes(p.x) WITH and WITHOUT explicit unchanged-y promise
+        .concatStr("fn bumpXWithFrame(p: &mut Pair) -> Int writes(p.x) [{ affirm (*p).x < 1000; }] [{ affirm (*p).x = old((*p).x) + 1; affirm (*p).y = old((*p).y); }] {\n")
+        .concatStr("    (*p).x = (*p).x + 1;\n")
+        .concatStr("    return (*p).x;\n")
+        .concatStr("};\n")
+        .concatStr("fn bumpXNoFrame(p: &mut Pair) -> Int writes(p.x) [{ affirm (*p).x < 1000; }] [{ affirm (*p).x = old((*p).x) + 1; }] {\n")
+        .concatStr("    (*p).x = (*p).x + 1;\n")
+        .concatStr("    return (*p).x;\n")
+        .concatStr("};\n")
+        // 5. Ghost params, ghost result placeholders, and linear permissions (Block<Int, System>)
+        .concatStr("fn allocOne() -> (Addr<Int>, ghost Block<Int, System>) [{ }] [{\n")
+        .concatStr("    affirm base(return.1) = return.0;\n")
+        .concatStr("    affirm whole(return.1);\n")
+        .concatStr("    affirm cap(return.1) = 1;\n")
+        .concatStr("    affirm count(return.1) = 0;\n")
+        .concatStr("    affirm filled(return.1, 0) = false;\n")
+        .concatStr("}] {\n")
+        .concatStr("    return Addr::alloc(1);\n")
+        .concatStr("};\n")
+        .concatStr("fn writeOne(p: Addr<Int>, ghost b: Block<Int, System>, x: Int) -> ghost Block<Int, System> [{\n")
+        .concatStr("    affirm base(b) = p;\n")
+        .concatStr("    affirm whole(b);\n")
+        .concatStr("    affirm cap(b) = 1;\n")
+        .concatStr("    affirm count(b) = 0;\n")
+        .concatStr("    affirm filled(b, 0) = false;\n")
+        .concatStr("}] [{\n")
+        .concatStr("    affirm base(return) = p;\n")
+        .concatStr("    affirm whole(return);\n")
+        .concatStr("    affirm cap(return) = 1;\n")
+        .concatStr("    affirm count(return) = 1;\n")
+        .concatStr("    affirm filled(return, 0) = true;\n")
+        .concatStr("    affirm at(return, 0) = x;\n")
+        .concatStr("}] {\n")
+        .concatStr("    return Addr::write(p, 0, x, b);\n")
+        .concatStr("};\n")
+        .concatStr("fn readOne(p: Addr<Int>, ghost b: &Block<Int, System>) -> Int [{\n")
+        .concatStr("    affirm base(b) = p;\n")
+        .concatStr("    affirm cap(b) >= 1;\n")
+        .concatStr("    affirm frac(b) > 0;\n")
+        .concatStr("    affirm filled(b, 0) = true;\n")
+        .concatStr("}] [{\n")
+        .concatStr("    affirm return = at(b, 0);\n")
+        .concatStr("}] {\n")
+        .concatStr("    return Addr::get(p, 0, b);\n")
+        .concatStr("};\n")
+        .concatStr("fn freeFilledOne(p: Addr<Int>, ghost b: Block<Int, System>) -> Int [{\n")
+        .concatStr("    affirm base(b) = p;\n")
+        .concatStr("    affirm whole(b);\n")
+        .concatStr("    affirm cap(b) = 1;\n")
+        .concatStr("    affirm count(b) = 1;\n")
+        .concatStr("    affirm filled(b, 0) = true;\n")
+        .concatStr("}] [{ }] {\n")
+        .concatStr("    b2 = Addr::dropValue(p, 0, b);\n")
+        .concatStr("    return Addr::free(p, b2);\n")
+        .concatStr("};\n")
+        // 6. Update-dependent define, guarded partial division in define, and total Float contracts (F64/F32)
+        .concatStr("fn takeOld(p: &mut Int) -> Int writes(p) [{ affirm *p < 1000; define before = *p; }] [{ affirm *p = before + 1; affirm return = before; }] {\n")
+        .concatStr("    oldv = *p;\n")
+        .concatStr("    *p = oldv + 1;\n")
+        .concatStr("    return oldv;\n")
+        .concatStr("};\n")
+        .concatStr("fn divGuard(a: Int, b: Int) -> Int [{ affirm b > 0; define q = a / b; }] [{ affirm return = q; }] {\n")
+        .concatStr("    return a / b;\n")
+        .concatStr("};\n")
+        .concatStr("fn modDef(a: Int, b: Int) -> Int [{ affirm b > 0; define r = a % b; }] [{ affirm return = r; }] {\n")
+        .concatStr("    return a % b;\n")
+        .concatStr("};\n")
+        .concatStr("fn addF64(a: F64, b: F64) -> F64 [{ affirm intrinsic::floatIsFinite(a) = true; affirm intrinsic::floatIsFinite(b) = true; }] [{ }] {\n")
+        .concatStr("    return a + b;\n")
+        .concatStr("};\n")
+        .concatStr("fn idF32(a: F32) -> F32 [{ }] [{ affirm return === a; }] {\n")
+        .concatStr("    return a;\n")
+        .concatStr("};\n")
+        // 7. Ghost parameters preceding runtime parameters (ownership erased-position soundness)
+        .concatStr("fn ghostRefBeforeOwnedList(ghost b: &Block<Int, System>, xs: List<Int, System>) -> Int [{ affirm cap(b) >= 1; affirm frac(b) > 0; affirm size(xs) >= 1; }] [{ }] {\n")
+        .concatStr("    return get(xs, 0);\n")
+        .concatStr("};\n")
+        .concatStr("fn ghostRefBeforeBorrowedListFrom(ghost b: &Block<Int, System>, xs: &List<Int, System>) -> &Int from xs [{ affirm cap(b) >= 1; affirm frac(b) > 0; affirm size(xs) >= 1; }] [{ }] {\n")
+        .concatStr("    return &get(xs, 0);\n")
+        .concatStr("};\n")
+        .concatStr("fn ghostOwnedBeforeBorrowedList(ghost b: Block<Int, System>, xs: &List<Int, System>) -> (Int, ghost Block<Int, System>) [{ affirm whole(b); affirm cap(b) = 1; affirm size(xs) >= 1; }] [{ affirm base(return.1) = base(b); affirm whole(return.1); affirm cap(return.1) = 1; affirm count(return.1) = count(b); affirm filled(return.1, 0) = filled(b, 0); }] {\n")
+        .concatStr("    return (get(xs, 0), b);\n")
+        .concatStr("};\n")
+        .concatStr("fn ghostRefBeforeMutInt(ghost b: &Block<Int, System>, x: &mut Int) -> Int writes(x) [{ affirm cap(b) >= 1; affirm frac(b) > 0; affirm *x < 1000; }] [{ affirm *x = old(*x) + 1; affirm return = *x; }] {\n")
+        .concatStr("    *x = *x + 1;\n")
+        .concatStr("    return *x;\n")
+        .concatStr("};\n");
+    if !writeFileMode(joinPathStr(&provApi, "api.tersus"), provCode, 420) { return fail("write prov api"); };
+
+    lbOut = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &provPkg, String::fromStr("richpkg"), [
+        String::fromStr("richpkg::api::outlive"),
+        String::fromStr("richpkg::api::outliveReq"),
+        String::fromStr("richpkg::api::headOf"),
+        String::fromStr("richpkg::api::pick"),
+        String::fromStr("richpkg::api::pickRev"),
+        String::fromStr("richpkg::api::makeView"),
+        String::fromStr("richpkg::api::readView"),
+        String::fromStr("richpkg::api::pairRefs"),
+        String::fromStr("richpkg::api::bumpXWithFrame"),
+        String::fromStr("richpkg::api::bumpXNoFrame"),
+        String::fromStr("richpkg::api::allocOne"),
+        String::fromStr("richpkg::api::writeOne"),
+        String::fromStr("richpkg::api::readOne"),
+        String::fromStr("richpkg::api::freeFilledOne"),
+        String::fromStr("richpkg::api::takeOld"),
+        String::fromStr("richpkg::api::divGuard"),
+        String::fromStr("richpkg::api::modDef"),
+        String::fromStr("richpkg::api::addF64"),
+        String::fromStr("richpkg::api::idF32"),
+        String::fromStr("richpkg::api::ghostRefBeforeOwnedList"),
+        String::fromStr("richpkg::api::ghostRefBeforeBorrowedListFrom"),
+        String::fromStr("richpkg::api::ghostOwnedBeforeBorrowedList"),
+        String::fromStr("richpkg::api::ghostRefBeforeMutInt")
+    ]));
+    if !lbOut.ok || !lbOut.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("lib-build failed for richpkg", &lbOut);
+    };
+    artKey = lineValue(&lbOut.stdout, "ARTIFACT_KEY=");
+    manifestPath = lineValue(&lbOut.stdout, "MANIFEST_PATH=");
+    if size(&artKey.bytes) != 64 || size(&manifestPath.bytes) = 0 {
+        dRm = removeTree(&work, 8);
+        return failDetail("lib-build missing 64-hex ARTIFACT_KEY or MANIFEST_PATH", &lbOut);
+    };
+    nativeSpec = "richpkg=".toString().concat(&artKey);
+
+    // =========================================================================
+    // Write all consumer test cases (positive end-to-end + every negative case
+    // with exact expected stderr diagnostic substrings!).
+    // =========================================================================
+    posCode = String::fromStr("import std::core::ownership { System };\n")
+        .concatStr("import richpkg::api { Pair, View, outlive, outliveReq, headOf, pick, pickRev, makeView, readView, pairRefs, bumpXWithFrame, bumpXNoFrame, allocOne, writeOne, readOne, freeFilledOne, takeOld, divGuard, modDef, addF64, idF32, ghostRefBeforeOwnedList, ghostRefBeforeBorrowedListFrom, ghostOwnedBeforeBorrowedList, ghostRefBeforeMutInt };\n")
+        .concatStr("fn callOutlive<'x, 'y>(a: &'x Int, b: &'y Int) -> &'y Int [{ affirm *a > 0; }] [{ affirm *return = *a; }] where 'x: 'y {\n")
+        .concatStr("    r1 = outlive(a, b);\n")
+        .concatStr("    r2 = outliveReq(a, b);\n")
+        .concatStr("    return r2;\n")
+        .concatStr("};\n")
+        .concatStr("fn okWriteP(p: &mut Pair) -> Int writes(p) [{ affirm (*p).x < 1000; }] [{ affirm (*p).x = old((*p).x) + 1; affirm (*p).y = old((*p).y); }] {\n")
+        .concatStr("    return bumpXWithFrame(p);\n")
+        .concatStr("};\n")
+        .concatStr("fn okWriteFieldX(p: &mut Pair) -> Int writes(p.x) [{ affirm (*p).x < 1000; }] [{ affirm (*p).x = old((*p).x) + 1; }] {\n")
+        .concatStr("    d = takeOld(&mut (*p).x);\n")
+        .concatStr("    return (*p).x;\n")
+        .concatStr("};\n")
+        .concatStr("a = 10;\n")
+        .concatStr("b = 20;\n")
+        .concatStr("rOut = callOutlive(&a, &b);\n")
+        .concatStr("affirm *rOut = 10;\n")
+        .concatStr("let xs: List<Int, System> = [11, 22, 33];\n")
+        .concatStr("rHead = headOf(&xs);\n")
+        .concatStr("rPick1 = pick(true, &a, &b);\n")
+        .concatStr("rPick2 = pick(false, &a, &b);\n")
+        .concatStr("pickSum = *rPick1 +| *rPick2;\n")
+        .concatStr("rRev1 = pickRev(true, &a, &b);\n")
+        .concatStr("rRev2 = pickRev(false, &a, &b);\n")
+        .concatStr("revSum = *rRev1 +| *rRev2;\n")
+        .concatStr("v = makeView(&a);\n")
+        .concatStr("rView = readView(v);\n")
+        .concatStr("pr = pairRefs(&a, &b);\n")
+        .concatStr("pairSum = *pr.0 +| *pr.1;\n")
+        .concatStr("pt = Pair { x: 1, y: 2 };\n")
+        .concatStr("bx1 = okWriteP(&mut pt);\n")
+        .concatStr("affirm pt.x = 2;\n")
+        .concatStr("affirm pt.y = 2;\n")
+        .concatStr("bx2 = bumpXNoFrame(&mut pt);\n")
+        .concatStr("affirm pt.x = 3;\n")
+        .concatStr("bx3 = okWriteFieldX(&mut pt);\n")
+        .concatStr("affirm pt.x = 4;\n")
+        .concatStr("(addr, ghost blk) = allocOne();\n")
+        .concatStr("ghost blk2 = writeOne(addr, ghost blk, 77);\n")
+        .concatStr("memVal = readOne(addr, &ghost blk2);\n")
+        .concatStr("affirm memVal = 77;\n")
+        .concatStr("dFree = freeFilledOne(addr, ghost blk2);\n")
+        .concatStr("u = 5;\n")
+        .concatStr("u0 = takeOld(&mut u);\n")
+        .concatStr("affirm u0 = 5;\n")
+        .concatStr("affirm before = 5;\n")
+        .concatStr("affirm u = 6;\n")
+        .concatStr("dg = divGuard(20, 4);\n")
+        .concatStr("affirm q = 5;\n")
+        .concatStr("affirm dg = 5;\n")
+        .concatStr("md = modDef(17, 5);\n")
+        .concatStr("affirm r = 2;\n")
+        .concatStr("affirm md = 2;\n")
+        .concatStr("let f1: F64 = 1.5;\n")
+        .concatStr("let f2: F64 = 2.25;\n")
+        .concatStr("fSum = addF64(f1, f2);\n")
+        .concatStr("let f3: F32 = idF32(3.5f32);\n")
+        .concatStr("fOk = if fSum = 3.75 && f3 = 3.5f32 { 1 } else { 0 };\n")
+        // 7. Ghost-first parameter ownership parity (all 4 cases under --freestanding-checked)
+        .concatStr("(gAddr, ghost gBlk0) = allocOne();\n")
+        .concatStr("ghost gBlk1 = writeOne(gAddr, ghost gBlk0, 99);\n")
+        .concatStr("let gOwned: List<Int, System> = [41, 42];\n")
+        .concatStr("g1 = ghostRefBeforeOwnedList(&ghost gBlk1, gOwned);\n")
+        .concatStr("let gBorrowed: List<Int, System> = [51, 52];\n")
+        .concatStr("g2Ref = ghostRefBeforeBorrowedListFrom(&ghost gBlk1, &gBorrowed);\n")
+        .concatStr("g2 = *g2Ref;\n")
+        .concatStr("let gLastUse: List<Int, System> = [71, 72];\n")
+        .concatStr("g2LastRef = ghostRefBeforeBorrowedListFrom(&ghost gBlk1, &gLastUse);\n")
+        .concatStr("g2Last = *g2LastRef;\n")
+        .concatStr("(g3, ghost gBlk2) = ghostOwnedBeforeBorrowedList(ghost gBlk1, &gBorrowed);\n")
+        .concatStr("g3Still = get(gBorrowed, 1);\n")
+        .concatStr("gMut = 60;\n")
+        .concatStr("g4 = ghostRefBeforeMutInt(&ghost gBlk2, &mut gMut);\n")
+        .concatStr("affirm g4 = 61;\n")
+        .concatStr("affirm gMut = 61;\n")
+        .concatStr("dGFree = freeFilledOne(gAddr, ghost gBlk2);\n")
+        .concatStr("gOk = if g1 = 41 && g2 = 51 && g2Last = 71 && g3 = 51 && g3Still = 52 && g4 = 61 && gMut = 61 { 0 } else { 1000 };\n")
+        // 10 + 11 + 30 + 30 + 10 + 30 + 2 + 3 + 4 + 77 + 5 + 6 + 5 + 2 + 1 + 0 = 226
+        .concatStr("return *rOut +| *rHead +| pickSum +| revSum +| *rView +| pairSum +| bx1 +| bx2 +| bx3 +| memVal +| u0 +| u +| dg +| md +| fOk +| gOk;\n");
+    posFile = writeCaseFile(&casesDir, "pos_all.tersus", &posCode);
+
+    let negNames: List<String> = [];
+    let negFiles: List<String> = [];
+    let negExpects: List<String> = [];
+
+    // N1: outlive missing 'x: 'y
+    n1 = String::fromStr("import richpkg::api { outlive };\n")
+        .concatStr("fn bad<'x, 'y>(a: &'x Int, b: &'y Int) -> &'y Int { return outlive(a, b); };\n")
+        .concatStr("return 0;\n");
+    negNames.push(String::fromStr("outlive missing 'x: 'y"));
+    negFiles.push(writeCaseFile(&casesDir, "n1_outlive_bad.tersus", &n1));
+    negExpects.push(String::fromStr("lifetime bound not satisfied"));
+
+    // N2: outliveReq violated precondition (*a > 0)
+    n2 = String::fromStr("import richpkg::api { outliveReq };\n")
+        .concatStr("a = 0; b = 1; r = outliveReq(&a, &b); return *r;\n");
+    negNames.push(String::fromStr("outliveReq violated precondition"));
+    negFiles.push(writeCaseFile(&casesDir, "n2_outlive_req.tersus", &n2));
+    negExpects.push(String::fromStr("Validation failed: Could not prove:"));
+
+    // N3: headOf on empty list
+    n3 = String::fromStr("import std::core::ownership { System };\n")
+        .concatStr("import richpkg::api { headOf };\n")
+        .concatStr("let xs: List<Int, System> = []; r = headOf(&xs); return *r;\n");
+    negNames.push(String::fromStr("headOf empty list"));
+    negFiles.push(writeCaseFile(&casesDir, "n3_headof_empty.tersus", &n3));
+    negExpects.push(String::fromStr("Validation failed: Could not prove:"));
+
+    // N4a/b: multi-origin pick — mutating a or b while returned ref is live
+    n4a = String::fromStr("import richpkg::api { pick };\n")
+        .concatStr("a = 1; b = 2; r = pick(false, &a, &b); a = 99; return *r;\n");
+    negNames.push(String::fromStr("pick multi-origin mutate a"));
+    negFiles.push(writeCaseFile(&casesDir, "n4a_pick_mut_a.tersus", &n4a));
+    negExpects.push(String::fromStr("cannot be assigned while it is borrowed"));
+
+    n4b = String::fromStr("import richpkg::api { pick };\n")
+        .concatStr("a = 1; b = 2; r = pick(true, &a, &b); b = 99; return *r;\n");
+    negNames.push(String::fromStr("pick multi-origin mutate b"));
+    negFiles.push(writeCaseFile(&casesDir, "n4b_pick_mut_b.tersus", &n4b));
+    negExpects.push(String::fromStr("cannot be assigned while it is borrowed"));
+
+    // N4c/d: reversed multi-origin pickRev from (b, a) — mutating a or b while live
+    n4c = String::fromStr("import richpkg::api { pickRev };\n")
+        .concatStr("a = 1; b = 2; r = pickRev(true, &a, &b); a = 99; return *r;\n");
+    negNames.push(String::fromStr("pickRev reversed from(b, a) mutate a"));
+    negFiles.push(writeCaseFile(&casesDir, "n4c_pickrev_mut_a.tersus", &n4c));
+    negExpects.push(String::fromStr("cannot be assigned while it is borrowed"));
+
+    n4d = String::fromStr("import richpkg::api { pickRev };\n")
+        .concatStr("a = 1; b = 2; r = pickRev(false, &a, &b); b = 99; return *r;\n");
+    negNames.push(String::fromStr("pickRev reversed from(b, a) mutate b"));
+    negFiles.push(writeCaseFile(&casesDir, "n4d_pickrev_mut_b.tersus", &n4d));
+    negExpects.push(String::fromStr("cannot be assigned while it is borrowed"));
+
+    // N5a/b/c: held loans (View<'a> & tuple)
+    n5a = String::fromStr("import richpkg::api { View, makeView, readView };\n")
+        .concatStr("a = 1; v = makeView(&a); a = 99; return *readView(v);\n");
+    negNames.push(String::fromStr("held loan View mutate owner"));
+    negFiles.push(writeCaseFile(&casesDir, "n5a_view_mut.tersus", &n5a));
+    negExpects.push(String::fromStr("cannot be assigned while it is borrowed"));
+
+    n5b = String::fromStr("import richpkg::api { pairRefs };\n")
+        .concatStr("a = 1; b = 2; pr = pairRefs(&a, &b); a = 99; return *pr.0 + *pr.1;\n");
+    negNames.push(String::fromStr("held loan tuple mutate a"));
+    negFiles.push(writeCaseFile(&casesDir, "n5b_tuple_mut_a.tersus", &n5b));
+    negExpects.push(String::fromStr("cannot be assigned while it is borrowed"));
+
+    n5c = String::fromStr("import richpkg::api { pairRefs };\n")
+        .concatStr("a = 1; b = 2; pr = pairRefs(&a, &b); b = 99; return *pr.0 + *pr.1;\n");
+    negNames.push(String::fromStr("held loan tuple mutate b"));
+    negFiles.push(writeCaseFile(&casesDir, "n5c_tuple_mut_b.tersus", &n5c));
+    negExpects.push(String::fromStr("cannot be assigned while it is borrowed"));
+
+    // N6a: writes(p.x) WITHOUT unchanged-y promise — caller MUST NOT over-frame pt.y = 2
+    n6a = String::fromStr("import richpkg::api { Pair, bumpXNoFrame };\n")
+        .concatStr("pt = Pair { x: 1, y: 2 }; n = bumpXNoFrame(&mut pt); affirm pt.y = 2; return n;\n");
+    negNames.push(String::fromStr("writes(p.x) without unchanged-y promise must not prove pt.y = 2"));
+    negFiles.push(writeCaseFile(&casesDir, "n6a_writes_noframe.tersus", &n6a));
+    negExpects.push(String::fromStr("Validation failed: Could not prove:"));
+
+    // N6b: consumer caller declares writes(p.y) instead of writes(p) when passing p to bumpXWithFrame
+    n6b = String::fromStr("import richpkg::api { Pair, bumpXWithFrame };\n")
+        .concatStr("fn badWriteY(p: &mut Pair) -> Int writes(p.y) { return bumpXWithFrame(p); };\n")
+        .concatStr("return 0;\n");
+    negNames.push(String::fromStr("consumer writes(p.y) calling bumpXWithFrame(p)"));
+    negFiles.push(writeCaseFile(&casesDir, "n6b_writes_wrong_field.tersus", &n6b));
+    negExpects.push(String::fromStr("which the writes clause of the function does not allow"));
+
+    // N6c: consumer caller declares writes(p.y) when calling takeOld(&mut (*p).x)
+    n6c = String::fromStr("import richpkg::api { Pair, takeOld };\n")
+        .concatStr("fn badWriteFieldY(p: &mut Pair) -> Int writes(p.y) { return takeOld(&mut (*p).x); };\n")
+        .concatStr("return 0;\n");
+    negNames.push(String::fromStr("consumer writes(p.y) calling takeOld(&mut (*p).x)"));
+    negFiles.push(writeCaseFile(&casesDir, "n6c_writes_field_mismatch.tersus", &n6c));
+    negExpects.push(String::fromStr("this call may change p.x, which the writes clause of the function does not allow"));
+
+    // N7a/b/c: linear Block<Int, System> dropped, double-used, or read unfilled
+    n7a = String::fromStr("import richpkg::api { allocOne };\n")
+        .concatStr("(addr, ghost blk) = allocOne(); return 0;\n");
+    negNames.push(String::fromStr("linear Block dropped"));
+    negFiles.push(writeCaseFile(&casesDir, "n7a_block_drop.tersus", &n7a));
+    negExpects.push(String::fromStr("is a permission"));
+
+    n7b = String::fromStr("import richpkg::api { allocOne, writeOne, freeFilledOne };\n")
+        .concatStr("(addr, ghost blk) = allocOne();\n")
+        .concatStr("ghost b1 = writeOne(addr, ghost blk, 1);\n")
+        .concatStr("ghost b2 = writeOne(addr, ghost blk, 2);\n")
+        .concatStr("return freeFilledOne(addr, ghost b1) + freeFilledOne(addr, ghost b2);\n");
+    negNames.push(String::fromStr("linear Block double-use"));
+    negFiles.push(writeCaseFile(&casesDir, "n7b_block_double.tersus", &n7b));
+    negExpects.push(String::fromStr("Move error:"));
+
+    n7c = String::fromStr("import richpkg::api { allocOne, readOne, writeOne, freeFilledOne };\n")
+        .concatStr("(addr, ghost blk) = allocOne();\n")
+        .concatStr("v = readOne(addr, &ghost blk);\n")
+        .concatStr("ghost b1 = writeOne(addr, ghost blk, v);\n")
+        .concatStr("return freeFilledOne(addr, ghost b1);\n");
+    negNames.push(String::fromStr("linear Block read unfilled"));
+    negFiles.push(writeCaseFile(&casesDir, "n7c_block_unfilled.tersus", &n7c));
+    negExpects.push(String::fromStr("Validation failed: Could not prove:"));
+
+    // N8a/b/c: update-dependent define, partial divGuard zero divisor, Float infinity rejected
+    n8a = String::fromStr("import richpkg::api { takeOld };\n")
+        .concatStr("u = 5; r = takeOld(&mut u); affirm before = 6; return r;\n");
+    negNames.push(String::fromStr("update-dependent define wrong assertion"));
+    negFiles.push(writeCaseFile(&casesDir, "n8a_takeold_bad.tersus", &n8a));
+    negExpects.push(String::fromStr("Validation failed: Could not prove:"));
+
+    n8b = String::fromStr("import richpkg::api { divGuard };\n")
+        .concatStr("return divGuard(10, 0);\n");
+    negNames.push(String::fromStr("partial divGuard zero divisor"));
+    negFiles.push(writeCaseFile(&casesDir, "n8b_div_zero.tersus", &n8b));
+    negExpects.push(String::fromStr("Validation failed: Could not prove:"));
+
+    n8d = String::fromStr("import richpkg::api { modDef };\n")
+        .concatStr("return modDef(17, 0);\n");
+    negNames.push(String::fromStr("partial modDef zero divisor"));
+    negFiles.push(writeCaseFile(&casesDir, "n8d_mod_zero.tersus", &n8d));
+    negExpects.push(String::fromStr("Validation failed: Could not prove:"));
+
+    n8c = String::fromStr("import richpkg::api { addF64 };\n")
+        .concatStr("x = addF64(F64::infinity(), 1.0); return 0;\n");
+    negNames.push(String::fromStr("float addF64 infinity rejected"));
+    negFiles.push(writeCaseFile(&casesDir, "n8c_float_inf.tersus", &n8c));
+    negExpects.push(String::fromStr("Validation failed: Could not prove:"));
+
+    // =========================================================================
+    // Phase A: Run ALL cases against ORDINARY SOURCE IMPORT before deleting source!
+    // =========================================================================
+    srcPosRun = runCmd(&tersusBin, sourceRunArgs(&repoRoot, &srcCacheDir, "richpkg", &provPkg, &posFile, true));
+    if !srcPosRun.ok || !srcPosRun.exitedZero || !srcPosRun.stdout.eqStr("226\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Phase A (source import): pos_all failed or output != 226", &srcPosRun);
+    };
+    for ni in 0..size(&negFiles) {
+        if ni < size(&negNames) && ni < size(&negExpects) {
+            nf = &get(negFiles, ni);
+            nn = &get(negNames, ni);
+            ne = &get(negExpects, ni);
+            sOut = runCmd(&tersusBin, sourceCheckArgs(&repoRoot, &srcCacheDir, "richpkg", &provPkg, nf));
+            rChk = assertRejectedWith(&sOut, ne.asStr(), nn.asStr(), "Phase A (source): ");
+            if rChk != 0 { dRm = removeTree(&work, 8); return rChk; };
+        };
+    };
+
+    // =========================================================================
+    // DELETE ALL provider source & MIR before running source-free consumer!
+    // =========================================================================
+    dDel = removeTree(&provRoot, 8);
+    if isDir(&provRoot) {
+        dRm = removeTree(&work, 8);
+        return fail("provider source directory still exists after deletion");
+    };
+
+    // =========================================================================
+    // Phase B: Run ALL cases against SOURCE-FREE --native-package import!
+    // =========================================================================
+    let noExtra: List<String> = [];
+    natPosChk = runCmd(&tersusBin, nativeArgs(&repoRoot, &cacheDir, &nativeSpec, "check", &posFile, &noExtra, false));
+    if !natPosChk.ok || !natPosChk.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("Phase B (source-free native): pos_all check failed", &natPosChk);
+    };
+
+    posBin = joinPathStr(&work, "pos_all.bin");
+    let buildExtra: List<String> = [String::fromStr("-o"), clone(posBin)];
+    natPosBuild = runCmd(&tersusBin, nativeArgs(&repoRoot, &cacheDir, &nativeSpec, "build", &posFile, &buildExtra, true));
+    if !natPosBuild.ok || !natPosBuild.exitedZero || !isFile(&posBin) {
+        dRm = removeTree(&work, 8);
+        return failDetail("Phase B (source-free native): pos_all --freestanding-checked build failed", &natPosBuild);
+    };
+    aud = auditElfPath(&posBin);
+    if !aud.ok {
+        dRm = removeTree(&work, 8);
+        dE = aud.error.printError();
+        return fail("Phase B (source-free native): pos_all ET_EXEC audit failed");
+    };
+    runBin = runCmd(&posBin, &noExtra);
+    if !runBin.ok || !runBin.exitedZero || !runBin.stdout.eqStr("226\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Phase B (source-free native): pos_all executable output != 226", &runBin);
+    };
+    natPosRun = runCmd(&tersusBin, nativeArgs(&repoRoot, &cacheDir, &nativeSpec, "run", &posFile, &noExtra, true));
+    if !natPosRun.ok || !natPosRun.exitedZero || !natPosRun.stdout.eqStr("226\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Phase B (source-free native): pos_all --freestanding-checked run output != 226", &natPosRun);
+    };
+
+    for ni in 0..size(&negFiles) {
+        if ni < size(&negNames) && ni < size(&negExpects) {
+            nf = &get(negFiles, ni);
+            nn = &get(negNames, ni);
+            ne = &get(negExpects, ni);
+            nOut = runCmd(&tersusBin, nativeArgs(&repoRoot, &cacheDir, &nativeSpec, "check", nf, &noExtra, false));
+            rChk = assertRejectedWith(&nOut, ne.asStr(), nn.asStr(), "Phase B (native): ");
+            if rChk != 0 { dRm = removeTree(&work, 8); return rChk; };
+        };
+    };
+
+    // =========================================================================
+    // Phase C: Fail-closed checks for deferred D4b.3, non-System regions,
+    // partial indexing in define, float arithmetic in contracts, and tampered manifest!
+    // =========================================================================
+    // C1: D4b.3 private helper in contract
+    fc1Root = joinPathStr(&work, "fc1_src");
+    fc1Pkg = joinPathStr(&fc1Root, "fc1");
+    fc1Api = joinPathStr(&fc1Pkg, "api");
+    if !ensureDir(&fc1Api) { return fail("create fc1 dirs"); };
+    if !writeStr(joinPathStr(&fc1Pkg, "package.tersus"), "\n") { return fail("write fc1 marker"); };
+    if !writeStr(joinPathStr(&fc1Api, "api.tersus"),
+        String::fromStr("fn helper(x: Int) -> Int [{ affirm x < 1000; }] [{ affirm return = x + 1; }] { return x + 1; };\n")
+        .concatStr("fn badHelper(x: Int) -> Int [{ affirm x < 1000; }] [{ affirm return = helper(x); }] { return helper(x); };\n").asStr()
+    ) { return fail("write fc1 api"); };
+    lbFc1 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &fc1Pkg, String::fromStr("fc1"), [String::fromStr("fc1::api::badHelper")]));
+    rC1 = assertRejectedWith(&lbFc1, "unsupported proof call head", "C1 D4b.3 helper", "Phase C1: ");
+    if rC1 != 0 { dRm = removeTree(&work, 8); return rC1; };
+
+    // C2: Non-System region parameter on Block
+    fc2Root = joinPathStr(&work, "fc2_src");
+    fc2Pkg = joinPathStr(&fc2Root, "fc2");
+    fc2Api = joinPathStr(&fc2Pkg, "api");
+    if !ensureDir(&fc2Api) { return fail("create fc2 dirs"); };
+    if !writeStr(joinPathStr(&fc2Pkg, "package.tersus"), "\n") { return fail("write fc2 marker"); };
+    if !writeStr(joinPathStr(&fc2Api, "api.tersus"),
+        String::fromStr("fn badReg<r: Alloc>(xs: &List<Int, r>) -> Int [{ }] [{ }] { return size(xs); };\n").asStr()
+    ) { return fail("write fc2 api"); };
+    lbFc2 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &fc2Pkg, String::fromStr("fc2"), [String::fromStr("fc2::api::badReg")]));
+    rC2 = assertRejectedWith(&lbFc2, "non-System region", "C2 non-System region", "Phase C2: ");
+    if rC2 != 0 { dRm = removeTree(&work, 8); return rC2; };
+
+    // C3a: Deferred partial list indexing `get(...)` in contract assertion (direct AstPrim::Get refusal)
+    // C3b: Deferred partial list indexing `get(...)` in contract `define`
+    fc3Root = joinPathStr(&work, "fc3_src");
+    fc3Pkg = joinPathStr(&fc3Root, "fc3");
+    fc3Api = joinPathStr(&fc3Pkg, "api");
+    if !ensureDir(&fc3Api) { return fail("create fc3 dirs"); };
+    if !writeStr(joinPathStr(&fc3Pkg, "package.tersus"), "\n") { return fail("write fc3 marker"); };
+    if !writeStr(joinPathStr(&fc3Api, "api.tersus"),
+        String::fromStr("import std::core::ownership { System };\n")
+        .concatStr("fn badGetAssert(xs: &List<Int, System>) -> Int [{ affirm get(xs, 0) = get(xs, 0); }] [{ }] { return 0; };\n")
+        .concatStr("fn badGetDef(xs: &List<Int, System>) -> Int [{ affirm size(xs) > 0; define v = get(xs, 0); }] [{ affirm return = v; }] { return get(xs, 0); };\n").asStr()
+    ) { return fail("write fc3 api"); };
+    lbFc3a = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &fc3Pkg, String::fromStr("fc3"), [String::fromStr("fc3::api::badGetAssert")]));
+    rC3a = assertRejectedWith(&lbFc3a, "partial list/array indexing in contracts is deferred", "C3a get in assert", "Phase C3a: ");
+    if rC3a != 0 { dRm = removeTree(&work, 8); return rC3a; };
+    lbFc3b = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &fc3Pkg, String::fromStr("fc3"), [String::fromStr("fc3::api::badGetDef")]));
+    rC3b = assertRejectedWith(&lbFc3b, "partial list/array indexing in contracts is deferred", "C3b get in define", "Phase C3b: ");
+    if rC3b != 0 { dRm = removeTree(&work, 8); return rC3b; };
+
+    // C4: Deferred float arithmetic in contracts (`a + b` in postcondition)
+    fc4Root = joinPathStr(&work, "fc4_src");
+    fc4Pkg = joinPathStr(&fc4Root, "fc4");
+    fc4Api = joinPathStr(&fc4Pkg, "api");
+    if !ensureDir(&fc4Api) { return fail("create fc4 dirs"); };
+    if !writeStr(joinPathStr(&fc4Pkg, "package.tersus"), "\n") { return fail("write fc4 marker"); };
+    if !writeStr(joinPathStr(&fc4Api, "api.tersus"),
+        String::fromStr("fn badFloatArith(a: F64, b: F64) -> F64 [{ affirm intrinsic::floatIsFinite(a) = true; affirm intrinsic::floatIsFinite(b) = true; }] [{ affirm return === a + b; }] { return a + b; };\n").asStr()
+    ) { return fail("write fc4 api"); };
+    lbFc4 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &fc4Pkg, String::fromStr("fc4"), [String::fromStr("fc4::api::badFloatArith")]));
+    rC4 = assertRejectedWith(&lbFc4, "float arithmetic in contracts is deferred", "C4 float arith in contract", "Phase C4: ");
+    if rC4 != 0 { dRm = removeTree(&work, 8); return rC4; };
+
+    // C5a: Rekeyed semantic-reload tamper test! Drop origin `b` from pairRefs's `from` list inside
+    // `manifest.rec` (changing `1:21:01:1` -> `1:11:0`) and publish under its NEW sha256 artifact key
+    // alongside the valid `object.o` so manifest SHA-256 passes and semantic reload MUST reject it!
+    manRd = readFileAll(&manifestPath);
+    if !manRd.ok { dRm = removeTree(&work, 8); return fail("C5: could not read manifest.rec"); };
+    storeRoot = joinPathStr(&cacheDir, "native-artifacts-v1");
+    recordsDir = joinPathStr(&storeRoot, "records");
+    recordDir = joinPath(&recordsDir, &artKey);
+    objPath = joinPathStr(&recordDir, "object.o");
+    objRd = readFileAll(&objPath);
+    if !objRd.ok { dRm = removeTree(&work, 8); return fail("C5: could not read object.o"); };
+    origMan = clone(manRd.value);
+    pairMark = String::fromStr("24:richpkg$api$api$pairRefs");
+    pairPos = origMan.findStr(pairMark.asStr(), 0);
+    if pairPos < 0 { dRm = removeTree(&work, 8); return fail("C5a: pairRefs export_checked record not found in manifest.rec"); };
+    fromMark = String::fromStr("1:21:01:1");
+    fromPos = origMan.findStr(fromMark.asStr(), pairPos);
+    if fromPos < 0 || fromPos + size(&fromMark.bytes) > size(&origMan.bytes) {
+        dRm = removeTree(&work, 8);
+        return fail("C5a: pairRefs from=[0,1] wire bytes not found in manifest.rec");
+    };
+    tailMan = origMan.slice(fromPos + size(&fromMark.bytes), size(&origMan.bytes));
+    rekeyMan = origMan.slice(0, fromPos).concatStr("1:11:0").concat(&tailMan);
+    rekeyKey = sha256String(&rekeyMan);
+    rekeyDir = joinPath(&recordsDir, &rekeyKey);
+    if !ensureDir(&rekeyDir) { dRm = removeTree(&work, 8); return fail("C5a: mkdir rekeyDir"); };
+    rekeyManPath = joinPathStr(&rekeyDir, "manifest.rec");
+    rekeyObjPath = joinPathStr(&rekeyDir, "object.o");
+    if !writeFileMode(&rekeyManPath, rekeyMan, 420) { dRm = removeTree(&work, 8); return fail("C5a: write rekey manifest.rec"); };
+    if !writeFileMode(&rekeyObjPath, objRd.value, 420) { dRm = removeTree(&work, 8); return fail("C5a: write rekey object.o"); };
+    rekeySpec = String::fromStr("richpkg=").concat(&rekeyKey);
+    rekeyChk = runCmd(&tersusBin, nativeArgs(&repoRoot, &cacheDir, &rekeySpec, "check", &posFile, &noExtra, false));
+    rC5a = assertRejectedWith(&rekeyChk, "invalid result borrow origin", "C5a rekeyed semantic reload tamper", "Phase C5a: ");
+    if rC5a != 0 { dRm = removeTree(&work, 8); return rC5a; };
+
+    // C5b: Raw tampering of `manifest.rec` on disk MUST be rejected by manifest SHA-256 check!
+    tampMan = clone(origMan).concatStr(" ");
+    dRmMan = removeFile(manifestPath.asStr());
+    if !writeFileMode(&manifestPath, tampMan, 420) { dRm = removeTree(&work, 8); return fail("C5b: could not tamper manifest.rec"); };
+    tampChk = runCmd(&tersusBin, nativeArgs(&repoRoot, &cacheDir, &nativeSpec, "check", &posFile, &noExtra, false));
+    rC5b = assertRejectedWith(&tampChk, "manifest SHA-256", "C5b tampered manifest", "Phase C5b: ");
+    if rC5b != 0 { dRm = removeTree(&work, 8); return rC5b; };
+
+    dCleanEnd = removeTree(&work, 8);
+    dOk = "native rich contracts OK\n".print();
+    return 0;
+};
+
+rtEntryFinish(testAll());
