@@ -1,0 +1,228 @@
+import std::arc { Arc };
+import std::core::ownership { Deref };
+
+import data::arena::arena { remapNode, reorderArena };
+import data::ast::ast {
+    AstAssocConstraints,
+    AstBounds,
+    AstEntry,
+    AstNames,
+    AstNode,
+    AstProgram,
+    AstTypes,
+    AstWherePred,
+    AstWherePreds,
+    pushAst
+};
+import data::codec::codec { Lifetime };
+import data::reader::reader { parseAstStr };
+import elaborate::common::common { TyKind };
+import elaborate::implchecking { realSizeCount };
+import elaborate::implheaderfixture { loadProducer, producer };
+import elaborate::libraries { entryOf };
+import elaborate::records { listItems, nameText, nodeIn };
+import elaborate::state {
+    ConstEq,
+    RequirementSet,
+    St,
+    StrPair,
+    implRequirementSet,
+    kindOf,
+    newState,
+    protocolIs,
+    sameTy,
+    templateRequirementSet,
+    tyAt
+};
+import elaborate::traits { DropDomain, classifyDropDomain, hasNonDropAttr, isDropImplFn };
+
+enum Shape { AllocatorLast, AllocatorFirst, ImplicitSize, ExplicitSize };
+
+// Import normalization supplies implicit Drop. Check the explicit row before that can mask its loss.
+fn rawBounds(nodes: &List<AstNode>, bs: Int, shape: &Shape) -> Bool ~ {
+    if *shape is Shape::AllocatorFirst || *shape is Shape::AllocatorLast {
+        let AstNode::Bounds { value: AstBounds::End } = nodeIn(nodes, bs) else { return false; };
+        return true;
+    };
+    positive = false;
+    relaxed = false;
+    for id in listItems(nodes, bs) {
+        let AstNode::Bound { value: bound } = nodeIn(nodes, id) else { return false; };
+        let AstNode::Types { value: AstTypes::End } = nodeIn(nodes, bound.ts) else { return false; };
+        let AstNode::AssocConstraints { value: AstAssocConstraints::End } = nodeIn(nodes, bound.cs) else { return false; };
+        subject = nameText(nodes, bound.p);
+        traitName = nameText(nodes, bound.n);
+        if !positive && subject.eqStr("Y") && traitName.eqStr("app$probe$types$Dispose") { positive = true; }
+        else if !relaxed && subject.eqStr("X") && traitName.eqStr("?app$probe$types$Dispose") { relaxed = true; }
+        else { return false; };
+    };
+    return relaxed && positive = (*shape is Shape::ExplicitSize);
+};
+
+fn checkRaw(iface: &AstProgram, shape: &Shape) -> Int ~ {
+    let AstNode::OwnershipInterface { base, .. } = nodeIn(&iface.nodes, iface.root) else { return 50; };
+    let AstNode::Interface { value: v } = nodeIn(&iface.nodes, base) else { return 51; };
+    impls = listItems(&iface.nodes, v.implBounds);
+    templates = listItems(&iface.nodes, v.templates);
+    if size(&impls) != 1 || size(&templates) != 1 { return 52; };
+    let AstEntry::ImplBoundsEntry { bs: ib, .. } = entryOf(&iface.nodes, get(&impls, 0)) else { return 53; };
+    let AstEntry::TemplateEntry { bs: tb, .. } = entryOf(&iface.nodes, get(&templates, 0)) else { return 54; };
+    if !rawBounds(&iface.nodes, ib, shape) { return 55; };
+    if !rawBounds(&iface.nodes, tb, shape) { return 56; };
+    return 0;
+};
+
+fn removeReflexive(nodes: &mut List<AstNode>, wh: Int) -> Bool writes(nodes) ~ {
+    if wh < 0 || wh >= size(nodes) { return false; };
+    let AstNode::WherePreds { value: AstWherePreds::Cons { head, tail } } = nodeIn(nodes, wh) else { return false; };
+    let AstNode::WherePreds { value: AstWherePreds::End } = nodeIn(nodes, tail) else { return false; };
+    let AstNode::WherePred { value: AstWherePred::LifetimeOutlives { lhs, rhs } } = nodeIn(nodes, head) else { return false; };
+    let AstNode::Lifetime { value: Lifetime::LStatic } = nodeIn(nodes, lhs) else { return false; };
+    let AstNode::Lifetime { value: Lifetime::LStatic } = nodeIn(nodes, rhs) else { return false; };
+    (*nodes).set(wh, AstNode::WherePreds { value: AstWherePreds::End });
+    return true;
+};
+
+// Synthetic metadata, not a check of the body under a new domain. The two checked
+// bound lists and the receiver come from the same producer and are never rewritten.
+fn spliceDeclaration(checked: &AstProgram, relaxed: &AstProgram) -> Option<AstProgram> ~ {
+    let AstNode::OwnershipInterface { base: r, .. } = nodeIn(&relaxed.nodes, relaxed.root) else { return Option::None; };
+    let AstNode::Interface { value: rv } = nodeIn(&relaxed.nodes, r) else { return Option::None; };
+    nodes = clone(relaxed.nodes);
+    shift = size(&nodes);
+    offsets = [];
+    for i in 0..size(&checked.nodes) { offsets.push(i +| shift); };
+    for n in &checked.nodes { nodes.push(remapNode(n, &offsets)); };
+    root = checked.root +| shift;
+    let AstNode::OwnershipInterface { base, .. } = nodeIn(&nodes, root) else { return Option::None; };
+    let AstNode::Interface { value: v } = nodeIn(&nodes, base) else { return Option::None; };
+    impls = listItems(&nodes, v.implBounds);
+    templates = listItems(&nodes, v.templates);
+    if size(&impls) != 1 || size(&templates) != 1 { return Option::None; };
+    let AstEntry::ImplBoundsEntry { wh: iw, .. } = entryOf(&nodes, get(&impls, 0)) else { return Option::None; };
+    let AstEntry::TemplateEntry { wh: tw, .. } = entryOf(&nodes, get(&templates, 0)) else { return Option::None; };
+    if !removeReflexive(&mut nodes, iw) || !removeReflexive(&mut nodes, tw) { return Option::None; };
+    if v.drops < 0 || v.drops >= size(&nodes) || base < 0 || base >= size(&nodes) { return Option::None; };
+    nodes.set(v.drops, AstNode::Names { value: AstNames::End });
+    v.genericBounds = rv.genericBounds;
+    nodes.set(base, AstNode::Interface { value: v });
+    out = reorderArena(&nodes, root, String::fromStr("interface"));
+    txt = String::new();
+    d = pushAst(&mut txt, &out);
+    return parseAstStr(txt.asStr()).out;
+};
+
+fn checkSide(st: &mut St, owner: &String, rec: Int, req: &RequirementSet, expected: &List<Int>, selected: &String, provider: &String) -> Int writes(st) ~ {
+    if size(&req.bounds) != 1 || size(&req.projEqs) != 0 || size(&req.constEqs) != 0 || size(&req.quantBounds) != 0 { return 30; };
+    b = &get(req.bounds, 0);
+    if (*b).p != *selected || (*b).n != *provider || size(&(*b).ts) != 0 || (*b).fnKind is Option::Some { return 31; };
+    let none: List<ConstEq> = [];
+    let projections: List<Int> = [];
+    result = classifyDropDomain(st, owner, rec, &req.bounds, &req.projEqs, &req.constEqs, req.whereNode, &none, &projections);
+    if st.status != 0 { return 32; };
+    if size(expected) = 0 { return if result is DropDomain::Unconditional { 0 } else { 33 }; };
+    if req.whereNode >= 0 { return 34; };
+    let DropDomain::Conditional { slots } = result else { return 35; };
+    if slots != *expected { return 36; };
+    return 0;
+};
+
+fn checkImported(st: &mut St, owner: &String, expected: &List<Int>, selected: &String, shape: &Shape) -> Int writes(st) ~ {
+    wi = st.wireOwnership.lookupIndex(owner);
+    if wi < 0 || st.status != 0 || st.drops.contains(owner) != (size(expected) = 0) { return 10; };
+    role = clone((*st.wireOwnership.valueRefAt(wi)).dropFact);
+    if !protocolIs(st, "Drop", &role.provider) || !isDropImplFn(st, &role.callee) { return 11; };
+    key = StrPair { a: role.provider.asStr(), b: owner.asStr() };
+    ai = st.implArgs.lookupIndex(&key);
+    ti = st.templates.lookupIndex(&role.callee);
+    if ai < 0 || ti < 0 || st.implBounds.lookupIndex(&key) < 0 { return 12; };
+    rec = (*st.implArgs.valueRefAt(ai)).ty;
+    heads = 0;
+    methods = 0;
+    for h in &st.implHeaders.records {
+        if h.traitSpec != role.provider || h.owner != *owner || !sameTy(st, h.pattern.ty, rec) { return 13; };
+        if h.method.isEmpty() && h.target.isEmpty() { heads = heads +| 1; }
+        else if h.method.eqStr("drop") && h.target = role.callee { methods = methods +| 1; };
+    };
+    if heads != 1 || methods != 1 { return 14; };
+    tm = st.templates.valueRefAt(ti);
+    // The ABI appends integer sizes after self. Allocator parameters have no such value.
+    arity = realSizeCount(&(*tm).sizes) +| 1;
+    if size(&(*tm).ptys) != arity || arity < 1 || !sameTy(st, rec, get(&(*tm).ptys, 0)) { return 15; };
+    if size(&(*tm).types) = 0 || get(&(*tm).types, 0) != *selected || hasNonDropAttr(st, &role.callee, selected) { return 16; };
+    if size(&(*tm).params) != arity || !get(&(*tm).params, 0).eqStr("self") || kindOf(st, (*tm).rty) != TyKind::Int { return 21; };
+    ty = tyAt(st, rec);
+    if *shape is Shape::ExplicitSize || *shape is Shape::ImplicitSize {
+        if arity != 2 || kindOf(st, get(&(*tm).ptys, 1)) != TyKind::Int || !hasNonDropAttr(st, &role.callee, String::fromStr("X")) { return 17; };
+        if size(&ty.args) != 3 || kindOf(st, get(&ty.args, 1)) != TyKind::SizeParam || !get(&(*tm).params, 1).eqStr("m") { return 22; };
+    } else {
+        region = if *shape is Shape::AllocatorFirst { 0 } else { 1 };
+        if arity != 1 || size(&ty.args) != 2 || kindOf(st, get(&ty.args, region)) != TyKind::RegionParam { return 18; };
+    };
+    for slot in expected {
+        if slot < 0 || slot >= size(&ty.args) { return 19; };
+        binder = tyAt(st, get(&ty.args, slot));
+        if binder.kind != TyKind::Param || binder.name != *selected { return 20; };
+    };
+    sig = templateRequirementSet(tm);
+    header = implRequirementSet(st, &key);
+    x = checkSide(st, owner, rec, &header, expected, selected, &role.provider);
+    if x != 0 { return x; };
+    y = checkSide(st, owner, rec, &sig, expected, selected, &role.provider);
+    if y != 0 { return y +| 10; };
+    return 0;
+};
+
+fn caseOf(name: Str<'static>, strict: Str<'static>, loose: Str<'static>, fields: Str<'static>, head: Str<'static>, shape: Shape, slot: Int) -> Int ~ {
+    prefix = "@lang(\"drop\") trait Dispose { fn drop(self: Self) -> Int [{ }] [{ }]; }; ";
+    modName = String::fromStr("probe");
+    owner = "app$probe$types$".concat(name);
+    parameter = if shape is Shape::AllocatorFirst || shape is Shape::AllocatorLast { String::fromStr("U") } else { String::fromStr("Y") };
+    // The same reflexive premise on both declarations exercises the bounded path
+    // without a second trait or a change to the compiler's dispatch or admission rules.
+    premise = " where 'static: 'static";
+    body = " { fn drop(self: Self) -> Int { return 0; }; };";
+    control = producer(prefix.concat(strict).concatStr(fields).concatStr(head).concatStr(body), clone(modName));
+    required = producer(prefix.concat(strict).concatStr(premise).concatStr(fields).concatStr(head).concatStr(premise).concatStr(body), clone(modName));
+    relaxed = producer(prefix.concat(loose).concatStr(fields), clone(modName));
+    denied = producer(prefix.concat(loose).concatStr(fields).concatStr(head).concatStr(body), modName);
+    if control.status != 0 { control.msg.print(); return 1; };
+    if required.status != 0 { required.msg.print(); return 2; };
+    if relaxed.status != 0 { relaxed.msg.print(); return 3; };
+    if denied.status != 1 || !denied.msg.contains("a Drop impl cannot have bounds that differ") { denied.msg.print(); return 4; };
+    if size(&required.dropConditions) != 0 || size(&control.dropConditions) != 0 || size(&relaxed.dropConditions) != 0 || size(&denied.dropConditions) != 0 { return 5; };
+    checkedRaw = checkRaw(required.iface.deref(), &shape);
+    if checkedRaw != 0 { return checkedRaw; };
+    let Option::Some { value: wire } = spliceDeclaration(required.iface.deref(), relaxed.iface.deref()) else { return 6; };
+    joinedRaw = checkRaw(&wire, &shape);
+    if joinedRaw != 0 { return joinedRaw +| 10; };
+    joined = Arc::new(wire);
+    for direct in [true, false] {
+        unbounded = loadProducer(newState(), &control.iface, direct);
+        if unbounded.status != 0 || !unbounded.drops.contains(&owner) || unbounded.implBounds.size() != 0 || unbounded.templates.size() != 0 { return 7; };
+        original = loadProducer(newState(), &required.iface, direct);
+        if original.status != 0 { original.msg.print(); return 8; };
+        let noSlots: List<Int> = [];
+        rc = checkImported(&mut original, &owner, &noSlots, &parameter, &shape);
+        if rc != 0 { "ordinary ".print(); return rc; };
+        st = loadProducer(newState(), &joined, direct);
+        if st.status != 0 { st.msg.print(); return 9; };
+        rc = checkImported(&mut st, &owner, [slot], &parameter, &shape);
+        if rc != 0 { "joined ".print(); return rc; };
+    };
+    return 0;
+};
+fn allCases() -> Int ~ {
+    last = caseOf("Buffer", "struct Buffer<T, a: Alloc>", "struct Buffer<T: ?Dispose, a: Alloc>", " { ptr: Addr<T> }; ", "impl<U, r: Alloc> Dispose for Buffer<U, r>", Shape::AllocatorLast, 0);
+    if last != 0 { return last; };
+    first = caseOf("Buffer", "struct Buffer<a: Alloc, T>", "struct Buffer<a: Alloc, T: ?Dispose>", " { ptr: Addr<T> }; ", "impl<r: Alloc, U> Dispose for Buffer<r, U>", Shape::AllocatorFirst, 1);
+    if first != 0 { return first; };
+    strict = "struct Parcel<A: ?Dispose, n, B>";
+    loose = "struct Parcel<A: ?Dispose, n, B: ?Dispose>";
+    explicit = caseOf("Parcel", strict, loose, " { n: Int }; ", "impl<Y: Dispose, m, X: ?Dispose> Dispose for Parcel<X, m, Y>", Shape::ExplicitSize, 2);
+    if explicit != 0 { return explicit; };
+    implicit = caseOf("Parcel", strict, loose, " { n: Int }; ", "impl<Y, m, X: ?Dispose> Dispose for Parcel<X, m, Y>", Shape::ImplicitSize, 2);
+    if implicit != 0 { return implicit; };
+    return caseOf("Choice", "enum Choice<A: ?Dispose, n, B>", "enum Choice<A: ?Dispose, n, B: ?Dispose>", " { Empty, Full { n: Int } }; ", "impl<Y: Dispose, m, X: ?Dispose> Dispose for Choice<X, m, Y>", Shape::ExplicitSize, 2);
+};
+return allCases();

@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 with_fixture=
 case ${1:-} in
+    --with-drop-only) with_fixture=drop_only_evidence; shift ;;
     --with-context) with_fixture=impl_header_context; shift ;;
     --with-drop-domain) with_fixture=drop_domain; shift ;;
 esac
