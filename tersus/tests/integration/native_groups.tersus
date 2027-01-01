@@ -1,0 +1,456 @@
+// Phase 1 D5 integration suite: Opt-in Parallel & Incremental Ordinary Source Builds
+// (`--experimental-native-groups`, `--experimental-native-groups-strict`, `--jobs <N>`).
+// Exercises:
+//  1. Cold wide diamond/fan-out DAG (`leafA`, `leafB`, `mid`, `app`): exact runtime parity with
+//     whole-program build, `groups=3`, `built=3`, `cached=0`, `parallel_levels=1`, `max_inflight=2`,
+//     plus warm no-op rebuild (`built=0`, `cached=3`, `consumer_proof_reused=1`, `consumer_obj_reused=1`).
+//  2. Provider body-only edit (`leafA` implementation change preserving `checked_digest` and
+//     `native_fingerprint`): NEW runtime output runs, ONLY `leafA` rebuilds (`built=1`, `cached=2`),
+//     AND `consumer_proof_reused=1` + `consumer_obj_reused=1` (true consumer proof & .o reuse!).
+//  3. Inferred transitive effect change (`leafA` private helper switched from pure to world-reading
+//     `readByte` with zero signature text change): `checked_digest` changes -> `mid` & `app`
+//     invalidate (`consumer_proof_reused=0`, `consumer_obj_reused=0`, `fallback=0`) and `app`
+//     fails purity congruence validation!
+//  4. Contract change invalidation (weakened `leafA` `ensures`): invalidates downstream and fails validation!
+//  5. Ineligible boundary (cross-package generic `fn id<T>`): non-strict falls back cleanly (`fallback=1`)
+//     with exact parity; `--experimental-native-groups-strict` refuses cleanly with a clear diagnostic!
+//  6. Default build unchanged: build without `--experimental-native-groups` produces exact parity
+//     and emits zero `native_groups:` trace lines.
+import std::core::types { Option, Result };
+import std::io::io { SeekFrom, readAll };
+import std::os::linux { Memfd };
+import std::process { Command, Stdio, id };
+import std::sys::exit { rtEntryFinish };
+
+import compiler::os {
+    ExecOut, ensureDir, execOutFromStatus, getEnvStr, joinPath, joinPathStr, removeTree, writeFileMode
+};
+
+fn fail(msg: &Str<'static>) -> Int ~ {
+    d0 = "FAIL native_groups: ".printError();
+    d1 = msg.printError();
+    d2 = "\n".printError();
+    return 1;
+};
+
+fn failDetail(msg: &Str<'static>, out: &ExecOut) -> Int ~ {
+    d0 = fail(msg);
+    d1 = "--- stdout ---\n".printError();
+    d2 = out.stdout.printError();
+    d3 = "--- stderr ---\n".printError();
+    d4 = out.stderr.printError();
+    return 1;
+};
+
+fn writeStr<'a>(path: String, text: &Str<'a>) -> Bool ~ {
+    return writeFileMode(&path, text.toString(), 420);
+};
+
+fn runWithEnvTrace(exe: &String, args: &List<String>, traceOn: Bool) -> ExecOut ~ {
+    bad = ExecOut { ok: false, exitedZero: false, code: 0 - 1, signaled: false, stdout: String::new(), stderr: String::new() };
+    outR = Memfd::create("ng-out", false);
+    if outR is Result::Err { return bad; };
+    outM = outR.unwrap();
+    errR = Memfd::create("ng-err", false);
+    if errR is Result::Err { return bad; };
+    errM = errR.unwrap();
+    let fullArgs: List<String> = [];
+    if traceOn {
+        fullArgs.push(String::fromStr("TERSUS_NATIVE_GROUPS_TRACE=1"));
+    };
+    fullArgs.push(clone(*exe));
+    for a in args { fullArgs.push(clone(a)); };
+    cmd = Command::new("/usr/bin/env")
+        .args(&fullArgs)
+        .stdin(Stdio::null())
+        .stdout(Stdio::fromRawFd(outM.asRawFd()))
+        .stderr(Stdio::fromRawFd(errM.asRawFd()));
+    stR = cmd.status();
+    if stR is Result::Err { return bad; };
+    st = stR.unwrap();
+    if (outM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) || (errM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) {
+        return bad;
+    };
+    oBytes = readAll(&mut outM, 67108864);
+    eBytes = readAll(&mut errM, 16777216);
+    if (oBytes is Result::Err) || (eBytes is Result::Err) { return bad; };
+    return execOutFromStatus(st, String::fromBytes((oBytes as Result::Ok).value), String::fromBytes((eBytes as Result::Ok).value));
+};
+
+fn runExe(exe: &String) -> ExecOut ~ {
+    let empty: List<String> = [];
+    return runWithEnvTrace(exe, &empty, false);
+};
+
+fn traceLineOf(stderr: &String) -> String ~ {
+    n = size(&stderr.bytes);
+    pos = 0;
+    while pos < n [{ affirm pos >= 0; affirm pos <= n; affirm n = size(stderr.bytes); }] ~ {
+        nl = stderr.find(toByte(10), pos);
+        line = stderr.sub(pos, nl);
+        if line.startsWith("native_groups:") { return line.toString(); };
+        pos = if nl < n { nl + 1 } else { n };
+    };
+    return String::new();
+};
+
+fn checkTraceHas(out: &ExecOut, needle: Str<'static>, label: &Str<'static>) -> Bool ~ {
+    tl = traceLineOf(&out.stderr);
+    if !tl.contains(needle) {
+        d0 = failDetail(label, out);
+        return false;
+    };
+    return true;
+};
+
+fn diamondBaseArgs(
+    root: &String,
+    cacheDir: &String,
+    leafADir: &String,
+    leafBDir: &String,
+    midDir: &String
+) -> List<String> ~ {
+    return [
+        String::fromStr("--repo-root"),
+        clone(*root),
+        String::fromStr("--cache-dir"),
+        clone(*cacheDir),
+        String::fromStr("--package-root"),
+        "leafA=".toString().concat(leafADir),
+        String::fromStr("--package-root"),
+        "leafB=".toString().concat(leafBDir),
+        String::fromStr("--package-root"),
+        "mid=".toString().concat(midDir),
+    ];
+};
+
+fn testAll() -> Int ~ {
+    rootEv = getEnvStr("TERSUS_ROOT");
+    binEv = getEnvStr("TERSUS_BIN");
+    if !rootEv.ok || !binEv.ok {
+        return fail("TERSUS_ROOT and TERSUS_BIN must be set");
+    };
+    root = rootEv.value;
+    bin = binEv.value;
+    pid = id();
+    work = "/tmp/tersus-native-groups-test-".toString().concat(String::fromInt(pid));
+    dClean0 = removeTree(&work, 8);
+    if !ensureDir(&work) { return fail("could not create work dir"); };
+
+    cacheDir = joinPathStr(&work, "cache");
+    dMkC = ensureDir(&cacheDir);
+
+    leafADir = joinPathStr(&work, "leafA");
+    leafBDir = joinPathStr(&work, "leafB");
+    midDir = joinPathStr(&work, "mid");
+    dMk1 = ensureDir(&leafADir);
+    dMk2 = ensureDir(&leafBDir);
+    dMk3 = ensureDir(&midDir);
+
+    if !writeStr(joinPathStr(&leafADir, "package.tersus"), "") { return fail("write leafA package.tersus"); };
+    if !writeStr(joinPathStr(&leafBDir, "package.tersus"), "") { return fail("write leafB package.tersus"); };
+    if !writeStr(joinPathStr(&midDir, "package.tersus"), "") { return fail("write mid package.tersus"); };
+
+    leafAMath = joinPathStr(&leafADir, "math.tersus");
+    leafBMath = joinPathStr(&leafBDir, "math.tersus");
+    midApi = joinPathStr(&midDir, "api.tersus");
+    appFile = joinPathStr(&work, "app.tersus");
+
+    leafASrcV1 = "fn offset() -> Int [{ }] [{ affirm return >= 1; affirm return <= 10; }] {\n    return 1;\n};\n"
+        .toString()
+        .concatStr("fn inc(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000; }] [{ affirm return >= x + 1; affirm return <= x + 10; }] {\n")
+        .concatStr("    return x + offset();\n};\n");
+    if !writeFileMode(&leafAMath, leafASrcV1, 420) { return fail("write leafA math v1"); };
+
+    leafBSrc = "fn dbl(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000; }] [{ affirm return = x + x; }] {\n    return x + x;\n};\n";
+    if !writeStr(clone(leafBMath), &leafBSrc) { return fail("write leafB math"); };
+
+    midSrc = "import leafA::math { inc };\nimport leafB::math { dbl };\n"
+        .toString()
+        .concatStr("fn combine(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000; }] [{ affirm return >= x + x + x + 1; affirm return <= x + x + x + 10; }] {\n")
+        .concatStr("    return inc(x) + dbl(x);\n};\n");
+    if !writeFileMode(&midApi, midSrc, 420) { return fail("write mid api"); };
+
+    appSrc = "import mid::api { combine };\nimport leafA::math { inc };\n"
+        .toString()
+        .concatStr("fn main() -> Int [{ }] [{ }] {\n")
+        .concatStr("    a = combine(10);\n")
+        .concatStr("    b = combine(10);\n")
+        .concatStr("    affirm a = b;\n")
+        .concatStr("    c = inc(10);\n")
+        .concatStr("    affirm c >= 11;\n")
+        .concatStr("    return a + c;\n};\n")
+        .concatStr("return main();\n");
+    if !writeFileMode(&appFile, appSrc, 420) { return fail("write app.tersus"); };
+
+    // ---- Test 6 baseline (default build unchanged, no native_groups trace) ----
+    wpExe = joinPathStr(&work, "app_wp");
+    wpArgs = diamondBaseArgs(&root, &cacheDir, &leafADir, &leafBDir, &midDir);
+    wpArgs.push(String::fromStr("build"));
+    wpArgs.push(clone(appFile));
+    wpArgs.push(String::fromStr("-o"));
+    wpArgs.push(clone(wpExe));
+    wpBuild = runWithEnvTrace(&bin, &wpArgs, true);
+    if !wpBuild.ok || !wpBuild.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 6 whole-program build failed", &wpBuild);
+    };
+    wpTrace = traceLineOf(&wpBuild.stderr);
+    if size(&wpTrace.bytes) > 0 {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 6 default build must not emit native_groups trace", &wpBuild);
+    };
+    wpRun = runExe(&wpExe);
+    if !wpRun.ok || !wpRun.exitedZero || !wpRun.stdout.eqStr("42\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 6 whole-program run expected 42", &wpRun);
+    };
+
+    // ---- Test 1: Cold wide diamond/fan-out DAG (parallel leafA + leafB, then mid, then app) ----
+    grpExe1 = joinPathStr(&work, "app_grp1");
+    g1Args = diamondBaseArgs(&root, &cacheDir, &leafADir, &leafBDir, &midDir);
+    g1Args.push(String::fromStr("--experimental-native-groups"));
+    g1Args.push(String::fromStr("--jobs"));
+    g1Args.push(String::fromStr("4"));
+    g1Args.push(String::fromStr("build"));
+    g1Args.push(clone(appFile));
+    g1Args.push(String::fromStr("-o"));
+    g1Args.push(clone(grpExe1));
+    g1Build = runWithEnvTrace(&bin, &g1Args, true);
+    if !g1Build.ok || !g1Build.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1 cold native-groups build failed", &g1Build);
+    };
+    if !checkTraceHas(&g1Build, "groups=3", "Test 1 expected groups=3")
+        || !checkTraceHas(&g1Build, "built=3", "Test 1 expected built=3")
+        || !checkTraceHas(&g1Build, "cached=0", "Test 1 expected cached=0")
+        || !checkTraceHas(&g1Build, "consumer_proof_reused=0", "Test 1 expected consumer_proof_reused=0")
+        || !checkTraceHas(&g1Build, "consumer_obj_reused=0", "Test 1 expected consumer_obj_reused=0")
+        || !checkTraceHas(&g1Build, "parallel_levels=1", "Test 1 expected parallel_levels=1")
+        || !checkTraceHas(&g1Build, "max_inflight=2", "Test 1 expected max_inflight=2")
+        || !checkTraceHas(&g1Build, "fallback=0", "Test 1 expected fallback=0")
+    {
+        dRm = removeTree(&work, 8);
+        return 1;
+    };
+    g1Run = runExe(&grpExe1);
+    if !g1Run.ok || !g1Run.exitedZero || g1Run.stdout != wpRun.stdout {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1 native-groups runtime parity mismatch", &g1Run);
+    };
+
+    // Warm no-op rebuild: all 3 providers cached + consumer proof & object reused.
+    grpExe1b = joinPathStr(&work, "app_grp1b");
+    g1bArgs = diamondBaseArgs(&root, &cacheDir, &leafADir, &leafBDir, &midDir);
+    g1bArgs.push(String::fromStr("--experimental-native-groups"));
+    g1bArgs.push(String::fromStr("build"));
+    g1bArgs.push(clone(appFile));
+    g1bArgs.push(String::fromStr("-o"));
+    g1bArgs.push(clone(grpExe1b));
+    g1bBuild = runWithEnvTrace(&bin, &g1bArgs, true);
+    if !g1bBuild.ok || !g1bBuild.exitedZero
+        || !checkTraceHas(&g1bBuild, "built=0", "Test 1 warm expected built=0")
+        || !checkTraceHas(&g1bBuild, "cached=3", "Test 1 warm expected cached=3")
+        || !checkTraceHas(&g1bBuild, "consumer_proof_reused=1", "Test 1 warm expected consumer_proof_reused=1")
+        || !checkTraceHas(&g1bBuild, "consumer_obj_reused=1", "Test 1 warm expected consumer_obj_reused=1")
+    {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 1 warm rebuild check failed", &g1bBuild);
+    };
+
+    // ---- Test 2: Provider body-only edit (same checked_digest & native_fingerprint -> true reuse!) ----
+    leafASrcV2 = "fn offset() -> Int [{ }] [{ affirm return >= 1; affirm return <= 10; }] {\n    return 5;\n};\n"
+        .toString()
+        .concatStr("fn inc(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000; }] [{ affirm return >= x + 1; affirm return <= x + 10; }] {\n")
+        .concatStr("    return x + offset();\n};\n");
+    if !writeFileMode(&leafAMath, leafASrcV2, 420) {
+        dRm = removeTree(&work, 8);
+        return fail("write leafA math v2");
+    };
+    grpExe2 = joinPathStr(&work, "app_grp2");
+    g2Args = diamondBaseArgs(&root, &cacheDir, &leafADir, &leafBDir, &midDir);
+    g2Args.push(String::fromStr("--experimental-native-groups"));
+    g2Args.push(String::fromStr("build"));
+    g2Args.push(clone(appFile));
+    g2Args.push(String::fromStr("-o"));
+    g2Args.push(clone(grpExe2));
+    g2Build = runWithEnvTrace(&bin, &g2Args, true);
+    if !g2Build.ok || !g2Build.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 2 body-only edit rebuild failed", &g2Build);
+    };
+    if !checkTraceHas(&g2Build, "groups=3", "Test 2 expected groups=3")
+        || !checkTraceHas(&g2Build, "built=1", "Test 2 expected built=1 (only leafA)")
+        || !checkTraceHas(&g2Build, "cached=2", "Test 2 expected cached=2 (leafB + mid)")
+        || !checkTraceHas(&g2Build, "consumer_proof_reused=1", "Test 2 expected consumer_proof_reused=1")
+        || !checkTraceHas(&g2Build, "consumer_obj_reused=1", "Test 2 expected consumer_obj_reused=1")
+        || !checkTraceHas(&g2Build, "fallback=0", "Test 2 expected fallback=0")
+    {
+        dRm = removeTree(&work, 8);
+        return 1;
+    };
+    g2Run = runExe(&grpExe2);
+    if !g2Run.ok || !g2Run.exitedZero || !g2Run.stdout.eqStr("50\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 2 expected new runtime output 50 after body-only edit", &g2Run);
+    };
+
+    // ---- Test 3: Inferred transitive effect change (pure -> world-reading private helper) ----
+    leafASrcV3 = "fn offset() -> Int [{ }] [{ affirm return >= 1; affirm return <= 10; }] ~ {\n"
+        .toString()
+        .concatStr("    b = argCount();\n")
+        .concatStr("    if b >= 0 { return 2; };\n")
+        .concatStr("    return 2;\n};\n")
+        .concatStr("fn inc(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000; }] [{ affirm return >= x + 1; affirm return <= x + 10; }] ~ {\n")
+        .concatStr("    return x + offset();\n};\n");
+    if !writeFileMode(&leafAMath, leafASrcV3, 420) {
+        dRm = removeTree(&work, 8);
+        return fail("write leafA math v3");
+    };
+    // Note: mid::api::combine must also allow ~ (so mid builds with readsWorld=true) OR keep mid's body calling inc(x):
+    // Here we keep mid::api::combine calling inc(x) with ~ so lib-build succeeds and propagates readsWorld=true to app!
+    midSrcTilde = "import leafA::math { inc };\nimport leafB::math { dbl };\n"
+        .toString()
+        .concatStr("fn combine(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000; }] [{ affirm return >= x + x + x + 1; affirm return <= x + x + x + 10; }] ~ {\n")
+        .concatStr("    return inc(x) + dbl(x);\n};\n");
+    if !writeFileMode(&midApi, midSrcTilde, 420) {
+        dRm = removeTree(&work, 8);
+        return fail("write mid api tilde");
+    };
+    appSrcTilde = "import mid::api { combine };\nimport leafA::math { inc };\n"
+        .toString()
+        .concatStr("fn main() -> Int [{ }] [{ }] ~ {\n")
+        .concatStr("    a = combine(10);\n")
+        .concatStr("    b = combine(10);\n")
+        .concatStr("    affirm a = b;\n")
+        .concatStr("    c = inc(10);\n")
+        .concatStr("    affirm c >= 11;\n")
+        .concatStr("    return a + c;\n};\n")
+        .concatStr("return main();\n");
+    if !writeFileMode(&appFile, appSrcTilde, 420) {
+        dRm = removeTree(&work, 8);
+        return fail("write app tilde");
+    };
+    // First establish warm pure cache with ~ signature (so ONLY the private helper body changes!).
+    leafASrcPureTilde = "fn offset() -> Int [{ }] [{ affirm return >= 1; affirm return <= 10; }] ~ {\n    return 2;\n};\n"
+        .toString()
+        .concatStr("fn inc(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000; }] [{ affirm return >= x + 1; affirm return <= x + 10; }] ~ {\n")
+        .concatStr("    return x + offset();\n};\n");
+    if !writeFileMode(&leafAMath, leafASrcPureTilde, 420) {
+        dRm = removeTree(&work, 8);
+        return fail("write leafA pure tilde");
+    };
+    g3WarmArgs = diamondBaseArgs(&root, &cacheDir, &leafADir, &leafBDir, &midDir);
+    g3WarmArgs.push(String::fromStr("--experimental-native-groups"));
+    g3WarmArgs.push(String::fromStr("check"));
+    g3WarmArgs.push(clone(appFile));
+    g3Warm = runWithEnvTrace(&bin, &g3WarmArgs, true);
+    if !g3Warm.ok || !g3Warm.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3 pure baseline check failed", &g3Warm);
+    };
+    // Now mutate ONLY leafA's private helper body to call readByte() (zero signature text change!).
+    if !writeFileMode(&leafAMath, leafASrcV3, 420) {
+        dRm = removeTree(&work, 8);
+        return fail("write leafA world-reading v3");
+    };
+    g3Fail = runWithEnvTrace(&bin, &g3WarmArgs, true);
+    if g3Fail.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 3 world-reading private helper must invalidate and fail purity congruence", &g3Fail);
+    };
+    if !checkTraceHas(&g3Fail, "built=2", "Test 3 expected built=2 (leafA + mid invalidated)")
+        || !checkTraceHas(&g3Fail, "cached=1", "Test 3 expected cached=1 (leafB)")
+        || !checkTraceHas(&g3Fail, "consumer_proof_reused=0", "Test 3 expected consumer_proof_reused=0")
+        || !checkTraceHas(&g3Fail, "consumer_obj_reused=0", "Test 3 expected consumer_obj_reused=0")
+        || !checkTraceHas(&g3Fail, "fallback=0", "Test 3 expected fallback=0")
+    {
+        dRm = removeTree(&work, 8);
+        return 1;
+    };
+
+    // ---- Test 4: Contract change invalidation (weakened leafA ensures) ----
+    leafASrcWeak = "fn offset() -> Int [{ }] [{ affirm return >= 0; affirm return <= 10; }] ~ {\n    return 2;\n};\n"
+        .toString()
+        .concatStr("fn inc(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000; }] [{ affirm return >= x; affirm return <= x + 10; }] ~ {\n")
+        .concatStr("    return x + offset();\n};\n");
+    if !writeFileMode(&leafAMath, leafASrcWeak, 420) {
+        dRm = removeTree(&work, 8);
+        return fail("write leafA weak ensures");
+    };
+    midSrcWeak = "import leafA::math { inc };\nimport leafB::math { dbl };\n"
+        .toString()
+        .concatStr("fn combine(x: Int) -> Int [{ affirm x >= 0; affirm x <= 1000; }] [{ affirm return >= x + x + x; affirm return <= x + x + x + 10; }] ~ {\n")
+        .concatStr("    return inc(x) + dbl(x);\n};\n");
+    if !writeFileMode(&midApi, midSrcWeak, 420) {
+        dRm = removeTree(&work, 8);
+        return fail("write mid weak ensures");
+    };
+    g4Fail = runWithEnvTrace(&bin, &g3WarmArgs, true);
+    if g4Fail.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 4 weakened ensures must invalidate and fail consumer validation", &g4Fail);
+    };
+    if !checkTraceHas(&g4Fail, "consumer_proof_reused=0", "Test 4 expected consumer_proof_reused=0")
+        || !checkTraceHas(&g4Fail, "consumer_obj_reused=0", "Test 4 expected consumer_obj_reused=0")
+        || !checkTraceHas(&g4Fail, "fallback=0", "Test 4 expected fallback=0")
+    {
+        dRm = removeTree(&work, 8);
+        return 1;
+    };
+
+    // ---- Test 5: Ineligible cross-package generic boundary (clean fallback + strict refusal) ----
+    genDir = joinPathStr(&work, "genpkg");
+    dMkG = ensureDir(&genDir);
+    if !writeStr(joinPathStr(&genDir, "package.tersus"), "") { return fail("write genpkg package.tersus"); };
+    if !writeStr(joinPathStr(&genDir, "api.tersus"), "fn id<T>(x: T) -> T [{ }] [{ }] {\n    return x;\n};\n") {
+        return fail("write genpkg api.tersus");
+    };
+    genApp = joinPathStr(&work, "gen_app.tersus");
+    if !writeStr(clone(genApp), "import genpkg::api { id };\nreturn id(77);\n") {
+        return fail("write gen_app.tersus");
+    };
+    g5Args = [
+        String::fromStr("--repo-root"),
+        clone(root),
+        String::fromStr("--cache-dir"),
+        clone(cacheDir),
+        String::fromStr("--package-root"),
+        "genpkg=".toString().concat(&genDir),
+        String::fromStr("--experimental-native-groups"),
+        String::fromStr("run"),
+        clone(genApp),
+    ];
+    g5Run = runWithEnvTrace(&bin, &g5Args, true);
+    if !g5Run.ok || !g5Run.exitedZero || !g5Run.stdout.eqStr("77\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5 fallback run expected 77", &g5Run);
+    };
+    if !checkTraceHas(&g5Run, "fallback=1", "Test 5 expected fallback=1") {
+        dRm = removeTree(&work, 8);
+        return 1;
+    };
+
+    g5StrictArgs = [
+        String::fromStr("--repo-root"),
+        clone(root),
+        String::fromStr("--cache-dir"),
+        clone(cacheDir),
+        String::fromStr("--package-root"),
+        "genpkg=".toString().concat(&genDir),
+        String::fromStr("--experimental-native-groups-strict"),
+        String::fromStr("check"),
+        clone(genApp),
+    ];
+    g5Strict = runWithEnvTrace(&bin, &g5StrictArgs, true);
+    if g5Strict.exitedZero || !g5Strict.stderr.contains("native groups strict refused") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Test 5 strict mode must refuse ineligible generic boundary with clear diagnostic", &g5Strict);
+    };
+
+    dCleanDone = removeTree(&work, 8);
+    "NATIVE_GROUPS_OK\n".print();
+    return 0;
+};
+
+rtEntryFinish(testAll());

@@ -1,0 +1,851 @@
+// Phase 1 D5: Opt-in Parallel & Incremental Ordinary Source Builds (--experimental-native-groups).
+// Discovers the multi-package DAG from entry + --package-root trees, topologically schedules
+// eligible library groups in bounded parallel waves via certified `lib-build` artifacts, caches
+// provider & consumer proofs/objects keyed strictly by `(checked_digest, native_fingerprint)`
+// interfaces (never provider body bytes), and emits structured trace counters when enabled.
+import std::core::storage { listPopValue };
+import std::core::types { Option, Result };
+import std::map::map { HashMap };
+import std::pool { FixedThreadPool, ThreadPool };
+import std::set::set { HashSet };
+import std::sync::channel { MpmcChannel, RecvResult };
+
+import data::codec::codec { pushIntDigits };
+
+import compiler::bootstrap { Toolchain };
+import compiler::bootstrap::materialize { ChunkResult, ChunkWork };
+import compiler::capture { DirNode, PkgRoot, TreeAccum, collectTersusTree, findPackageRoot };
+import compiler::nativeabi::store { LoadedNativePackage, loadAndVerifyNativePackage };
+import compiler::os {
+    Worker,
+    absPath,
+    baseName,
+    dirName,
+    ensureDir,
+    execMemfd,
+    getEnvStr,
+    isDir,
+    isFile,
+    joinPath,
+    joinPathStr,
+    parseNonNegInt,
+    readFileAll,
+    sha256FileStd,
+    sha256String,
+    writeFileAtomic
+};
+
+struct GroupsCfg {
+    pub target: String,
+    pub pkgRoots: List<PkgRoot>,
+    pub optLevel: String,
+    pub checked: Bool,
+    pub noPrelude: Bool,
+    pub jobs: Int,
+    pub strict: Bool,
+    pub valHash16: String,
+    pub valVerdictNs: String
+};
+
+struct NativeGroupsTrace {
+    pub groups: Int,
+    pub built: Int,
+    pub cached: Int,
+    pub consumerProofReused: Bool,
+    pub consumerObjReused: Bool,
+    pub parallelLevels: Int,
+    pub maxInflight: Int,
+    pub fallback: Bool
+};
+
+fn pushTraceInt<'a>(out: &mut String, lbl: Str<'a>, v: Int) -> Int writes(out) ~ {
+    d0 = out.pushStrView(lbl);
+    d1 = pushIntDigits(out, v);
+    return 0;
+};
+
+fn emitNativeGroupsTrace(tr: &NativeGroupsTrace, reason: &String) -> Int ~ {
+    ev1 = getEnvStr("TERSUS_NATIVE_GROUPS_TRACE");
+    en = ev1.ok && (ev1.value.eqStr("1") || ev1.value.eqStr("true"));
+    if !en {
+        ev2 = getEnvStr("TERSUS_PROFILE");
+        if !(ev2.ok && (ev2.value.eqStr("1") || ev2.value.eqStr("true"))) { return 0; };
+    };
+    out = String { bytes: List::withCapacity(192) };
+    d0 = pushTraceInt(&mut out, "native_groups: groups=", tr.groups);
+    d1 = pushTraceInt(&mut out, " built=", tr.built);
+    d2 = pushTraceInt(&mut out, " cached=", tr.cached);
+    d3 = pushTraceInt(&mut out, " consumer_proof_reused=", if tr.consumerProofReused { 1 } else { 0 });
+    d4 = pushTraceInt(&mut out, " consumer_obj_reused=", if tr.consumerObjReused { 1 } else { 0 });
+    d5 = pushTraceInt(&mut out, " parallel_levels=", tr.parallelLevels);
+    d6 = pushTraceInt(&mut out, " max_inflight=", tr.maxInflight);
+    d7 = pushTraceInt(&mut out, " fallback=", if tr.fallback { 1 } else { 0 });
+    if size(&reason.bytes) > 0 {
+        d8 = out.pushStrView(" reason=");
+        d9 = out.pushStr(reason);
+    };
+    d10 = out.pushByte(toByte(10));
+    dP = out.printError();
+    return 0;
+};
+
+fn resolveGroupsWorkerBudget(cliJobs: Int) -> Int ~ {
+    w = cliJobs;
+    if w <= 0 {
+        ev = getEnvStr("TERSUS_JOBS");
+        if ev.ok && size(&ev.value.bytes) > 0 {
+            p = parseNonNegInt(&ev.value);
+            if p.ok && p.value > 0 { w = p.value; };
+        };
+    };
+    if w <= 0 { w = 4; };
+    if w > 8 { w = 8; };
+    return w;
+};
+
+fn isIdentByte(c: Int, first: Bool) -> Bool ~ {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c = 95 || (!first && c >= 48 && c <= 57);
+};
+
+fn nextDiscoveryTok(src: &String, posIn: Int) -> (Int, String)
+    [{ affirm posIn >= 0; affirm posIn <= size(src.bytes); }]
+    [{ affirm return.0 >= 0; affirm return.0 <= size(src.bytes); }] ~ {
+    n = size(&src.bytes);
+    i = posIn;
+    while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(src.bytes); }] ~ {
+        c = toInt(get(&src.bytes, i));
+        if c = 32 || c = 9 || c = 10 || c = 13 {
+            i = i + 1;
+        } else if c = 47 && i + 1 < n && toInt(get(&src.bytes, i + 1)) = 47 {
+            i = i + 2;
+            while i < n && toInt(get(&src.bytes, i)) != 10
+                [{ affirm i >= 0; affirm i <= n; affirm n = size(src.bytes); }] ~ { i = i + 1; };
+        } else if c = 47 && i + 1 < n && toInt(get(&src.bytes, i + 1)) = 42 {
+            i = i + 2;
+            d = 1;
+            while i < n && d > 0
+                [{ affirm i >= 0; affirm i <= n; affirm n = size(src.bytes); }] ~ {
+                b0 = toInt(get(&src.bytes, i));
+                if b0 = 47 && i + 1 < n && toInt(get(&src.bytes, i + 1)) = 42 { d = d +| 1; i = i + 2; }
+                else if b0 = 42 && i + 1 < n && toInt(get(&src.bytes, i + 1)) = 47 { d = d -| 1; i = i + 2; }
+                else { i = i + 1; };
+            };
+        } else if c = 34 {
+            i = i + 1;
+            while i < n [{ affirm i >= 0; affirm i <= n; affirm n = size(src.bytes); }] ~ {
+                b0 = toInt(get(&src.bytes, i));
+                if b0 = 92 && i + 1 < n { i = i + 2; }
+                else if b0 = 34 { i = i + 1; break; }
+                else { i = i + 1; };
+            };
+        } else if c = 39 {
+            i = i + 1;
+            while i < n && isIdentByte(toInt(get(&src.bytes, i)), false)
+                [{ affirm i >= 0; affirm i <= n; affirm n = size(src.bytes); }] ~ { i = i + 1; };
+        } else if isIdentByte(c, true) {
+            st = i;
+            while i < n && isIdentByte(toInt(get(&src.bytes, i)), false)
+                [{ affirm i >= 0; affirm i <= n; affirm n = size(src.bytes); }] ~ { i = i + 1; };
+            return (i, src.sub(st, i).toString());
+        } else if c = 58 && i + 1 < n && toInt(get(&src.bytes, i + 1)) = 58 {
+            return (i + 2, String::fromStr("::"));
+        } else if c = 123 || c = 125 || c = 44 || c = 59 || c = 42 {
+            return (i + 1, src.sub(i, i + 1).toString());
+        } else { i = i + 1; };
+    };
+    return (n, String::new());
+};
+
+struct ImportScanOut {
+    pub deps: HashSet<String>,
+    pub importedDecls: HashSet<String>,
+    pub topFnNames: HashSet<String>,
+    pub unsupportedImport: Bool
+};
+
+fn scanSourceImportsAndFns(src: &String, selfPkg: &String, pkgDirs: &HashMap<String, String>, out: &mut ImportScanOut) -> Int writes(out) ~ {
+    n = size(&src.bytes);
+    pos = 0;
+    braceDepth = 0;
+    while pos < n [{ affirm pos >= 0; affirm pos <= n; affirm n = size(src.bytes); }] ~ {
+        (pos, t) = nextDiscoveryTok(src, pos);
+        if size(&t.bytes) = 0 { break; };
+        if t.eqStr("{") { braceDepth = braceDepth +| 1; }
+        else if t.eqStr("}") { if braceDepth > 0 { braceDepth = braceDepth -| 1; }; }
+        else if braceDepth = 0 && t.eqStr("fn") {
+            (pos, fnm) = nextDiscoveryTok(src, pos);
+            if size(&fnm.bytes) > 0 && !fnm.eqStr("{") && !fnm.eqStr(";") { (*out).topFnNames.insert(fnm); };
+        } else if braceDepth = 0 && t.eqStr("import") {
+            (pos, pkg) = nextDiscoveryTok(src, pos);
+            path = clone(pkg);
+            (pos, nx) = nextDiscoveryTok(src, pos);
+            while nx.eqStr("::")
+                [{ affirm pos >= 0; affirm pos <= n; affirm n = size(src.bytes); }] ~ {
+                (pos, seg) = nextDiscoveryTok(src, pos);
+                d0 = path.pushStrView("::");
+                d1 = path.pushStr(&seg);
+                (pos, nx) = nextDiscoveryTok(src, pos);
+            };
+            isExt = pkgDirs.lookupIndex(&pkg) >= 0 && pkg != *selfPkg;
+            if isExt { (*out).deps.insert(pkg); };
+            if nx.eqStr("{") {
+                expectName = true;
+                while pos < n [{ affirm pos >= 0; affirm pos <= n; affirm n = size(src.bytes); }] ~ {
+                    (pos, item) = nextDiscoveryTok(src, pos);
+                    if size(&item.bytes) = 0 || item.eqStr("}") { break; };
+                    if item.eqStr(",") { expectName = true; }
+                    else if item.eqStr("as") { (pos, dAlias) = nextDiscoveryTok(src, pos); expectName = false; }
+                    else if item.eqStr("*") { if isExt { (*out).unsupportedImport = true; }; expectName = false; }
+                    else {
+                        if expectName && isExt { (*out).importedDecls.insert(clone(path).concatStr("::").concat(&item)); };
+                        expectName = false;
+                    };
+                };
+            } else if isExt { (*out).unsupportedImport = true; };
+        };
+    };
+    return 0;
+};
+
+fn pushField(buf: &mut String, s: &String) -> Int writes(buf) ~ {
+    d0 = buf.pushStr(s);
+    d1 = buf.pushByte(toByte(0));
+    return 0;
+};
+
+fn pushFieldList(buf: &mut String, xs: &List<String>) -> Int writes(buf) ~ {
+    d0 = pushIntDigits(buf, size(xs));
+    d1 = buf.pushByte(toByte(0));
+    for s in xs { d2 = pushField(buf, s); };
+    return 0;
+};
+
+fn hashAndScanFileMap(files: &HashMap<String, String>, selfPkg: &String, pkgDirs: &HashMap<String, String>, scan: &mut ImportScanOut) -> String writes(scan) ~ {
+    keys = files.keys();
+    dS = sortStringsInPlace(&mut keys);
+    buf = String { bytes: List::withCapacity(4096) };
+    dH = buf.pushStrView("tersus-source-tree-v1|");
+    for k in &keys {
+        dK = pushField(&mut buf, k);
+        idx = files.lookupIndex(k);
+        if idx >= 0 {
+            body = files.valueRefAt(idx);
+            dB = pushField(&mut buf, body);
+            dT = scanSourceImportsAndFns(body, selfPkg, pkgDirs, scan);
+        };
+    };
+    return sha256String(&buf);
+};
+
+struct PkgGroupNode {
+    pub name: String,
+    pub dir: String,
+    pub sourceDigest: String,
+    pub deps: List<String>,
+    pub exports: List<String>,
+    pub level: Int
+};
+
+struct DiscoveredDag {
+    pub ok: Bool,
+    pub reason: String,
+    pub rootSourceDigest: String,
+    pub nodes: List<PkgGroupNode>,
+    pub maxLevel: Int
+};
+
+fn dagErr(reason: String) -> DiscoveredDag ~ {
+    return DiscoveredDag { ok: false, reason: reason, rootSourceDigest: String::new(), nodes: [], maxLevel: 0 };
+};
+
+fn declLeafName(decl: &String) -> String ~ {
+    n = size(&decl.bytes);
+    last = 0;
+    i = 0;
+    while i + 1 < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm last >= 0;
+            affirm last <= n;
+            affirm n = size(decl.bytes);
+        }] ~ {
+        if toInt(get(&decl.bytes, i)) = 58 && toInt(get(&decl.bytes, i + 1)) = 58 { last = i + 2; i = i + 2; }
+        else { i = i + 1; };
+    };
+    return decl.sub(last, n).toString();
+};
+
+// Assigns topological level (0 = leaves) via relaxation; returns maxLevel + 1, or -1 on cycle.
+fn assignTopoLevels(nodes: &mut List<PkgGroupNode>, nameToIdx: &HashMap<String, Int>) -> Int writes(nodes) ~ {
+    nNodes = size(nodes);
+    for i in 0..nNodes { if i < size(nodes) { (*(&mut get(*nodes, i))).level = 0; }; };
+    maxLvl = 0;
+    nPasses = if nNodes < 1048576 { nNodes + 1 } else { 1048576 };
+    for pass in 0..nPasses {
+        changed = false;
+        for i in 0..nNodes {
+            if i < size(nodes) {
+                cur = (*(&get(*nodes, i))).level;
+                want = cur;
+                for dep in &(*(&get(*nodes, i))).deps {
+                    dIdx = nameToIdx.lookup(dep, 0 - 1);
+                    if dIdx >= 0 && dIdx < size(nodes) {
+                        dl = (*(&get(*nodes, dIdx))).level +| 1;
+                        if dl > want { want = dl; };
+                    };
+                };
+                if want > cur && i < size(nodes) {
+                    (*(&mut get(*nodes, i))).level = want;
+                    if want > maxLvl { maxLvl = want; };
+                    changed = true;
+                };
+            };
+        };
+        if !changed { return maxLvl +| 1; };
+    };
+    return 0 - 1;
+};
+
+fn collectDirFiles(dir: String) -> TreeAccum ~ {
+    return collectTersusTree(
+        TreeAccum { ok: true, error: String::new(), dirs: HashMap::new(), files: HashMap::new() },
+        dir,
+        String::fromStr(".")
+    );
+};
+
+fn collectRootImports(
+    targetPath: &String,
+    pkgDirs: &HashMap<String, String>,
+    rootScan: &mut ImportScanOut
+) -> Result<String, String> writes(rootScan) ~ {
+    entryAbs = absPath(targetPath);
+    entryRd = readFileAll(&entryAbs);
+    if !entryRd.ok { return Result::Err { error: "could not read entry file: ".concatString(targetPath) }; };
+    let rootFiles: HashMap<String, String> = HashMap::new();
+    rootPkgOpt = findPackageRoot(dirName(&entryAbs));
+    rootPkgName = String::fromStr("<entry>");
+    if rootPkgOpt.ok {
+        rpAbs = rootPkgOpt.value;
+        isLibPkg = false;
+        for i in 0..pkgDirs.size() {
+            if i < pkgDirs.size() && *pkgDirs.valueRefAt(i) = rpAbs { isLibPkg = true; };
+        };
+        if !isLibPkg {
+            rootPkgName = baseName(&rpAbs);
+            rAcc = collectDirFiles(rpAbs);
+            if !rAcc.ok { return Result::Err { error: rAcc.error }; };
+            rootFiles = rAcc.files;
+        };
+    };
+    rootFiles.insert(String::fromStr("<entry>"), entryRd.value);
+    return Result::Ok { value: hashAndScanFileMap(&rootFiles, &rootPkgName, pkgDirs, rootScan) };
+};
+
+fn discoverPackageDag(targetPath: &String, pkgRoots: &List<PkgRoot>) -> DiscoveredDag ~ {
+    if targetPath.eqStr("-") || size(pkgRoots) = 0 {
+        return dagErr(String::fromStr("native groups require a file entry with --package-root packages"));
+    };
+    let pkgDirs: HashMap<String, String> = HashMap::new();
+    err = String::new();
+    for pr in pkgRoots {
+        if size(&err.bytes) = 0 {
+            absD = absPath(&pr.path);
+            marker = joinPathStr(&absD, "package.tersus");
+            if pr.name.eqStr("std") || pkgDirs.lookupIndex(&pr.name) >= 0 {
+                err = "duplicate or reserved --package-root: ".concatString(&pr.name);
+            } else if !isDir(&absD) || !isFile(&marker) {
+                err = "package root missing package.tersus: ".concatString(&pr.name);
+            } else {
+                pkgDirs.insert(clone(pr.name), absD);
+            };
+        };
+    };
+    if size(&err.bytes) > 0 { return dagErr(err); };
+
+    rootScan = ImportScanOut { deps: HashSet::new(), importedDecls: HashSet::new(), topFnNames: HashSet::new(), unsupportedImport: false };
+    rDigRes = collectRootImports(targetPath, &pkgDirs, &mut rootScan);
+    if rDigRes is Result::Err { return dagErr((rDigRes as Result::Err).error); };
+    if rootScan.unsupportedImport || rootScan.deps.size() = 0 {
+        return dagErr(String::fromStr("entry has no eligible cross-package imports"));
+    };
+
+    let allImports: HashSet<String> = rootScan.importedDecls;
+    let reachable: HashSet<String> = HashSet::new();
+    let stack: List<String> = rootScan.deps.elements();
+    dSr0 = sortStringsInPlace(&mut stack);
+    let pkgFnKeys: HashSet<String> = HashSet::new();
+    let nodes: List<PkgGroupNode> = [];
+    let nameToIdx: HashMap<String, Int> = HashMap::new();
+    while size(&stack) > 0 && size(&err.bytes) = 0 ~ {
+        (stack, cur) = listPopValue(stack);
+        if reachable.insert(clone(cur)) {
+            dIdx = pkgDirs.lookupIndex(&cur);
+            pDir = if dIdx >= 0 { clone(*pkgDirs.valueRefAt(dIdx)) } else { String::new() };
+            pAcc = collectDirFiles(clone(pDir));
+            if !pAcc.ok {
+                err = pAcc.error;
+            } else {
+                pScan = ImportScanOut { deps: HashSet::new(), importedDecls: HashSet::new(), topFnNames: HashSet::new(), unsupportedImport: false };
+                pDig = hashAndScanFileMap(&pAcc.files, &cur, &pkgDirs, &mut pScan);
+                if pScan.unsupportedImport {
+                    err = "package uses unsupported cross-package import: ".concatString(&cur);
+                } else {
+                    for imp in pScan.importedDecls.elements() { allImports.insert(clone(imp)); };
+                    for fnm in pScan.topFnNames.elements() { pkgFnKeys.insert(clone(cur).concatStr(":").concat(&fnm)); };
+                    depList = pScan.deps.elements();
+                    dSd = sortStringsInPlace(&mut depList);
+                    for dep in &depList { if !reachable.contains(dep) { stack.push(clone(dep)); }; };
+                    nameToIdx.insert(clone(cur), size(&nodes));
+                    nodes.push(PkgGroupNode {
+                        name: cur, dir: pDir, sourceDigest: pDig, deps: depList, exports: [], level: 0 - 1
+                    });
+                };
+            };
+        };
+    };
+
+    if size(&err.bytes) = 0 {
+        impList = allImports.elements();
+        dSi = sortStringsInPlace(&mut impList);
+        for i in 0..size(&nodes) {
+            if size(&err.bytes) = 0 {
+                rn = clone(get(&nodes, i).name);
+                rnPref = clone(rn).concatStr("::");
+                let exs: List<String> = [];
+                for imp in &impList {
+                    if imp.startsWith(rnPref.asStr()) {
+                        leaf = declLeafName(imp);
+                        fk = clone(rn).concatStr(":").concat(&leaf);
+                        if pkgFnKeys.contains(&fk) { exs.push(clone(imp)); };
+                    };
+                };
+                if size(&exs) = 0 { err = "no eligible exported functions discovered for package: ".concatString(&rn); }
+                else if i < size(&nodes) { (*(&mut get(nodes, i))).exports = exs; };
+            };
+        };
+    };
+    if size(&err.bytes) > 0 { return dagErr(err); };
+
+    numLvls = assignTopoLevels(&mut nodes, &nameToIdx);
+    if numLvls < 0 { return dagErr(String::fromStr("package dependency cycle detected")); };
+    return DiscoveredDag { ok: true, reason: String::new(), rootSourceDigest: (rDigRes as Result::Ok).value, nodes: nodes, maxLevel: numLvls };
+};
+
+// Interface digest strictly excludes provider body bytes, objectSha, artifactKey, and provider's own depGenerations.
+fn computeProviderInterfaceDigest(pkg: &LoadedNativePackage) -> String ~ {
+    buf = String { bytes: List::withCapacity(2048) };
+    dH = buf.pushStrView("tersus-group-interface-v1|");
+    d0 = pushField(&mut buf, &pkg.packageName);
+    d1 = pushField(&mut buf, &pkg.resolverDigest);
+    d2 = pushIntDigits(&mut buf, size(&pkg.exports)); d2b = buf.pushByte(toByte(0));
+    for ex in &pkg.exports {
+        dE0 = pushField(&mut buf, &ex.expectation.declaration);
+        dE1 = pushField(&mut buf, &ex.native.symbol);
+        dE2 = pushField(&mut buf, &ex.expectation.contractFingerprint);
+        dE3 = pushField(&mut buf, &ex.expectation.nativeFingerprint);
+    };
+    d3 = pushIntDigits(&mut buf, size(&pkg.contributions.langItems)); d3b = buf.pushByte(toByte(0));
+    for li in &pkg.contributions.langItems {
+        dL0 = pushField(&mut buf, &li.attr);
+        dL1 = pushField(&mut buf, &li.canonicalName);
+    };
+    d4 = pushFieldList(&mut buf, &pkg.contributions.types);
+    d5 = pushFieldList(&mut buf, &pkg.contributions.impls);
+    d6 = pushFieldList(&mut buf, &pkg.contributions.conversions);
+    d7 = buf.pushStrView("deps|");
+    for di in 0..size(&pkg.contributions.depGenerations) {
+        dg = &get(pkg.contributions.depGenerations, di);
+        if (*dg).pkg != pkg.packageName {
+            dD0 = pushField(&mut buf, &(*dg).pkg);
+            dD1 = pushField(&mut buf, &(*dg).modu);
+            dD2 = pushField(&mut buf, &(*dg).digest);
+        };
+    };
+    d8 = pushIntDigits(&mut buf, size(&pkg.assumptions)); d8b = buf.pushByte(toByte(0));
+    for a in &pkg.assumptions {
+        dA0 = pushField(&mut buf, &a.unitPkg);
+        dA1 = pushField(&mut buf, &a.unitMod);
+        dA2 = pushField(&mut buf, &a.fnName);
+        dA3 = pushField(&mut buf, &a.kind);
+        dA4 = pushField(&mut buf, &a.detail);
+    };
+    return sha256String(&buf);
+};
+
+fn computeGroupsToolchainKey(compilerSha: &String, runtimeSha: &String, clangSha: &String, cfg: &GroupsCfg, stdRoot: &String) -> String ~ {
+    buf = String { bytes: List::withCapacity(512) };
+    dH = buf.pushStrView("tersus-native-groups-toolchain-v1|");
+    d0 = pushField(&mut buf, compilerSha);
+    d1 = pushField(&mut buf, runtimeSha);
+    d2 = pushField(&mut buf, &cfg.valHash16);
+    d3 = pushField(&mut buf, &cfg.valVerdictNs);
+    d4 = pushField(&mut buf, clangSha);
+    d5 = pushField(&mut buf, &cfg.optLevel);
+    d6 = buf.pushByte(toByte(if cfg.checked { 49 } else { 48 }));
+    d7 = buf.pushByte(toByte(if cfg.noPrelude { 49 } else { 48 }));
+    d8 = pushField(&mut buf, stdRoot);
+    return sha256String(&buf);
+};
+
+fn computeProviderCacheKey(toolchainKey: &String, nd: &PkgGroupNode, ifaceByPkg: &HashMap<String, String>) -> String ~ {
+    buf = String { bytes: List::withCapacity(512) };
+    dH = buf.pushStrView("tersus-group-provider-v1|");
+    d0 = pushField(&mut buf, toolchainKey);
+    d1 = pushField(&mut buf, &nd.name);
+    d2 = pushField(&mut buf, &nd.sourceDigest);
+    d3 = pushFieldList(&mut buf, &nd.exports);
+    for dep in &nd.deps {
+        d4 = pushField(&mut buf, dep);
+        dIdx = ifaceByPkg.lookupIndex(dep);
+        if dIdx >= 0 { d5 = pushField(&mut buf, ifaceByPkg.valueRefAt(dIdx)); };
+    };
+    return sha256String(&buf);
+};
+
+fn computeConsumerCacheKey(toolchainKey: &String, rootSourceDigest: &String, nodes: &List<PkgGroupNode>, ifaceByPkg: &HashMap<String, String>) -> String ~ {
+    buf = String { bytes: List::withCapacity(512) };
+    dH = buf.pushStrView("tersus-group-consumer-v1|");
+    d0 = pushField(&mut buf, toolchainKey);
+    d1 = pushField(&mut buf, rootSourceDigest);
+    for nd in nodes {
+        d2 = pushField(&mut buf, &nd.name);
+        dIdx = ifaceByPkg.lookupIndex(&nd.name);
+        if dIdx >= 0 { d3 = pushField(&mut buf, ifaceByPkg.valueRefAt(dIdx)); };
+    };
+    return sha256String(&buf);
+};
+
+fn extractArtifactKeyFromLibBuildOut(stdout: &String) -> String ~ {
+    n = size(&stdout.bytes);
+    pos = 0;
+    while pos < n [{ affirm pos >= 0; affirm pos <= n; affirm n = size(stdout.bytes); }] ~ {
+        nl = stdout.find(toByte(10), pos);
+        rest = stdout.sub(pos, nl).stripPrefix("ARTIFACT_KEY=");
+        if rest is Option::Some { return (rest as Option::Some).value.toString(); };
+        pos = if nl < n { nl + 1 } else { n };
+    };
+    return String::new();
+};
+
+fn pushFlagVal<'a>(out: &mut String, flag: Str<'a>, val: &String) -> Int writes(out) ~ {
+    d0 = out.pushStrView(flag);
+    d1 = out.pushByte(toByte(10));
+    d2 = out.pushStr(val);
+    d3 = out.pushByte(toByte(10));
+    return 0;
+};
+
+fn encodeArgvLines(tc: &Toolchain, stdRoot: &String, nd: &PkgGroupNode, keyByPkg: &HashMap<String, String>) -> String ~ {
+    out = String { bytes: List::withCapacity(256) };
+    d0 = pushFlagVal(&mut out, "--cache-dir", &tc.cacheDir);
+    d1 = pushFlagVal(&mut out, "--std-root", stdRoot);
+    d2 = pushFlagVal(&mut out, "--repo-root", &tc.repoDir);
+    for dep in &nd.deps {
+        kIdx = keyByPkg.lookupIndex(dep);
+        if kIdx >= 0 {
+            kv = clone(dep).concatStr("=").concat(keyByPkg.valueRefAt(kIdx));
+            d3 = pushFlagVal(&mut out, "--native-package", &kv);
+        };
+    };
+    d4 = pushFlagVal(&mut out, "lib-build", &nd.dir);
+    d5 = pushFlagVal(&mut out, "--package", &nd.name);
+    for ex in &nd.exports { d6 = pushFlagVal(&mut out, "--export", ex); };
+    return out;
+};
+
+fn decodeArgvLines(encoded: &String) -> List<String> ~ {
+    let args: List<String> = [];
+    n = size(&encoded.bytes);
+    pos = 0;
+    while pos < n [{ affirm pos >= 0; affirm pos <= n; affirm n = size(encoded.bytes); }] ~ {
+        nl = encoded.find(toByte(10), pos);
+        if nl > pos { args.push(encoded.sub(pos, nl).toString()); };
+        pos = if nl < n { nl + 1 } else { n };
+    };
+    return args;
+};
+
+// Reuses materialize's existing MpmcChannel<ChunkWork>/<ChunkResult> monomorphizations (0 new channel IR):
+// ChunkWork { ir: exePath, objPath: newline-encoded argv, chunkTag: nodeIdx string, report: false }
+// ChunkResult: Started => { ok: true, error: "", workerDone: false };
+//              Finished ok => { ok: true, error: "<idx>:<64-hex-key>", workerDone: false };
+//              Finished err => { ok: false, error: "<msg>", workerDone: false };
+//              Worker exit => { ok: true, error: "", workerDone: true }.
+fn runGroupBuildWorker(workCh: MpmcChannel<ChunkWork>, resCh: MpmcChannel<ChunkResult>) -> Int ~ {
+    going = true;
+    while going ~ {
+        wr = workCh.recv();
+        if wr is RecvResult::Value {
+            t = (wr as RecvResult::Value).value;
+            dS0 = resCh.send(ChunkResult { ok: true, error: String::new(), workerDone: false });
+            argv = decodeArgvLines(&t.objPath);
+            res = execMemfd(&t.ir, &argv, String::new(), false);
+            key = if res.ok && res.exitedZero { extractArtifactKeyFromLibBuildOut(&res.stdout) } else { String::new() };
+            ok = size(&key.bytes) = 64;
+            payload = if ok { clone(t.chunkTag).concatStr(":").concat(&key) }
+                else if size(&res.stderr.bytes) > 0 { res.stderr }
+                else { String::fromStr("lib-build failed") };
+            dS1 = resCh.send(ChunkResult { ok: ok, error: payload, workerDone: false });
+        } else { going = false; };
+    };
+    dDone = resCh.send(ChunkResult { ok: true, error: String::new(), workerDone: true });
+    return 0;
+};
+
+fn submitGroupWorker(pool: &FixedThreadPool, wIn: MpmcChannel<ChunkWork>, wOut: MpmcChannel<ChunkResult>) -> Bool ~ {
+    let task: ClosureOnce<fn() -> Int> = move fn(self) -> Int ~ { return runGroupBuildWorker(wIn, wOut); };
+    return pool.execute(task) is Result::Ok;
+};
+
+fn executeProviderBuildWave(
+    tasksIn: List<ChunkWork>,
+    maxWorkers: Int,
+    tr: &mut NativeGroupsTrace,
+    builtKeys: &mut List<String>
+) -> String writes(tr, builtKeys) ~ {
+    tasks = tasksIn;
+    nBuild = size(&tasks);
+    if nBuild = 0 { return String::new(); };
+    firstErr = String::new();
+    wCnt = if nBuild < maxWorkers { nBuild } else { maxWorkers };
+    if wCnt < 1 { wCnt = 1; };
+    if wCnt >= 2 { (*tr).parallelLevels = (*tr).parallelLevels +| 1; };
+    let workCh: MpmcChannel<ChunkWork> = MpmcChannel::bounded(nBuild);
+    rCap = if nBuild <= 1048576 { nBuild * 3 + wCnt + 4 } else { 1048576 };
+    let resCh: MpmcChannel<ChunkResult> = MpmcChannel::bounded(rCap);
+    while size(&tasks) > 0 [{}] shrinks size(&tasks) {
+        (tasks, tItem) = listPopValue(tasks);
+        dSend = workCh.send(tItem);
+    };
+    dClose = workCh.close();
+    pool = FixedThreadPool::new(wCnt, wCnt);
+    spawned = 0;
+    for wi in 0..wCnt {
+        if submitGroupWorker(&pool, workCh.share(), resCh.share()) { spawned = spawned +| 1; };
+    };
+    curInflight = 0;
+    doneWorkers = 0;
+    while doneWorkers < spawned ~ {
+        rr = resCh.recv();
+        if rr is RecvResult::Value {
+            msg = (rr as RecvResult::Value).value;
+            if msg.workerDone {
+                doneWorkers = doneWorkers +| 1;
+            } else if msg.ok && size(&msg.error.bytes) = 0 {
+                curInflight = curInflight +| 1;
+                if curInflight > (*tr).maxInflight { (*tr).maxInflight = curInflight; };
+            } else {
+                if curInflight > 0 { curInflight = curInflight -| 1; };
+                if msg.ok {
+                    colon = msg.error.find(toByte(58), 0);
+                    if colon > 0 && colon + 1 < size(&msg.error.bytes) {
+                        idxStr = msg.error.sub(0, colon).toString();
+                        pIdx = parseNonNegInt(&idxStr);
+                        if pIdx.ok && pIdx.value >= 0 && pIdx.value < size(builtKeys) {
+                            *(&mut get(*builtKeys, pIdx.value)) = msg.error.sub(colon + 1, size(&msg.error.bytes)).toString();
+                        };
+                    };
+                } else if size(&firstErr.bytes) = 0 {
+                    firstErr = msg.error;
+                };
+            };
+        } else { doneWorkers = spawned; };
+    };
+    dShut = pool.shutdown();
+    return firstErr;
+};
+
+struct ProviderGroupsOut {
+    pub ok: Bool,
+    pub fallback: Bool,
+    pub reason: String,
+    pub error: String,
+    pub trace: NativeGroupsTrace,
+    pub runtimeSha: String,
+    pub consumerCacheKey: String,
+    pub loadedPkgs: List<LoadedNativePackage>,
+    pub linkObjBytes: List<String>
+};
+
+fn groupsAbortOut(tr: NativeGroupsTrace, strict: Bool, reason: String) -> Box<ProviderGroupsOut> ~ {
+    trOut = tr;
+    trOut.fallback = !strict;
+    return Box::new(ProviderGroupsOut {
+        ok: false,
+        fallback: !strict,
+        reason: if strict { String::new() } else { clone(reason) },
+        error: if strict { "native groups strict refused: ".concatString(&reason) } else { String::new() },
+        trace: trOut,
+        runtimeSha: String::new(),
+        consumerCacheKey: String::new(),
+        loadedPkgs: [],
+        linkObjBytes: []
+    });
+};
+
+fn recordLoadedProvider(
+    storeRoot: &String,
+    pkgName: &String,
+    aKey: &String,
+    compSha: &String,
+    cfg: &GroupsCfg,
+    rtSha: &String,
+    clangSha: &String,
+    keyByPkg: &mut HashMap<String, String>,
+    ifaceByPkg: &mut HashMap<String, String>,
+    allPkgs: &mut List<LoadedNativePackage>
+) -> String writes(keyByPkg, ifaceByPkg, allPkgs) ~ {
+    lRes = loadAndVerifyNativePackage(storeRoot, pkgName, aKey, compSha, &cfg.valHash16, &cfg.valVerdictNs, rtSha, clangSha);
+    if lRes is Result::Err { return (lRes as Result::Err).error; };
+    lp = (lRes as Result::Ok).value;
+    keyByPkg.insert(clone(*pkgName), clone(lp.artifactKey));
+    ifaceByPkg.insert(clone(*pkgName), computeProviderInterfaceDigest(&lp));
+    allPkgs.push(lp);
+    return String::new();
+};
+
+fn providerCachePath(provCacheDir: &String, toolchainKey: &String, nd: &PkgGroupNode, ifaceByPkg: &HashMap<String, String>) -> String ~ {
+    f = computeProviderCacheKey(toolchainKey, nd, ifaceByPkg).concatStr(".key");
+    return joinPath(provCacheDir, &f);
+};
+
+fn buildAndLoadProviderGroups(tc: &Toolchain, e0: &Worker, cfg: &GroupsCfg, stdRoot: &String) -> Box<ProviderGroupsOut> ~ {
+    tr = NativeGroupsTrace {
+        groups: 0, built: 0, cached: 0,
+        consumerProofReused: false, consumerObjReused: false,
+        parallelLevels: 0, maxInflight: 0, fallback: false
+    };
+    dag = discoverPackageDag(&cfg.target, &cfg.pkgRoots);
+    if !dag.ok { return groupsAbortOut(tr, cfg.strict, dag.reason); };
+    nNodes = size(&dag.nodes);
+    tr.groups = nNodes;
+
+    rtShaRes = sha256FileStd(&tc.runtimeObj);
+    compShaRes = e0.exeIdentity().digest;
+    clangShaRes = sha256FileStd(&tc.clangPath);
+    if !rtShaRes.ok || !compShaRes.ok || !clangShaRes.ok || size(&clangShaRes.value.bytes) != 64 {
+        return groupsAbortOut(tr, true, String::fromStr("could not compute toolchain digests"));
+    };
+    rtSha = rtShaRes.value;
+    compSha = compShaRes.value;
+    clangSha = clangShaRes.value;
+    toolchainKey = computeGroupsToolchainKey(&compSha, &rtSha, &clangSha, cfg, stdRoot);
+
+    gRoot = joinPathStr(&tc.cacheDir, "native-groups-v1");
+    provCacheDir = joinPathStr(&gRoot, "providers");
+    dMk = ensureDir(&provCacheDir);
+    storeRoot = joinPathStr(&tc.cacheDir, "native-artifacts-v1");
+    maxWorkers = resolveGroupsWorkerBudget(cfg.jobs);
+
+    let keyByPkg: HashMap<String, String> = HashMap::new();
+    let ifaceByPkg: HashMap<String, String> = HashMap::new();
+    let allPkgs: List<LoadedNativePackage> = [];
+    let builtKeys: List<String> = List::withCapacity(nNodes);
+    for z in 0..nNodes { builtKeys.push(String::new()); };
+
+    abortErr = String::new();
+    abortStrict = cfg.strict;
+    maxLvl = if dag.maxLevel > 0 { dag.maxLevel } else { 0 };
+    for curLvl in 0..maxLvl {
+        if size(&abortErr.bytes) = 0 {
+            let toBuildTasks: List<ChunkWork> = [];
+            for ni in 0..size(&dag.nodes) {
+                nd = &get(dag.nodes, ni);
+                if (*nd).level = curLvl {
+                    pCachePath = providerCachePath(&provCacheDir, &toolchainKey, nd, &ifaceByPkg);
+                    hit = false;
+                    rd = readFileAll(&pCachePath);
+                    if rd.ok && size(&rd.value.bytes) >= 64 {
+                        candKey = rd.value.sub(0, 64).toString();
+                        rErr = recordLoadedProvider(&storeRoot, &(*nd).name, &candKey, &compSha, cfg, &rtSha, &clangSha, &mut keyByPkg, &mut ifaceByPkg, &mut allPkgs);
+                        if size(&rErr.bytes) = 0 { tr.cached = tr.cached +| 1; hit = true; };
+                    };
+                    if !hit {
+                        toBuildTasks.push(ChunkWork {
+                            ir: clone(tc.e0Path),
+                            objPath: encodeArgvLines(tc, stdRoot, nd, &keyByPkg),
+                            chunkTag: String::fromInt(ni),
+                            report: false
+                        });
+                    };
+                };
+            };
+            if size(&toBuildTasks) > 0 {
+                waveErr = executeProviderBuildWave(toBuildTasks, maxWorkers, &mut tr, &mut builtKeys);
+                if size(&waveErr.bytes) > 0 {
+                    abortErr = waveErr;
+                } else {
+                    for ni in 0..size(&dag.nodes) {
+                        if size(&abortErr.bytes) = 0 {
+                            nd = &get(dag.nodes, ni);
+                            if (*nd).level = curLvl && ni < size(&builtKeys) && size(&get(builtKeys, ni).bytes) > 0 {
+                                aKey = clone(get(&builtKeys, ni));
+                                pCachePath = providerCachePath(&provCacheDir, &toolchainKey, nd, &ifaceByPkg);
+                                rErr = recordLoadedProvider(&storeRoot, &(*nd).name, &aKey, &compSha, cfg, &rtSha, &clangSha, &mut keyByPkg, &mut ifaceByPkg, &mut allPkgs);
+                                if size(&rErr.bytes) > 0 { abortStrict = true; abortErr = rErr; }
+                                else { dWr = writeFileAtomic(&pCachePath, &aKey, 384); tr.built = tr.built +| 1; };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if size(&abortErr.bytes) > 0 { return groupsAbortOut(tr, abortStrict, abortErr); };
+
+    let linkObjBytes: List<String> = [];
+    li = size(&allPkgs);
+    while li > 0 [{ affirm li >= 0; affirm li <= size(allPkgs); }] shrinks li {
+        li = li - 1;
+        linkObjBytes.push(clone(get(&allPkgs, li).objectBytes));
+    };
+
+    consKey = computeConsumerCacheKey(&toolchainKey, &dag.rootSourceDigest, &dag.nodes, &ifaceByPkg);
+    return Box::new(ProviderGroupsOut {
+        ok: true, fallback: false, reason: String::new(), error: String::new(),
+        trace: tr, runtimeSha: rtSha, consumerCacheKey: consKey, loadedPkgs: allPkgs, linkObjBytes: linkObjBytes
+    });
+};
+
+struct ConsumerCacheLookup { pub proofHit: Bool, pub objHit: Bool, pub objBytes: String };
+
+fn consumerGroupDir(cacheDir: &String, consumerKey: &String) -> String ~ {
+    gRoot = joinPathStr(cacheDir, "native-groups-v1");
+    cRoot = joinPathStr(&gRoot, "consumers");
+    return joinPath(&cRoot, consumerKey);
+};
+
+fn lookupConsumerGroupCache(cacheDir: &String, consumerKey: &String, wantObj: Bool) -> ConsumerCacheLookup ~ {
+    consDir = consumerGroupDir(cacheDir, consumerKey);
+    certPath = joinPathStr(&consDir, "cert.txt");
+    rd = readFileAll(&certPath);
+    if !rd.ok || !rd.value.startsWith(consumerKey.asStr()) {
+        return ConsumerCacheLookup { proofHit: false, objHit: false, objBytes: String::new() };
+    };
+    kLen = size(&consumerKey.bytes);
+    if wantObj && kLen <= 1048576 && size(&rd.value.bytes) >= kLen + 65 && toInt(get(&rd.value.bytes, kLen)) = 58 {
+        objSha = rd.value.sub(kLen + 1, kLen + 65).toString();
+        objPath = joinPathStr(&consDir, "consumer.o");
+        oRd = readFileAll(&objPath);
+        if oRd.ok && sha256String(&oRd.value) = objSha {
+            return ConsumerCacheLookup { proofHit: true, objHit: true, objBytes: oRd.value };
+        };
+    };
+    return ConsumerCacheLookup { proofHit: true, objHit: false, objBytes: String::new() };
+};
+
+fn saveConsumerGroupCache(cacheDir: &String, consumerKey: &String, hasObj: Bool, objBytes: &String) -> Bool ~ {
+    consDir = consumerGroupDir(cacheDir, consumerKey);
+    if !ensureDir(&consDir) { return false; };
+    cert = clone(*consumerKey);
+    if hasObj {
+        objPath = joinPathStr(&consDir, "consumer.o");
+        if !writeFileAtomic(&objPath, objBytes, 384) { return false; };
+        objSha = sha256String(objBytes);
+        cert = cert.concatStr(":").concat(&objSha);
+    };
+    certPath = joinPathStr(&consDir, "cert.txt");
+    return writeFileAtomic(&certPath, &cert, 384);
+};
