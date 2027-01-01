@@ -1,0 +1,167 @@
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+
+import data::defs::defs { defBaseDef };
+import data::meta::meta { hasMirAttr };
+
+import mir::analysis::fninfo { FnTable, fnTableIndex };
+import mir::encode::types { ProgramEnv };
+import mir::full::full { FullProgram };
+
+// A proof may not take an output guarantee that rests on the proof itself. Each encoded frame lists the guarantees it took
+// (`lent`, a function index) and the checkers behind the eq results it took as identity (`-2 - checker`). Together with the
+// calls and lemma calls of every function (`callGraph`, whose recursion is checked to terminate) they form a graph. A
+// guarantee taken from a function in the frame's own strongly connected component is withheld, and the frame is encoded
+// again without it. Only the frames of this request and the edges recorded for them count; see MIR.md.
+
+fn intAt(xs: &List<Int>, at: Int) -> Int ~ {
+    if at < 0 || at >= size(xs) { return 0 - 1; };
+    return get(*xs, at);
+};
+fn setAt(xs: &mut List<Int>, at: Int, value: Int) -> Int writes(xs) ~ {
+    if at >= 0 && at < size(*xs) { (*xs).set(at, value); };
+    return 0;
+};
+fn rowAt(rows: &List<List<Int>>, at: Int, pos: Int) -> Int ~ {
+    if at < 0 || at >= size(rows) { return 0 - 1; };
+    return intAt(&get(*rows, at), pos);
+};
+fn rowSize(rows: &List<List<Int>>, at: Int) -> Int ~ {
+    if at < 0 || at >= size(rows) { return 0; };
+    return size(&get(*rows, at));
+};
+fn edgeTarget(tag: Int) -> Int ~ {
+    if tag >= 0 { return tag; };
+    return 0 - 2 - tag;
+};
+
+// By eq function, the checkers whose definition names it (`exact_eq_check` with its `targetDef`).
+fn exactCheckerIndex(prog: &FullProgram, fns: &FnTable) -> HashMap<Int, List<Int>> ~ {
+    let byEq: HashMap<Int, List<Int>> = HashMap::new();
+    n = size(&fns.items);
+    for at in 0..n {
+        info = &get(fns.items, at);
+        if hasMirAttr(&(*info).meta.attrs, "exact_eq_check") {
+            d = defBaseDef(&prog.defs, (*info).meta.defId);
+            if d >= 0 && d < size(&prog.defs) {
+                eq = defBaseDef(&prog.defs, get(prog.defs, d).targetDef);
+                bi = byEq.lookupIndex(&eq);
+                if eq >= 0 && bi >= 0 { (*byEq.valueMutAt(bi)).push(at); } else if eq >= 0 { byEq.insert(eq, [at]); };
+            };
+        };
+    };
+    let out: HashMap<Int, List<Int>> = HashMap::new();
+    if byEq.size() = 0 { return out; };
+    for at in 0..n {
+        d = defBaseDef(&prog.defs, get(fns.items, at).meta.defId);
+        bi = byEq.lookupIndex(&d);
+        if d >= 0 && bi >= 0 { out.insert(at, clone(*byEq.valueRefAt(bi))); };
+    };
+    return out;
+};
+
+fn edgesOf(penv: &ProgramEnv, lentOf: &HashMap<Int, Int>, lents: &List<List<Int>>, u: Int) -> List<Int> ~ {
+    let out: List<Int> = [];
+    if u < 0 || u >= size(&penv.functions.items) { return out; };
+    gi = penv.callGraph.lookupIndex(&get(penv.functions.items, u).name);
+    if gi >= 0 {
+        for name in penv.callGraph.valueRefAt(gi) {
+            c = fnTableIndex(&penv.functions, name);
+            if c >= 0 { out.push(c); };
+        };
+    };
+    li = lentOf.lookup(&u, 0 - 1);
+    if li >= 0 && li < size(lents) {
+        row = &get(*lents, li);
+        for tag in row { out.push(edgeTarget(tag)); };
+    };
+    return out;
+};
+
+// Withholds from each frame the guarantees it took from its own strongly connected component, and returns those frames.
+fn closeBorrows(penv: &ProgramEnv, frames: &List<Int>, lents: &List<List<Int>>, held: &mut HashMap<Int, List<Int>>) -> HashSet<Int>
+    writes(held) ~ {
+    let redo: HashSet<Int> = HashSet::new();
+    n = size(&penv.functions.items);
+    let lentOf: HashMap<Int, Int> = HashMap::new();
+    let roots: List<Int> = [];
+    for i in 0..size(frames) {
+        f = intAt(frames, i);
+        if f >= 0 && f < n && i < size(lents) {
+            takes = false;
+            row = &get(*lents, i);
+            for tag in row { if tag >= 0 && tag != f { takes = true; }; };
+            lentOf.insert(f, i);
+            if takes { roots.push(f); };
+        };
+    };
+    if size(&roots) = 0 { return redo; };
+    // Tarjan: a visited function with no component yet is on the stack.
+    let index: List<Int> = List::withCapacity(n);
+    let low: List<Int> = List::withCapacity(n);
+    let comp: List<Int> = List::withCapacity(n);
+    for i in 0..n { index.push(0 - 1); low.push(0); comp.push(0 - 1); };
+    let stack: List<Int> = [];
+    let dNode: List<Int> = [];
+    let dPos: List<Int> = [];
+    let dEdges: List<List<Int>> = [];
+    counter = 0;
+    comps = 0;
+    for root in &roots {
+        if intAt(&index, root) < 0 && root < n {
+            dIndex = setAt(&mut index, root, counter); dLow = setAt(&mut low, root, counter); counter = counter +| 1;
+            stack.push(root);
+            dNode.push(root); dPos.push(0); dEdges.push(edgesOf(penv, &lentOf, lents, root));
+            while size(&dNode) > 0 && size(&dNode) = size(&dPos) && size(&dNode) = size(&dEdges) ~ {
+                top = size(&dNode) - 1;
+                u = get(&dNode, top);
+                pos = get(&dPos, top);
+                v = rowAt(&dEdges, top, pos);
+                if pos < rowSize(&dEdges, top) {
+                    dPos.set(top, pos +| 1);
+                    if v >= 0 && v < n && u >= 0 && u < n {
+                        if intAt(&index, v) < 0 {
+                            dIndex = setAt(&mut index, v, counter); dLow = setAt(&mut low, v, counter); counter = counter +| 1;
+                            stack.push(v);
+                            dNode.push(v); dPos.push(0); dEdges.push(edgesOf(penv, &lentOf, lents, v));
+                        } else if intAt(&comp, v) < 0 && intAt(&index, v) < intAt(&low, u) {
+                            iv = intAt(&index, v);
+                            dLow = setAt(&mut low, u, iv);
+                        };
+                    };
+                } else {
+                    if u >= 0 && u < n && intAt(&low, u) = intAt(&index, u) {
+                        while size(&stack) > 0 ~ {
+                            w = last(&stack);
+                            stack.pop();
+                            if w >= 0 && w < n { dComp = setAt(&mut comp, w, comps); };
+                            if w = u { break; };
+                        };
+                        comps = comps +| 1;
+                    };
+                    dNode.pop(); dPos.pop(); dEdges.pop();
+                    if size(&dNode) > 0 {
+                        p = last(&dNode);
+                        lu = intAt(&low, u);
+                        if p >= 0 && p < n && lu < intAt(&low, p) { dLow = setAt(&mut low, p, lu); };
+                    };
+                };
+            };
+        };
+    };
+    for f in &roots {
+        li = lentOf.lookup(&f, 0 - 1);
+        own = intAt(&comp, f);
+        if li >= 0 && li < size(lents) && own >= 0 {
+            row = &get(*lents, li);
+            for x in row {
+                if x >= 0 && x != f && intAt(&comp, x) = own {
+                    hi = (*held).lookupIndex(&f);
+                    if hi >= 0 { (*(*held).valueMutAt(hi)).push(x); } else { (*held).insert(f, [x]); };
+                    redo.insert(f);
+                };
+            };
+        };
+    };
+    return redo;
+};

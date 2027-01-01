@@ -107,6 +107,7 @@ import mir::encode::contracts {
     hasDistinctNames,
     ruleCycleName
 };
+import mir::encode::independence { closeBorrows, exactCheckerIndex };
 import mir::encode::loops { mayDivergeFn };
 import mir::encode::models {
     addCanonicalModelInvariants,
@@ -189,10 +190,11 @@ struct CoreEntry {
     pub name: String,
     pub text: String,
     pub blocks: List<EncBlock>,
-    pub sourceDef: Int
+    pub sourceDef: Int,
+    pub lent: List<Int>
 };
 fn emptyCoreEntry() -> CoreEntry [{}] [{ affirm return.ok = false; }] {
-    return CoreEntry { ok: false, name: String::new(), text: String::new(), blocks: [], sourceDef: -1 };
+    return CoreEntry { ok: false, name: String::new(), text: String::new(), blocks: [], sourceDef: -1, lent: [] };
 };
 fn eqEntryName(a: &String, b: &String) -> Bool [{}] [{ affirm return => *a === *b; }] {
     return *a = *b;
@@ -201,7 +203,7 @@ fn cloneWireCoreEntry(e: &CoreEntry) -> CoreEntry
     [{ affirm e.ok = true; }]
     [{ affirm return.ok = true; affirm return.name === e.name; }]
 {
-    return CoreEntry { ok: e.ok, name: clone(e.name), text: clone(e.text), blocks: [], sourceDef: -1 };
+    return CoreEntry { ok: e.ok, name: clone(e.name), text: clone(e.text), blocks: [], sourceDef: -1, lent: clone(e.lent) };
 };
 
 struct CoreProgramEncoding {
@@ -516,7 +518,7 @@ fn badRuleWire(extra: List<AstNode>) -> FunctionWireEncoding
     [{ affirm return.ok === false; }] ~ {
     return FunctionWireEncoding {
         ok: false, extra: extra, entry: 0, ctx: emptyValidatorContext(),
-        localBindings: [], hostLimit: 0, localLimit: 0, blocks: []
+        localBindings: [], hostLimit: 0, localLimit: 0, blocks: [], lent: []
     };
 };
 fn bindRuleParams(params: &List<String>, keepNotes: Bool) -> RuleBindAcc
@@ -576,7 +578,8 @@ fn finishRuleWire(outputs: RuleState, bindings: List<LocalBindingPair>) -> Funct
         localBindings: bindings,
         hostLimit: hLim,
         localLimit: lLim,
-        blocks: blocks
+        blocks: blocks,
+        lent: []
     };
 };
 fn encodeRuleWire(penv: &ProgramEnv, extra: List<AstNode>, found: &ProofRule, keepNotes: Bool) -> FunctionWireEncoding
@@ -758,14 +761,15 @@ fn makeCoreEntry(name: String, sourceDef: Int, keepNotes: Bool, enc: FunctionWir
     }]
 ~ {
     if keepNotes {
-        return CoreEntry { ok: true, name: name, text: String::new(), blocks: enc.blocks, sourceDef: sourceDef };
+        return CoreEntry { ok: true, name: name, text: String::new(), blocks: enc.blocks, sourceDef: sourceDef, lent: enc.lent };
     };
     return CoreEntry {
         ok: true,
         name: name,
         text: serializeFunction(enc.entry, &enc.ctx, &enc.localBindings, enc.hostLimit, enc.localLimit, &enc.blocks),
         blocks: [],
-        sourceDef: -1
+        sourceDef: -1,
+        lent: enc.lent
     };
 };
 
@@ -2573,7 +2577,8 @@ fn buildWorkPartition(
         fi = fnTableIndex(&penv.functions, name);
         if fi >= 0 && fi < fnCount {
             fnInfo = &get(penv.functions.items, fi);
-            if (*fnInfo).meta.kind != FnKind::ExternFn && (*fnInfo).meta.kind != FnKind::BuiltinWrapper && isValidatedFunction(penv, narrowed, modelClosure, physical, fnInfo) {
+            redo = penv.aux.redo.size() = 0 || penv.aux.redo.contains(&fi);
+            if redo && (*fnInfo).meta.kind != FnKind::ExternFn && (*fnInfo).meta.kind != FnKind::BuiltinWrapper && isValidatedFunction(penv, narrowed, modelClosure, physical, fnInfo) {
                 if !physical && fnIsPhysical(&penv.storage, modelClosure, false, fnInfo) {
                     wp = workPartitionPushPhys(wp, fi);
                 } else {
@@ -2686,95 +2691,136 @@ fn encodeMainEntry(prog: &FullProgram, penv: &ProgramEnv, physical: Bool, keepNo
     return makeCoreEntry(clone(mainInfo.name), mainInfo.meta.defId, keepNotes, mainEnc);
 };
 
+// Main lends no guarantee, so an encoding from an earlier round of the same request stays valid.
+fn mainOrReused(reuse: &mut CoreEntry, prog: &FullProgram, penv: &ProgramEnv, physical: Bool, keepNotes: Bool, mainInfo: &FnInfo) -> CoreEntry
+    writes(reuse) ~ {
+    if (*reuse).ok { return mem::replace(reuse, emptyCoreEntry()); };
+    return encodeMainEntry(prog, penv, physical, keepNotes, mainInfo);
+};
 fn encodeProgramEntries(
     prog: &FullProgram,
-    penvIn: ProgramEnv,
+    penv: &mut ProgramEnv,
     modelClosure: &HashSet<String>,
     physical: Bool,
     keepNotes: Bool,
     mainInfo: &FnInfo,
     witnesses: &List<FnInfo>,
-    ruleNames: &List<String>
+    ruleNames: &List<String>,
+    reuseMain: CoreEntry
 ) -> CoreProgramEncoding
-    [{}]
-    [{
-        affirm forall k where k >= 0, k < size(return.entries), return.ok
-            = true: get(return.entries, k).ok = true;
-    }]
+    writes(penv)
+        [{}]
+        [{
+            affirm forall k where k >= 0, k < size(return.entries), return.ok
+                = true: get(return.entries, k).ok = true;
+        }]
 ~ {
-    penv = penvIn;
-    narrowed = narrowedCallees(&penv.functions);
+    prevMain = reuseMain;
+    narrowed = narrowedCallees(&(*penv).functions);
     // Partition workIdxs & witnesses into normal vs physical-override so we encode all
     // normal functions first and then swap only (baseArena, table, invariants) in-place on penv
     // — eliminating the second buildFnTable, second buildSharedEnvData, and 10 full-map clones!
-    wp = buildWorkPartition(&penv, &narrowed, modelClosure, physical);
+    wp = buildWorkPartition(&*penv, &narrowed, modelClosure, physical);
     workPart = wp.part;
     normWork = wp.normWork;
     physWork = wp.physWork;
     nWork = workPart.nTotal;
-    witPart = buildWitnessPartition(&penv.storage, modelClosure, physical, witnesses);
+    witPart = buildWitnessPartition(&(*penv).storage, modelClosure, physical, witnesses);
     nWit = witPart.nTotal;
-    mainPhys = !physical && fnIsPhysical(&penv.storage, modelClosure, false, mainInfo);
+    mainPhys = !physical && fnIsPhysical(&(*penv).storage, modelClosure, false, mainInfo);
     needPhys = size(&physWork.idxs) > 0 || size(&witPart.rightPos) > 0 || mainPhys;
 
-    normAcc = encodeFunctionsDispatch(prog, &penv, &penv, modelClosure, physical, keepNotes, &normWork);
+    normAcc = encodeFunctionsDispatch(prog, &*penv, &*penv, modelClosure, physical, keepNotes, &normWork);
     if !normAcc.ok { return coreError(normAcc.error); };
 
     mainEntry = emptyCoreEntry();
     if !mainPhys {
-        mainEntry = encodeMainEntry(prog, &penv, physical, keepNotes, mainInfo);
+        mainEntry = mainOrReused(&mut prevMain, prog, &*penv, physical, keepNotes, mainInfo);
         if !mainEntry.ok { return coreError("an operation in ".concatString(&mainInfo.name)); };
     };
 
     if keepNotes {
-        normAcc2 = appendEncodedWitnesses(prog, &penv, &penv, modelClosure, physical, true, witnesses, &witPart.leftPos, normAcc);
+        normAcc2 = appendEncodedWitnesses(prog, &*penv, &*penv, modelClosure, physical, true, witnesses, &witPart.leftPos, normAcc);
         if !normAcc2.ok { return coreError(normAcc2.error); };
         if !needPhys {
             if !mainEntry.ok { return coreError("an operation in ".concatString(&mainInfo.name)); };
-            return finishProgramEntries(&mut penv, ruleNames, true, normAcc2.entries, mainEntry);
+            return finishProgramEntries(penv, ruleNames, true, normAcc2.entries, mainEntry);
         };
-        if !applyPhysicalOverlay(prog, &mut penv) {
+        if !applyPhysicalOverlay(prog, penv) {
             return coreError(String::fromStr("an axiom or proof rule"));
         };
-        if mainPhys { mainEntry = encodeMainEntry(prog, &penv, true, true, mainInfo); };
+        if mainPhys { mainEntry = mainOrReused(&mut prevMain, prog, &*penv, true, true, mainInfo); };
         if !mainEntry.ok { return coreError("an operation in ".concatString(&mainInfo.name)); };
-        allAcc = appendEncodedFunctions(prog, &penv, &penv, modelClosure, true, true, &physWork, normAcc2);
+        allAcc = appendEncodedFunctions(prog, &*penv, &*penv, modelClosure, true, true, &physWork, normAcc2);
         if !allAcc.ok { return coreError(allAcc.error); };
-        allAcc = appendEncodedWitnesses(prog, &penv, &penv, modelClosure, true, true, witnesses, &witPart.rightPos, allAcc);
+        allAcc = appendEncodedWitnesses(prog, &*penv, &*penv, modelClosure, true, true, witnesses, &witPart.rightPos, allAcc);
         if !allAcc.ok { return coreError(allAcc.error); };
-        return finishProgramEntries(&mut penv, ruleNames, true, allAcc.entries, mainEntry);
+        return finishProgramEntries(penv, ruleNames, true, allAcc.entries, mainEntry);
     };
 
-    normWitAcc = encodeWitnessesSerial(prog, &penv, &penv, modelClosure, physical, false, witnesses, &witPart.leftPos);
+    normWitAcc = encodeWitnessesSerial(prog, &*penv, &*penv, modelClosure, physical, false, witnesses, &witPart.leftPos);
     if !normWitAcc.ok { return coreError(normWitAcc.error); };
     if !needPhys {
         ordered0 = appendWireCoreEntries(normAcc.entries, &normWitAcc.entries);
         if !mainEntry.ok { return coreError("an operation in ".concatString(&mainInfo.name)); };
-        return finishProgramEntries(&mut penv, ruleNames, false, ordered0, mainEntry);
+        return finishProgramEntries(penv, ruleNames, false, ordered0, mainEntry);
     };
-    if !applyPhysicalOverlay(prog, &mut penv) {
+    if !applyPhysicalOverlay(prog, penv) {
         return coreError(String::fromStr("an axiom or proof rule"));
     };
-    if mainPhys { mainEntry = encodeMainEntry(prog, &penv, true, false, mainInfo); };
+    if mainPhys { mainEntry = mainOrReused(&mut prevMain, prog, &*penv, true, false, mainInfo); };
     if !mainEntry.ok { return coreError("an operation in ".concatString(&mainInfo.name)); };
-    physAcc = encodeFunctionsDispatch(prog, &penv, &penv, modelClosure, true, false, &physWork);
+    physAcc = encodeFunctionsDispatch(prog, &*penv, &*penv, modelClosure, true, false, &physWork);
     if !physAcc.ok { return coreError(physAcc.error); };
-    physWitAcc = encodeWitnessesSerial(prog, &penv, &penv, modelClosure, true, false, witnesses, &witPart.rightPos);
+    physWitAcc = encodeWitnessesSerial(prog, &*penv, &*penv, modelClosure, true, false, witnesses, &witPart.rightPos);
     if !physWitAcc.ok { return coreError(physWitAcc.error); };
     let orderedEntries: List<CoreEntry> = [];
     orderedEntries = mergePartitionedEntriesOwned(&workPart, normAcc.entries, physAcc.entries, orderedEntries);
     orderedEntries = mergePartitionedEntriesOwned(&witPart, normWitAcc.entries, physWitAcc.entries, orderedEntries);
     affirm size(orderedEntries) = nWork + nWit;
     affirm forall k in 0..size(orderedEntries): get(orderedEntries, k).ok = true;
-    return finishProgramEntries(&mut penv, ruleNames, false, orderedEntries, mainEntry);
+    return finishProgramEntries(penv, ruleNames, false, orderedEntries, mainEntry);
 };
 
+// Every frame is encoded once. A frame that took an output guarantee resting on itself is encoded again without it, in the
+// same request, until none does (encode::independence); main and the other frames keep their first encoding.
 fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> CoreProgramEncoding
     [{}]
     [{
         affirm forall k where k >= 0, k < size(return.entries), return.ok
             = true: get(return.entries, k).ok = true;
     }]
+~ {
+    let held: HashMap<Int, List<Int>> = HashMap::new();
+    let redo: HashSet<Int> = HashSet::new();
+    res = encodeProgramPass(prog, physical, keepNotes, &mut held, &mut redo, []);
+    rounds = 0;
+    while res.ok && redo.size() > 0
+        [{
+            affirm forall k where k >= 0, k < size(res.entries), res.ok
+                = true: get(res.entries, k).ok = true;
+        }]
+    ~ {
+        rounds = rounds +| 1;
+        if rounds > 8 { return coreError(String::fromStr("proofs that still take guarantees resting on themselves after 8 rounds")); };
+        res = encodeProgramPass(prog, physical, keepNotes, &mut held, &mut redo, res.entries);
+    };
+    return res;
+};
+fn encodeProgramPass(
+    prog: &FullProgram,
+    physical: Bool,
+    keepNotes: Bool,
+    held: &mut HashMap<Int, List<Int>>,
+    redo: &mut HashSet<Int>,
+    prev: List<CoreEntry>
+) -> CoreProgramEncoding
+    writes(held, redo)
+        [{}]
+        [{
+            affirm forall k where k >= 0, k < size(return.entries), return.ok
+                = true: get(return.entries, k).ok = true;
+        }]
 ~ {
     storage = protocolStorageOf(prog);
     table = buildTypeTableFiltered(prog, &storage, physical);
@@ -3035,11 +3081,86 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
             stubBlankets: stubBlankets,
             genericStructParams: genStructParams,
             dropByOwner: dropByOwner,
-            monoByBase: monoByBase
+            monoByBase: monoByBase,
+            withheld: HashMap::new(),
+            redo: HashSet::new(),
+            exactCheckers: HashMap::new()
         }
     };
 
-    return encodeProgramEntries(prog, penv, &modelClosure, physical, keepNotes, &mainInfo, &witnesses, &ruleDeps.names);
+    return encodePassEntries(prog, penv, &modelClosure, physical, keepNotes, &mainInfo, &witnesses, &ruleDeps.names, held, redo, prev);
+};
+fn encodePassEntries(
+    prog: &FullProgram,
+    penvIn: ProgramEnv,
+    modelClosure: &HashSet<String>,
+    physical: Bool,
+    keepNotes: Bool,
+    mainInfo: &FnInfo,
+    witnesses: &List<FnInfo>,
+    ruleNames: &List<String>,
+    held: &mut HashMap<Int, List<Int>>,
+    redo: &mut HashSet<Int>,
+    prev: List<CoreEntry>
+) -> CoreProgramEncoding
+    writes(held, redo)
+        [{}]
+        [{
+            affirm forall k where k >= 0, k < size(return.entries), return.ok
+                = true: get(return.entries, k).ok = true;
+        }]
+~ {
+    penv = penvIn;
+    penv.aux.withheld = clone(*held);
+    penv.aux.redo = mem::replace(redo, HashSet::new());
+    checkers = exactCheckerIndex(prog, &penv.functions);
+    penv.aux.exactCheckers = checkers;
+    reuseMain = if size(&prev) > 0 { entryNamed(&prev, &mainInfo.name) } else { emptyCoreEntry() };
+    res = encodeProgramEntries(prog, &mut penv, modelClosure, physical, keepNotes, mainInfo, witnesses, ruleNames, reuseMain);
+    if !res.ok { return res; };
+    if size(&prev) = 0 {
+        *redo = closeEntries(&penv, &res.entries, held);
+        return res;
+    };
+    merged = replaceEntries(prev, &res.entries);
+    if !merged.ok { return merged; };
+    *redo = closeEntries(&penv, &merged.entries, held);
+    return merged;
+};
+fn closeEntries(penv: &ProgramEnv, entries: &List<CoreEntry>, held: &mut HashMap<Int, List<Int>>) -> HashSet<Int> writes(held) ~ {
+    let frames: List<Int> = [];
+    let lents: List<List<Int>> = [];
+    for e in entries {
+        f = fnTableIndex(&penv.functions, &e.name);
+        if f >= 0 && size(&e.lent) > 0 { frames.push(f); lents.push(clone(e.lent)); };
+    };
+    return closeBorrows(penv, &frames, &lents, held);
+};
+fn entryNamed(entries: &List<CoreEntry>, name: &String) -> CoreEntry ~ {
+    for e in entries { if e.name = *name { return cloneAnyEntry(e); }; };
+    return emptyCoreEntry();
+};
+fn cloneAnyEntry(e: &CoreEntry) -> CoreEntry ~ {
+    return CoreEntry { ok: e.ok, name: clone(e.name), text: clone(e.text), blocks: clone(e.blocks), sourceDef: e.sourceDef, lent: clone(e.lent) };
+};
+// The entries of an earlier round, with those encoded again replaced.
+fn replaceEntries(old: List<CoreEntry>, made: &List<CoreEntry>) -> CoreProgramEncoding
+    [{}]
+    [{
+        affirm forall k where k >= 0, k < size(return.entries), return.ok
+            = true: get(return.entries, k).ok = true;
+    }]
+~ {
+    let at: HashMap<String, Int> = HashMap::new();
+    for i in 0..size(made) { at.insert(clone(get(*made, i).name), i); };
+    let out: List<CoreEntry> = [];
+    for e in &old [{ affirm forall k in 0..size(out): get(out, k).ok = true; }] {
+        i = at.lookup(&e.name, 0 - 1);
+        kept = if i >= 0 && i < size(made) { cloneAnyEntry(&get(*made, i)) } else { cloneAnyEntry(e) };
+        if !kept.ok { return coreError(String::fromStr("unfilled encoder entry slot")); };
+        out.push(kept);
+    };
+    return CoreProgramEncoding { ok: true, error: String::new(), entries: out };
 };
 fn finalizeProgramEncoding(res: CoreProgramEncoding) -> ProgramEncoding
     [{
