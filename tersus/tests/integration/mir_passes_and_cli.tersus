@@ -107,11 +107,20 @@ import data::codec::codec {
     renderTypeForName,
     typeNamedKey
 };
-import data::defs::defs { LangItem, defIsLocalCell, langItemTag, langTypeOf, modelTypeOf };
+import data::defs::defs { LangItem, MathSort, defIsLocalCell, langItemTag, langTypeOf, mathSortAt, mathSortCount, modelTypeOf };
 import data::reader::reader { parseAstLines, parseAstStr, tokenizeMir };
 import data::validator::decimal { viParseDecimalStr };
 import data::validator::validator {
     ApplicationTerm,
+    BatchKind,
+    CollectionLaw,
+    LawSort,
+    collectionLawAt,
+    collectionLawCount,
+    decodeBatchFunction,
+    lawSortFromTag,
+    lawSortToTag,
+    wireReadBatchHeader,
     ConstantKind,
     ConstantTerm,
     ExecutionBlock,
@@ -164,6 +173,7 @@ import mir::abi::nativecalls {
 import mir::analysis::types { TypeTable, buildTypeTable, buildTypeTableFiltered, fieldPaths };
 import mir::copies::keys { sameTokens };
 import mir::encode::lifetimes { parseLifetimeProofOp };
+import mir::encode::wire { binderTokens, bindMarker, lawSummaryStep, lexicalBinder, noBinder };
 import mir::full::full { FullBlock, FullRecord, fullAt };
 import mir::full::read { noFull, noFunction };
 import mir::full::write { outputFull, writeFull, writeProgram };
@@ -298,6 +308,104 @@ fn testWireLoopRoundTrip(bigDecimal: &String) -> Int ~ {
     if size(&dec.value.initial.context.constants) != 3 || !(get(&dec.value.initial.context.constants, 2).value is ValInt::Big) {
         return fail(String::fromStr("decoded Big ValInt constant mismatch"));
     };
+    return 0;
+};
+
+fn textInts(s: &String) -> List<Int> ~ {
+    out = [];
+    for i in 0..size(&s.bytes) { out.push(toInt(get(&s.bytes, i))); };
+    return out;
+};
+fn sameMathSort(m: MathSort, l: LawSort) -> Bool ~ {
+    if m = MathSort::Set { return l is LawSort::Set; };
+    if m = MathSort::Map { return l is LawSort::Map; };
+    return l is LawSort::Seq;
+};
+// Collection-law summaries, the resolved binder record and framed batches, at the library level.
+fn testLawSummarySchema() -> Int ~ {
+    // Law sorts mirror the math lang-item table row for row, and every law row names a known sort.
+    if mathSortCount() != 3 { return fail(String::fromStr("math sort table size changed without the law sort table")); };
+    for t in 0..mathSortCount() {
+        ms = mathSortAt(t);
+        ls = lawSortFromTag(t);
+        if ms is Option::None || ls is Option::None { return fail(String::fromStr("math/law sort row missing")); };
+        if !sameMathSort((ms as Option::Some).value.sort, (ls as Option::Some).value) { return fail(String::fromStr("law sort tag differs from math sort tag")); };
+    };
+    if lawSortFromTag(3) is Option::Some { return fail(String::fromStr("lawSortFromTag accepted tag 3")); };
+    for t in 0..collectionLawCount() {
+        row = collectionLawAt(t);
+        if row is Option::None { return fail(String::fromStr("collection-law row missing")); };
+        spec = (row as Option::Some).value;
+        st = lawSortToTag(spec.sort);
+        if st < 0 || st >= mathSortCount() || spec.terms < 1 || spec.binders < 0 || spec.binders > 1 {
+            return fail(String::fromStr("collection-law row out of bounds"));
+        };
+    };
+
+    // The encoder builds a summary from values only and fails closed with a reason.
+    let oneWitness: List<ValueRef> = [ValueRef::Local { local: 0 }];
+    let noWitness: List<ValueRef> = [];
+    built = lawSummaryStep(CollectionLaw::SetSubset, true, [ValueRef::Term { term: 1 }, ValueRef::Term { term: 2 }], &oneWitness);
+    if !built.ok || !(built.step.step is ExecutionStep::AssumeLaw) { return fail(String::fromStr("lawSummaryStep rejected a well-formed subset summary")); };
+    missingWitness = lawSummaryStep(CollectionLaw::SetSubset, true, [ValueRef::Term { term: 1 }, ValueRef::Term { term: 2 }], &noWitness);
+    if missingWitness.ok || !missingWitness.error.contains("expected 2 operand(s) and 1 witness(es)") {
+        return fail(String::fromStr("lawSummaryStep accepted a summary without its witness"));
+    };
+    badCapture = lawSummaryStep(CollectionLaw::SetMember, false, [ValueRef::Local { local: 0 - 1 }, ValueRef::Term { term: 2 }], &noWitness);
+    if badCapture.ok { return fail(String::fromStr("lawSummaryStep accepted a negative capture")); };
+    extraOperand = lawSummaryStep(CollectionLaw::SetEmpty, false, [ValueRef::Term { term: 1 }, ValueRef::Term { term: 2 }], &noWitness);
+    if extraOperand.ok { return fail(String::fromStr("lawSummaryStep accepted an extra operand")); };
+
+    // One binder record: unbound until a marker is attached, and it resolves the name to that local.
+    nb = noBinder();
+    lb = lexicalBinder(String::fromStr("j"));
+    bb = bindMarker(&lb, 7);
+    bt = binderTokens(&bb);
+    if nb.present || !lb.present || lb.marker != 0 - 1 || bb.marker != 7 || !bb.name.eqStr("j") || !bb.present || size(&bt) != 2 {
+        return fail(String::fromStr("resolved binder record mismatch"));
+    };
+
+    // The summary survives a framed batch; framing errors and summary errors are both refused.
+    ctx = emptyValidatorContext();
+    let binds: List<LocalBindingPair> = [LocalBindingPair { local: 0, term: 0 }];
+    blks = [ExecutionBlock { id: 0, steps: [clone(built.step.step)], end: ExecutionEnd::Done }];
+    payload = encodeWireFunctionWithBindings(0, &ctx, &binds, 3, 1, &blks, wireMaxScopeDepth());
+    batch = String::fromStr("-2 1 1\n");
+    payloadLen = String::fromInt(size(&payload.bytes));
+    batch = batch.concat(&payloadLen);
+    batch.pushStrView("\n");
+    batch = batch.concat(&payload);
+    bs = textInts(&batch);
+    hdr = wireReadBatchHeader(&bs, 0);
+    if !hdr.ok || !(hdr.kind is BatchKind::Framed) || hdr.count != 1 { return fail(String::fromStr("framed batch header refused")); };
+    fd = decodeBatchFunction(&bs, hdr.pos, true, wireMaxScopeDepth());
+    if !fd.ok || fd.pos != size(&bs) || size(&fd.value.blocks) != 1 { return fail(String::fromStr("framed law summary function refused")); };
+    fb = get(&fd.value.blocks, 0);
+    if size(&fb.steps) != 1 || !(get(&fb.steps, 0) is ExecutionStep::AssumeLaw) { return fail(String::fromStr("framed law summary lost")); };
+    overrun = String::fromStr("-2 1 1\n");
+    shortLen = String::fromInt(size(&payload.bytes) - 3);
+    overrun = overrun.concat(&shortLen);
+    overrun.pushStrView("\n");
+    overrun = overrun.concat(&payload);
+    obs = textInts(&overrun);
+    if size(&obs) < 7 { return fail(String::fromStr("overrun batch too short")); };
+    if decodeBatchFunction(&obs, 7, true, wireMaxScopeDepth()).ok { return fail(String::fromStr("overrunning frame accepted")); };
+    truncated = String::fromStr("-2 1 1\n");
+    longLen = String::fromInt(size(&payload.bytes) + 1);
+    truncated = truncated.concat(&longLen);
+    truncated.pushStrView("\n");
+    truncated = truncated.concat(&payload);
+    tbs = textInts(&truncated);
+    if size(&tbs) < 7 { return fail(String::fromStr("truncated batch too short")); };
+    if decodeBatchFunction(&tbs, 7, true, wireMaxScopeDepth()).ok { return fail(String::fromStr("truncated frame accepted")); };
+    badTag = String::fromStr("0\n0 0 0 0 0 0 0 0 0 0 0 0 1 1 0 1 20 0\n");
+    if decodeWireFunctionStr(&badTag, wireMaxScopeDepth()).ok { return fail(String::fromStr("unknown step tag accepted")); };
+    goodTag = String::fromStr("0\n0 0 0 0 0 0 0 0 0 0 0 0 1 1 0 1 18 0\n");
+    if !decodeWireFunctionStr(&goodTag, wireMaxScopeDepth()).ok { return fail(String::fromStr("step tag 18 control rejected")); };
+    badWitness = String::fromStr("0\n0 0 0 0 0 0 0 0 0 0 0 3 1 1 0 1 19 4 1 2 1 1 1 2 1 1 1 0 0\n");
+    if decodeWireFunctionStr(&badWitness, wireMaxScopeDepth()).ok { return fail(String::fromStr("misnumbered witness accepted")); };
+    goodWitness = String::fromStr("0\n0 0 0 0 0 0 0 0 0 0 0 3 1 1 0 1 19 4 1 2 1 1 1 2 1 0 1 0 0\n");
+    if !decodeWireFunctionStr(&goodWitness, wireMaxScopeDepth()).ok { return fail(String::fromStr("well-formed witness rejected")); };
     return 0;
 };
 
@@ -1592,6 +1700,8 @@ fn testAll() -> Int ~ {
     bigDec = String::fromStr("170141183460469231731687303715884105728");
     wireRc = testWireLoopRoundTrip(&bigDec);
     if wireRc != 0 { return wireRc; };
+    lawRc = testLawSummarySchema();
+    if lawRc != 0 { return lawRc; };
 
     // 7. Test std::io::Write MIR printers via Cursor + failing Write error propagation
     for zFirst in [true, false] {

@@ -1,9 +1,12 @@
 import compiler::os { execMemfd, getEnv, splitLines };
 import data::validator::validator {
-    ExecutionBlock, ExecutionEnd, ExecutionStep, ForallTemplate, LocalBindingPair,
-    TemplateNode, TemplateNodeKind, TemplateRelation, ValidatorBuiltin, ValidatorRelation,
-    ValueRef, decodeWireFunctionStr, emptyValidatorContext, encodeWireFunctionWithBindings,
-    fnBuiltin, fnSymbol, templateWellFormed, wireMaxScopeDepth, wireReadStep, wireReadTemplate
+    BatchKind, CollectionLaw, ExecutionBlock, ExecutionEnd, ExecutionStep, ForallTemplate, LawSummary,
+    LawWitness, LocalBindingPair, TemplateNode, TemplateNodeKind, TemplateRelation, ValidatorBuiltin,
+    ValidatorRelation, ValueRef, collectionLawAt, collectionLawCount, collectionLawFromTag,
+    collectionLawToTag, decodeBatchFunction, decodeWireFunctionStr, emptyValidatorContext,
+    encodeWireFunctionWithBindings, fnBuiltin, fnSymbol, lawSummaryWellFormed, templateWellFormed,
+    wireEndTagCount, wireMaxScopeDepth, wireReadBatchHeader, wireReadEnd, wireReadStep, wireReadTemplate,
+    wireStepTagCount
 };
 
 fn strToInts(s: &String) -> List<Int> ~ {
@@ -23,8 +26,12 @@ fn fail(msg: String) -> Int ~ {
 
 fn runWireVerdict(wireText: &String, validator: &String) -> String ~ {
     batch = "1\n".concatString(wireText);
+    return runBatchVerdict(&batch, validator);
+};
+
+fn runBatchVerdict(batch: &String, validator: &String) -> String ~ {
     args = [];
-    verdict = execMemfd(validator, &args, &batch, true);
+    verdict = execMemfd(validator, &args, batch, true);
     if !verdict.ok || verdict.code != 0 { return String::fromStr("ERR_EXEC"); };
     verdictLines = splitLines(&verdict.stdout);
     if size(&verdictLines) = 0 { return String::fromStr("ERR_EMPTY"); };
@@ -196,4 +203,239 @@ fn testAll() -> Int ~ {
     return 0;
 };
 
-return testAll();
+// ---- Framed batches and collection-law summaries ----
+
+// Three Int constants (terms 0, 1, 2), no locals, one block holding `steps` then Done.
+fn lawFn(steps: Str<'static>) -> String ~ {
+    out = String::fromStr("0\n0 0 3 0 0 0 0 1 0 0 1 2 0 0 2 0 0 0 0 0 0 0 0 3 0 1 0 ");
+    out.pushStrView(steps);
+    out.pushStrView(" 0\n");
+    return out;
+};
+fn frame(payload: &String) -> String ~ {
+    out = String::fromInt(size(&payload.bytes));
+    out.pushStrView("\n");
+    return out.concat(payload);
+};
+fn framedBatch(payloads: &List<String>) -> String ~ {
+    out = String::fromStr("-2 1 ");
+    n = String::fromInt(size(payloads));
+    out = out.concat(&n);
+    out.pushStrView("\n");
+    for p in payloads {
+        f = frame(p);
+        out = out.concat(&f);
+    };
+    return out;
+};
+fn expectVerdict(label: Str<'static>, batch: &String, want: Str<'static>, validator: &String) -> Int ~ {
+    v = runBatchVerdict(batch, validator);
+    if !v.eqStr(want) {
+        msg = String::fromStr(label);
+        msg.pushStrView(" verdict=");
+        return fail(msg.concat(&v));
+    };
+    return 0;
+};
+fn decodesFramed(batch: &String) -> Bool ~ {
+    bs = strToInts(batch);
+    h = wireReadBatchHeader(&bs, 0);
+    if !h.ok || !(h.kind is BatchKind::Framed) { return false; };
+    at = h.pos;
+    for i in 0..h.count {
+        d = decodeBatchFunction(&bs, at, true, wireMaxScopeDepth());
+        if !d.ok { return false; };
+        at = d.pos;
+    };
+    return true;
+};
+fn stepRejected(wire: Str<'static>) -> Bool ~ {
+    text = String::fromStr(wire);
+    bs = strToInts(&text);
+    return !wireReadStep(&bs, 0, wireMaxScopeDepth()).ok;
+};
+
+fn testFramedAndLaws(hasVal: Bool, valPath: &String) -> Int ~ {
+    validFn = lawFn("1 11 0 1 1 1 1 0");
+    unprovedFn = lawFn("1 11 0 1 1 1 2 0");
+
+    // Header table: legacy count, diagnostic -1, framed -2 with version 1; all else refused.
+    for good in ["3\n", "-1 1", "-2 1 0\n"] {
+        goodText = String::fromStr(good);
+        goodBs = strToInts(&goodText);
+        h = wireReadBatchHeader(&goodBs, 0);
+        if !h.ok { return fail(String::fromStr("batch header refused: ").concat(&goodText)); };
+    };
+    for bad in ["-3 1 0", "-2 2 0", "-2 1 -1", "-2", "x"] {
+        badText = String::fromStr(bad);
+        badBs = strToInts(&badText);
+        h = wireReadBatchHeader(&badBs, 0);
+        if h.ok { return fail(String::fromStr("batch header accepted: ").concat(&badText)); };
+    };
+    diagText = String::fromStr("-1");
+    diagBs = strToInts(&diagText);
+    if !(wireReadBatchHeader(&diagBs, 0).kind is BatchKind::Diagnostic) {
+        return fail(String::fromStr("-1 lost its diagnostic sentinel"));
+    };
+
+    one = [clone(validFn)];
+    okBatch = framedBatch(&one);
+    if !decodesFramed(&okBatch) { return fail(String::fromStr("framed batch rejected by the reader")); };
+    two = [clone(validFn), clone(unprovedFn)];
+    twoBatch = framedBatch(&two);
+    if !decodesFramed(&twoBatch) { return fail(String::fromStr("two-frame batch rejected by the reader")); };
+
+    plen = size(&validFn.bytes);
+    pfx = String::fromStr("-2 1 1\n");
+    // Length past the last byte, length cutting the function short, unread bytes in the frame,
+    // no newline after the length, and a negative length are all refused.
+    longLen = String::fromInt(plen + 5);
+    truncated = clone(pfx).concat(&longLen);
+    truncated.pushStrView("\n");
+    truncated = truncated.concat(&validFn);
+    shortLen = String::fromInt(plen - 4);
+    short = clone(pfx).concat(&shortLen);
+    short.pushStrView("\n");
+    short = short.concat(&validFn);
+    padded = clone(validFn);
+    padded.pushStrView("7\n");
+    paddedFrame = frame(&padded);
+    trailing = clone(pfx).concat(&paddedFrame);
+    exactLen = String::fromInt(plen);
+    noNewline = clone(pfx).concat(&exactLen);
+    noNewline.pushStrView(" ");
+    noNewline = noNewline.concat(&validFn);
+    negative = clone(pfx);
+    negative.pushStrView("-4\n");
+    negative = negative.concat(&validFn);
+    // The header promises two frames but carries one; or carries one more than it promises.
+    validFrame = frame(&validFn);
+    missing = String::fromStr("-2 1 2\n").concat(&validFrame);
+    extra = clone(okBatch).concat(&validFrame);
+    let refused: List<String> = [clone(truncated), clone(short), clone(trailing), clone(noNewline), clone(negative), clone(missing)];
+    for r in &refused {
+        if decodesFramed(r) {
+            m0 = String::fromStr("malformed frame accepted: ");
+            return fail(m0.concat(r));
+        };
+    };
+
+    // Law schema: the table is closed, decoding enforces each row's operand and witness counts.
+    if collectionLawCount() != 15 || collectionLawFromTag(15) is Option::Some || collectionLawFromTag(0 - 1) is Option::Some {
+        return fail(String::fromStr("collection-law table bounds"));
+    };
+    for t in 0..collectionLawCount() {
+        row = collectionLawAt(t);
+        if row is Option::None || collectionLawToTag((row as Option::Some).value.law) != t {
+            return fail(String::fromStr("collection-law tag round-trip"));
+        };
+    };
+    if wireStepTagCount() != 20 || wireEndTagCount() != 7 { return fail(String::fromStr("wire tag bounds")); };
+    if !stepRejected("20") || !stepRejected("-1") { return fail(String::fromStr("unknown step tag accepted")); };
+    endText = String::fromStr("7");
+    endBs = strToInts(&endText);
+    if wireReadEnd(&endBs, 0, wireMaxScopeDepth()).ok { return fail(String::fromStr("unknown end tag accepted")); };
+    if stepRejected("19 3 1 2 1 1 1 2 0") || stepRejected("19 4 0 2 1 1 1 2 1 0 1 0") {
+        return fail(String::fromStr("well-formed law summary rejected"));
+    };
+    // Unknown law; operand count off the row; a missing, misnumbered or extra witness;
+    // a negative captured term or local; a non-boolean required flag; truncation.
+    for badLaw in [
+        "19 15 1 2 1 1 1 2 0", "19 3 1 1 1 1 0", "19 4 0 2 1 1 1 2 0", "19 4 0 2 1 1 1 2 1 1 1 0",
+        "19 3 1 2 1 1 1 2 1 0 1 0", "19 3 1 2 1 -1 1 2 0", "19 4 0 2 1 1 1 2 1 0 0 -3", "19 3 2 2 1 1 1 2 0",
+        "19 3 1 2 1 1 1", "19 3 1 2 1 1 1 2 -1"
+    ] {
+        if !stepRejected(badLaw) {
+            badLawText = String::fromStr(badLaw);
+            return fail(String::fromStr("malformed law summary accepted: ").concat(&badLawText));
+        };
+    };
+    member = LawSummary { law: CollectionLaw::SetMember, required: true, terms: [ValueRef::Term { term: 1 }, ValueRef::Term { term: 2 }], witnesses: [] };
+    if !lawSummaryWellFormed(&member) { return fail(String::fromStr("lawSummaryWellFormed rejected SetMember")); };
+    subsetNoWitness = LawSummary { law: CollectionLaw::SetSubset, required: true, terms: [ValueRef::Term { term: 1 }, ValueRef::Term { term: 2 }], witnesses: [] };
+    if lawSummaryWellFormed(&subsetNoWitness) { return fail(String::fromStr("lawSummaryWellFormed accepted a missing witness")); };
+    dupWitness = LawSummary { law: CollectionLaw::MapFrame, required: false, terms: [ValueRef::Term { term: 0 }, ValueRef::Term { term: 1 }, ValueRef::Term { term: 2 }], witnesses: [LawWitness { binder: 1, value: ValueRef::Term { term: 0 } }] };
+    if lawSummaryWellFormed(&dupWitness) { return fail(String::fromStr("lawSummaryWellFormed accepted a misnumbered witness")); };
+
+    // Round trip through the shared encoder keeps law, flag, operands and witnesses.
+    subset = LawSummary { law: CollectionLaw::SetSubset, required: false, terms: [ValueRef::Term { term: 1 }, ValueRef::Term { term: 2 }], witnesses: [LawWitness { binder: 0, value: ValueRef::Term { term: 0 } }] };
+    ctx = emptyValidatorContext();
+    let binds: List<LocalBindingPair> = [];
+    blks = [ExecutionBlock { id: 0, steps: [ExecutionStep::AssumeLaw { summary: clone(subset) }], end: ExecutionEnd::Done }];
+    lawWire = encodeWireFunctionWithBindings(0, &ctx, &binds, 3, 0, &blks, wireMaxScopeDepth());
+    lawDec = decodeWireFunctionStr(&lawWire, wireMaxScopeDepth());
+    if !lawDec.ok || size(&lawDec.value.blocks) != 1 { return fail(String::fromStr("law summary wire rejected")); };
+    lawBlock = get(&lawDec.value.blocks, 0);
+    if size(&lawBlock.steps) != 1 { return fail(String::fromStr("decoded law block step count mismatch")); };
+    lawStep = get(&lawBlock.steps, 0);
+    if !(lawStep is ExecutionStep::AssumeLaw) { return fail(String::fromStr("decoded step is not AssumeLaw")); };
+    got = (lawStep as ExecutionStep::AssumeLaw).summary;
+    if !(got.law is CollectionLaw::SetSubset) || got.required || size(&got.terms) != 2 || size(&got.witnesses) != 1 {
+        return fail(String::fromStr("decoded law summary fields mismatch"));
+    };
+    if get(&got.witnesses, 0).binder != 0 { return fail(String::fromStr("decoded law witness slot mismatch")); };
+
+    if hasVal {
+        // Both envelopes still validate; a framed batch reports the failing frame's index.
+        legacyValid = "1\n".concatString(&validFn);
+        rc = expectVerdict("legacy valid", &legacyValid, "0 0 -1 -1 -1", valPath);
+        if rc != 0 { return rc; };
+        rc = expectVerdict("framed valid", &okBatch, "0 0 -1 -1 -1", valPath);
+        if rc != 0 { return rc; };
+        v2 = runBatchVerdict(&twoBatch, valPath);
+        if !v2.startsWith("1 ") || !v2.endsWith(" 1") {
+            m1 = String::fromStr("framed second-function verdict=");
+            return fail(m1.concat(&v2));
+        };
+        rc = expectVerdict("framed extra frame", &extra, "2 0 -1 -1 0", valPath);
+        if rc != 0 { return rc; };
+        for r in &refused {
+            vr = runBatchVerdict(r, valPath);
+            if !vr.startsWith("2 0 -1 -1 ") {
+                m2 = String::fromStr("malformed frame verdict=");
+                m2 = m2.concat(&vr);
+                m2.pushStrView(" for ");
+                return fail(m2.concat(r));
+            };
+        };
+        badVersion = String::fromStr("-2 2 1\n").concat(&validFrame);
+        rc = expectVerdict("unknown version", &badVersion, "2 0 -1 -1 0", valPath);
+        if rc != 0 { return rc; };
+        badLead = String::fromStr("-3 1 1\n").concat(&validFrame);
+        rc = expectVerdict("unknown lead", &badLead, "2 0 -1 -1 0", valPath);
+        if rc != 0 { return rc; };
+        diagBatch = String::fromStr("-1 1 -1 -1 0\n").concat(&validFn);
+        rc = expectVerdict("diagnostic sentinel to the batch driver", &diagBatch, "2 0 -1 -1 0", valPath);
+        if rc != 0 { return rc; };
+
+        // No law is admitted yet: a required summary is refused at its step; an advisory one adds nothing.
+        requiredFn = lawFn("2 19 3 1 2 1 1 1 2 0 11 0 1 1 1 1 0");
+        advisoryFn = lawFn("2 19 3 0 2 1 1 1 2 0 11 0 1 1 1 1 0");
+        unboundFn = lawFn("2 19 3 0 2 0 5 1 2 0 11 0 1 1 1 1 0");
+        unknownLawFn = lawFn("2 19 15 0 2 1 1 1 2 0 11 0 1 1 1 1 0");
+        requiredBatch = "1\n".concatString(&requiredFn);
+        rc = expectVerdict("required summary", &requiredBatch, "2 0 0 0 0", valPath);
+        if rc != 0 { return rc; };
+        reqFramed = [clone(requiredFn)];
+        reqFramedBatch = framedBatch(&reqFramed);
+        rc = expectVerdict("required summary framed", &reqFramedBatch, "2 0 0 0 0", valPath);
+        if rc != 0 { return rc; };
+        advisoryBatch = "1\n".concatString(&advisoryFn);
+        rc = expectVerdict("advisory summary", &advisoryBatch, "0 0 -1 -1 -1", valPath);
+        if rc != 0 { return rc; };
+        unboundBatch = "1\n".concatString(&unboundFn);
+        rc = expectVerdict("unbound summary capture", &unboundBatch, "2 0 0 0 0", valPath);
+        if rc != 0 { return rc; };
+        unknownLawBatch = "1\n".concatString(&unknownLawFn);
+        rc = expectVerdict("unknown law", &unknownLawBatch, "2 0 -1 -1 0", valPath);
+        if rc != 0 { return rc; };
+    };
+    return 0;
+};
+
+rc = testAll();
+if rc != 0 { return rc; };
+valEnv = getEnv(String::fromStr("TERSUS_VALIDATOR_BIN"));
+hasVal = valEnv.ok && size(&valEnv.value.bytes) > 0;
+valPath = if hasVal { valEnv.value } else { String::new() };
+return testFramedAndLaws(hasVal, &valPath);
