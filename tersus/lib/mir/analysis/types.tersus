@@ -29,6 +29,7 @@ import mir::full::tokens {
     isRefAt,
     isRefTag,
     isSharedRefAt,
+    lifetimeEnd,
     textAt,
     textStrAt,
     quotedAt,
@@ -332,11 +333,14 @@ fn listElement(storage: &StorageInfo, ty: &List<Token>) -> Option<List<Token>> ~
         if isModelSequenceName(storage, &tn) || isModelSliceName(storage, &tn) || (size(&storage.listName.bytes) = 0 && tn.eqStr("$packlist")) {
             p = 3;
             if p >= 0 && p < size(ty) && wordIs(ty, p, "lifetime") {
-                p = p +| 1;
-                if p >= 0 && p < size(ty) && wordIs(ty, p, "lparam") { p = p +| 2; } else { p = p +| 1; };
+                le = lifetimeEnd(ty, p +| 1);
+                if le <= p +| 1 || le > size(ty) { return Option::None; };
+                p = le;
             };
             if p >= 0 && p < size(ty) && wordIs(ty, p, "type") {
-                return Option::Some { value: sliceTokens(ty, p +| 1, typeEnd(ty, p +| 1)) };
+                te = typeEnd(ty, p +| 1);
+                if te <= p +| 1 || te > size(ty) { return Option::None; };
+                return Option::Some { value: sliceTokens(ty, p +| 1, te) };
             };
         };
     };
@@ -481,15 +485,19 @@ fn sameStringList(a: &List<String>, b: &List<String>) -> Bool ~ {
     return true;
 };
 fn mayBeVariant(table: &TypeTable, v: &String, other: &List<Token>) -> Bool ~ {
-    if wordIs(other, 0, "param") || wordIs(other, 0, "proj") || wordIs(other, 0, "var") { return true; };
+    if size(other) = 0 { return true; };
+    if wordIs(other, 0, "param") || wordIs(other, 0, "proj") || wordIs(other, 0, "var") || wordIs(other, 0, "forall") || wordIs(other, 0, "iparam") { return true; };
+    enums = enumsOfVariant(table, v);
+    if size(&enums) = 0 { return true; };
     if wordIs(other, 0, "variant") {
         w = textAt(other, 1);
-        return sameStringList(enumsOfVariant(table, v), enumsOfVariant(table, &w));
+        otherEnums = enumsOfVariant(table, &w);
+        if size(&otherEnums) = 0 { return true; };
+        return sameStringList(&enums, &otherEnums);
     };
     if wordIs(other, 0, "named") {
         inst = instanceNameAt(other, 0);
         base = tableBaseName(table, textAt(other, 1));
-        enums = enumsOfVariant(table, v);
         if listHasString(&enums, &inst) { return true; };
         for e in &enums { if tableBaseName(table, e) = base { return true; }; };
         return false;
@@ -497,15 +505,32 @@ fn mayBeVariant(table: &TypeTable, v: &String, other: &List<Token>) -> Bool ~ {
     return false;
 };
 fn mayBe(table: &TypeTable, a: &List<Token>, b: &List<Token>) -> Bool ~ {
+    if size(a) = 0 || size(b) = 0 { return true; };
     if sameTokens(a, b) { return true; };
     ta = textStrAt(a, 0);
     tb = textStrAt(b, 0);
-    if ta.same("param") || tb.same("param") || ta.same("proj") || tb.same("proj") || ta.same("var") || tb.same("var") || ta.same("forall") || tb.same("forall") { return true; };
-    if ta.same("fn") && tb.same("fn") { return true; };
+    if ta.same("param") || tb.same("param") || ta.same("proj") || tb.same("proj") || ta.same("var") || tb.same("var") || ta.same("forall") || tb.same("forall") || ta.same("iparam") || tb.same("iparam") { return true; };
+    if (ta.same("fn") || ta.same("fnc")) && (tb.same("fn") || tb.same("fnc")) { return true; };
+    if isClosureTypeTag(ta) && isClosureTypeTag(tb) { return true; };
     if ta.same("addr") && tb.same("addr") { return true; };
     if (ta.same("block") || ta.same("blockr")) && (tb.same("block") || tb.same("blockr")) { return true; };
     if ta.same("array") && tb.same("array") {
-        return mayBe(table, sliceTokens(a, 1, typeEnd(a, 1)), sliceTokens(b, 1, typeEnd(b, 1)));
+        ae = typeEnd(a, 1);
+        be = typeEnd(b, 1);
+        if ae <= 1 || ae > size(a) || be <= 1 || be > size(b) { return true; };
+        return mayBe(table, sliceTokens(a, 1, ae), sliceTokens(b, 1, be));
+    };
+    if ta.same("tuple") && tb.same("tuple") {
+        eaOpt = completeTupleElemTypes(a);
+        ebOpt = completeTupleElemTypes(b);
+        if eaOpt is Option::None || ebOpt is Option::None { return true; };
+        ea = (eaOpt as Option::Some).value;
+        eb = (ebOpt as Option::Some).value;
+        if size(&ea) != size(&eb) { return false; };
+        for i in 0..size(&ea) {
+            if i < size(&eb) && !mayBe(table, get(&ea, i), get(&eb, i)) { return false; };
+        };
+        return true;
     };
     if isRefTag(ta) && isRefTag(tb) {
         return mayBe(table, unwrapRefTokens(a), unwrapRefTokens(b));
@@ -630,7 +655,9 @@ fn fieldPathsInside(storage: &StorageInfo, throughRefs: Bool, table: &TypeTable,
         return fieldPathsSealed(storage, throughRefs, table, target, seen, sliceTokens(ty, 2, size(ty)));
     };
     if tag.same("array") {
-        return fieldPathsSealed(storage, throughRefs, table, target, seen, sliceTokens(ty, 1, typeEnd(ty, 1)));
+        te = typeEnd(ty, 1);
+        if te <= 1 || te > size(ty) { return FieldPathsResult { ok: false, paths: [] }; };
+        return fieldPathsSealed(storage, throughRefs, table, target, seen, sliceTokens(ty, 1, te));
     };
     if tag.same("uninit") {
         return fieldPathsSealed(storage, throughRefs, table, target, seen, sliceTokens(ty, 1, size(ty)));
@@ -638,9 +665,11 @@ fn fieldPathsInside(storage: &StorageInfo, throughRefs: Bool, table: &TypeTable,
     k = typeKey(ty);
     if HashSet::contains(&seen, &k) { return FieldPathsResult { ok: false, paths: [] }; };
     if tag.same("tuple") {
+        etsOpt = completeTupleElemTypes(ty);
+        if etsOpt is Option::None { return FieldPathsResult { ok: false, paths: [] }; };
+        ets = (etsOpt as Option::Some).value;
         nextSeen = seen; nextSeen.insert(k);
         out = [];
-        ets = tupleElemTypes(ty);
         for i in 0..size(&ets) {
             sub = fieldPathsGo(storage, throughRefs, table, target, clone(nextSeen), get(&ets, i));
             if !sub.ok { return sub; };
@@ -683,9 +712,10 @@ fn fieldPathsInside(storage: &StorageInfo, throughRefs: Bool, table: &TypeTable,
         d = table.decls.valueRefAt(hitDeclIdx);
         if hitVarIdx >= size(&(*d).enumVariants) { return FieldPathsResult { ok: false, paths: [] }; };
         vr = &get((*d).enumVariants, hitVarIdx);
+        nextSeen = seen; nextSeen.insert(k);
         for fi in 0..size(&(*vr).fields) {
             if fi < size(&(*vr).fields) {
-                sub = fieldPathsSealed(storage, throughRefs, table, target, clone(seen), &get((*vr).fields, fi).ty);
+                sub = fieldPathsSealed(storage, throughRefs, table, target, clone(nextSeen), &get((*vr).fields, fi).ty);
                 if !sub.ok { return FieldPathsResult { ok: false, paths: [] }; };
             };
         };
@@ -871,40 +901,44 @@ fn holdsWhere(storage: &StorageInfo, inSlots: Bool, sharedFlag: Bool, table: &Ty
     };
     return holdsWhereWork(storage, inSlots, sharedFlag, table, useCache, HashSet::new(), [clone(startTy)]);
 };
-fn holdsInteriorMutModeGo(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>, visited: &mut HashSet<String>, depth: Int, mutRefIsMut: Bool) -> Bool ~ {
-    if depth > 24 || size(ty) = 0 { return true; };
+fn holdsInteriorMutModeGo(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>, visited: &mut HashSet<String>, mutRefIsMut: Bool) -> Bool ~ {
+    if size(ty) = 0 { return true; };
     if scalarType(ty) { return false; };
     if isMutRef(ty) {
         if mutRefIsMut { return true; };
         innerM = unwrapRefTokens(ty);
-        return holdsInteriorMutModeGo(storage, table, &innerM, visited, depth + 1, mutRefIsMut);
+        if size(&innerM) >= size(ty) { return true; };
+        return holdsInteriorMutModeGo(storage, table, &innerM, visited, mutRefIsMut);
     };
     if isSharedRefAt(ty, 0) {
         inner = unwrapRefTokens(ty);
-        return holdsInteriorMutModeGo(storage, table, &inner, visited, depth + 1, mutRefIsMut);
+        if size(&inner) >= size(ty) { return true; };
+        return holdsInteriorMutModeGo(storage, table, &inner, visited, mutRefIsMut);
     };
     if wordIs(ty, 0, "array") {
         elEnd = typeEnd(ty, 1);
         if elEnd <= 1 || elEnd > size(ty) { return true; };
         el = sliceTokens(ty, 1, elEnd);
-        return holdsInteriorMutModeGo(storage, table, &el, visited, depth + 1, mutRefIsMut);
+        return holdsInteriorMutModeGo(storage, table, &el, visited, mutRefIsMut);
     };
     if wordIs(ty, 0, "tuple") {
-        elems = tupleElemTypes(ty);
+        elemsOpt = completeTupleElemTypes(ty);
+        if elemsOpt is Option::None { return true; };
+        elems = (elemsOpt as Option::Some).value;
         for el in &elems {
-            if holdsInteriorMutModeGo(storage, table, el, visited, depth + 1, mutRefIsMut) { return true; };
+            if holdsInteriorMutModeGo(storage, table, el, visited, mutRefIsMut) { return true; };
         };
         return false;
     };
     le = listElement(storage, ty);
     if le is Option::Some {
         lv = (le as Option::Some).value;
-        return holdsInteriorMutModeGo(storage, table, &lv, visited, depth + 1, mutRefIsMut);
+        return holdsInteriorMutModeGo(storage, table, &lv, visited, mutRefIsMut);
     };
     be = boxContent(storage, ty);
     if be is Option::Some {
         bv = (be as Option::Some).value;
-        return holdsInteriorMutModeGo(storage, table, &bv, visited, depth + 1, mutRefIsMut);
+        return holdsInteriorMutModeGo(storage, table, &bv, visited, mutRefIsMut);
     };
     if wordIs(ty, 0, "named") {
         if size(ty) < 3 { return true; };
@@ -927,19 +961,23 @@ fn holdsInteriorMutModeGo(storage: &StorageInfo, table: &TypeTable, ty: &List<To
             if nxt <= cur || nxt > size(ty) { return true; };
             if wordIs(ty, cur, "type") {
                 argTy = sliceTokens(ty, cur + 1, nxt);
-                if holdsInteriorMutModeGo(storage, table, &argTy, visited, depth + 1, mutRefIsMut) { return true; };
+                if holdsInteriorMutModeGo(storage, table, &argTy, visited, mutRefIsMut) { return true; };
             };
             cur = nxt;
         };
         dIdx = table.decls.lookupIndex(&inst);
-        if dIdx < 0 { dIdx = table.decls.lookupIndex(&base); };
+        declKey = inst;
+        if dIdx < 0 {
+            dIdx = table.decls.lookupIndex(&base);
+            declKey = base;
+        };
         if dIdx < 0 { return true; };
-        if !(*visited).insert(inst) { return false; };
+        if !(*visited).insert(declKey) { return false; };
         d = table.decls.valueRefAt(dIdx);
         if (*d).isStruct {
             sfs = &(*d).structFields;
             for fi in 0..size(sfs) {
-                if fi < size(sfs) && holdsInteriorMutModeGo(storage, table, &get(*sfs, fi).ty, visited, depth + 1, mutRefIsMut) { return true; };
+                if fi < size(sfs) && holdsInteriorMutModeGo(storage, table, &get(*sfs, fi).ty, visited, mutRefIsMut) { return true; };
             };
             return false;
         };
@@ -949,7 +987,7 @@ fn holdsInteriorMutModeGo(storage: &StorageInfo, table: &TypeTable, ty: &List<To
                 vr = &get(*evs, vi);
                 vfs = &(*vr).fields;
                 for fi in 0..size(vfs) {
-                    if fi < size(vfs) && holdsInteriorMutModeGo(storage, table, &get(*vfs, fi).ty, visited, depth + 1, mutRefIsMut) { return true; };
+                    if fi < size(vfs) && holdsInteriorMutModeGo(storage, table, &get(*vfs, fi).ty, visited, mutRefIsMut) { return true; };
                 };
             };
         };
@@ -962,7 +1000,7 @@ fn holdsInteriorMutModeGo(storage: &StorageInfo, table: &TypeTable, ty: &List<To
         if !fr.found { return true; };
         if !(*visited).insert(vname) { return false; };
         for fi in 0..size(fr.fields) {
-            if fi < size(fr.fields) && holdsInteriorMutModeGo(storage, table, &get(*fr.fields, fi).ty, visited, depth + 1, mutRefIsMut) { return true; };
+            if fi < size(fr.fields) && holdsInteriorMutModeGo(storage, table, &get(*fr.fields, fi).ty, visited, mutRefIsMut) { return true; };
         };
         return false;
     };
@@ -973,12 +1011,12 @@ fn holdsInteriorMut(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) 
     if scalarType(ty) { return false; };
     if isMutRef(ty) { return true; };
     let visited: HashSet<String> = HashSet::new();
-    return holdsInteriorMutModeGo(storage, table, ty, &mut visited, 0, true);
+    return holdsInteriorMutModeGo(storage, table, ty, &mut visited, true);
 };
 fn holdsSharedInteriorMut(storage: &StorageInfo, table: &TypeTable, ty: &List<Token>) -> Bool ~ {
     if scalarType(ty) { return false; };
     let visited: HashSet<String> = HashSet::new();
-    return holdsInteriorMutModeGo(storage, table, ty, &mut visited, 0, false);
+    return holdsInteriorMutModeGo(storage, table, ty, &mut visited, false);
 };
 fn isDynMutHolderTy(storage: &StorageInfo, table: &TypeTable, startTy: &List<Token>) -> Bool ~ {
     if size(&storage.dynNames.refMut.bytes) = 0 && size(&storage.dynNames.exclusiveWitness.bytes) = 0 { return false; };
