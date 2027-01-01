@@ -10,7 +10,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 SOURCE = Path(__file__).with_suffix('.tersus').resolve()
 
-# Raw owned MIR can expose or write an Int slot without an explicit Borrow.
+# Raw owned MIR can expose or write an I64 slot without an explicit Borrow.
 MIR = '''pass emit
 tersus-mir 1
 defs 2
@@ -156,7 +156,7 @@ def main(compiler):
         run(*cli, 'build', SOURCE, '-o', binary)
         assert run(binary).stdout == b'BBBBBBBBB'
         # Phase 6 retires runtime overflow traps: an unguarded counted step that can overflow is refused at validation time.
-        unguarded = b'fn bad(start: Int, end: Int) -> Int ~ { i = start; while i < end ~ { i = i + 3; }; return i; }; return bad(9223372036854775806, 9223372036854775807);\n'
+        unguarded = b'fn bad(start: I64, end: I64) -> I64 ~ { i = start; while i < end ~ { i = i + 3; }; return i; }; return bad(9223372036854775806, 9223372036854775807);\n'
         refused = run(*cli, 'check', '-', check=False, stdin=unguarded)
         assert refused.returncode != 0 and b'Validation failed' in refused.stdout + refused.stderr, refused
     check_disconnected_latches(cli[0])

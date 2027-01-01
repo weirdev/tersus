@@ -146,7 +146,7 @@ def check_e0(binary):
         ).replace(b"const int 7", b"const bool true")
         send(proc, ill_typed)
         expect(proc.stdout, b"\x1e2\n")
-        expect(proc.stderr, b"In main: bb0: is ill typed: the constant is not Int\n" + ERR_END)
+        expect(proc.stderr, b"In main: bb0: is ill typed: the constant is not I64\n" + ERR_END)
 
         send(proc, b"mir-records 011\n" + VERIFY)
         expect_verified(proc)

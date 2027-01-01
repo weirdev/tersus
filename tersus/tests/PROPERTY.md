@@ -43,9 +43,9 @@ regression test if the generator or test later changes.
 
 ## Inputs and models
 
-- `run.integers(fn(x: Int) => ...)` mixes signed 64-bit draws with small
+- `run.integers(fn(x: I64) => ...)` mixes signed 64-bit draws with small
   numbers, zero, ±1 and signed 32- and 64-bit endpoints.
-- `run.lists(maxLen, fn(xs: &List<Int>) => ...)` favors lengths 0, 1,
+- `run.lists(maxLen, fn(xs: &List<I64>) => ...)` favors lengths 0, 1,
   `maxLen - 1` and `maxLen`, and samples interior lengths too. A zero bound
   always produces an empty list.
 - `run.operations(maxLen, kinds, fn(ops: &List<Op>) => ...)` generates an

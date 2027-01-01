@@ -44,7 +44,7 @@ def expect(text, *parts):
 def check_basic(root, base_env):
     r = lambda *args, fail=False, env=None, stdin=None: run(*args, fail=fail, env=env or base_env, stdin=stdin)
     source = root / 'sample.tersus'
-    source.write_text(r'''fn test(n: Int) -> Int { return n; };
+    source.write_text(r'''fn test(n: I64) -> I64 { return n; };
 reject = 42;
 // test "not real" { return 1; };
 s = "test \"also fake\" {";
@@ -84,7 +84,7 @@ return test(reject);
         ('reject test "accepted" { xx = 1; } expect check "unknownTestValue";', 'accepted'),
         ('reject test "wrong phase" { xx = ; } expect check "expected a name";', 'got parse'),
         ('reject test "wrong reason" { xx = ; } expect parse "expected something else";', 'got parse'),
-        ('fn broken() -> Int { return missing; }; reject test "unrelated" { } expect check "missing";', 'baseline'),
+        ('fn broken() -> I64 { return missing; }; reject test "unrelated" { } expect check "missing";', 'baseline'),
     ]:
         source.write_text(text)
         expect(r('test', source, fail=True), error)
@@ -92,10 +92,10 @@ return test(reject);
     pkg = root / 'samplepkg'
     pkg.mkdir()
     (pkg / 'package.tersus').write_text('')
-    (pkg / 'math.tersus').write_text('fn twice(x: Int) -> Int { return x +| x; };\ntest "sibling" { return 1; };')
+    (pkg / 'math.tersus').write_text('fn twice(x: I64) -> I64 { return x +| x; };\ntest "sibling" { return 1; };')
     main = pkg / 'main.tersus'
     main.write_text('''import samplepkg::math { twice };
-struct Hidden { value: Int };
+struct Hidden { value: I64 };
 test "package case" { item = Hidden { value: twice(21) }; if item.value != 42 { return 1; }; };
 return 7;
 ''')
@@ -110,8 +110,8 @@ def check_children_and_batch(root, base_env):
     r = lambda *args, fail=False, env=None, stdin=None: run(*args, fail=fail, env=env or base_env, stdin=stdin)
     source = root / 'sample.tersus'
     source.write_text(r'''import std::process as proc;
-struct Counter { value: Int };
-fn increment(n: Int) -> Int [{ affirm n < 9223372036854775807; }] [{ affirm return = n + 1; }] { return n + 1; };
+struct Counter { value: I64 };
+fn increment(n: I64) -> I64 [{ affirm n < 9223372036854775807; }] [{ affirm return = n + 1; }] { return n + 1; };
 return proc::exit(19);
 test "private \"counter\" λ" {
     c = Counter { value: increment(41) };
@@ -121,7 +121,7 @@ test "private \"counter\" λ" {
 test "skip child" { return 77; };
 test "failing child" { return 1; };
 test "last child" { return 0 };
-proof test "symbolic growth" (n: Int) { x = n / 2; next = increment(x); affirm next > x; };
+proof test "symbolic growth" (n: I64) { x = n / 2; next = increment(x); affirm next > x; };
 reject test "type error" { xx = unknownTestValue; } expect check "unknownTestValue";
 reject test "invalid theorem" { affirm 1 = 2; } expect proof "1 = 2";
 ''')
@@ -182,9 +182,9 @@ def regressions(root, base_env):
     r('test', source)
     source.write_text('proof test "closure" { xs = [1]; if any(xs, fn(x) => (*x) > 0) { return 0; }; affirm 1 = 1; };')
     expect(r('test', source, fail=True), 'cannot return')
-    source.write_text('proof test "guard" (n: Int) { affirm 1 = 1; if n >= 0 { fn helper() -> Int { return 1; } } else { return 0; }; affirm n >= 0; };')
+    source.write_text('proof test "guard" (n: I64) { affirm 1 = 1; if n >= 0 { fn helper() -> I64 { return 1; } } else { return 0; }; affirm n >= 0; };')
     expect(r('test', source, fail=True), 'cannot return')
-    source.write_text('proof test "nested helper" { fn helper() -> Int { return 1; }; affirm 1 = 1; };')
+    source.write_text('proof test "nested helper" { fn helper() -> I64 { return 1; }; affirm 1 = 1; };')
     r('test', source)
     source.write_text('// test: check-pass\ntest "not hidden" { return 1; };')
     for flags in [[], ['--unit']]:
@@ -196,7 +196,7 @@ def regressions(root, base_env):
     for flags in [[], ['--list', '--filter', 'mixed.md:1']]:
         expect(r('test', *flags, guide, fail=2), 'cannot mix fixture', 'mixed.md:4')
 
-    source.write_text('// test: parse-fail\n// error: expected }\nfn f() -> Int { return 0;')
+    source.write_text('// test: parse-fail\n// error: expected }\nfn f() -> I64 { return 0;')
     expect(r('test', '--list', source), 'missingField.tersus')
     assert r('test', '--unit', '--list', '--allow-empty', source) == ''
     r('test', source)
@@ -204,22 +204,22 @@ def regressions(root, base_env):
     pkg = root / 'helpers'
     (pkg / 'other').mkdir(parents=True)
     (pkg / 'package.tersus').touch()
-    (pkg / 'names.tersus').write_text('fn tersusNativeCase0() -> Int { return 1; };')
+    (pkg / 'names.tersus').write_text('fn tersusNativeCase0() -> I64 { return 1; };')
     main = pkg / 'main.tersus'
     main.write_text('test "collision" { };')
     r('test', main)
     other = pkg / 'other' / 'other.tersus'
-    other.write_text('struct Boxed { secret: Int }; fn make() -> Boxed { return Boxed { secret: 1 }; };')
+    other.write_text('struct Boxed { secret: I64 }; fn make() -> Boxed { return Boxed { secret: 1 }; };')
     main.write_text('import helpers::other { make }; test "private" { b = make(); n = b.secret; };')
     expect(r('test', main, fail=True), 'is private')
     # An imported argByte must not redirect every child to the first case.
-    other.write_text('fn argByte(i: Int, j: Int) -> Int { return if j = 0 { 48 } else { -1 }; };')
+    other.write_text('fn argByte(i: I64, j: I64) -> I64 { return if j = 0 { 48 } else { -1 }; };')
     main.write_text('import helpers::other { argByte };\n'
                     'test "first" { return 0; }; test "second" { return 1; };')
     result = r('test', main, fail=1)
     expect(result, f'[PASS] {path_id(main)}::first', f'[FAIL] {path_id(main)}::second: exit 1',
            '1 passed, 1 failed')
-    other.write_text('fn bogus() -> Int [{ }] [{ affirm return = 1; }] { assume false; return 0; };')
+    other.write_text('fn bogus() -> I64 [{ }] [{ affirm return = 1; }] { assume false; return 0; };')
     main.write_text('import helpers::other { bogus }; proof test "no trust" { x = bogus(); affirm x = 1; };')
     for mode in ['0', '1']:
         expect(r('test', main, fail=True, env=dict(base_env, TERSUS_INPROC_WORKERS=mode)), 'assumptions')

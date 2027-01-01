@@ -1,3 +1,5 @@
+import std::table { tblU2I };
+import data::codec::codec { WordKind };
 import data::codec::codec { Type };
 import data::defs::defs { DefEntry, defBaseModelKind, ModelKind, modelKindIs };
 import data::intrinsics::intrinsics { MirBinOp, MirIntrinsic, mirBinOpTag };
@@ -23,8 +25,8 @@ import mir::support::cfg {
 };
 
 // Interprocedural + intraprocedural interval/range arithmetic optimizer:
-// - Uses compact Int-only local indexing (`intIdx[local] -> 0..nInt-1`) so per-block interval arrays
-//   contain only Int locals (~15x smaller than full local spans) and skips functions with no BinaryOps.
+// - Uses compact I64-only local indexing (`intIdx[local] -> 0..nInt-1`) so per-block interval arrays
+//   contain only I64 locals (~15x smaller than full local spans) and skips functions with no BinaryOps.
 // - Seeds bounds from constants, validated storage invariants (List.len/cap >= 0, array length >= 0),
 //   narrow/widen/bitAnd/lshr intrinsics, interprocedural return summaries, and call-site argument summaries
 //   for non-address-taken internal functions.
@@ -32,21 +34,21 @@ import mir::support::cfg {
 //   (preserving the `iMax - 1` / `iMin + 1` thresholds across loop-body merges).
 // - Rewrites proved overflow-free +, -, * to add_nsw (11), sub_nsw (12), mul_nsw (13),
 //   proved non-negative / and % (a >= 0, b >= 1) to udiv (14) and urem (15),
-//   and folds proved-constant Int comparisons.
-const IMaxVal: Int = 9223372036854775807;
-const IMinVal: Int = -9223372036854775808;
-const HalfMax: Int = 4611686018427387900;
-const HalfMin: Int = 0 - 4611686018427387900;
-const MulMax: Int = 3037000499;
-const MulMin: Int = 0 - 3037000499;
+//   and folds proved-constant I64 comparisons.
+const IMaxVal: I64 = 9223372036854775807;
+const IMinVal: I64 = -9223372036854775808;
+const HalfMax: I64 = 4611686018427387900;
+const HalfMin: I64 = 0 - 4611686018427387900;
+const MulMax: I64 = 3037000499;
+const MulMin: I64 = 0 - 3037000499;
 
-struct ArithRange { pub lo: Int, pub hi: Int };
+struct ArithRange { pub lo: I64, pub hi: I64 };
 impl Clone for ArithRange { };
 fn topRange() -> ArithRange [{}] [{}] { return ArithRange { lo: IMinVal, hi: IMaxVal }; };
-fn constRange(n: Int) -> ArithRange [{}] [{}] { return ArithRange { lo: n, hi: n }; };
+fn constRange(n: I64) -> ArithRange [{}] [{}] { return ArithRange { lo: n, hi: n }; };
 fn nonNegRange() -> ArithRange [{}] [{}] { return ArithRange { lo: 0, hi: IMaxVal }; };
-fn minInt(a: Int, b: Int) -> Int [{}] [{}] { if a < b { return a; }; return b; };
-fn maxInt(a: Int, b: Int) -> Int [{}] [{}] { if a > b { return a; }; return b; };
+fn minInt(a: I64, b: I64) -> I64 [{}] [{}] { if a < b { return a; }; return b; };
+fn maxInt(a: I64, b: I64) -> I64 [{}] [{}] { if a > b { return a; }; return b; };
 fn joinRange(a: ArithRange, b: ArithRange) -> ArithRange [{}] [{}] {
     return ArithRange { lo: minInt(a.lo, b.lo), hi: maxInt(a.hi, b.hi) };
 };
@@ -145,7 +147,7 @@ fn mulRange(a: ArithRange, b: ArithRange) -> ArithRange [{}] [{}] {
     if a.lo >= 0 && b.lo >= 0 { return nonNegRange(); };
     return topRange();
 };
-fn lshrHi(shift: Int) -> Int [{}] [{}] {
+fn lshrHi(shift: I64) -> I64 [{}] [{}] {
     if shift <= 0 { return IMaxVal; };
     if shift >= 63 { return 1; };
     if shift = 1 { return IMaxVal; };
@@ -162,9 +164,9 @@ fn lshrHi(shift: Int) -> Int [{}] [{}] {
     return IMaxVal;
 };
 
-struct IntIndex { pub map: List<Int>, pub count: Int };
+struct IntIndex { pub map: List<I64>, pub count: I64 };
 impl Clone for IntIndex { };
-fn buildIntIndex(f: &Function, span: Int) -> IntIndex
+fn buildIntIndex(f: &Function, span: I64) -> IntIndex
     [{ affirm span >= 0; }]
     [{ affirm return.count >= 0; }]
 {
@@ -192,7 +194,7 @@ fn buildIntIndex(f: &Function, span: Int) -> IntIndex
     mp = makeInts(span, 0 - 1);
     cnt = 0;
     for d in &f.locals {
-        if d.ty is Type::TInt && d.id >= 0 && d.id < span && (d.id >= size(&mbor) || !get(&mbor, d.id)) {
+        if d.ty is Type::TInt && d.id >= 0 && d.id < span && (d.id >= tblU2I(size(&mbor)) || !get(&mbor, intrinsic::castUSize(d.id))) {
             mp = safeSetInt(mp, d.id, cnt);
             cnt = cnt +| 1;
         };
@@ -214,35 +216,35 @@ fn fnHasIntBinOp(f: &Function) -> Bool [{}] [{}] {
     };
     return false;
 };
-fn opLocalId(o: &Operand) -> Int [{}] [{}] {
+fn opLocalId(o: &Operand) -> I64 [{}] [{}] {
     if o is Operand::Copy { return (o as Operand::Copy).local; };
     if o is Operand::Move { return (o as Operand::Move).local; };
     return 0 - 1;
 };
-fn isIntOperandIdx(imap: &List<Int>, o: &Operand) -> Bool ~ {
+fn isIntOperandIdx(imap: &List<I64>, o: &Operand) -> Bool ~ {
     if o is Operand::Const { return (o as Operand::Const).value is Constant::CInt; };
     return intAtDef(imap, opLocalId(o), 0 - 1) >= 0;
 };
-fn opRange(imap: &List<Int>, lo: &List<Int>, hi: &List<Int>, o: &Operand) -> ArithRange ~ {
+fn opRange(imap: &List<I64>, lo: &List<I64>, hi: &List<I64>, o: &Operand) -> ArithRange ~ {
     if o is Operand::Const {
         c = (o as Operand::Const).value;
         if c is Constant::CInt { return constRange((c as Constant::CInt).n); };
         return topRange();
     };
     slot = intAtDef(imap, opLocalId(o), 0 - 1);
-    if slot >= 0 && slot < size(lo) && slot < size(hi) {
-        return ArithRange { lo: get(lo, slot), hi: get(hi, slot) };
+    if slot >= 0 && slot < tblU2I(size(lo)) && slot < tblU2I(size(hi)) {
+        return ArithRange { lo: get(lo, intrinsic::castUSize(slot)), hi: get(hi, intrinsic::castUSize(slot)) };
     };
     return topRange();
 };
 
-struct BlockEnv { pub lo: List<Int>, pub hi: List<Int> };
+struct BlockEnv { pub lo: List<I64>, pub hi: List<I64> };
 impl Clone for BlockEnv { };
-fn topEnv(nInt: Int) -> BlockEnv [{ affirm nInt >= 0; }] [{}] {
+fn topEnv(nInt: I64) -> BlockEnv [{ affirm nInt >= 0; }] [{}] {
     return BlockEnv { lo: makeInts(nInt, IMinVal), hi: makeInts(nInt, IMaxVal) };
 };
-fn setSlotRange(env: BlockEnv, slot: Int, r: ArithRange) -> BlockEnv [{}] [{}] {
-    if slot < 0 || slot >= size(env.lo) || slot >= size(env.hi) { return env; };
+fn setSlotRange(env: BlockEnv, slot: I64, r: ArithRange) -> BlockEnv [{}] [{}] {
+    if slot < 0 || slot >= tblU2I(size(env.lo)) || slot >= tblU2I(size(env.hi)) { return env; };
     return BlockEnv { lo: safeSetInt(env.lo, slot, r.lo), hi: safeSetInt(env.hi, slot, r.hi) };
 };
 fn isGhostBlockFieldTy(t: &Type) -> Bool ~ {
@@ -260,13 +262,13 @@ fn isSliceStorageDecl(defs: &List<DefEntry>, d: &TypeDecl) -> Bool ~ {
     fs = &((*d) as TypeDecl::DStruct).fields;
     rtCount = 0;
     ok = true;
-    for fi in 0..size(fs) {
-        f = &get(*fs, fi);
+    for uIdxfi in 0..size(fs) { fi = tblU2I(uIdxfi); 
+        f = &get(*fs, intrinsic::castUSize(fi));
         if !isGhostBlockFieldTy(&(*f).ty) {
             if rtCount = 0 {
                 if !((*f).ty is Type::TAddr) { ok = false; };
             } else if rtCount = 1 {
-                if !((*f).ty is Type::TInt) { ok = false; };
+                if !((*f).ty is Type::TWord && ((*f).ty as Type::TWord).kind = WordKind::USize) { ok = false; };
             } else {
                 ok = false;
             };
@@ -277,16 +279,16 @@ fn isSliceStorageDecl(defs: &List<DefEntry>, d: &TypeDecl) -> Bool ~ {
 };
 fn isNonNegModelSlot(p: &Program, declName: &String, fieldName: &String) -> Bool ~ {
     di = declIndex(p, declName);
-    if di < 0 || di >= size(&p.types) { return false; };
-    d = &get(p.types, di);
+    if di < 0 || di >= tblU2I(size(&p.types)) { return false; };
+    d = &get(p.types, intrinsic::castUSize(di));
     if !((*d) is TypeDecl::DStruct) { return false; };
     isSeq = declStorageRoleOf(&p.defs, d) = StorageRole::Sequence;
     isSlice = !isSeq && isSliceStorageDecl(&p.defs, d);
     if !isSeq && !isSlice { return false; };
     fs = &((*d) as TypeDecl::DStruct).fields;
     rtIdx = 0;
-    for fi in 0..size(fs) {
-        f = &get(*fs, fi);
+    for uIdxfi in 0..size(fs) { fi = tblU2I(uIdxfi); 
+        f = &get(*fs, intrinsic::castUSize(fi));
         if !isGhostBlockFieldTy(&(*f).ty) {
             if (*f).name = *fieldName {
                 if isSeq { return rtIdx = 1 || rtIdx = 2; };
@@ -297,7 +299,7 @@ fn isNonNegModelSlot(p: &Program, declName: &String, fieldName: &String) -> Bool
     };
     return false;
 };
-fn evalRvalueRange(p: &Program, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>, rv: &Rvalue) -> ArithRange ~ {
+fn evalRvalueRange(p: &Program, imap: &List<I64>, lo: &List<I64>, hi: &List<I64>, rv: &Rvalue) -> ArithRange ~ {
     if rv is Rvalue::Use { ru = rv as Rvalue::Use; return opRange(imap, lo, hi, &ru.o); };
     if rv is Rvalue::Copy { rc = rv as Rvalue::Copy; return opRange(imap, lo, hi, &rc.o); };
     if rv is Rvalue::ReadField {
@@ -368,13 +370,13 @@ fn negateCmp(op: MirBinOp) -> MirBinOp [{}] [{}] {
     if op is MirBinOp::GtEq { return MirBinOp::Lt; };
     return MirBinOp::Add;
 };
-fn refineSlot(env: BlockEnv, slot: Int, r: ArithRange) -> BlockEnv [{}] [{}] {
-    if slot < 0 || slot >= size(env.lo) || slot >= size(env.hi) { return env; };
-    cur = ArithRange { lo: get(&env.lo, slot), hi: get(&env.hi, slot) };
+fn refineSlot(env: BlockEnv, slot: I64, r: ArithRange) -> BlockEnv [{}] [{}] {
+    if slot < 0 || slot >= tblU2I(size(env.lo)) || slot >= tblU2I(size(env.hi)) { return env; };
+    cur = ArithRange { lo: get(&env.lo, intrinsic::castUSize(slot)), hi: get(&env.hi, intrinsic::castUSize(slot)) };
     m = meetRange(cur, r);
     return BlockEnv { lo: safeSetInt(env.lo, slot, m.lo), hi: safeSetInt(env.hi, slot, m.hi) };
 };
-fn refineByCmp(env: BlockEnv, imap: &List<Int>, op: MirBinOp, a: &Operand, b: &Operand, addDest: Int, addBase: Int, addK: Int) -> BlockEnv ~ {
+fn refineByCmp(env: BlockEnv, imap: &List<I64>, op: MirBinOp, a: &Operand, b: &Operand, addDest: I64, addBase: I64, addK: I64) -> BlockEnv ~ {
     ra = opRange(imap, &env.lo, &env.hi, a);
     rb = opRange(imap, &env.lo, &env.hi, b);
     la = opLocalId(a);
@@ -422,19 +424,19 @@ fn refineByCmp(env: BlockEnv, imap: &List<Int>, op: MirBinOp, a: &Operand, b: &O
 struct MergeRes { pub env: BlockEnv, pub changed: Bool };
 impl Clone for MergeRes { };
 fn mergeBlockEnv(cur: BlockEnv, inc: &BlockEnv, widen: Bool) -> MergeRes [{}] [{}] {
-    n = size(cur.lo);
+    n = tblU2I(size(cur.lo));
     nlo = cur.lo;
     nhi = cur.hi;
     changed = false;
     i = 0;
-    while i < n && i < size(nlo) && i < size(nhi) && i < size(inc.lo) && i < size(inc.hi)
+    while i < n && i < tblU2I(size(nlo)) && i < tblU2I(size(nhi)) && i < tblU2I(size(inc.lo)) && i < tblU2I(size(inc.hi))
         [{ affirm i >= 0; affirm i <= n; }]
         shrinks n - i
     {
-        clo = get(&nlo, i);
-        chi = get(&nhi, i);
-        ilo = get(&inc.lo, i);
-        ihi = get(&inc.hi, i);
+        clo = get(&nlo, intrinsic::castUSize(i));
+        chi = get(&nhi, intrinsic::castUSize(i));
+        ilo = get(&inc.lo, intrinsic::castUSize(i));
+        ihi = get(&inc.hi, intrinsic::castUSize(i));
         newLo = clo;
         newHi = chi;
         if ilo < clo {
@@ -467,23 +469,23 @@ fn mergeBlockEnv(cur: BlockEnv, inc: &BlockEnv, widen: Bool) -> MergeRes [{}] [{
     return MergeRes { env: BlockEnv { lo: nlo, hi: nhi }, changed: changed };
 };
 fn mergeEnvWouldChange(cur: &BlockEnv, inc: &BlockEnv) -> Bool [{}] [{}] {
-    n = size(cur.lo);
+    n = tblU2I(size(cur.lo));
     i = 0;
-    while i < n && i < size(cur.lo) && i < size(cur.hi) && i < size(inc.lo) && i < size(inc.hi)
+    while i < n && i < tblU2I(size(cur.lo)) && i < tblU2I(size(cur.hi)) && i < tblU2I(size(inc.lo)) && i < tblU2I(size(inc.hi))
         [{ affirm i >= 0; affirm i <= n; }]
         shrinks n - i
     {
-        if get(&inc.lo, i) < get(&cur.lo, i) { return true; };
-        if get(&inc.hi, i) > get(&cur.hi, i) { return true; };
+        if get(&inc.lo, intrinsic::castUSize(i)) < get(&cur.lo, intrinsic::castUSize(i)) { return true; };
+        if get(&inc.hi, intrinsic::castUSize(i)) > get(&cur.hi, intrinsic::castUSize(i)) { return true; };
         i = i + 1;
     };
     return false;
 };
-fn makeEmptyBlockEnvs(n: Int) -> List<BlockEnv>
+fn makeEmptyBlockEnvs(n: I64) -> List<BlockEnv>
     [{ affirm n >= 0; }]
-    [{ affirm size(return) = n; }]
+    [{ affirm size(return) >= n; }]
 {
-    out = List::withCapacity(n);
+    out = List::withCapacity(intrinsic::castUSize(n));
     i = 0;
     while i < n [{ affirm i >= 0; affirm i <= n; affirm size(out) = i; }] shrinks n - i {
         out.push(BlockEnv { lo: [], hi: [] });
@@ -491,8 +493,8 @@ fn makeEmptyBlockEnvs(n: Int) -> List<BlockEnv>
     };
     return out;
 };
-fn setBlockEnv(xs: List<BlockEnv>, i: Int, v: BlockEnv) -> List<BlockEnv> [{}] [{}] {
-    if i >= 0 && i < size(xs) { xs.set(i, v); return xs; };
+fn setBlockEnv(xs: List<BlockEnv>, i: I64, v: BlockEnv) -> List<BlockEnv> [{}] [{}] {
+    if i >= 0 && i < tblU2I(size(xs)) { xs.set(intrinsic::castUSize(i), v); return xs; };
     return xs;
 };
 fn calleeNameOf(o: &Operand) -> String [{}] [{}] {
@@ -503,24 +505,24 @@ fn calleeNameOf(o: &Operand) -> String [{}] [{}] {
     return String::new();
 };
 
-struct FnRangeSummary { pub retLo: HashMap<String, Int>, pub retHi: HashMap<String, Int>, pub hasParam: HashSet<String>, pub paramLo: HashMap<String, List<Int>>, pub paramHi: HashMap<String, List<Int>> };
+struct FnRangeSummary { pub retLo: HashMap<String, I64>, pub retHi: HashMap<String, I64>, pub hasParam: HashSet<String>, pub paramLo: HashMap<String, List<I64>>, pub paramHi: HashMap<String, List<I64>> };
 impl Clone for FnRangeSummary { };
 
 struct FlowOut { pub envs: List<BlockEnv>, pub visited: List<Bool>, pub retRange: ArithRange, pub hasRet: Bool };
 impl Clone for FlowOut { };
 struct BlockStmtRangeOut {
     pub cur: BlockEnv,
-    pub cmpLocal: Int,
+    pub cmpLocal: I64,
     pub cmpOp: MirBinOp,
     pub cmpA: Operand,
     pub cmpB: Operand,
-    pub addDest: Int,
-    pub addBase: Int,
-    pub addK: Int
+    pub addDest: I64,
+    pub addBase: I64,
+    pub addK: I64
 };
 impl Clone for BlockStmtRangeOut { };
 
-fn evalOneStmtRange(p: &Program, ii: &IntIndex, nInt: Int, st: &Statement, stOut: BlockStmtRangeOut) -> BlockStmtRangeOut
+fn evalOneStmtRange(p: &Program, ii: &IntIndex, nInt: I64, st: &Statement, stOut: BlockStmtRangeOut) -> BlockStmtRangeOut
     [{ affirm nInt >= 0; }]
     [{}] ~ {
     cur = stOut.cur;
@@ -579,7 +581,7 @@ fn evalOneStmtRange(p: &Program, ii: &IntIndex, nInt: Int, st: &Statement, stOut
     return BlockStmtRangeOut { cur: cur, cmpLocal: cmpLocal, cmpOp: cmpOp, cmpA: cmpA, cmpB: cmpB, addDest: addDest, addBase: addBase, addK: addK };
 };
 
-fn evalBlockStmtsRange(p: &Program, ii: &IntIndex, nInt: Int, blk: &MirBlock, cur0: BlockEnv) -> BlockStmtRangeOut
+fn evalBlockStmtsRange(p: &Program, ii: &IntIndex, nInt: I64, blk: &MirBlock, cur0: BlockEnv) -> BlockStmtRangeOut
     [{ affirm nInt >= 0; }]
     [{}] ~ {
     acc = BlockStmtRangeOut {
@@ -592,14 +594,14 @@ fn evalBlockStmtsRange(p: &Program, ii: &IntIndex, nInt: Int, blk: &MirBlock, cu
         addBase: 0 - 1,
         addK: 0
     };
-    for i in 0..size(&blk.stmts) {
-        acc = evalOneStmtRange(p, ii, nInt, get(&blk.stmts, i), acc);
+    for uIdxi in 0..size(&blk.stmts) { i = tblU2I(uIdxi); 
+        acc = evalOneStmtRange(p, ii, nInt, get(&blk.stmts, intrinsic::castUSize(i)), acc);
     };
     return acc;
 };
 
-fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<Int>, sum: &FnRangeSummary, useParamSeed: Bool) -> FlowOut ~ {
-    nb = size(f.blocks);
+fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I64>, sum: &FnRangeSummary, useParamSeed: Bool) -> FlowOut ~ {
+    nb = tblU2I(size(f.blocks));
     nInt = ii.count;
     if nb = 0 || nInt <= 0 {
         return FlowOut { envs: [], visited: [], retRange: topRange(), hasRet: false };
@@ -621,14 +623,14 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
             plo = sum.paramLo.valueRefAt(ploIdx);
             phi = sum.paramHi.valueRefAt(phiIdx);
             pi = 0;
-            while pi < size(f.params) && pi < size(plo) && pi < size(phi)
+            while pi < tblU2I(size(f.params)) && pi < tblU2I(size(plo)) && pi < tblU2I(size(phi))
                 [{ affirm pi >= 0; affirm pi <= size(f.params); }]
-                shrinks size(f.params) - pi
+                shrinks tblU2I(size(f.params)) - pi
             {
-                pl = get(&f.params, pi);
+                pl = get(&f.params, intrinsic::castUSize(pi));
                 ps = intAtDef(&ii.map, pl, 0 - 1);
                 if ps >= 0 {
-                    entryEnv = setSlotRange(entryEnv, ps, ArithRange { lo: get(*plo, pi), hi: get(*phi, pi) });
+                    entryEnv = setSlotRange(entryEnv, ps, ArithRange { lo: get(*plo, intrinsic::castUSize(pi)), hi: get(*phi, intrinsic::castUSize(pi)) });
                 };
                 pi = pi + 1;
             };
@@ -643,17 +645,17 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
     maxSteps = nb * 8 +| 16;
     steps = 0;
 
-    while qHead < size(queue) && steps < maxSteps [{ affirm qHead >= 0; affirm steps >= 0; }] ~ {
-        bi = get(&queue, qHead);
+    while qHead < tblU2I(size(queue)) && steps < maxSteps [{ affirm qHead >= 0; affirm steps >= 0; }] ~ {
+        bi = get(&queue, intrinsic::castUSize(qHead));
         qHead = qHead + 1;
         steps = steps + 1;
-        if bi >= 0 && bi < nb && bi < size(envs) && bi < size(f.blocks) {
+        if bi >= 0 && bi < nb && bi < tblU2I(size(envs)) && bi < tblU2I(size(f.blocks)) {
             inQ = safeSetBool(inQ, bi, false);
             vCount = intAtDef(&visits, bi, 0) +| 1;
             visits = safeSetInt(visits, bi, vCount);
 
-            cur = clone(get(&envs, bi));
-            blk = &get(f.blocks, bi);
+            cur = clone(get(&envs, intrinsic::castUSize(bi)));
+            blk = &get(f.blocks, intrinsic::castUSize(bi));
             bsr = evalBlockStmtsRange(p, ii, nInt, *blk, cur);
             cur = bsr.cur;
             cmpLocal = bsr.cmpLocal;
@@ -666,14 +668,14 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
 
             if (*blk).term is Terminator::Goto {
                 ti = intAtDef(&bpos, ((*blk).term as Terminator::Goto).block, 0 - 1);
-                if ti >= 0 && ti < nb && ti < size(envs) {
+                if ti >= 0 && ti < nb && ti < tblU2I(size(envs)) {
                     if !boolAt(&visited, ti) {
                         envs = setBlockEnv(envs, ti, cur);
                         visited = safeSetBool(visited, ti, true);
                         if !boolAt(&inQ, ti) { queue.push(ti); inQ = safeSetBool(inQ, ti, true); };
-                    } else if mergeEnvWouldChange(&get(envs, ti), &cur) {
+                    } else if mergeEnvWouldChange(&get(envs, intrinsic::castUSize(ti)), &cur) {
                         w = intAtDef(&visits, ti, 0) >= 2;
-                        mr = mergeBlockEnv(clone(get(&envs, ti)), &cur, w);
+                        mr = mergeBlockEnv(clone(get(&envs, intrinsic::castUSize(ti))), &cur, w);
                         if mr.changed {
                             envs = setBlockEnv(envs, ti, mr.env);
                             if !boolAt(&inQ, ti) { queue.push(ti); inQ = safeSetBool(inQ, ti, true); };
@@ -687,28 +689,28 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
                 if cmpLocal >= 0 && opLocalId(&sw.cond) = cmpLocal {
                     yesEnv = refineByCmp(clone(cur), &ii.map, cmpOp, &cmpA, &cmpB, addDest, addBase, addK);
                     noEnv = refineByCmp(cur, &ii.map, negateCmp(cmpOp), &cmpA, &cmpB, addDest, addBase, addK);
-                    if yi >= 0 && yi < nb && yi < size(envs) {
+                    if yi >= 0 && yi < nb && yi < tblU2I(size(envs)) {
                         if !boolAt(&visited, yi) {
                             envs = setBlockEnv(envs, yi, yesEnv);
                             visited = safeSetBool(visited, yi, true);
                             if !boolAt(&inQ, yi) { queue.push(yi); inQ = safeSetBool(inQ, yi, true); };
-                        } else if mergeEnvWouldChange(&get(envs, yi), &yesEnv) {
+                        } else if mergeEnvWouldChange(&get(envs, intrinsic::castUSize(yi)), &yesEnv) {
                             wy = intAtDef(&visits, yi, 0) >= 2;
-                            mry = mergeBlockEnv(clone(get(&envs, yi)), &yesEnv, wy);
+                            mry = mergeBlockEnv(clone(get(&envs, intrinsic::castUSize(yi))), &yesEnv, wy);
                             if mry.changed {
                                 envs = setBlockEnv(envs, yi, mry.env);
                                 if !boolAt(&inQ, yi) { queue.push(yi); inQ = safeSetBool(inQ, yi, true); };
                             };
                         };
                     };
-                    if ni >= 0 && ni < nb && ni < size(envs) {
+                    if ni >= 0 && ni < nb && ni < tblU2I(size(envs)) {
                         if !boolAt(&visited, ni) {
                             envs = setBlockEnv(envs, ni, noEnv);
                             visited = safeSetBool(visited, ni, true);
                             if !boolAt(&inQ, ni) { queue.push(ni); inQ = safeSetBool(inQ, ni, true); };
-                        } else if mergeEnvWouldChange(&get(envs, ni), &noEnv) {
+                        } else if mergeEnvWouldChange(&get(envs, intrinsic::castUSize(ni)), &noEnv) {
                             wn = intAtDef(&visits, ni, 0) >= 2;
-                            mrn = mergeBlockEnv(clone(get(&envs, ni)), &noEnv, wn);
+                            mrn = mergeBlockEnv(clone(get(&envs, intrinsic::castUSize(ni))), &noEnv, wn);
                             if mrn.changed {
                                 envs = setBlockEnv(envs, ni, mrn.env);
                                 if !boolAt(&inQ, ni) { queue.push(ni); inQ = safeSetBool(inQ, ni, true); };
@@ -716,28 +718,28 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
                         };
                     };
                 } else {
-                    if yi >= 0 && yi < nb && yi < size(envs) {
+                    if yi >= 0 && yi < nb && yi < tblU2I(size(envs)) {
                         if !boolAt(&visited, yi) {
                             envs = setBlockEnv(envs, yi, clone(cur));
                             visited = safeSetBool(visited, yi, true);
                             if !boolAt(&inQ, yi) { queue.push(yi); inQ = safeSetBool(inQ, yi, true); };
-                        } else if mergeEnvWouldChange(&get(envs, yi), &cur) {
+                        } else if mergeEnvWouldChange(&get(envs, intrinsic::castUSize(yi)), &cur) {
                             wy = intAtDef(&visits, yi, 0) >= 2;
-                            mry = mergeBlockEnv(clone(get(&envs, yi)), &cur, wy);
+                            mry = mergeBlockEnv(clone(get(&envs, intrinsic::castUSize(yi))), &cur, wy);
                             if mry.changed {
                                 envs = setBlockEnv(envs, yi, mry.env);
                                 if !boolAt(&inQ, yi) { queue.push(yi); inQ = safeSetBool(inQ, yi, true); };
                             };
                         };
                     };
-                    if ni >= 0 && ni < nb && ni < size(envs) {
+                    if ni >= 0 && ni < nb && ni < tblU2I(size(envs)) {
                         if !boolAt(&visited, ni) {
                             envs = setBlockEnv(envs, ni, cur);
                             visited = safeSetBool(visited, ni, true);
                             if !boolAt(&inQ, ni) { queue.push(ni); inQ = safeSetBool(inQ, ni, true); };
-                        } else if mergeEnvWouldChange(&get(envs, ni), &cur) {
+                        } else if mergeEnvWouldChange(&get(envs, intrinsic::castUSize(ni)), &cur) {
                             wn = intAtDef(&visits, ni, 0) >= 2;
-                            mrn = mergeBlockEnv(clone(get(&envs, ni)), &cur, wn);
+                            mrn = mergeBlockEnv(clone(get(&envs, intrinsic::castUSize(ni))), &cur, wn);
                             if mrn.changed {
                                 envs = setBlockEnv(envs, ni, mrn.env);
                                 if !boolAt(&inQ, ni) { queue.push(ni); inQ = safeSetBool(inQ, ni, true); };
@@ -763,7 +765,7 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
                         al = opLocalId(arg);
                         if al >= 0 {
                             ap = intAtDef(lpos, al, 0 - 1);
-                            if ap >= 0 && ap < size(f.locals) && get(&f.locals, ap).ty is Type::TMutRef {
+                            if ap >= 0 && ap < tblU2I(size(f.locals)) && get(&f.locals, intrinsic::castUSize(ap)).ty is Type::TMutRef {
                                 hasMutArg = true;
                             };
                         };
@@ -771,14 +773,14 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
                 };
                 if hasMutArg { nextEnv = topEnv(nInt); };
                 ni = intAtDef(&bpos, tc.next, 0 - 1);
-                if ni >= 0 && ni < nb && ni < size(envs) {
+                if ni >= 0 && ni < nb && ni < tblU2I(size(envs)) {
                     if !boolAt(&visited, ni) {
                         envs = setBlockEnv(envs, ni, nextEnv);
                         visited = safeSetBool(visited, ni, true);
                         if !boolAt(&inQ, ni) { queue.push(ni); inQ = safeSetBool(inQ, ni, true); };
-                    } else if mergeEnvWouldChange(&get(envs, ni), &nextEnv) {
+                    } else if mergeEnvWouldChange(&get(envs, intrinsic::castUSize(ni)), &nextEnv) {
                         wn = intAtDef(&visits, ni, 0) >= 2;
-                        mrn = mergeBlockEnv(clone(get(&envs, ni)), &nextEnv, wn);
+                        mrn = mergeBlockEnv(clone(get(&envs, intrinsic::castUSize(ni))), &nextEnv, wn);
                         if mrn.changed {
                             envs = setBlockEnv(envs, ni, mrn.env);
                             if !boolAt(&inQ, ni) { queue.push(ni); inQ = safeSetBool(inQ, ni, true); };
@@ -794,11 +796,11 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
     retSlot = intAtDef(&ii.map, 0, 0 - 1);
     if retSlot >= 0 {
         bi = 0;
-        while bi < nb && bi < size(envs) [{ affirm bi >= 0; affirm bi <= nb; }] shrinks nb - bi {
+        while bi < nb && bi < tblU2I(size(envs)) [{ affirm bi >= 0; affirm bi <= nb; }] shrinks nb - bi {
             if boolAt(&visited, bi) {
-                blk = &get(f.blocks, bi);
+                blk = &get(f.blocks, intrinsic::castUSize(bi));
                 if (*blk).term is Terminator::Return {
-                    cur = clone(get(&envs, bi));
+                    cur = clone(get(&envs, intrinsic::castUSize(bi)));
                     for st2 in &(*blk).stmts {
                         if st2 is Statement::Assign {
                             sa2 = st2 as Statement::Assign;
@@ -816,8 +818,8 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
                             };
                         };
                     };
-                    if retSlot < size(cur.lo) && retSlot < size(cur.hi) {
-                        rr = ArithRange { lo: get(&cur.lo, retSlot), hi: get(&cur.hi, retSlot) };
+                    if retSlot < tblU2I(size(cur.lo)) && retSlot < tblU2I(size(cur.hi)) {
+                        rr = ArithRange { lo: get(&cur.lo, intrinsic::castUSize(retSlot)), hi: get(&cur.hi, intrinsic::castUSize(retSlot)) };
                         if !hasRet { retR = rr; hasRet = true; } else { retR = joinRange(retR, rr); };
                     };
                 };
@@ -885,23 +887,23 @@ fn collectAddrTakenFn(f: &Function, out: HashSet<String>) -> HashSet<String> ~ {
     return acc;
 };
 
-fn mergeParamLoInPlace(m: &mut HashMap<String, List<Int>>, cname: &String, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>, args: &List<Operand>) -> Int ~ {
-    na = size(args);
+fn mergeParamLoInPlace(m: &mut HashMap<String, List<I64>>, cname: &String, imap: &List<I64>, lo: &List<I64>, hi: &List<I64>, args: &List<Operand>) -> I64 ~ {
+    na = tblU2I(size(args));
     loIdx = (*m).lookupIndex(cname);
     if loIdx >= 0 {
         ploRef = (*m).valueMutAt(loIdx);
         ai = 0;
         while ai < na [{ affirm ai >= 0; affirm ai <= na; }] shrinks na - ai {
-            ar = opRange(imap, lo, hi, &get(*args, ai));
-            if ai < size(*ploRef) {
-                oldV = get(*ploRef, ai);
-                (*ploRef).set(ai, minInt(oldV, ar.lo));
+            ar = opRange(imap, lo, hi, &get(*args, intrinsic::castUSize(ai)));
+            if ai < tblU2I(size(*ploRef)) {
+                oldV = get(*ploRef, intrinsic::castUSize(ai));
+                (*ploRef).set(intrinsic::castUSize(ai), minInt(oldV, ar.lo));
             } else {
                 (*ploRef).push(minInt(IMinVal, ar.lo));
             };
             ai = ai + 1;
         };
-        while size(*ploRef) > na && size(*ploRef) > 0
+        while tblU2I(size(*ploRef)) > na && size(*ploRef) > 0
             [{ affirm size(*ploRef) >= 0; }]
             shrinks size(*ploRef)
         {
@@ -911,7 +913,7 @@ fn mergeParamLoInPlace(m: &mut HashMap<String, List<Int>>, cname: &String, imap:
         nlo = [];
         ai = 0;
         while ai < na [{ affirm ai >= 0; affirm ai <= na; }] shrinks na - ai {
-            ar = opRange(imap, lo, hi, &get(*args, ai));
+            ar = opRange(imap, lo, hi, &get(*args, intrinsic::castUSize(ai)));
             nlo.push(minInt(IMinVal, ar.lo));
             ai = ai + 1;
         };
@@ -919,23 +921,23 @@ fn mergeParamLoInPlace(m: &mut HashMap<String, List<Int>>, cname: &String, imap:
     };
     return 0;
 };
-fn mergeParamHiInPlace(m: &mut HashMap<String, List<Int>>, cname: &String, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>, args: &List<Operand>) -> Int ~ {
-    na = size(args);
+fn mergeParamHiInPlace(m: &mut HashMap<String, List<I64>>, cname: &String, imap: &List<I64>, lo: &List<I64>, hi: &List<I64>, args: &List<Operand>) -> I64 ~ {
+    na = tblU2I(size(args));
     hiIdx = (*m).lookupIndex(cname);
     if hiIdx >= 0 {
         phiRef = (*m).valueMutAt(hiIdx);
         ai = 0;
         while ai < na [{ affirm ai >= 0; affirm ai <= na; }] shrinks na - ai {
-            ar = opRange(imap, lo, hi, &get(*args, ai));
-            if ai < size(*phiRef) {
-                oldV = get(*phiRef, ai);
-                (*phiRef).set(ai, maxInt(oldV, ar.hi));
+            ar = opRange(imap, lo, hi, &get(*args, intrinsic::castUSize(ai)));
+            if ai < tblU2I(size(*phiRef)) {
+                oldV = get(*phiRef, intrinsic::castUSize(ai));
+                (*phiRef).set(intrinsic::castUSize(ai), maxInt(oldV, ar.hi));
             } else {
                 (*phiRef).push(maxInt(IMaxVal, ar.hi));
             };
             ai = ai + 1;
         };
-        while size(*phiRef) > na && size(*phiRef) > 0
+        while tblU2I(size(*phiRef)) > na && size(*phiRef) > 0
             [{ affirm size(*phiRef) >= 0; }]
             shrinks size(*phiRef)
         {
@@ -945,7 +947,7 @@ fn mergeParamHiInPlace(m: &mut HashMap<String, List<Int>>, cname: &String, imap:
         nhi = [];
         ai = 0;
         while ai < na [{ affirm ai >= 0; affirm ai <= na; }] shrinks na - ai {
-            ar = opRange(imap, lo, hi, &get(*args, ai));
+            ar = opRange(imap, lo, hi, &get(*args, intrinsic::castUSize(ai)));
             nhi.push(maxInt(IMaxVal, ar.hi));
             ai = ai + 1;
         };
@@ -954,7 +956,7 @@ fn mergeParamHiInPlace(m: &mut HashMap<String, List<Int>>, cname: &String, imap:
     return 0;
 };
 
-// Fast 1-pass call-site Int argument collector using already-known return ranges and simple block defs (no worklist!)
+// Fast 1-pass call-site I64 argument collector using already-known return ranges and simple block defs (no worklist!)
 fn collectSimpleCallArgs(p: &Program, f: &Function, intParamFns: &HashSet<String>, sum: FnRangeSummary) -> FnRangeSummary ~ {
     s = sum;
     span = localSpan(&f.locals);
@@ -963,7 +965,7 @@ fn collectSimpleCallArgs(p: &Program, f: &Function, intParamFns: &HashSet<String
     // Track simple definition-based bounds (constants, List.len/cap, bitAnd, return summaries) in one flat pass
     lo = makeInts(nInt, IMinVal);
     hi = makeInts(nInt, IMaxVal);
-    // Count how many times each Int local is defined; only keep single-def facts across blocks!
+    // Count how many times each I64 local is defined; only keep single-def facts across blocks!
     defs = makeInts(nInt, 0);
     for blk in &f.blocks {
         for st in &blk.stmts {
@@ -1046,17 +1048,17 @@ fn collectSimpleCallArgs(p: &Program, f: &Function, intParamFns: &HashSet<String
 struct RewriteFnRes { pub f: Function, pub foldedCmp: Bool };
 impl Clone for RewriteFnRes { };
 fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> RewriteFnRes ~ {
-    nb = size(f.blocks);
+    nb = tblU2I(size(f.blocks));
     if nb = 0 { return RewriteFnRes { f: f, foldedCmp: false }; };
     outBlocks = [];
     folded = false;
     bi = 0;
     while bi < nb [{ affirm bi >= 0; affirm bi <= nb; }] shrinks nb - bi {
-        blk = &get(f.blocks, bi);
-        if !boolAt(&fl.visited, bi) || bi >= size(fl.envs) {
+        blk = &get(f.blocks, intrinsic::castUSize(bi));
+        if !boolAt(&fl.visited, bi) || bi >= tblU2I(size(fl.envs)) {
             outBlocks.push(clone(*blk));
         } else {
-            cur = clone(get(&fl.envs, bi));
+            cur = clone(get(&fl.envs, intrinsic::castUSize(bi)));
             newStmts = [];
             for st in &(*blk).stmts {
                 if st is Statement::Assign {
@@ -1134,7 +1136,7 @@ fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> Re
                         cur = setSlotRange(cur, slot, r);
                     };
                     if swapRefRoot(st) >= 0 {
-                        cur = topEnv(size(&cur.lo));
+                        cur = topEnv(tblU2I(size(&cur.lo)));
                     };
                     newStmts.push(Statement::Assign { local: sa.local, rv: newRv });
                 } else if st is Statement::Peek {
@@ -1161,7 +1163,7 @@ fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> Re
     return RewriteFnRes { f: Function { blocks: outBlocks, ..f }, foldedCmp: folded };
 };
 fn optimizeArithmeticWithRoots(p: Program, ix: &OptIndex, protectedRoots: &HashSet<String>) -> Program ~ {
-    // 1. Collect address-taken, @export, & protected library export functions, plus identify Int-param callees
+    // 1. Collect address-taken, @export, & protected library export functions, plus identify I64-param callees
     let addrTaken: HashSet<String> = HashSet::new();
     for rn in protectedRoots.elements() {
         addrTaken.insert(clone(rn));
@@ -1182,13 +1184,13 @@ fn optimizeArithmeticWithRoots(p: Program, ix: &OptIndex, protectedRoots: &HashS
             hasIntP = false;
             for pId in &f.params {
                 pp = intAtDef(&lpos, pId, 0 - 1);
-                if pp >= 0 && pp < size(f.locals) && get(&f.locals, pp).ty is Type::TInt { hasIntP = true; };
+                if pp >= 0 && pp < tblU2I(size(f.locals)) && get(&f.locals, intrinsic::castUSize(pp)).ty is Type::TInt { hasIntP = true; };
             };
             if hasIntP { intParamFns.insertBorrowed(&f.name); };
         };
     };
 
-    // 2. Pass 1: infer return ranges ONLY for Int-returning functions
+    // 2. Pass 1: infer return ranges ONLY for I64-returning functions
     sum = FnRangeSummary {
         retLo: HashMap::new(),
         retHi: HashMap::new(),
@@ -1210,7 +1212,7 @@ fn optimizeArithmeticWithRoots(p: Program, ix: &OptIndex, protectedRoots: &HashS
         };
     };
 
-    // 3. Fast linear call-site scan for Int-param functions (no extra worklist passes!)
+    // 3. Fast linear call-site scan for I64-param functions (no extra worklist passes!)
     sum = collectSimpleCallArgs(&p, &p.entry, &intParamFns, sum);
     for f in &p.functions {
         sum = collectSimpleCallArgs(&p, f, &intParamFns, sum);

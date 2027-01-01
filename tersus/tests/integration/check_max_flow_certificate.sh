@@ -172,7 +172,7 @@ POS_FILE="$WORK_TMP/positive.tersus"
 cat "$LIB_FILE" - > "$POS_FILE" <<'EOF_POS'
 // --- Independent contract consumers for checkCertificate, solved, maxFlow, boundForCut ---
 
-fn checkerFacts(g: &Network, c: &Certificate, v: Int) -> Int
+fn checkerFacts(g: &Network, c: &Certificate, v: I64) -> I64
     [{ affirm v >= 0; affirm v < g.nodes; affirm v != g.source; affirm v != g.sink; }]
     [{ }]
 {
@@ -197,7 +197,7 @@ fn checkerFacts(g: &Network, c: &Certificate, v: Int) -> Int
     return -1;
 };
 
-fn solverFacts(g: &Network, v: Int) -> Int
+fn solverFacts(g: &Network, v: I64) -> I64
     [{ affirm v >= 0; affirm v < g.nodes; affirm v != g.source; affirm v != g.sink; }]
     [{ }]
 {
@@ -232,7 +232,7 @@ fn solverFacts(g: &Network, v: Int) -> Int
 };
 
 // Completeness forms (all 3 exported positive completeness clauses of maxFlow:10038-10040)
-fn consumeCompletenessValidEndpoints(g: &Network) -> Int
+fn consumeCompletenessValidEndpoints(g: &Network) -> I64
     [{ affirm validEndpoints(g) = true; }]
     [{ affirm return >= 0; }]
 {
@@ -246,7 +246,7 @@ fn consumeCompletenessValidEndpoints(g: &Network) -> Int
     return 0;
 };
 
-fn consumeCompletenessBadEndpointCount(g: &Network) -> Int
+fn consumeCompletenessBadEndpointCount(g: &Network) -> I64
     [{ affirm badEndpointCount(g) = 0; }]
     [{ affirm return >= 0; }]
 {
@@ -262,7 +262,7 @@ fn consumeCompletenessBadEndpointCount(g: &Network) -> Int
     return 0;
 };
 
-fn consumeCompletenessBadEndpointScalar(g: &Network) -> Int
+fn consumeCompletenessBadEndpointScalar(g: &Network) -> I64
     [{ affirm badEndpointScalar(g) = 0; }]
     [{ affirm return >= 0; }]
 {
@@ -279,7 +279,7 @@ fn consumeCompletenessBadEndpointScalar(g: &Network) -> Int
 };
 
 // None contrapositives (all 3 exported None-implication clauses of maxFlow:10041-10043)
-fn consumeNoneValidEndpointsFalse(g: &Network) -> Int
+fn consumeNoneValidEndpointsFalse(g: &Network) -> I64
     [{ }]
     [{ }]
 {
@@ -291,7 +291,7 @@ fn consumeNoneValidEndpointsFalse(g: &Network) -> Int
     return 0;
 };
 
-fn consumeNoneBadEndpointCountPos(g: &Network) -> Int
+fn consumeNoneBadEndpointCountPos(g: &Network) -> I64
     [{ }]
     [{ }]
 {
@@ -303,7 +303,7 @@ fn consumeNoneBadEndpointCountPos(g: &Network) -> Int
     return 0;
 };
 
-fn consumeNoneBadEndpointScalarPos(g: &Network) -> Int
+fn consumeNoneBadEndpointScalarPos(g: &Network) -> I64
     [{ }]
     [{ }]
 {
@@ -315,7 +315,7 @@ fn consumeNoneBadEndpointScalarPos(g: &Network) -> Int
     return 0;
 };
 
-fn solverCompletenessFromPred(g: &Network) -> Int
+fn solverCompletenessFromPred(g: &Network) -> I64
     [{ affirm endpointPrefix(g, size(g.arcs)); }]
     [{ affirm return >= 0; affirm return <= g.nodes * size(g.arcs); }]
 {
@@ -335,7 +335,7 @@ fn solverCompletenessFromPred(g: &Network) -> Int
     return 0;
 };
 
-fn solverCompletenessFromCheck(g: &Network) -> Int
+fn solverCompletenessFromCheck(g: &Network) -> I64
     [{ }]
     [{ affirm return >= -1; affirm return <= g.nodes * size(g.arcs); }]
 {
@@ -346,7 +346,7 @@ fn solverCompletenessFromCheck(g: &Network) -> Int
 };
 
 // Augmentation and step-count bounds (maxFlow:10044-10048)
-fn consumeAugBounds(g: &Network) -> Int
+fn consumeAugBounds(g: &Network) -> I64
     [{ }]
     [{ affirm return >= -1; affirm return <= g.nodes * size(g.arcs); }]
 {
@@ -360,7 +360,7 @@ fn consumeAugBounds(g: &Network) -> Int
     };
 };
 
-fn consumeStepsNonNeg(g: &Network) -> Int
+fn consumeStepsNonNeg(g: &Network) -> I64
     [{ }]
     [{ affirm return >= -1; }]
 {
@@ -373,7 +373,7 @@ fn consumeStepsNonNeg(g: &Network) -> Int
     };
 };
 
-fn solverStepBoundGeneral(g: &Network) -> Int
+fn solverStepBoundGeneral(g: &Network) -> I64
     [{ affirm endpointPrefix(g, size(g.arcs)); }]
     [{ affirm return >= 0;
        affirm return <= 6 * ((g.nodes * size(g.arcs)) * (g.nodes + size(g.arcs))) + 12 * (g.nodes + size(g.arcs)); }]
@@ -394,7 +394,7 @@ fn solverStepBoundGeneral(g: &Network) -> Int
     return 0;
 };
 
-fn solverStepBoundDense(g: &Network) -> Int
+fn solverStepBoundDense(g: &Network) -> I64
     [{ affirm endpointPrefix(g, size(g.arcs));
        affirm size(g.arcs) >= g.nodes; }]
     [{ affirm return >= 0;
@@ -417,7 +417,7 @@ fn solverStepBoundDense(g: &Network) -> Int
 };
 
 // Arbitrary feasible flow & arbitrary valid cut optimality via boundForCut:10575-10583
-fn checkerBounds(g: &Network, c: &Certificate, otherFlow: &List<Int>, otherSide: &List<Bool>) -> Int
+fn checkerBounds(g: &Network, c: &Certificate, otherFlow: &List<I64>, otherSide: &List<Bool>) -> I64
     [{ affirm boundedFlow(g, otherFlow); affirm conserved(g, otherFlow, otherSide); affirm validCut(g, otherSide); }]
     [{ }]
 {
@@ -438,7 +438,7 @@ fn checkerBounds(g: &Network, c: &Certificate, otherFlow: &List<Int>, otherSide:
     return 0;
 };
 
-fn solverBounds(g: &Network, otherFlow: &List<Int>, otherSide: &List<Bool>) -> Int
+fn solverBounds(g: &Network, otherFlow: &List<I64>, otherSide: &List<Bool>) -> I64
     [{ affirm boundedFlow(g, otherFlow); affirm conserved(g, otherFlow, otherSide); affirm validCut(g, otherSide); }]
     [{ }]
 {
@@ -463,7 +463,7 @@ fn solverBounds(g: &Network, otherFlow: &List<Int>, otherSide: &List<Bool>) -> I
 
 // --- Runtime fixtures & exact step-count observations ---
 
-fn checkExactGraph(label: &String, g: &Network, wantVal: Int, wantAug: Int, wantSteps: Int) -> Int {
+fn checkExactGraph(label: &String, g: &Network, wantVal: I64, wantAug: I64, wantSteps: I64) -> I64 {
     match maxFlow(g) {
         Option::None => {
             wrote = "EXACT FAIL {}: got None\n".format(label).print();
@@ -484,7 +484,7 @@ fn checkExactGraph(label: &String, g: &Network, wantVal: Int, wantAug: Int, want
     };
 };
 
-fn verifyExactStepCounts() -> Int {
+fn verifyExactStepCounts() -> I64 {
     let noArcs: List<Arc> = [];
     empty = Network { nodes: 2, source: 0, sink: 1, arcs: noArcs };
 
@@ -527,7 +527,7 @@ fn verifyExactStepCounts() -> Int {
     return 0;
 };
 
-fn compareIndependentFixtures() -> Int {
+fn compareIndependentFixtures() -> I64 {
     g = Network { nodes: 2, source: 0, sink: 1, arcs: [
         Arc { tail: 0, head: 1, capacity: 5 },
         Arc { tail: 1, head: 0, capacity: 5 },
@@ -562,7 +562,7 @@ fn compareIndependentFixtures() -> Int {
     return 0;
 };
 
-fn rejectMalformedFixtures() -> Int {
+fn rejectMalformedFixtures() -> I64 {
     g = Network { nodes: 3, source: 0, sink: 2, arcs: [
         Arc { tail: 0, head: 1, capacity: 3 },
         Arc { tail: 1, head: 2, capacity: 1 },
@@ -661,7 +661,7 @@ run_exact_stdout "examples/max_flow.tersus top-level runner (fast)" "$EXPECT_EXA
 # 2a. Tighter O(V*E) - 1 augmentation bound
 NEG1_FILE="$WORK_TMP/neg_tighter_aug.tersus"
 cat "$LIB_FILE" - > "$NEG1_FILE" <<'EOF_NEG1'
-fn badTighterBound(g: &Network) -> Int
+fn badTighterBound(g: &Network) -> I64
     [{ affirm endpointPrefix(g, size(g.arcs)); }]
     [{ affirm return <= g.nodes * size(g.arcs) - 1; }]
 {
@@ -683,7 +683,7 @@ EOF_NEG1
 # 2b. Completeness without endpoint precondition
 NEG2_FILE="$WORK_TMP/neg_unchecked_completeness.tersus"
 cat "$LIB_FILE" - > "$NEG2_FILE" <<'EOF_NEG2'
-fn badUncheckedCompleteness(g: &Network) -> Int
+fn badUncheckedCompleteness(g: &Network) -> I64
     [{ }]
     [{ affirm return >= 0; }]
 {
@@ -705,7 +705,7 @@ EOF_NEG2
 # the public 12(V+E), leaving >= 4V + E - 1 slack; callers lack that stronger fact.
 NEG3_FILE="$WORK_TMP/neg_tighter_step_general.tersus"
 cat "$LIB_FILE" - > "$NEG3_FILE" <<'EOF_NEG3'
-fn badTighterStepBound(g: &Network) -> Int
+fn badTighterStepBound(g: &Network) -> I64
     [{ affirm endpointPrefix(g, size(g.arcs)); }]
     [{ affirm return <= 6 * ((g.nodes * size(g.arcs)) * (g.nodes + size(g.arcs))) + 12 * (g.nodes + size(g.arcs)) - 1; }]
 {
@@ -727,7 +727,7 @@ EOF_NEG3
 # 2d. Dense O(V*E^2) step bound without E >= V hypothesis
 NEG4_FILE="$WORK_TMP/neg_dense_without_hyp.tersus"
 cat "$LIB_FILE" - > "$NEG4_FILE" <<'EOF_NEG4'
-fn badDenseStepBoundWithoutHypothesis(g: &Network) -> Int
+fn badDenseStepBoundWithoutHypothesis(g: &Network) -> I64
     [{ affirm endpointPrefix(g, size(g.arcs)); }]
     [{ affirm return <= 12 * ((g.nodes * size(g.arcs)) * size(g.arcs)) + 24 * size(g.arcs); }]
 {
@@ -754,7 +754,7 @@ EOF_NEG4
 # ---------------------------------------------------------------------------
 NEG5_FILE="$WORK_TMP/neg_false_zero_steps_empty.tersus"
 cat "$LIB_FILE" - > "$NEG5_FILE" <<'EOF_NEG5'
-fn badZeroStepsOnEmpty() -> Int
+fn badZeroStepsOnEmpty() -> I64
     [{ }]
     [{ }]
 {

@@ -68,7 +68,7 @@ and unique within a file. Neither part may contain ASCII control characters.
 Reordering corpus cases changes shard assignments but not IDs.
 
 Discovery validates every fixture before selection, even with `--list` or
-`--exact`. An error substring must be specific (`expected Int, got Bool`,
+`--exact`. An error substring must be specific (`expected I64, got Bool`,
 not just `Type error`). Two fixtures cannot claim the same snapshot, even
 if it does not exist yet. For example, a block at `guide.md:8` and a file
 named `guide.md:8.tersus` would both write `guide.md:8.stderr`.
@@ -205,7 +205,7 @@ blob. Return values print as follows:
 
 | value | printed |
 |---|---|
-| `Int` | the decimal digits (`42`) |
+| `I64` | the decimal digits (`42`) |
 | `Bool` | `true` / `false` |
 | list | `[1, 2, 3]` |
 | struct with fields | `Name { f: 1, g: true }` (no type arguments) |

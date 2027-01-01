@@ -10,12 +10,12 @@ import tempfile
 
 
 LOOPS = '''\
-fn direct(n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return = 17; }] {
+fn direct(n: I64) -> I64 [{ affirm n >= 0; }] [{ affirm return = 17; }] {
     i = n;
     while i > 0 shrinks i { i = i - 1; if i = 2 { break; }; };
     return 17;
 };
-fn nested<..T>(xs: &..T) -> Int {
+fn nested<..T>(xs: &..T) -> I64 {
     s = 0;
     for p in 0..size(xs) [{ affirm p >= 0; }] {
         for q in 0..size(xs) {
@@ -35,12 +35,12 @@ return direct(6) +| nested(1, true) +| nested();
 COROUTINE = '''\
 import std::future::future { ready };
 import std::async::block { blockOn };
-async fn copied(n: Int) -> Int ~ {
+async fn copied(n: I64) -> I64 ~ {
     i = n;
     while i > 0 shrinks i { i = i - 1; };
     return i;
 };
-async fn dispatched(n: Int) -> Int ~ {
+async fn dispatched(n: I64) -> I64 ~ {
     i = 0;
     while i < n [{ affirm i >= 0; }] ~ { i = await ready(i +| 1); };
     return i;
@@ -131,16 +131,16 @@ def check_backend_readback(binary, repo, directory, exact):
     typed = subprocess.run([*cli, '--no-prelude', 'mir', '--ghost-data', directory / 'loops.tersus'],
                            env=env, capture_output=True, check=True, text=True)
     assert '[PROF:E0] link_merge:' in typed.stderr and '[PROF] link_parse:' not in typed.stderr, typed.stderr
-    check_exits(typed.stdout, 'nested[Int, Bool]', 4, exact)
+    check_exits(typed.stdout, 'nested[I64, Bool]', 4, exact)
 
     framed = subprocess.run([*cli, '--no-prelude', 'mir', '--ghost-data', directory / 'loops.tersus'],
                             env=env | {'TERSUS_INPROC_WORKERS': '0'}, capture_output=True, check=True, text=True)
     assert '[PROF] link_parse:' in framed.stderr, framed.stderr
-    check_exits(framed.stdout, 'nested[Int, Bool]', 4, exact)
+    check_exits(framed.stdout, 'nested[I64, Bool]', 4, exact)
     framed_mir = framed.stdout
     # Exercise both valid unavailable spellings at the boundary. Only the inert
     # annotations in a copy of the compiler's linked MIR change; no frame is encoded from it.
-    lines = fn_rows(framed_mir, 'nested[Int, Bool]').splitlines()
+    lines = fn_rows(framed_mir, 'nested[I64, Bool]').splitlines()
     rows = [line for line in lines if line.startswith('loop ')]
     for row, state in zip(rows, ('pruned', 'absorbed')):
         framed_mir = framed_mir.replace(row, re.sub(r' exit \d+ ', f' exit {state} ', row), 1)
@@ -176,7 +176,7 @@ def main():
         original = check_exits(lowered, 'direct', 1)
         assert check_exits(linked, 'direct', 1) == original
         generic = check_exits(linked, 'nested', 4)
-        copies = check_exits(linked, 'nested[Int, Bool]', 4)
+        copies = check_exits(linked, 'nested[I64, Bool]', 4)
         assert len({exit for _, _, exit in copies}) == 4
         assert {header for header, _, _ in generic}.isdisjoint(header for header, _, _ in copies)
         check_exits(linked, 'nested[]', 0)

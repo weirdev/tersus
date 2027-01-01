@@ -20,7 +20,7 @@ root = Path(sys.argv[1])
 copy = root / "copier"
 source, target = root / "source", root / "target"
 for size in (0, 1, 65536, 65537, 2 * 65536, 5 * 65536 + 257):
-    # Include all Byte values and vary each chunk's starting byte.
+    # Include all U8 values and vary each chunk's starting byte.
     data = bytes((i * 17 + i // 65536) % 256 for i in range(size))
     source.write_bytes(data)
     copied = subprocess.run([copy, source, target], check=True, capture_output=True, timeout=30)
@@ -30,7 +30,7 @@ for size in (0, 1, 65536, 65537, 2 * 65536, 5 * 65536 + 257):
 
 os.link(source, target)
 refused = subprocess.run([copy, source, target], check=True, capture_output=True, timeout=30)
-# Tersus prints the entry point's Int return value; it is not the OS exit status.
+# Tersus prints the entry point's I64 return value; it is not the OS exit status.
 assert refused.stdout == b"async copy failed\n1\n" and not refused.stderr, refused
 assert source.read_bytes() == data == target.read_bytes()
 print("ASYNC_FILE_COPY_CLI_OK (6 sizes, hard-link overwrite refused)")

@@ -32,7 +32,7 @@ y = head([3, 6]);
 affirm y = 3;
 ```
 
-`&List<Int>` lets `head` read the list without taking ownership. Use `&mut` to update a caller's value, and describe the change with `writes` and `old(...)` (see [updating through a reference](LANGUAGE.md#updating-through-a-reference)). Take a value by ownership when the function needs to keep or consume it. Clone only when two independent runtime values are needed.
+`&List<I64>` lets `head` read the list without taking ownership. Use `&mut` to update a caller's value, and describe the change with `writes` and `old(...)` (see [updating through a reference](LANGUAGE.md#updating-through-a-reference)). Take a value by ownership when the function needs to keep or consume it. Clone only when two independent runtime values are needed.
 
 ## Prove what a write leaves alone
 

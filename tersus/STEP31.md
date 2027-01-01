@@ -147,7 +147,7 @@ when master has moved on, since the newer commit's own run adopts its associatio
 - There are no generic enums (step 22), so no `Option` or `Result`: the emitter state holds an error flag and a message.
 - A map is not needed at first. The serializer can number the types and functions, and locals and blocks are numbered
   already, so a lookup is a list index.
-- Done and not a blocker: strings, `Byte`, standard input and output, arguments, files.
+- Done and not a blocker: strings, `U8`, standard input and output, arguments, files.
 
 ## Slices
 
@@ -173,7 +173,7 @@ Each slice is a PR, and nothing changes the default `build` until slice 8 adds a
      not an element of a list. The writer's functions are `~`; the parsers, which recurse on an index in the line, are not
      (`shrinks size(ts) - pos`). A parser that needs a position in the line and gives one after it is the shape that works: it asks for
      `0 <= pos < size(ts)`, promises `pos < return.pos <= size(ts)`, and a failure is `ok: false` with the position at the end of the line.
-   - An empty list `[]` as the argument of a generic function (`failed([], ts)`) is a `List<Int>` natively whatever the result is used for.
+   - An empty list `[]` as the argument of a generic function (`failed([], ts)`) is a `List<I64>` natively whatever the result is used for.
      The checker accepts it and the verifier of the native code refuses it (`is ill typed`); a function that returns the empty list
      gives it its type. Documented in LANGUAGE.md, not fixed: the type is not kept in the expression.
    - List literals now accept string, record and arbitrary element expressions; these tables no longer require `push` chains.

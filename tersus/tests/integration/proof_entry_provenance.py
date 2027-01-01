@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def function(name):
-    return f"fn {name}(x: Int) -> Int ~ {{\n  affirm x === x;\n  return x;\n}};\n"
+    return f"fn {name}(x: I64) -> I64 ~ {{\n  affirm x === x;\n  return x;\n}};\n"
 
 
 class EntryProvenanceTest(unittest.TestCase):
@@ -57,7 +57,7 @@ class EntryProvenanceTest(unittest.TestCase):
             self.assertEqual(result["status"], "unmapped", result)
             self.assertEqual(result["sites"], [])
 
-            crowded = "fn fromSibling(x: Int) -> Int ~ {\n  " + "affirm x === x; " * 65 + "\n  return x;\n};\n"
+            crowded = "fn fromSibling(x: I64) -> I64 ~ {\n  " + "affirm x === x; " * 65 + "\n  return x;\n};\n"
             sibling.write_text(crowded)
             self.assert_entry_site(entry, "fromEntry", "example", "main", at="2")
 
@@ -65,8 +65,8 @@ class EntryProvenanceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="tersus-proof-method-") as tmp:
             entry = Path(tmp) / "method.tersus"
             entry.write_text(
-                "struct Counter { value: Int };\nimpl Counter {\n"
-                "  fn inspect(self: &Self) -> Int ~ {\n"
+                "struct Counter { value: I64 };\nimpl Counter {\n"
+                "  fn inspect(self: &Self) -> I64 ~ {\n"
                 "    affirm 1 === 1;\n    return self.value;\n  };\n};\nreturn 0;\n"
             )
             result = subprocess.run(

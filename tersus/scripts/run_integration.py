@@ -48,7 +48,7 @@ def manifest(compiler):
         if checked:
             argv.append('--freestanding-checked')
         argv.extend(['run', f'tests/integration/{name}.tersus', *args])
-        # `run` prints a normal Int return; rtEntryFinish exits with it instead.
+        # `run` prints a normal I64 return; rtEntryFinish exits with it instead.
         return Suite(
             name + (':checked' if checked else ':fast'),
             argv,

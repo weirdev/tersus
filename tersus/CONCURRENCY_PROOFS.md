@@ -30,9 +30,9 @@ Lift the `Block<T>`-only restriction on `ghost` (`LANGUAGE.md`, Addresses and pe
 ### Before
 ```tersus
 // Today: `ghost` is only valid on Block<T>, so a linear capability token has runtime cost.
-linear struct Held { maxLevel: Int };
+linear struct Held { maxLevel: I64 };
 
-fn enterLevel(h: Held, nextLevel: Int) -> Held
+fn enterLevel(h: Held, nextLevel: I64) -> Held
     [{ affirm nextLevel > h.maxLevel; }]
     [{ affirm return.maxLevel = nextLevel; }]
 {
@@ -42,11 +42,11 @@ fn enterLevel(h: Held, nextLevel: Int) -> Held
 
 ### After Phase 1
 ```tersus
-ghost linear struct Held { maxLevel: Int };
+ghost linear struct Held { maxLevel: I64 };
 
 // Zero runtime bytes and zero runtime instructions: `Held` is checked by MirMoves
 // (must be used once along every path) and by the validator, then erased by mir_erase.
-fn enterLevel(ghost held: Held, nextLevel: Int) -> ghost Held
+fn enterLevel(ghost held: Held, nextLevel: I64) -> ghost Held
     [{ affirm nextLevel > held.maxLevel; }]
     [{ affirm return.maxLevel = nextLevel; }]
 {
@@ -100,7 +100,7 @@ just the `--std-root` mount. It compares against a compiled copy of the audited
 source, so the frontend does not need a separate copy of SHA-256. If the file
 changes, review both pairing paths and run `python3 scripts/update_raw_task_source.py`.
 Use `Thread::spawn` and join
-its typed handle to carry borrowed data until join. The separate `fn(Int)` OS
+its typed handle to carry borrowed data until join. The separate `fn(I64)` OS
 thread entry point is outside this guarantee. A failed OS launch drops the
 moved closure, frees the job and result slot, and yields `(0, null)`:
 `Thread::spawn` then traps with status 103, `Thread::trySpawn` returns a handle
@@ -118,7 +118,7 @@ t2 = Thread::spawn(|| maxVal(b));
 
 ### After Phase 2
 ```tersus
-// Two threads concurrently read the same aliased Addr<Int> via fractional Block shares.
+// Two threads concurrently read the same aliased Addr<I64> via fractional Block shares.
 // Any attempt to call Addr::write inside either thread fails validation:
 //   Could not prove: frac(b) = full(b)
 (p, ghost blk) = Addr::alloc(n);
@@ -142,8 +142,8 @@ ghost fullBlk = Addr::write(p, 0, s + m, fullBlk);     // exclusive write proved
 Prove **no data races** on shared mutable state, **preservation of shared invariants** across critical sections, and **no lock-cycle deadlock**.
 
 ### Changes
-- `lib/std/sync/`: Add `Mutex<T>` (holding a runtime lock word, `Addr<T>`, and a `level: Int`) and `RwLock<T>`, plus `linear struct Guard<T>` (must be unlocked on every path).
-- Per-thread `ghost linear struct Held { maxLevel: Int }` (from Phase 1):
+- `lib/std/sync/`: Add `Mutex<T>` (holding a runtime lock word, `Addr<T>`, and a `level: I64`) and `RwLock<T>`, plus `linear struct Guard<T>` (must be unlocked on every path).
+- Per-thread `ghost linear struct Held { maxLevel: I64 }` (from Phase 1):
   - `Mutex::lock(m, ghost held)` requires `affirm m.level > held.maxLevel;`, returns `(Guard<T>, ghost Block<T>, ghost Held)` with `newHeld.maxLevel = m.level`, `frac(blk) = full(blk)`, and assumes `T`'s struct invariant on slot `0`.
   - `Mutex::unlock(guard, ghost blk, ghost held, prevLevel)` requires `T`'s struct invariant on slot `0` and `frac(blk) = full(blk)`, consumes `Guard<T>` and `Block<T>`, and restores `Held { maxLevel: prevLevel }`.
   - `RwLock::readLock` yields a fractional `Block<T>` (`0 < frac < full`); `RwLock::writeLock` yields `frac = full`.
@@ -157,13 +157,13 @@ Prove **no data races** on shared mutable state, **preservation of shared invari
 
 **After Phase 3**
 ```tersus
-struct Account { balance: Int } invariant [{ affirm balance >= 0; }];
+struct Account { balance: I64 } invariant [{ affirm balance >= 0; }];
 
 // Proves:
 //   1. No data race (writes require the Mutex's exclusive ghost Block<Account>)
 //   2. Balance invariant holds at every unlock
 //   3. No lock-cycle deadlock (strictly increasing level order + linear Guard + termination)
-fn transfer(a: &Mutex<Account>, b: &Mutex<Account>, amount: Int, ghost held: Held) -> ghost Held
+fn transfer(a: &Mutex<Account>, b: &Mutex<Account>, amount: I64, ghost held: Held) -> ghost Held
     [{ affirm amount >= 0; affirm a.level > held.maxLevel; affirm b.level > a.level; }]
     [{ affirm return.maxLevel = held.maxLevel; }]
 {
@@ -191,7 +191,7 @@ fn transfer(a: &Mutex<Account>, b: &Mutex<Account>, amount: Int, ghost held: Hel
 Extend deadlock freedom to blocking synchronization (`Channel<T>`, `CondVar`) so a waiting thread is proved never to block forever because another thread forgot to send or signal, or because two threads wait on each other in a cycle.
 
 ### Changes
-- `lib/std/sync/`: Add `Channel<T>` (carrying `level: Int`) and `ghost linear struct MustSend<T> { ch: Int, level: Int }` (following Chalice / Leino–Müller wait-order obligations).
+- `lib/std/sync/`: Add `Channel<T>` (carrying `level: I64`) and `ghost linear struct MustSend<T> { ch: I64, level: I64 }` (following Chalice / Leino–Müller wait-order obligations).
 - Obligation discipline:
   - Creating a oneshot channel (or reserving a send) yields `(Sender<T>, Receiver<T>, ghost MustSend<T>)`.
   - `Sender::send(tx, val, ghost obl)` consumes `MustSend<T>`. Linearity forces every code path — including error/early-return paths — to discharge `MustSend<T>` (or pass it on to another terminating thread), and termination (no `~`) guarantees discharge in finite steps.
@@ -206,7 +206,7 @@ Extend deadlock freedom to blocking synchronization (`Channel<T>`, `CondVar`) so
 
 ### After Phase 4
 ```tersus
-fn worker(tx: Sender<Int>, x: Int, ghost obl: MustSend<Int>) -> Int
+fn worker(tx: Sender<I64>, x: I64, ghost obl: MustSend<I64>) -> I64
     [{ affirm obl.ch = tx.id(); }]
     [{ }] // no `~`: must terminate, so `obl` must be sent in finite steps
 {
@@ -220,7 +220,7 @@ fn worker(tx: Sender<Int>, x: Int, ghost obl: MustSend<Int>) -> Int
     return 1;
 };
 
-fn coordinator(x: Int, ghost held: Held) -> (Int, ghost Held)
+fn coordinator(x: I64, ghost held: Held) -> (I64, ghost Held)
     [{ }]
     [{ affirm return.1.maxLevel = held.maxLevel; }]
 {
@@ -256,14 +256,14 @@ Validate **lock-free algorithms** (atomics/CAS without locks) and **protocol tem
 
 ### After Phase 5
 ```tersus
-// Lock-free one-shot handoff: 0 = Empty, 1 = Ready (invariant holds Block<Int>), 2 = Taken
+// Lock-free one-shot handoff: 0 = Empty, 1 = Ready (invariant holds Block<I64>), 2 = Taken
 pred handoffStep(old, new) [{
     affirm old <= new;
     affirm new <= 2;
     affirm old = 0 => new <= 1;
 }];
 
-atomic_invariant HandoffInv(state: Int, p: Addr<Int>, ghost slot: Option<Block<Int>>) {
+atomic_invariant HandoffInv(state: I64, p: Addr<I64>, ghost slot: Option<Block<I64>>) {
     invariant [{
         affirm state >= 0; affirm state <= 2;
         affirm state = 1 => slot is Option::Some;
@@ -273,8 +273,8 @@ atomic_invariant HandoffInv(state: Int, p: Addr<Int>, ghost slot: Option<Block<I
     step [{ affirm handoffStep(old, new); }];
 };
 
-// Producer writes privately, then atomically publishes value + ghost Block<Int>
-fn publish(flag: &Atomic<Int, HandoffInv>, p: Addr<Int>, val: Int, ghost blk: Block<Int>) -> Int
+// Producer writes privately, then atomically publishes value + ghost Block<I64>
+fn publish(flag: &Atomic<I64, HandoffInv>, p: Addr<I64>, val: I64, ghost blk: Block<I64>) -> I64
     [{ affirm base(blk) = p; affirm cap(blk) = 1; affirm frac(blk) = full(blk); }]
     [{ }]
 {
@@ -284,8 +284,8 @@ fn publish(flag: &Atomic<Int, HandoffInv>, p: Addr<Int>, val: Int, ghost blk: Bl
     return 0;
 };
 
-// Consumer atomically transitions 1 -> 2 and receives the exclusive ghost Block<Int>
-fn tryTake(flag: &Atomic<Int, HandoffInv>, p: Addr<Int>) -> Option<Int> [{ }] [{ }] {
+// Consumer atomically transitions 1 -> 2 and receives the exclusive ghost Block<I64>
+fn tryTake(flag: &Atomic<I64, HandoffInv>, p: Addr<I64>) -> Option<I64> [{ }] [{ }] {
     res = flag.cas(1, 2, ghost Option::None);
     match res {
         Option::Some { v: ghost blk } => {
@@ -318,6 +318,6 @@ Phases 1–4 require almost no new solver theory: they reuse `MirMoves` linearit
 - **Phase 1 (General `ghost` types and ghost functions)**: **Done** — `ghost struct`, `ghost linear struct`, `ghost enum`, `ghost linear enum`, `ghost fn` (top-level and `impl` methods), `ghost` parameters/returns/fields/tuples/locals/expressions, elaborator non-interference & purity checks, `MirMoves` linearity, cross-module interface export, and zero-runtime-cost erasure in `lib/mir/erase/erase.tersus` (`tests/corpus/ghost.tests`).
 - **Phase 2 (Fractional `Block<T>` permissions and cross-thread `Addr<T>` sharing)**: **Done** — `frac(b)`/`full(b)` ghost weights (`full(b) = 1073741824`), `Block::share(b, k)` / `Block::unshare(b1, b2)`, fractional preconditions (`Addr::get` requires `frac(b) > 0`; `Addr::write`/`take`/`dropValue`/`dropRange`/`resize`/`free`/`Block::cast` require `frac(b) = full(b)`), `whole(b)` expanded to include `frac(b) = full(b)`, `lib/mir/erase/` zero-cost erasure of all fractional ops, and `ReadSlice<E>` in `lib/std/thread/thread.tersus` (`tests/corpus/fractional.tests`).
 - **Phase 3 (Lock-ordered `Mutex<T>` / `RwLock<T>` with ghost invariants)**: **Done** — `std::sync::ordered` (`ghost linear struct Held`, `ghost struct LevelTag`, `OrderedMutex<T>` backed by `MutexCore<T>`, linear `OrderedMutexGuard<T>`, `@sharesInner OrderedRwLock<T>` backed by `RwCore<T>`, linear `OrderedReadGuard<T>` / `OrderedWriteGuard<T>`) enforcing strictly increasing lock levels, LIFO guard release, protected struct invariants, non-`Copy` guard accessors (`set`/`replace`/`withGuard`/`writeSet`/`writeReplace`/`withReadGuard`/`withWriteGuard`/`intoInner`), live-guard `Drop`/`intoInner` trap guards and `stateAddr` ownership checks, `@sharesInner` `!Sync` enforcement on `OrderedRwLock<T>`, and zero assumptions / zero runtime cost for `Held`/`LevelTag` (`tests/corpus/lock_order.tests`, `tests/corpus/sync.tests`). `std::sync::locks` also provides unboxed `LazyLock<T, F>` over `OnceCell<T>` + `MutexCore<Option<F>>` (`new`/`withBackend`/`isInitialized`/`withRef`/`get`/`intoInner`, running `F` at most once outside locks with Release–Acquire publication before reading/cloning, inheriting `OnceCell<T>`'s `@sharesInner` for `T` while keeping owned `!Sync` captures in `F` `Send`).
-- **Phase 4 (Linear ghost obligations for channels and condition variables)**: **Done** — `std::sync::obligations` (`ghost linear struct OblDebt`, `ghost linear struct MustSend<T>`, `ghost linear struct MustSignal`, `@sharesInner OblOneshot<T>` backed by `RwCore<OnceValue<T>>` + `AtomicU32` with no placeholder or `T: Copy` bound, terminating `send`, `recv`/`withRecv`, and `pub chId: Int`; `OblCondVar`) enforcing Chalice wait-order (`self.level > held.maxLevel` / `guard.prev.value` and `debt.pending > 0 => self.level < debt.minLevel`) and linear obligation discharge on every code path with zero assumptions and zero runtime cost for ghost obligations (`tests/corpus/obligations.tests`).
-- **Phase 5 (Atomic state-transition invariants and ghost protocols)**: **Done** — `atomic_invariant Name(state: Int, ..., [ghost ...]) { invariant [{ ... }]; [monotonic] step [{ ... }]; };` and single-operation opening (each `load`/`cas`/`observe`/`loadAfter` call on the handle; the zero-binder `atomic(a) { op }` wrapper is retired) backed by internal-only erased ghost MIR ops (`atomicGhostDeposit`/`atomicGhostSwap`/`atomicGhostRead`), verifying inductive `□ Inv` safety, monotonic rely-stability (`monoName`, `observe`, `loadAfter`), bounded progress (`shrinks`), and zero-assumption lock-free `Block<T>` ownership transfer across OS threads (`tests/corpus/atomic_invariant.tests`, `examples/verified_ledger.tersus`).
+- **Phase 4 (Linear ghost obligations for channels and condition variables)**: **Done** — `std::sync::obligations` (`ghost linear struct OblDebt`, `ghost linear struct MustSend<T>`, `ghost linear struct MustSignal`, `@sharesInner OblOneshot<T>` backed by `RwCore<OnceValue<T>>` + `AtomicU32` with no placeholder or `T: Copy` bound, terminating `send`, `recv`/`withRecv`, and `pub chId: I64`; `OblCondVar`) enforcing Chalice wait-order (`self.level > held.maxLevel` / `guard.prev.value` and `debt.pending > 0 => self.level < debt.minLevel`) and linear obligation discharge on every code path with zero assumptions and zero runtime cost for ghost obligations (`tests/corpus/obligations.tests`).
+- **Phase 5 (Atomic state-transition invariants and ghost protocols)**: **Done** — `atomic_invariant Name(state: I64, ..., [ghost ...]) { invariant [{ ... }]; [monotonic] step [{ ... }]; };` and single-operation opening (each `load`/`cas`/`observe`/`loadAfter` call on the handle; the zero-binder `atomic(a) { op }` wrapper is retired) backed by internal-only erased ghost MIR ops (`atomicGhostDeposit`/`atomicGhostSwap`/`atomicGhostRead`), verifying inductive `□ Inv` safety, monotonic rely-stability (`monoName`, `observe`, `loadAfter`), bounded progress (`shrinks`), and zero-assumption lock-free `Block<T>` ownership transfer across OS threads (`tests/corpus/atomic_invariant.tests`, `examples/verified_ledger.tersus`).
 - **Async concurrency stdlib (`std::async`)**: **Done** — `std::async::{waiter,combinators,locks,channel,ordered,obligations}` (PRs #414, #417, #418, #419) brings refcounted async locks, bounded MPMC / oneshot channels, cooperative `yieldNow`/`join2`/`select2`, lock-ordered `AsyncOrderedMutex`/`AsyncOrderedRwLock` (linear `pollStep`/`takeGuard`/`cancel`/`wait` reusing `Held`), and Chalice wait-ordered `AsyncOblOneshot`/`AsyncOblNotify`/`AsyncOblCondVar` (reusing `OblDebt`/`MustSend`/`MustSignal`, with lock-free terminating `send` and `Future<T>` `recv`/`wait`) to `std::task`/`std::future` with zero assumptions (`tests/corpus/async_{core,locks,channel,proofs}.tests`, `examples/async_verified_ledger.tersus`).

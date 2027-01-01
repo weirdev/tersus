@@ -11,8 +11,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 META = b'tersus-emit 1 hosted 0\n'
 FLAGS = ('-ffreestanding', '-fno-builtin', '-Wno-override-module')
-PURE = '''struct Payload { n: Int };
-impl Drop for Payload { fn drop(self: Self) -> Int { return 0; }; };
+PURE = '''struct Payload { n: I64 };
+impl Drop for Payload { fn drop(self: Self) -> I64 { return 0; }; };
 impl Clone for Payload {
     @noinline
     fn clone(self: &Self) -> Self [{ }] [{ affirm return === self; }] {
@@ -23,8 +23,8 @@ x = Payload { n: 3 };
 y = clone(x);
 return y.n;
 '''
-EFFECT = '''struct Marker { c: Byte };
-impl Drop for Marker { fn drop(self: Self) -> Int { writeByte(self.c); return 0; }; };
+EFFECT = '''struct Marker { c: U8 };
+impl Drop for Marker { fn drop(self: Self) -> I64 { writeByte(self.c); return 0; }; };
 impl Clone for Marker {
     fn clone(self: &Self) -> Self [{ }] [{ affirm return === self; }] {
         writeByte(67u8);
@@ -36,12 +36,12 @@ b = clone(a);
 c = Marker { c: 66u8 };
 return 3;
 '''
-PACK = '''fn make(n: Int) -> Closure<fn() -> Int> { return move fn(&self) -> Int => n; };
+PACK = '''fn make(n: I64) -> Closure<fn() -> I64> { return move fn(&self) -> I64 => n; };
 f = make(41);
 return f();
 '''
 NONRETURN = '''@noinline
-fn spin(n: Int) -> Int ~ { while n > 0 ~ { }; return 0; };
+fn spin(n: I64) -> I64 ~ { while n > 0 ~ { }; return 0; };
 return spin(3);
 '''
 
@@ -190,13 +190,13 @@ def exercise(tersus, clang, root, *, extra_cases=()):
     compare('nonreturn', NONRETURN.encode(), b'', nonreturn=True)
     compare('borrow-noop', b'return 42;\n', b'42\n', borrow_work=(1, 0, 0, 0))
     # Signature changes alone unlock the next caller, even with no Move rewrites.
-    cascade = b'''struct Row { a: Int, b: Int, c: Int, d: Int };
+    cascade = b'''struct Row { a: I64, b: I64, c: I64, d: I64 };
 @noinline
-fn leaf(x: Row) -> Int { return x.a; };
+fn leaf(x: Row) -> I64 { return x.a; };
 @noinline
-fn relay(x: Row) -> Int { return leaf(x); };
+fn relay(x: Row) -> I64 { return leaf(x); };
 @noinline
-fn outer(x: Row) -> Int { return relay(x); };
+fn outer(x: Row) -> I64 { return relay(x); };
 return outer(Row { a: 42, b: 0, c: 0, d: 0 });
 '''
     optimized, plain = compare('borrow-cascade', cascade, b'42\n', borrow_work=(3, 3, 3, 0))
@@ -208,7 +208,7 @@ return outer(Row { a: 42, b: 0, c: 0, d: 0 });
     # Borrow promotion must leave it there even when CFG cleanup has coalesced the return.
     drop_src = root / 'borrow-drop-cascade.tersus'
     row, sep, body = cascade.partition(b'\n')
-    drop_src.write_bytes(row + sep + b'impl Drop for Row { fn drop(self: Self) -> Int { return 0; }; };\n' + body)
+    drop_src.write_bytes(row + sep + b'impl Drop for Row { fn drop(self: Self) -> I64 { return 0; }; };\n' + body)
     owned = succeed([tersus, 'owned', drop_src], env=env)
     read = b'assign 0 readfield copy 1 "Row" "a"\n'
     chain = read + b'goto 2\nblock 1\nreturn\nblock 2\ndrop 1\ngoto 1\nend\n'
@@ -227,25 +227,25 @@ return outer(Row { a: 42, b: 0, c: 0, d: 0 });
     req.write_bytes(b'pass verify\n' + result.stdout)
     succeed([tersus, 'replay-pass', 'em', req], env=env)
 
-    temporary = b'''struct Probe { n: Int };
-impl Drop for Probe { fn drop(self: Self) -> Int %s { %s }; };
+    temporary = b'''struct Probe { n: I64 };
+impl Drop for Probe { fn drop(self: Self) -> I64 %s { %s }; };
 x = (Probe { n: 3 }).n;
 writeByte(66u8);
 %s
 return x;
 '''
-    boom = b'import std::io { stdout, Write };\n@noinline\nfn boom(n: Int) -> Int ~ { out = stdout(); flushed = out.flush(); return intrinsic::trap(n); };\n'
+    boom = b'import std::io { stdout, Write };\n@noinline\nfn boom(n: I64) -> I64 ~ { out = stdout(); flushed = out.flush(); return intrinsic::trap(n); };\n'
     compare('early-drop-overflow', boom + temporary % (b'~', b'return boom(self.n);', b''),
             b'', trap=True, trap_stdout=b'B')
-    nested = boom + b'''struct Inner { n: Int };
-impl Drop for Inner { fn drop(self: Self) -> Int ~ { return boom(self.n); }; };
-struct Outer { x: Int, inner: Inner };
+    nested = boom + b'''struct Inner { n: I64 };
+impl Drop for Inner { fn drop(self: Self) -> I64 ~ { return boom(self.n); }; };
+struct Outer { x: I64, inner: Inner };
 x = (Outer { x: 42, inner: Inner { n: 3 } }).x;
 writeByte(66u8);
 return x;
 '''
     compare('early-drop-nested', nested, b'', trap=True, trap_stdout=b'B')
-    spin = b'import std::io { stdout, Write };\n@noinline\nfn spin(n: Int) -> Int ~ { while n > 0 ~ { }; return 0; };\n'
+    spin = b'import std::io { stdout, Write };\n@noinline\nfn spin(n: I64) -> I64 ~ { while n > 0 ~ { }; return 0; };\n'
     compare('early-drop-nonreturn', spin + temporary % (b'~', b'return spin(self.n);', b'out = stdout(); flushed = out.flush();'),
             b'B', nonreturn=True)
     compare('early-drop-io', temporary % (b'', b'writeByte(68u8); return 0;', b''), b'BD3\n')
@@ -259,14 +259,14 @@ return x;
 
     compare('early-drop-trivial', temporary % (b'', b'return 0;', b''), b'B3\n', check_ir=drop_moved)
 
-    literal = b'''struct Wrapped { items: List<Int> };
+    literal = b'''struct Wrapped { items: List<I64> };
 %s
 w = Wrapped { items: [10, 20, 30] };
 writeByte(66u8);
 return size(w.items);
 '''
     bomb = boom
-    destructor = b'impl Drop for Wrapped { fn drop(self: Self) -> Int ~ { return boom(size(self.items)); }; };'
+    destructor = b'impl Drop for Wrapped { fn drop(self: Self) -> I64 ~ { return boom(size(self.items)); }; };'
     compare('literal-custom-drop', bomb + literal % destructor, b'', trap=True, trap_stdout=b'B')
     optimized, plain = compare('literal-storage-only', literal % b'', b'B3\n')
     alloc = b'call ptr @tersus_addr_alloc(i64 3, i64 8)'
@@ -279,7 +279,7 @@ return size(w.items);
     req = root / 'literal-storage-role.req'
     req.write_bytes(b'pass mono-ownership-verify\n' + captured.read_bytes().partition(b'\n')[2])
     owned = succeed([tersus, 'replay-pass', 'em', req, '-o', '-'], env=env)
-    owner = b'"std$core$types$List<Int>"'
+    owner = b'"std$core$types$List<I64>"'
     rename = {b'"addr"': b'"backing"', b'"len"': b'"used"', b'"cap"': b'"reserved"'}
 
     def renamed(line):
@@ -303,7 +303,7 @@ return size(w.items);
     role_main = optimize_owned(role_fixture)
     assert any(line.startswith(b'peek ') and b' listop staticList ' in line for line in role_main.splitlines())
     # The same registered role must refuse a destructor with a potentially trapping body.
-    drop = b'\nfunction "<std$core$types$List as std$core$ownership$Drop>::drop<Int>" '
+    drop = b'\nfunction "<std$core$types$List as std$core$ownership$Drop>::drop<I64>" '
     prefix, found, tail = role_fixture.partition(drop)
     body, end, rest = tail.partition(b'\nend\n')
     free = next(line for line in body.splitlines() if line.startswith(b'assign 0 listop addrFree '))
