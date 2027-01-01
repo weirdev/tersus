@@ -1,7 +1,16 @@
 import std::core::types { Option };
 
 import data::codec::codec { proofMirVersion, Token, Parsed };
-import data::defs::defs { DefEntry, defRecordAt, defFnIndexMap, defTypeIndexMap, defAllIndexMap };
+import data::defs::defs {
+    DefEntry,
+    DefKind,
+    LangItem,
+    defIsTraitMethodById,
+    defRecordAt,
+    defFnIndexMap,
+    defTypeIndexMap,
+    defAllIndexMap
+};
 import data::meta::meta { FnKind, FnMeta, defaultFnMeta, fnMetaAt, localKindFromWord };
 import data::reader::reader { parseAstLines };
 
@@ -108,6 +117,94 @@ fn ownedElemOk(ts: &List<Token>) -> Bool ~ {
 fn ownedOk(ts: &List<Token>) -> Bool ~ {
     return wordIs(ts, 0, "owned") && quotedAt(ts, 1) && !textStrAt(ts, 1).isEmpty() && factNamesOk(ts, 2);
 };
+// A condition describes a candidate on the generic declaration, never an instance selection.
+struct DropCondition { pub ownerDef: Int, pub providerDef: Int, pub hookDef: Int, pub slots: List<Int> };
+
+fn decodeDropCondition(p: &FullProgram, ts: &List<Token>) -> Option<DropCondition> ~ {
+    if !p.checked || size(ts) < 12 || !wordIs(ts, 9, "dropif") || numberAt(ts, 10) != size(ts) - 11 { return Option::None; };
+    facts = sliceTokens(ts, 0, 9);
+    if !ownedOk(&facts) || !textStrAt(ts, 2).isEmpty() || textStrAt(ts, 3).isEmpty() { return Option::None; };
+    owner = textStrAt(ts, 1);
+    provider = textStrAt(ts, 3);
+    hook = textStrAt(ts, 4);
+    oid = -1;
+    tid = -1;
+    fid = -1;
+    methodId = -1;
+    for i in 0..size(&p.defs) {
+        d = &get(p.defs, i);
+        if (*d).id != i { return Option::None; };
+        if owner.sameString(&(*d).canonicalName) {
+            if oid >= 0 || !(*d).isGeneric || (*d).isGhost || (*d).originDef >= 0 || ((*d).kind != DefKind::Struct && (*d).kind != DefKind::Enum) { return Option::None; };
+            oid = i;
+        };
+        isDrop = (*d).langItem is Option::Some && ((*d).langItem as Option::Some).value = LangItem::Drop;
+        if isDrop || provider.sameString(&(*d).canonicalName) {
+            if tid >= 0 || !isDrop || !provider.sameString(&(*d).canonicalName) || (*d).kind != DefKind::Trait || (*d).isGeneric || (*d).isGhost || (*d).originDef >= 0 { return Option::None; };
+            tid = i;
+        };
+        // A method may precede its provider in the definition table.
+        traitId = (*d).traitDef;
+        if (*d).kind = DefKind::TraitMethod && traitId >= 0 && traitId < size(&p.defs) {
+            li = get(&p.defs, traitId).langItem;
+            if li is Option::Some && (li as Option::Some).value = LangItem::Drop {
+                if methodId >= 0 { return Option::None; };
+                methodId = i;
+            };
+        };
+        if hook.sameString(&(*d).canonicalName) {
+            if fid >= 0 || (*d).kind != DefKind::TraitImpl || !(*d).isGeneric || (*d).isGhost || (*d).originDef >= 0 { return Option::None; };
+            fid = i;
+        };
+    };
+    if oid < 0 || oid >= size(&p.defs) || tid < 0 || fid < 0 || fid >= size(&p.defs) { return Option::None; };
+    f = &get(p.defs, fid);
+    if (*f).owner != oid || (*f).traitDef != tid { return Option::None; };
+    target = (*f).targetDef;
+    if target < 0 || target >= size(&p.defs) || target != methodId { return Option::None; };
+    method = &get(p.defs, target);
+    if (*method).kind != DefKind::TraitMethod || (*method).traitDef != tid || (*method).originDef >= 0 || (*method).isGhost || (*method).isGeneric { return Option::None; };
+    if !defIsTraitMethodById(&p.defs, fid, tid, String::fromStr("drop")) { return Option::None; };
+    for t in &p.types { if owner.sameString(&t.name) { return Option::None; }; };
+    for g in &p.ghostTypes { if owner.sameString(&g.name) { return Option::None; }; };
+    for g in &p.ghostFns { if hook.sameString(&g.name) { return Option::None; }; };
+    // The unconditional Copy, linear and Drop sets cannot also grant a family-wide rule.
+    if size(&p.trailer) < 3 { return Option::None; };
+    for k in 0..3 {
+        row = &get(p.trailer, k);
+        if size(row) < 2 { return Option::None; };
+        for j in 2..size(row) { if textStrAt(row, j).same(owner) { return Option::None; }; };
+    };
+    for g in &p.generics {
+        if owner.sameString(&g.name) {
+            kind = if get(&p.defs, oid).kind = DefKind::Enum { "genericenum" } else { "generic" };
+            if g.defId != oid || !wordIs(&g.tokens, 0, kind) || !textStrAt(&g.tokens, 1).same(owner) { return Option::None; };
+            arity = numberAt(&g.tokens, 2);
+            if arity < 1 || genericParamsEnd(&g.tokens, 2) < 0 { return Option::None; };
+            let binders: HashSet<String> = HashSet::new();
+            for k in 0..arity {
+                binder = textStrAt(&g.tokens, 3 +| 2 *| k);
+                if binder.isEmpty() || !binders.insertBorrowed(&binder) { return Option::None; };
+            };
+            prev = -1;
+            let slots: List<Int> = [];
+            for j in 11..size(ts) {
+                let Option::Some { value: i } = integerAt(ts, j) else { return Option::None; };
+                if i <= prev || i >= arity || !wordIs(&g.tokens, 4 +| 2 *| i, "type") { return Option::None; };
+                slots.push(i);
+                prev = i;
+            };
+            return Option::Some { value: DropCondition { ownerDef: oid, providerDef: tid, hookDef: fid, slots: slots } };
+        };
+    };
+    return Option::None;
+};
+
+fn hasExtendedOwnership(p: &FullProgram) -> Bool ~ {
+    for r in &p.ownership { if size(&r.tokens) != 9 { return true; }; };
+    return false;
+};
+
 fn badFull() -> Parsed<FullProgram> ~ { return Parsed<FullProgram> { out: Option::None, pos: 0 }; };
 fn recordAt(lines: &List<List<Token>>, i: Int) -> List<Token> ~ {
     if i < 0 || i >= size(lines) { return []; };
@@ -406,6 +503,13 @@ fn parseFull(lines: &List<List<Token>>, linkTransport: Bool) -> Parsed<FullProgr
     return parseFullFrom(lines, 0, linkTransport);
 };
 fn parseFullFrom(lines: &List<List<Token>>, start: Int, linkTransport: Bool) -> Parsed<FullProgram> ~ {
+    parsed = readFullMetadata(lines, start, linkTransport);
+    // The current passes would treat the candidate as an unconditional destructor.
+    if parsed.out is Option::Some && hasExtendedOwnership(&(parsed.out as Option::Some).value) { return badFull(); };
+    return parsed;
+};
+
+fn readFullMetadata(lines: &List<List<Token>>, start: Int, linkTransport: Bool) -> Parsed<FullProgram> ~ {
     bad = badFull();
     if start < 0 || start >= size(lines) { return bad; };
     header = get(lines, start);
@@ -470,7 +574,10 @@ fn parseFullFrom(lines: &List<List<Token>>, start: Int, linkTransport: Bool) -> 
                     program.checked = true;
                     owners = (count as Option::Some).value;
                 } else {
-                    if !program.checked || !ownedOk(&row) || size(program.ownership) >= owners { return bad; };
+                    if !program.checked || size(program.ownership) >= owners { return bad; };
+                    if size(row) > 9 {
+                        if !wordIs(&row, 9, "dropif") || row != raw { return bad; };
+                    } else if !ownedOk(&row) { return bad; };
                     program.ownership.push(FullRecord { name: textAt(&row, 1), defId: 0 - 1, tokens: row });
                 };
             } else if kind = 12 {
@@ -564,6 +671,9 @@ fn parseFullFrom(lines: &List<List<Token>>, start: Int, linkTransport: Bool) -> 
     program.arena = arena;
     roots = listItems(&program.arena, root);
     if !payloadsOk(&program, &roots) || !uniqueRecords(&program.types) || !uniqueRecords(&program.generics) || !uniqueRecords(&program.invariants) || !uniqueRecords(&program.bounded) || !uniqueRecords(&program.instances) || !uniqueRecords(&program.ownership) || !uniqueFunctions(&program.functions) { return bad; };
+    for r in &program.ownership {
+        if size(&r.tokens) > 9 && decodeDropCondition(&program, &r.tokens) is Option::None { return bad; };
+    };
     tables = []; for entries in &shared { tables.push(envTokens(entries)); };
     program.shared = tables;
     return Parsed<FullProgram> { out: Option::Some { value: mapProgramPayloads(program, &roots) }, pos: size(lines) };
