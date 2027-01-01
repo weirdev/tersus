@@ -147,6 +147,7 @@ import mir::encode::sequence {
 import mir::encode::sequencefacts { proofBuiltin };
 import mir::encode::specs { dynSingleSlotBlockClauses };
 import mir::encode::types {
+    BlanketScope,
     BlanketStubSpec,
     ProgramEnv,
     SharedEnvData,
@@ -1122,6 +1123,8 @@ fn proofSingleCalleePure(penv: &ProgramEnv, callee: &String) -> Bool
         affirm return === true => fnTableIndex(penv.functions, callee) >= 0;
         affirm return === true => HashSet::contains(penv.inputReaders, callee) === false;
         affirm return === true => HashSet::contains(penv.mutRefParamFns, callee) === false;
+        affirm return === true => HashSet::contains(penv.unprovedFns, callee) === false;
+        affirm HashSet::contains(penv.unprovedFns, callee) === true => return === false;
         affirm fnTableIndex(penv.functions, callee) < 0 => return === false;
         affirm HashSet::contains(penv.inputReaders, callee) === true => return === false;
         affirm HashSet::contains(penv.mutRefParamFns, callee) === true => return === false;
@@ -1131,6 +1134,7 @@ fn proofSingleCalleePure(penv: &ProgramEnv, callee: &String) -> Bool
 {
     if penv.inputReaders.contains(callee) { return false; };
     if penv.mutRefParamFns.contains(callee) { return false; };
+    if penv.unprovedFns.contains(callee) { return false; };
     fi = fnTableIndex(&penv.functions, callee);
     if fi < 0 || fi >= size(&penv.functions.items) { return false; };
     return proofFnInfoPure(penv, callee, &get(penv.functions.items, fi));
@@ -2969,27 +2973,27 @@ fn substTypeTokens(ty: &List<Token>, subst: &HashMap<String, List<Token>>, reqVa
     return Option::Some { value: out };
 };
 
-fn fieldTypeOfStructTokens(penv: &ProgramEnv, objTy: &List<Token>, fld: &String) -> Option<List<Token>> ~ {
+fn fieldTypeOfStructTokens(scope: &BlanketScope, objTy: &List<Token>, fld: &String) -> Option<List<Token>> ~ {
     uTy = unref(objTy);
     if !wordIs(&uTy, 0, "named") { return Option::None; };
     inst = instanceNameAt(&uTy, 0);
-    iIdx = penv.table.decls.lookupIndex(&inst);
+    iIdx = (*scope.table).decls.lookupIndex(&inst);
     if iIdx >= 0 {
-        d = penv.table.decls.valueRefAt(iIdx);
+        d = (*scope.table).decls.valueRefAt(iIdx);
         if (*d).isStruct { return fieldTypeLookup(&(*d).structFields, fld); };
         return Option::None;
     };
     base = textAt(&uTy, 1);
-    bIdx = penv.table.decls.lookupIndex(&base);
+    bIdx = (*scope.table).decls.lookupIndex(&base);
     if bIdx < 0 { return Option::None; };
-    d = penv.table.decls.valueRefAt(bIdx);
+    d = (*scope.table).decls.valueRefAt(bIdx);
     if !(*d).isStruct { return Option::None; };
     ftOpt = fieldTypeLookup(&(*d).structFields, fld);
     if ftOpt is Option::None { return Option::None; };
     ft = (ftOpt as Option::Some).value;
-    gpIdx = penv.aux.genericStructParams.lookupIndex(&base);
+    gpIdx = scope.structParams.lookupIndex(&base);
     if gpIdx < 0 { return Option::Some { value: ft }; };
-    gParams = penv.aux.genericStructParams.valueRefAt(gpIdx);
+    gParams = scope.structParams.valueRefAt(gpIdx);
     nArgs = numberAt(&uTy, 2);
     if nArgs < 0 { return Option::None; };
     let typeArgs: List<List<Token>> = [];
@@ -3012,16 +3016,16 @@ fn fieldTypeOfStructTokens(penv: &ProgramEnv, objTy: &List<Token>, fld: &String)
     return substTypeTokens(&ft, &gSubst, gParams);
 };
 
-fn inferCalleeProofTermType(penv: &ProgramEnv, callee: &FnInfo, id: Int, depth: Int) -> Option<List<Token>> ~ {
+fn inferCalleeProofTermType(scope: &BlanketScope, callee: &FnInfo, id: Int, depth: Int) -> Option<List<Token>> ~ {
     if depth > 32 { return Option::None; };
     let emptyExtra: List<AstNode> = [];
-    p = splitTermView(&penv.baseArena, &emptyExtra, id);
+    p = splitTermView(scope.arena, &emptyExtra, id);
     if p is PackTerm::Atom || p is PackTerm::Old {
         nId = 0 - 1;
         if p is PackTerm::Atom { nId = (p as PackTerm::Atom).n; }
         else if p is PackTerm::Old { nId = (p as PackTerm::Old).n; };
         if nId < 0 { return Option::None; };
-        nm = splitNameValue(&penv.baseArena, &emptyExtra, nId);
+        nm = splitNameValue(scope.arena, &emptyExtra, nId);
         if nm.eqStr("return") && callee.hasReturn {
             return Option::Some { value: unref(&callee.retType) };
         };
@@ -3038,7 +3042,7 @@ fn inferCalleeProofTermType(penv: &ProgramEnv, callee: &FnInfo, id: Int, depth: 
     };
     if p is PackTerm::TupleIndex {
         ti = p as PackTerm::TupleIndex;
-        tOpt = inferCalleeProofTermType(penv, callee, ti.target, depth + 1);
+        tOpt = inferCalleeProofTermType(scope, callee, ti.target, depth + 1);
         if tOpt is Option::None { return Option::None; };
         tTy = unref(&(tOpt as Option::Some).value);
         if !wordIs(&tTy, 0, "tuple") { return Option::None; };
@@ -3050,37 +3054,37 @@ fn inferCalleeProofTermType(penv: &ProgramEnv, callee: &FnInfo, id: Int, depth: 
     };
     if p is PackTerm::Call {
         call = p as PackTerm::Call;
-        args = splitTermItems(&penv.baseArena, &emptyExtra, call.xs);
-        sym = proofBuiltin(&penv.baseArena, &emptyExtra, call.f);
+        args = splitTermItems(scope.arena, &emptyExtra, call.xs);
+        sym = proofBuiltin(scope.arena, &emptyExtra, call.f);
         if sym.found {
             if sym.value is AstBuiltin::Primitive && ((sym.value as AstBuiltin::Primitive).op is AstPrim::Get) && size(&args) = 2 {
-                lOpt = inferCalleeProofTermType(penv, callee, get(&args, 0), depth + 1);
+                lOpt = inferCalleeProofTermType(scope, callee, get(&args, 0), depth + 1);
                 if lOpt is Option::None { return Option::None; };
                 lTy = unref(&(lOpt as Option::Some).value);
-                return listElement(&penv.storage, &lTy);
+                return listElement(scope.storage, &lTy);
             };
             if sym.value is AstBuiltin::Project && size(&args) = 1 {
-                fld = splitNameValue(&penv.baseArena, &emptyExtra, (sym.value as AstBuiltin::Project).f);
-                oOpt = inferCalleeProofTermType(penv, callee, get(&args, 0), depth + 1);
+                fld = splitNameValue(scope.arena, &emptyExtra, (sym.value as AstBuiltin::Project).f);
+                oOpt = inferCalleeProofTermType(scope, callee, get(&args, 0), depth + 1);
                 if oOpt is Option::None { return Option::None; };
-                return fieldTypeOfStructTokens(penv, &(oOpt as Option::Some).value, &fld);
+                return fieldTypeOfStructTokens(scope, &(oOpt as Option::Some).value, &fld);
             };
             if sym.value is AstBuiltin::FieldBuiltin && size(&args) = 1 {
-                fld = splitNameValue(&penv.baseArena, &emptyExtra, (sym.value as AstBuiltin::FieldBuiltin).n);
-                oOpt = inferCalleeProofTermType(penv, callee, get(&args, 0), depth + 1);
+                fld = splitNameValue(scope.arena, &emptyExtra, (sym.value as AstBuiltin::FieldBuiltin).n);
+                oOpt = inferCalleeProofTermType(scope, callee, get(&args, 0), depth + 1);
                 if oOpt is Option::None { return Option::None; };
-                return fieldTypeOfStructTokens(penv, &(oOpt as Option::Some).value, &fld);
+                return fieldTypeOfStructTokens(scope, &(oOpt as Option::Some).value, &fld);
             };
             return Option::None;
         };
-        head = splitTermView(&penv.baseArena, &emptyExtra, call.f);
+        head = splitTermView(scope.arena, &emptyExtra, call.f);
         if head is PackTerm::Atom {
-            hname = splitNameValue(&penv.baseArena, &emptyExtra, (head as PackTerm::Atom).n);
+            hname = splitNameValue(scope.arena, &emptyExtra, (head as PackTerm::Atom).n);
             if hname.eqStr("get") && size(&args) = 2 {
-                lOpt = inferCalleeProofTermType(penv, callee, get(&args, 0), depth + 1);
+                lOpt = inferCalleeProofTermType(scope, callee, get(&args, 0), depth + 1);
                 if lOpt is Option::None { return Option::None; };
                 lTy = unref(&(lOpt as Option::Some).value);
-                return listElement(&penv.storage, &lTy);
+                return listElement(scope.storage, &lTy);
             };
         };
         return Option::None;
@@ -3089,7 +3093,7 @@ fn inferCalleeProofTermType(penv: &ProgramEnv, callee: &FnInfo, id: Int, depth: 
 };
 
 fn matchBlanketStubArgs(
-    penv: &ProgramEnv,
+    scope: &BlanketScope,
     callee: &FnInfo,
     callSubst: &HashMap<String, List<Token>>,
     args: &List<Int>,
@@ -3101,7 +3105,7 @@ fn matchBlanketStubArgs(
     let blanketBinds: HashMap<String, List<Token>> = HashMap::new();
     for ai in 0..n {
         if ai >= size(patTys) { return false; };
-        aTyOpt = inferCalleeProofTermType(penv, callee, get(args, ai), 0);
+        aTyOpt = inferCalleeProofTermType(scope, callee, get(args, ai), 0);
         if aTyOpt is Option::None { return false; };
         subOpt = substTypeTokens(&(aTyOpt as Option::Some).value, callSubst, &callee.typeParams);
         if subOpt is Option::None { return false; };
@@ -3115,7 +3119,7 @@ fn matchBlanketStubArgs(
 };
 
 fn collectBlanketStubMatchesInTerm(
-    penv: &ProgramEnv,
+    scope: &BlanketScope,
     callee: &FnInfo,
     callSubst: &HashMap<String, List<Token>>,
     id: Int,
@@ -3125,50 +3129,50 @@ fn collectBlanketStubMatchesInTerm(
 ) -> Bool ~ {
     if depth > 48 { return false; };
     let emptyExtra: List<AstNode> = [];
-    p = splitTermView(&penv.baseArena, &emptyExtra, id);
+    p = splitTermView(scope.arena, &emptyExtra, id);
     if p is PackTerm::Atom || p is PackTerm::Bound || p is PackTerm::Old || p is PackTerm::Constant {
         return true;
     };
     if p is PackTerm::TupleIndex {
-        return collectBlanketStubMatchesInTerm(penv, callee, callSubst, (p as PackTerm::TupleIndex).target, seenStubs, failedStubs, depth + 1);
+        return collectBlanketStubMatchesInTerm(scope, callee, callSubst, (p as PackTerm::TupleIndex).target, seenStubs, failedStubs, depth + 1);
     };
     if p is PackTerm::Implies {
         im = p as PackTerm::Implies;
-        return collectBlanketStubMatchesInTerm(penv, callee, callSubst, im.lhs, seenStubs, failedStubs, depth + 1)
-            && collectBlanketStubMatchesInTerm(penv, callee, callSubst, im.rhs, seenStubs, failedStubs, depth + 1);
+        return collectBlanketStubMatchesInTerm(scope, callee, callSubst, im.lhs, seenStubs, failedStubs, depth + 1)
+            && collectBlanketStubMatchesInTerm(scope, callee, callSubst, im.rhs, seenStubs, failedStubs, depth + 1);
     };
     if p is PackTerm::Quantifier {
         q = p as PackTerm::Quantifier;
-        gs = splitTermItems(&penv.baseArena, &emptyExtra, q.gs);
+        gs = splitTermItems(scope.arena, &emptyExtra, q.gs);
         for g in &gs {
-            if !collectBlanketStubMatchesInTerm(penv, callee, callSubst, g, seenStubs, failedStubs, depth + 1) { return false; };
+            if !collectBlanketStubMatchesInTerm(scope, callee, callSubst, g, seenStubs, failedStubs, depth + 1) { return false; };
         };
-        return collectBlanketStubMatchesInTerm(penv, callee, callSubst, q.b, seenStubs, failedStubs, depth + 1);
+        return collectBlanketStubMatchesInTerm(scope, callee, callSubst, q.b, seenStubs, failedStubs, depth + 1);
     };
     if p is PackTerm::Call {
         call = p as PackTerm::Call;
-        args = splitTermItems(&penv.baseArena, &emptyExtra, call.xs);
+        args = splitTermItems(scope.arena, &emptyExtra, call.xs);
         for a in &args {
-            if !collectBlanketStubMatchesInTerm(penv, callee, callSubst, a, seenStubs, failedStubs, depth + 1) { return false; };
+            if !collectBlanketStubMatchesInTerm(scope, callee, callSubst, a, seenStubs, failedStubs, depth + 1) { return false; };
         };
-        sym = proofBuiltin(&penv.baseArena, &emptyExtra, call.f);
+        sym = proofBuiltin(scope.arena, &emptyExtra, call.f);
         if sym.found { return true; };
-        head = splitTermView(&penv.baseArena, &emptyExtra, call.f);
+        head = splitTermView(scope.arena, &emptyExtra, call.f);
         if !(head is PackTerm::Atom) { return true; };
-        hname = splitNameValue(&penv.baseArena, &emptyExtra, (head as PackTerm::Atom).n);
+        hname = splitNameValue(scope.arena, &emptyExtra, (head as PackTerm::Atom).n);
         target = clone(hname);
-        lu = splitEnvLookup(&penv.sharedData, &callee.env, &hname);
+        lu = splitEnvLookup(scope.shared, &callee.env, &hname);
         if lu.found && isFnConstTokens(&lu.value) {
             target = textAt(&lu.value, 2);
         } else {
-            ti = penv.instanceTargets.lookupIndex(&hname);
-            if ti >= 0 { target = clone(*penv.instanceTargets.valueRefAt(ti)); };
+            ti = scope.instances.lookupIndex(&hname);
+            if ti >= 0 { target = clone(*scope.instances.valueRefAt(ti)); };
         };
-        si = penv.aux.stubBlankets.lookupIndex(&target);
+        si = scope.stubs.lookupIndex(&target);
         if si >= 0 {
             (*seenStubs).insert(clone(target));
-            spec = penv.aux.stubBlankets.valueRefAt(si);
-            if !matchBlanketStubArgs(penv, callee, callSubst, &args, &(*spec).typeParams, &(*spec).paramTys) {
+            spec = scope.stubs.valueRefAt(si);
+            if !matchBlanketStubArgs(scope, callee, callSubst, &args, &(*spec).typeParams, &(*spec).paramTys) {
                 (*failedStubs).insert(target);
             };
         };
@@ -3178,7 +3182,7 @@ fn collectBlanketStubMatchesInTerm(
 };
 
 fn collectBlanketStubMatchesInContract(
-    penv: &ProgramEnv,
+    scope: &BlanketScope,
     callee: &FnInfo,
     callSubst: &HashMap<String, List<Token>>,
     nodeId: Int,
@@ -3187,17 +3191,17 @@ fn collectBlanketStubMatchesInContract(
 ) -> Bool ~ {
     if nodeId < 0 { return true; };
     let emptyExtra: List<AstNode> = [];
-    cls = contractClauses(&penv.baseArena, &emptyExtra, nodeId);
+    cls = contractClauses(scope.arena, &emptyExtra, nodeId);
     if !cls.ok { return false; };
     for cid in &cls.items {
-        if cid < 0 || cid >= size(&penv.baseArena) { return false; };
-        vn = splitNodeRef(&penv.baseArena, &emptyExtra, cid);
+        if cid < 0 || cid >= size(scope.arena) { return false; };
+        vn = splitNodeRef(scope.arena, &emptyExtra, cid);
         if !((*vn) is AstNode::Validation) { return false; };
         vv = ((*vn) as AstNode::Validation).value;
         if vv is AstValidation::ProofAssert {
-            if !collectBlanketStubMatchesInTerm(penv, callee, callSubst, (vv as AstValidation::ProofAssert).p, seenStubs, failedStubs, 0) { return false; };
+            if !collectBlanketStubMatchesInTerm(scope, callee, callSubst, (vv as AstValidation::ProofAssert).p, seenStubs, failedStubs, 0) { return false; };
         } else if vv is AstValidation::Assume {
-            if !collectBlanketStubMatchesInTerm(penv, callee, callSubst, (vv as AstValidation::Assume).p, seenStubs, failedStubs, 0) { return false; };
+            if !collectBlanketStubMatchesInTerm(scope, callee, callSubst, (vv as AstValidation::Assume).p, seenStubs, failedStubs, 0) { return false; };
         } else {
             return false;
         };
@@ -3217,18 +3221,10 @@ fn callerOperandType(caller: &FnInfo, argTok: &List<Token>) -> Option<List<Token
     return Option::None;
 };
 
-fn applyCallSiteBlanketStubs(
-    penv: &ProgramEnv,
-    caller: &FnInfo,
-    callee: &FnInfo,
-    args: &List<List<Token>>,
-    dest: Int,
-    env: SplitEnv
-) -> SplitEnv ~ {
-    if size(&caller.typeParams) = 0 || size(&callee.typeParams) = 0 || penv.aux.stubBlankets.size() = 0 {
-        return env;
-    };
-    if size(args) != size(&callee.params) { return env; };
+// The trait stubs in the contract of `callee` that stand for a blanket impl's function at this call.
+fn callSiteBlanketStubs(scope: &BlanketScope, caller: &FnInfo, callee: &FnInfo, args: &List<List<Token>>, dest: Int) -> List<String> ~ {
+    if size(&caller.typeParams) = 0 || size(&callee.typeParams) = 0 || scope.stubs.size() = 0 { return []; };
+    if size(args) != size(&callee.params) { return []; };
     let callSubst: HashMap<String, List<Token>> = HashMap::new();
     for i in 0..size(&callee.params) {
         if i < size(&callee.params) && i < size(args) {
@@ -3249,7 +3245,7 @@ fn applyCallSiteBlanketStubs(
                     pOff = refPrefixLen(&pTy, 0);
                 };
                 if !matchTypePattern(&pTy, pOff, size(&pTy), &aTy, aOff, size(&aTy), &callee.typeParams, &mut callSubst, 0) {
-                    return env;
+                    return [];
                 };
             };
         };
@@ -3259,31 +3255,58 @@ fn applyCallSiteBlanketStubs(
         if dTyOpt is Option::Some {
             dTy = (dTyOpt as Option::Some).value;
             if !matchTypePattern(&callee.retType, 0, size(&callee.retType), &dTy, 0, size(&dTy), &callee.typeParams, &mut callSubst, 0) {
-                return env;
+                return [];
             };
         };
     };
-    if callSubst.size() = 0 { return env; };
+    if callSubst.size() = 0 { return []; };
     let seenStubs: HashSet<String> = HashSet::new();
     let failedStubs: HashSet<String> = HashSet::new();
-    if !collectBlanketStubMatchesInContract(penv, callee, &callSubst, callee.requiresNode, &mut seenStubs, &mut failedStubs) {
-        return env;
+    if !collectBlanketStubMatchesInContract(scope, callee, &callSubst, callee.requiresNode, &mut seenStubs, &mut failedStubs) {
+        return [];
     };
-    if !collectBlanketStubMatchesInContract(penv, callee, &callSubst, callee.ensuresNode, &mut seenStubs, &mut failedStubs) {
-        return env;
+    if !collectBlanketStubMatchesInContract(scope, callee, &callSubst, callee.ensuresNode, &mut seenStubs, &mut failedStubs) {
+        return [];
     };
-    if seenStubs.size() = 0 { return env; };
-    let remapped: List<EnvEntry> = [];
+    let matched: List<String> = [];
     for si in 0..seenStubs.size() {
         if si < seenStubs.size() {
             stubName = seenStubs.elementRef(si);
-            if !failedStubs.contains(stubName) {
-                bi = penv.aux.stubBlankets.lookupIndex(stubName);
-                if bi >= 0 {
-                    bc = clone((*penv.aux.stubBlankets.valueRefAt(bi)).checkName);
-                    remapped.push(EnvEntry { name: clone(*stubName), value: [word(String::fromStr("const")), word(String::fromStr("fn")), name(bc)] });
-                };
-            };
+            if !failedStubs.contains(stubName) { matched.push(clone(*stubName)); };
+        };
+    };
+    return matched;
+};
+
+fn applyCallSiteBlanketStubs(
+    penv: &ProgramEnv,
+    caller: &FnInfo,
+    callee: &FnInfo,
+    args: &List<List<Token>>,
+    dest: Int,
+    env: SplitEnv
+) -> SplitEnv ~ {
+    stubs = callSiteBlanketStubs(
+        BlanketScope {
+            arena: &penv.baseArena,
+            shared: &penv.sharedData,
+            instances: &penv.instanceTargets,
+            storage: &penv.storage,
+            table: &penv.table,
+            structParams: &penv.aux.genericStructParams,
+            stubs: &penv.aux.stubBlankets
+        },
+        caller,
+        callee,
+        args,
+        dest
+    );
+    let remapped: List<EnvEntry> = [];
+    for stubName in &stubs {
+        bi = penv.aux.stubBlankets.lookupIndex(stubName);
+        if bi >= 0 {
+            bc = clone((*penv.aux.stubBlankets.valueRefAt(bi)).checkName);
+            remapped.push(EnvEntry { name: clone(stubName), value: [word(String::fromStr("const")), word(String::fromStr("fn")), name(bc)] });
         };
     };
     if size(&remapped) = 0 { return env; };

@@ -1,0 +1,328 @@
+import std::core::types { Option };
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+
+import data::ast::ast { AstExpression, AstNode, AstProof, AstRule };
+import data::codec::codec { Token };
+import data::meta::meta { FnKind, hasMirAttr, hasMirModelAttr, mirAttrArg };
+import data::reader::reader { nameValue, nodeRefs };
+
+import mir::analysis::fninfo {
+    FnInfo,
+    FnTable,
+    SplitEnv,
+    fnTableContains,
+    fnTableIndex,
+    isFnConstTokens,
+    splitEnvOf
+};
+import mir::analysis::rows { parseCallTerm };
+import mir::encode::analysis { functionsNamed };
+import mir::encode::calls { callSiteBlanketStubs, realSizeParamCount };
+import mir::encode::checks { callNamesWithClones, uniqueSuffixFnInTable };
+import mir::encode::contracts { isProofBuiltinHeadName, isolatedRuleEnv };
+import mir::encode::types { BlanketScope, SharedEnvData, invariantEnvOver, splitEnvLookup };
+import mir::encode::wire { ProofRule, splitTermItems };
+import mir::full::full { FullFunction };
+import mir::full::records { EnvEntry, nodeRef };
+import mir::full::tokens { intToken, textAt, word, wordIs };
+import mir::pack::proofs { ghostValidationAt };
+import mir::validationmono::mono { callKey };
+import mir::validationmono::types { instanceLabel };
+
+// Calls decide the instances of an unbounded generic function, and each instance is checked.
+// A name in a proof decides none: it imports the promise of the template itself.
+// `named` holds every template, bounded or not, that a proof, an `ExactEq` checker or an elided copy
+// reaches. All of them are checked once with their type parameters. `unproved` holds the unbounded
+// templates outside `named`: only their instances are checked, so no proof may name them.
+// Library pruning runs before this, so an original in std that it dropped is not reached or proved here.
+struct ProofTemplates { pub named: HashSet<String>, pub unproved: HashSet<String> };
+struct TemplateScope {
+    pub arena: &List<AstNode>,
+    pub shared: &List<SharedEnvData>,
+    pub fns: &FnTable,
+    pub instances: &HashMap<String, String>,
+    pub rules: &HashMap<String, ProofRule>,
+    pub invariants: &HashMap<String, List<Int>>,
+    pub checkToImpl: &HashMap<String, String>,
+    pub cloneByOwner: &HashMap<String, String>,
+    pub functions: &List<FullFunction>,
+    pub blankets: BlanketScope
+};
+struct TemplateWalk { pub named: HashSet<String>, pub queue: List<Int> };
+
+struct ProofCallHead { pub name: String, pub args: Int };
+fn proofCallHead(arena: &List<AstNode>, n: &AstNode) -> Option<ProofCallHead> ~ {
+    head = -1;
+    args = -1;
+    if n is AstNode::Proof {
+        term = (n as AstNode::Proof).value;
+        if term is AstProof::FApp { head = (term as AstProof::FApp).f; args = (term as AstProof::FApp).xs; };
+    } else if n is AstNode::Expression {
+        expr = (n as AstNode::Expression).value;
+        if expr is AstExpression::F { head = (expr as AstExpression::F).f; args = (expr as AstExpression::F).xs; };
+    };
+    if head < 0 { return Option::None; };
+    nameId = -1;
+    match nodeRef(arena, head) {
+        Option::None => { return Option::None; },
+        Option::Some { value: h } => {
+            if (*h) is AstNode::Proof {
+                term = &(((*h) as AstNode::Proof).value);
+                if (*term) is AstProof::ATerm { nameId = ((*term) as AstProof::ATerm).n; };
+            } else if (*h) is AstNode::Expression {
+                expr = &(((*h) as AstNode::Expression).value);
+                if (*expr) is AstExpression::Var { nameId = ((*expr) as AstExpression::Var).n; };
+            };
+        },
+    };
+    if nameId < 0 { return Option::None; };
+    return Option::Some { value: ProofCallHead { name: nameValue(arena, nameId), args: args } };
+};
+// The heads `proofOperand` encodes as builtins: a conversion only with one argument.
+fn isBuiltinCall(arena: &List<AstNode>, call: &ProofCallHead) -> Bool ~ {
+    if call.name.eqStr("toByte") || call.name.eqStr("toInt") { return size(splitTermItems(arena, [], call.args)) = 1; };
+    return isProofBuiltinHeadName(&call.name);
+};
+// The function `proofOperand` resolves a call head to, before it picks an instance.
+fn proofHeadTarget(scope: &TemplateScope, env: &SplitEnv, call: &ProofCallHead) -> Option<String> ~ {
+    name = &(*call).name;
+    lu = splitEnvLookup(scope.shared, env, name);
+    if lu.found {
+        if !isFnConstTokens(&lu.value) { return Option::None; };
+        return Option::Some { value: textAt(&lu.value, 2) };
+    };
+    at = scope.instances.lookupIndex(name);
+    if at >= 0 {
+        target = clone(*scope.instances.valueRefAt(at));
+        ilu = splitEnvLookup(scope.shared, env, &target);
+        if ilu.found && isFnConstTokens(&ilu.value) { return Option::Some { value: textAt(&ilu.value, 2) }; };
+        return Option::Some { value: target };
+    };
+    if fnTableContains(scope.fns, name) { return Option::Some { value: clone(*name) }; };
+    if isBuiltinCall(scope.arena, call) || (*name).contains("$") || (*name).contains("::") { return Option::None; };
+    return uniqueSuffixFnInTable(scope.fns, scope.shared, env, name);
+};
+fn hasTypeOrSizeParams(f: &FnInfo) -> Bool ~ {
+    return size(&f.typeParams) != 0 || realSizeParamCount(&f.sizeParams) != 0;
+};
+fn checkedOnlyAsInstances(f: &FnInfo, modelClosure: &HashSet<String>) -> Bool ~ {
+    if size(&f.typeParams) = 0 || f.meta.isGeneric { return false; };
+    k = f.meta.kind;
+    if k = FnKind::TraitStub || k = FnKind::TraitCheck || k = FnKind::ExternFn || k = FnKind::BuiltinWrapper { return false; };
+    return !modelClosure.contains(&f.name) && !hasMirModelAttr(&f.meta.attrs);
+};
+// Bounded templates are checked already, but the promises their bodies use are followed too.
+fn reachTemplate(scope: &TemplateScope, name: &String, walk: &mut TemplateWalk) -> Int writes(walk) ~ {
+    fi = fnTableIndex(scope.fns, name);
+    if fi < 0 || fi >= size(&(*scope.fns).items) { return 0; };
+    f = &get((*scope.fns).items, fi);
+    if !hasTypeOrSizeParams(f) || (*f).meta.kind = FnKind::TraitStub { return 0; };
+    if walk.named.insertBorrowed(&(*f).name) { walk.queue.push(fi); };
+    return 0;
+};
+// A check function brings the promise of its impl, which can be a template when the check is a copy.
+fn reachName(scope: &TemplateScope, name: &String, walk: &mut TemplateWalk) -> Int writes(walk) ~ {
+    d = reachTemplate(scope, name, walk);
+    at = scope.checkToImpl.lookupIndex(name);
+    if at < 0 { return 0; };
+    return reachTemplate(scope, scope.checkToImpl.valueRefAt(at), walk);
+};
+// The environment `applyUserRewriteIns` reads a rule's clauses in: its parameters hide functions.
+fn ruleClauseEnv(rule: &ProofRule, env: &SplitEnv) -> SplitEnv ~ {
+    let params: List<EnvEntry> = [];
+    let names: HashSet<String> = HashSet::new();
+    for p in &rule.params {
+        params.push(EnvEntry { name: clone(p), value: [word(String::fromStr("copy")), intToken(0)] });
+        names.insertBorrowed(p);
+    };
+    return isolatedRuleEnv(!rule.hasBody, env, params, &names);
+};
+// `applyRuleSectionRewriteWithNotes` refuses a rule applied in a rule's clauses, so `inRule` follows none.
+fn reachProof(scope: &TemplateScope, env: &SplitEnv, root: Int, inRule: Bool, walk: &mut TemplateWalk) -> Int writes(walk) ~ {
+    if root < 0 { return 0; };
+    todo = [root];
+    while size(&todo) > 0 ~ {
+        at = last(&todo);
+        todo.pop();
+        match nodeRef(scope.arena, at) {
+            Option::None => { },
+            Option::Some { value: n } => {
+                match proofCallHead(scope.arena, n) {
+                    Option::None => { },
+                    Option::Some { value: call } => {
+                        match proofHeadTarget(scope, env, &call) {
+                            Option::None => { },
+                            Option::Some { value: target } => { d0 = reachName(scope, &target, walk); },
+                        };
+                    },
+                };
+                if !inRule && (*n) is AstNode::Rule && ((*n) as AstNode::Rule).value is AstRule::UserRewrite {
+                    name = nameValue(scope.arena, (((*n) as AstNode::Rule).value as AstRule::UserRewrite).n);
+                    ri = scope.rules.lookupIndex(&name);
+                    if ri >= 0 {
+                        rule = scope.rules.valueRefAt(ri);
+                        ruleEnv = ruleClauseEnv(rule, env);
+                        for c in &(*rule).ins { d1 = reachProof(scope, &ruleEnv, c, true, walk); };
+                        for c in &(*rule).outs { d2 = reachProof(scope, &ruleEnv, c, true, walk); };
+                    };
+                };
+                for child in nodeRefs(n) { if child >= 0 && child < at { todo.push(child); }; };
+            },
+        };
+    };
+    return 0;
+};
+fn reachProofs(scope: &TemplateScope, f: &FnInfo, walk: &mut TemplateWalk) -> Int writes(walk) ~ {
+    d0 = reachProof(scope, &f.env, f.requiresNode, false, walk);
+    d1 = reachProof(scope, &f.env, f.ensuresNode, false, walk);
+    if f.hasTerm { d2 = reachProof(scope, &f.env, f.termNode, false, walk); };
+    for lp in &f.loops {
+        d3 = reachProof(scope, &lp.env, lp.invariantNode, false, walk);
+        if lp.hasTerm { d4 = reachProof(scope, &lp.env, lp.termNode, false, walk); };
+    };
+    for b in &f.blocks {
+        for row in &b.lines {
+            root = ghostValidationAt(row);
+            if root >= 0 {
+                env = splitEnvOf(row);
+                d5 = reachProof(scope, &env, root, false, walk);
+            };
+        };
+    };
+    return 0;
+};
+fn calledNames(scope: &TemplateScope, f: &FnInfo) -> List<String> ~ {
+    names = functionsNamed(f);
+    for n in callNamesWithClones(scope.blankets.storage, scope.fns, scope.cloneByOwner, f) { names.push(clone(n)); };
+    return names;
+};
+// A template's body calls templates, not instances, and reads their contracts.
+fn reachContract(scope: &TemplateScope, name: &String, walk: &mut TemplateWalk) -> Int writes(walk) ~ {
+    fi = fnTableIndex(scope.fns, name);
+    if fi < 0 || fi >= size(&(*scope.fns).items) { return 0; };
+    f = &get((*scope.fns).items, fi);
+    d0 = reachProof(scope, &(*f).env, (*f).requiresNode, false, walk);
+    d1 = reachProof(scope, &(*f).env, (*f).ensuresNode, false, walk);
+    return 0;
+};
+// Whether the call names one instance, whatever the caller's types and sizes, and that instance is checked.
+fn callsCheckedInstance(scope: &TemplateScope, caller: Int, callee: Int, row: &List<Token>) -> Bool ~ {
+    functions = scope.functions;
+    if caller < 0 || caller >= size(functions) { return false; };
+    if callee < 0 || callee >= size(functions) { return false; };
+    if caller >= size(&(*scope.fns).items) { return false; };
+    if callee >= size(&(*scope.fns).items) { return false; };
+    from = &get(*functions, caller);
+    if !textAt(&(*from).header, 1).eqStr((*(&get((*scope.fns).items, caller))).name.asStr()) { return false; };
+    match callKey(from, &get(*functions, callee), row) {
+        Option::None => { return false; },
+        Option::Some { value: ck } => {
+            target = &get((*scope.fns).items, callee);
+            if !ck.exact || !ck.key.name.eqStr((*target).name.asStr()) { return false; };
+            label = instanceLabel(&ck.key);
+            fi = fnTableIndex(scope.fns, &label);
+            if fi < 0 || fi >= size(&(*scope.fns).items) { return false; };
+            made = &get((*scope.fns).items, fi);
+            return (*made).meta.isMono && !(*made).meta.isCovered && !hasTypeOrSizeParams(made);
+        },
+    };
+};
+// The encoder reads some contracts with a blanket impl's function in place of the trait's, which depends on the
+// arguments of the call. The contract names the trait's function, so only the call shows which impl it takes.
+fn reachBlanketImpls(scope: &TemplateScope, f: &FnInfo, walk: &mut TemplateWalk) -> Int writes(walk) ~ {
+    if size(&f.typeParams) = 0 || scope.blankets.stubs.size() = 0 { return 0; };
+    for b in &f.blocks {
+        if size(&b.lines) > 0 {
+            call = parseCallTerm(last(&b.lines));
+            ci = if call.isCall && call.isDirectFn { fnTableIndex(scope.fns, &call.calleeName) } else { -1 };
+            if ci >= 0 && ci < size(&(*scope.fns).items) {
+                for stub in callSiteBlanketStubs(&scope.blankets, f, &get((*scope.fns).items, ci), &call.args, call.dest) {
+                    si = scope.blankets.stubs.lookupIndex(&stub);
+                    if si >= 0 { d0 = reachName(scope, &(*scope.blankets.stubs.valueRefAt(si)).checkName, walk); };
+                };
+            };
+        };
+    };
+    return 0;
+};
+// A template's body calls templates, except where the call itself decides an instance.
+fn reachCalls(scope: &TemplateScope, fi: Int, instanceOnly: &HashSet<String>, walk: &mut TemplateWalk) -> Int writes(walk) ~ {
+    if fi < 0 || fi >= size(&(*scope.fns).items) { return 0; };
+    f = &get((*scope.fns).items, fi);
+    let asInstance: HashSet<String> = HashSet::new();
+    let asTemplate: HashSet<String> = HashSet::new();
+    for b in &(*f).blocks {
+        n = size(&b.lines);
+        for i in 0..n {
+            row = get(&b.lines, i);
+            isCall = i = n -| 1 && wordIs(row, 0, "call") && wordIs(row, 1, "const") && wordIs(row, 2, "fn");
+            for at in 0..size(row) {
+                if wordIs(row, at, "const") && wordIs(row, at +| 1, "fn") && !(isCall && at = 1) { asTemplate.insert(textAt(row, at +| 2)); };
+            };
+            if isCall {
+                call = parseCallTerm(row);
+                ci = fnTableIndex(scope.fns, &call.calleeName);
+                if instanceOnly.contains(&call.calleeName) && callsCheckedInstance(scope, fi, ci, row) {
+                    asInstance.insert(call.calleeName);
+                } else { asTemplate.insert(call.calleeName); };
+            };
+        };
+    };
+    for n in calledNames(scope, f) {
+        if !asInstance.contains(&n) || asTemplate.contains(&n) { d1 = reachName(scope, &n, walk); };
+    };
+    return 0;
+};
+fn proofTemplates(scope: &TemplateScope, main: &FnInfo, modelClosure: &HashSet<String>) -> ProofTemplates ~ {
+    let instanceOnly: HashSet<String> = HashSet::new();
+    walk = TemplateWalk { named: HashSet::new(), queue: [] };
+    for f in &(*scope.fns).items {
+        if checkedOnlyAsInstances(f, modelClosure) {
+            instanceOnly.insertBorrowed(&f.name);
+        };
+    };
+    d0 = reachProofs(scope, main, &mut walk);
+    let read: HashSet<String> = HashSet::new();
+    for f in &(*scope.fns).items {
+        // No proof names an `ExactEq` checker, but `=` on the type gives the identity it proves.
+        if hasMirAttr(&f.meta.attrs, "exact_eq_check") { d1 = reachTemplate(scope, &f.name, &mut walk); };
+        // An elided copy has no body, so it decides no instance of what the original calls.
+        elided = mirAttrArg(&f.meta.attrs, "ghost_elided");
+        if size(&elided.bytes) > 0 { d2 = reachTemplate(scope, &elided, &mut walk); };
+        if !instanceOnly.contains(&f.name) {
+            d3 = reachProofs(scope, f, &mut walk);
+            d7 = reachBlanketImpls(scope, f, &mut walk);
+            if hasTypeOrSizeParams(f) {
+                for n in calledNames(scope, f) {
+                    if instanceOnly.contains(&n) && read.insertBorrowed(&n) { d4 = reachContract(scope, &n, &mut walk); };
+                };
+            };
+        };
+    };
+    invEnv = invariantEnvOver(scope.shared, []);
+    for i in 0..scope.invariants.size() {
+        if i < scope.invariants.size() {
+            for c in scope.invariants.valueRefAt(i) { d5 = reachProof(scope, &invEnv, c, false, &mut walk); };
+        };
+    };
+    // No instance stands for a template reached this way, so what it calls is reached as a template too.
+    while size(&walk.queue) > 0 ~ {
+        fi = last(&walk.queue);
+        walk.queue.pop();
+        if fi >= 0 && fi < size(&(*scope.fns).items) {
+            f = &get((*scope.fns).items, fi);
+            d6 = reachProofs(scope, f, &mut walk);
+            if instanceOnly.contains(&(*f).name) { d8 = reachBlanketImpls(scope, f, &mut walk); };
+            d9 = reachCalls(scope, fi, &instanceOnly, &mut walk);
+        };
+    };
+    let unproved: HashSet<String> = HashSet::new();
+    for i in 0..instanceOnly.size() {
+        if i < instanceOnly.size() {
+            n = instanceOnly.elementRef(i);
+            if !walk.named.contains(n) { unproved.insertBorrowed(n); };
+        };
+    };
+    return ProofTemplates { named: walk.named, unproved: unproved };
+};

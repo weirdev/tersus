@@ -22,7 +22,7 @@ import data::defs::defs {
     registerMonoFnDef,
     ModelKind
 };
-import data::meta::meta { FnMeta, hasMirModelAttr };
+import data::meta::meta { FnMeta, MirAttr, hasMirModelAttr };
 import data::reader::reader { nameValue, nodeRefs };
 
 import mir::full::environments { baseIndex, replaceEnvBase };
@@ -182,7 +182,28 @@ fn headerHasParamIn<'a, 'b>(header: &List<Token>, sec: Str<'a>, pid: Str<'b>) ->
     n = numberAt(header, p +| 1);
     return monoSectionContains(header, p, n, pid);
 };
-fn callTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<Token>>, dest: &String, parameters: &List<String>) -> List<List<Token>> ~ {
+// `exact` when the call alone decides the key: no type of it is a parameter of the caller, or unknown.
+struct CallKey { pub key: MonoKey, pub args: List<List<Token>>, pub end: Int, pub exact: Bool };
+fn callKey(caller: &FullFunction, target: &FullFunction, line: &List<Token>) -> Option<CallKey> ~ {
+    tail = headerTail(&target.header);
+    typeParams = monoSection(&tail, "typeparams");
+    spAll = monoSection(&tail, "sizeparams");
+    ns = valRealSizeCount(&spAll);
+    if ns = 0 && size(typeParams) = 0 { return Option::None; };
+    count = numberAt(line, 4);
+    if count < 0 { return Option::None; };
+    kept = count -| ns;
+    if kept < 0 { kept = 0; };
+    args = []; sizes = []; at = 5;
+    for i in 0..count {
+        end = operandEnd(line, at);
+        if i < kept { args.push(sliceTokens(line, at, end)); }
+        else {
+            if !wordIs(line, at, "const") || !wordIs(line, at +| 1, "int") { return Option::None; };
+            sizes.push(decimalText(textAt(line, at +| 2)));
+        };
+        at = end;
+    };
     found = []; params = monoSection(&target.header, "params");
     for i in 0..size(params) {
         if i < size(args) {
@@ -207,14 +228,17 @@ fn callTypes(caller: &FullFunction, target: &FullFunction, args: &List<List<Toke
             found = typeMatch(found, monoLocal(target, &pid), &aTy);
         };
     };
-    found = typeMatch(found, monoReturn(target), monoLocal(caller, dest));
-    types = [];
-    for parameter in parameters {
+    found = typeMatch(found, monoReturn(target), monoLocal(caller, textAt(line, at)));
+    types = []; exact = true;
+    for parameter in &typeParams {
         ty = monoLookup(&found, parameter);
-        if size(ty) = 0 { ty = [word(String::fromStr("int"))]; };
+        if size(ty) = 0 { ty = [word(String::fromStr("int"))]; exact = false; }
+        else if symbolic(&ty, 0) { exact = false; };
         types.push(ty);
     };
-    return types;
+    return Option::Some {
+        value: CallKey { key: MonoKey { name: textAt(&target.header, 1), types: types, sizes: sizes }, args: args, end: at, exact: exact }
+    };
 };
 fn redirectCall(caller: &FullFunction, originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, line: &List<Token>) -> MonoCall ~ {
     unchanged = MonoCall { line: clone(line), needs: [], originComplete: false, error: String::new() };
@@ -225,36 +249,46 @@ fn redirectCall(caller: &FullFunction, originals: &List<FullFunction>, fnIdx: &H
     if idx < 0 || idx >= size(originals) { return unchanged; };
     target = &get(*originals, idx);
     if hasMirModelAttr(&(*target).meta.attrs) && !hasMirModelAttr(&caller.meta.attrs) { return unchanged; };
-    tail = headerTail(&(*target).header);
-    typeParams = monoSection(&tail, "typeparams");
-    spAll = monoSection(&tail, "sizeparams");
-    ns = valRealSizeCount(&spAll);
-    if ns = 0 && size(typeParams) = 0 { return unchanged; };
-    count = numberAt(line, 4);
-    if count < 0 { return unchanged; };
-    kept = count -| ns;
-    if kept < 0 { kept = 0; };
-    args = []; sizes = []; at = 5;
-    for i in 0..count {
-        end = operandEnd(line, at);
-        if i < kept { args.push(sliceTokens(line, at, end)); }
-        else {
-            if !wordIs(line, at, "const") || !wordIs(line, at +| 1, "int") { return unchanged; };
-            sizes.push(decimalText(textAt(line, at +| 2)));
-        };
-        at = end;
+    match callKey(caller, target, line) {
+        Option::None => { return unchanged; },
+        Option::Some { value: ck } => {
+            out = [
+                word(String::fromStr("call")),
+                word(String::fromStr("const")),
+                word(String::fromStr("fn")),
+                name(instanceLabel(&ck.key)),
+                intToken(size(&ck.args)),
+            ];
+            for a in &ck.args { out = appendTokens(out, a); };
+            out = appendTokens(out, sliceTokens(line, ck.end, size(line)));
+            return MonoCall { line: out, needs: [ck.key], originComplete: false, error: String::new() };
+        },
     };
-    key = MonoKey { name: callee.toString(), types: callTypes(caller, target, &args, textAt(line, at), &typeParams), sizes: sizes };
-    out = [
-        word(String::fromStr("call")),
-        word(String::fromStr("const")),
-        word(String::fromStr("fn")),
-        name(instanceLabel(&key)),
-        intToken(kept),
-    ];
-    for a in &args { out = appendTokens(out, a); };
-    out = appendTokens(out, sliceTokens(line, at, size(line)));
-    return MonoCall { line: out, needs: [key], originComplete: false, error: String::new() };
+};
+// A function with sizes and no types is checked for every size, so the instances its calls name are needed
+// even when nothing makes an instance of it.
+fn exactNeeds(f: &FullFunction, originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>) -> List<MonoKey> ~ {
+    needs = [];
+    tail = headerTail(&f.header);
+    if f.meta.isCovered || size(monoSection(&tail, "typeparams")) != 0 { return needs; };
+    for b in &f.blocks {
+        if size(&b.lines) > 0 {
+            line = last(&b.lines);
+            if wordIs(line, 0, "call") && wordIs(line, 1, "const") && wordIs(line, 2, "fn") {
+                idx = fnIdx.lookup(textAt(line, 3), 0 - 1);
+                if idx >= 0 && idx < size(originals) {
+                    target = &get(*originals, idx);
+                    if !hasMirModelAttr(&(*target).meta.attrs) {
+                        match callKey(f, target, line) {
+                            Option::None => { },
+                            Option::Some { value: ck } => { if ck.exact { needs.push(ck.key); }; },
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return needs;
 };
 fn redirectPackClosure(caller: &FullFunction, originals: &List<FullFunction>, fnIdx: &HashMap<String, Int>, line: &List<Token>) -> MonoCall ~ {
     unchanged = MonoCall { line: clone(line), needs: [], originComplete: false, error: String::new() };
@@ -1120,6 +1154,13 @@ fn normalizeValidationProgramAssoc(p: FullProgram) -> FullProgram ~ {
     p.assocTypes = assoc;
     return p;
 };
+fn copyLabels(copies: &List<ValidationInstance>, n: Int) -> HashSet<String> ~ {
+    let labels: HashSet<String> = HashSet::new();
+    for i in 0..size(copies) {
+        if i < n { labels.insert(textAt(&get(*copies, i).function.header, 1)); };
+    };
+    return labels;
+};
 fn monomorphizeForValidation(p: FullProgram) -> ValidationMonoOut ~ {
     normed = normalizeValidationProgramAssoc(p);
     erased = eraseRegionsForValidation(normed);
@@ -1332,6 +1373,7 @@ fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
         revAll.push(f);
     };
     plain = List::withCapacity(size(&revAll));
+    let sizedNeeds: List<MonoKey> = [];
     while size(&revAll) > 0 [{ affirm size(revAll) >= 0; }] shrinks size(revAll) {
         (revAll2, f) = listPopValue(revAll);
         revAll = revAll2;
@@ -1341,6 +1383,8 @@ fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
             plain.push(redirected.function);
         } else if hasMirModelAttr(&f.meta.attrs) {
             plain.push(f);
+        } else {
+            for k in exactNeeds(&f, &originals, &fnIdx) { sizedNeeds.push(clone(k)); };
         };
     };
     ownership = mem::replace(&mut p.ownership, []);
@@ -1361,6 +1405,7 @@ fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
         };
     };
     owners = []; let roleDone: HashSet<String> = HashSet::new(); roleTags = ["0", "1", "2"];
+    nCalled = -1;
     round = 0;
     while round < 5 [{ affirm round >= 0; affirm round <= 5; }] ~ {
         roundErr = String::new();
@@ -1401,10 +1446,16 @@ fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
                 };
             };
         };
-        if size(pending) = 0 || round = 4 { round = 5; }
-        else { work = build(&originals, &fnIdx, pending, work, &shared); round = round + 1; };
+        if size(pending) = 0 || round = 4 {
+            if nCalled < 0 && size(&sizedNeeds) > 0 {
+                nCalled = size(&work.copies);
+                work = build(&originals, &fnIdx, mem::replace(&mut sizedNeeds, []), work, &shared);
+                round = 0;
+            } else { round = 5; };
+        } else { work = build(&originals, &fnIdx, pending, work, &shared); round = round + 1; };
     };
     originals = [];
+    calledLabels = copyLabels(&work.copies, nCalled);
     defs = mem::replace(&mut base.defs, []);
     fnDefIdx = defFnIndexMap(&defs);
     origCopies = work.copies;
@@ -1421,8 +1472,11 @@ fn monomorphizeForValidationErased(p: FullProgram) -> ValidationMonoOut ~ {
         revCopies = revCopies2;
         label = textAt(&item.function.header, 1);
         did = registerMonoFnDef(&mut defs, &mut fnDefIdx, &label, &item.key.name, defKindFromFnKind(item.function.meta.kind));
-        monoDefIds.insert(label, did);
         f = item.function;
+        if nCalled >= 0 && !calledLabels.contains(&label) {
+            f.meta.attrs.push(MirAttr { name: String::fromStr("only_sized_callers"), hasArg: false, arg: String::new(), isStr: false });
+        };
+        monoDefIds.insert(label, did);
         f.defId = did;
         f.meta.defId = did;
         f.meta.isMono = true;

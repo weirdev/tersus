@@ -4,7 +4,7 @@ import std::map::map { HashMap };
 import std::set::set { HashSet };
 import std::sync::parallel { parallel };
 
-import data::ast::ast { AstNode, AstExpression, AstProof };
+import data::ast::ast { AstNode };
 import data::codec::codec { Token, closureModeConsumes, quoteName };
 import data::defs::defs {
     DefEntry,
@@ -114,8 +114,10 @@ import mir::encode::models {
     validateProgramModels
 };
 import mir::encode::notes { NoteResult, noteFromBlocks };
+import mir::encode::prooftemplates { TemplateScope, proofCallHead, proofTemplates };
 import mir::encode::scalarblocks { FunctionWireEncoding, encodeFunctionWire };
 import mir::encode::types {
+    BlanketScope,
     ProgramEnv,
     ProgramEnvAux,
     SharedEnvData,
@@ -400,30 +402,9 @@ fn narrowedProofTarget(penv: &ProgramEnv, narrowed: &NarrowedCallees, target: &S
     return false;
 };
 fn narrowedProofHead(penv: &ProgramEnv, narrowed: &NarrowedCallees, env: &SplitEnv, n: &AstNode) -> Bool ~ {
-    head = -1;
-    if n is AstNode::Proof {
-        term = (n as AstNode::Proof).value;
-        if term is AstProof::FApp { head = (term as AstProof::FApp).f; };
-    } else if n is AstNode::Expression {
-        expr = (n as AstNode::Expression).value;
-        if expr is AstExpression::F { head = (expr as AstExpression::F).f; };
-    };
-    if head < 0 { return false; };
-    nameId = -1;
-    match nodeRef(&penv.baseArena, head) {
-        Option::None => { return false; },
-        Option::Some { value: h } => {
-            if (*h) is AstNode::Proof {
-                term = &(((*h) as AstNode::Proof).value);
-                if (*term) is AstProof::ATerm { nameId = ((*term) as AstProof::ATerm).n; };
-            } else if (*h) is AstNode::Expression {
-                expr = &(((*h) as AstNode::Expression).value);
-                if (*expr) is AstExpression::Var { nameId = ((*expr) as AstExpression::Var).n; };
-            };
-        },
-    };
-    if nameId < 0 { return false; };
-    name = nameValue(&penv.baseArena, nameId);
+    call = proofCallHead(&penv.baseArena, n);
+    if call is Option::None { return false; };
+    name = (call as Option::Some).value.name;
     lu = splitEnvLookup(&penv.sharedData, env, &name);
     if lu.found {
         if !isFnConstTokens(&lu.value) { return false; };
@@ -2914,6 +2895,50 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
     };
     ghost dRuleAcyclic = certifyAcyclicRuleAcceptance(&prog.arena, &ruleDeps);
 
+    // A template that proofs name without an instance is checked once, for every type, like a bounded body.
+    cloneByOwner = buildCloneByOwner(prog);
+    sharedData = buildSharedEnvData(&prog.shared);
+    instTargets = buildInstanceTargets(prog);
+    stubBlankets = buildStubBlanketSpecs(&prog.defs, &allFns);
+    genStructParams = buildGenericStructParams(prog);
+    let namedTemplates: HashSet<String> = HashSet::new();
+    let unprovedFns: HashSet<String> = HashSet::new();
+    if !physical {
+        found = proofTemplates(
+            TemplateScope {
+                arena: &prog.arena,
+                shared: &sharedData,
+                fns: &allFns,
+                instances: &instTargets,
+                rules: &registry.rules,
+                invariants: &invs.clauses,
+                checkToImpl: &checkToImpl,
+                cloneByOwner: &cloneByOwner,
+                functions: &prog.functions,
+                blankets: BlanketScope {
+                    arena: &prog.arena,
+                    shared: &sharedData,
+                    instances: &instTargets,
+                    storage: &storage,
+                    table: &table,
+                    structParams: &genStructParams,
+                    stubs: &stubBlankets
+                }
+            },
+            &mainInfo,
+            &modelClosure
+        );
+        namedTemplates = found.named;
+        unprovedFns = found.unproved;
+        nFns = size(&allFns.items);
+        for i in 0..nFns [{ affirm size(allFns.items) = nFns; }] {
+            if namedTemplates.contains(&get(allFns.items, i).name) {
+                f = &mut get(allFns.items, i);
+                (*f).meta.isGeneric = true;
+            };
+        };
+    };
+
     // 12. fnConversions, dyn-slot call safety, indirectCycle, BoxedConversion MayDiverge, conversionWitness
     progInvNames = nonEmptyInvariants(prog);
     dynStP = dynProgramCheckInit(prog);
@@ -2925,7 +2950,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         fi = fnTableIndex(&allFns, name);
         if fi >= 0 && fi < size(&allFns.items) {
             fItem = &get(allFns.items, fi);
-            if size(&(*fItem).typeParams) = 0 && size(&(*fItem).sizeParams) = 0 {
+            if (size(&(*fItem).typeParams) = 0 && size(&(*fItem).sizeParams) = 0) || namedTemplates.contains(name) {
                 fc = fnConversions(&progInvNames, &table, &allFns, fItem, &mut dynStP);
                 if !fc.ok { return coreError(fc.error); };
                 for c in &fc.conversions { rawConvs.push(clone(c)); };
@@ -2960,10 +2985,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         sortedAllNames.push(clone(mainInfo.name));
     };
     dSan = sortStringsInPlace(&mut sortedAllNames);
-    cloneByOwner = buildCloneByOwner(prog);
     dropByOwner = buildDropByOwner(prog);
-    sharedData = buildSharedEnvData(&prog.shared);
-    instTargets = buildInstanceTargets(prog);
     monoByBase = buildMonoByBase(&allFns, &table, &sortedFnNames);
     checkToImpl = refineCheckToImplMono(&allFns, &table, &monoByBase, checkToImpl);
     cyc = indirectCycleWithMainClonesWith(prog, &storage, &table, &cloneByOwner, &dropByOwner, &sharedData, &instTargets, &checkToImpl, &allFns, true, &mainInfo, &sortedAllNames, &conversions);
@@ -3013,8 +3035,6 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         penvInvs = canonInvs0.invariants;
     };
 
-    stubBlankets = buildStubBlanketSpecs(&prog.defs, &allFns);
-    genStructParams = buildGenericStructParams(prog);
     penv = ProgramEnv {
         baseArena: penvArena,
         functions: allFns,
@@ -3025,6 +3045,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         readers: worldReaders,
         inputReaders: inputReaders,
         mutRefParamFns: mutRefParamFns,
+        unprovedFns: unprovedFns,
         storage: storage,
         table: table,
         invariants: penvInvs,

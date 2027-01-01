@@ -312,7 +312,39 @@ Validation runs proof encoding and serialization solely in the emitter via
 `pass validation-encode` (when no generic functions are present) or
 `pass validation-mono-encode` (which runs `lib/mir/validationmono/` in
 process, retaining permission fields, contracts, ghosts, and the original
-generic templates before encoding in `lib/mir/encode/`). Obligation notes for
+generic templates before encoding in `lib/mir/encode/`). `isValidatedFunction`
+checks an unbounded template only through the instances that calls decide, so
+before encoding, `proofTemplates` (`encode/prooftemplates.tersus`) finds the
+templates that proofs name. It reads every contract, measure, loop invariant,
+struct invariant, applied axiom and ghost validation (scoped `by { ... }` proofs
+and their lemma calls included), resolves each call head as `proofOperand` does,
+and follows the calls and proofs of each template it finds, bounded ones
+included. The walk also starts at each `exact_eq_check` function and at the
+original of each copy that `ghostelision` left without a body (`ghost_elided`).
+Where a call reads its callee's contract with a blanket impl's function in place
+of the trait's, the walk takes the same impl, from the same selector on the same
+arguments (`callSiteBlanketStubs`), and no other. It does so for the calls of
+every generic function that is checked itself, whether or not a proof names it
+or anything calls it. A call whose types and sizes do not depend on the caller
+(`callKey`, `exact`) stands for that one instance if the program has it, and its
+callee is then not asked for as a template. `mono.tersus` makes these instances
+for the functions with sizes and no types, which are checked whether or not
+anything calls them. An instance made only for that is marked
+`only_sized_callers`, and proof calls elsewhere are not resolved to it: one made
+for a byte must not lend its range to a call of an `Int`. The bodies it finds
+are marked `isGeneric` and checked once with their type parameters. The other
+unbounded templates go in `ProgramEnv.unprovedFns`, and `proofSingleCalleePure`
+refuses a proof call of one, so a name in a proof that the walk misses is an
+error. That refusal is for calls in proofs only: `directCall` does not read the
+set, because a call in code is checked as the instance it decides. Only the
+encoder's copy of the metadata is marked, so native code is unchanged. This
+covers the program's own templates and the unbounded library templates that its
+proofs name, not the library as a whole: library pruning runs first and drops
+the original of a covered std copy that no kept function names, so a program
+uses its promise without proving it. That holds for ordinary std functions with
+bounds, for elided std ghost functions and for std's `ExactEq` checkers, also
+when a template proved here calls them. The validator's self-check proves only
+the ones the validator uses. Obligation notes for
 refused checks are computed on demand via `pass validation-note` and
 `pass validation-mono-note`. The former Haskell encoder in `SelfHostedMir.hs`
 and its test harnesses are retired; `pass validation-mono` remains available
@@ -662,7 +694,7 @@ of small programs against fixed text; and checks the refusals.
 | `mir/analysis/` | `liveness.tersus`, `rows.tersus`: shared local liveness solver and MIR statement/row helpers used by `moves` and `encode` |
 | `mir/copies/` | `calls.tersus`, `finish.tersus`, `finishPack.tersus`, `finishPackProofs.tersus`, `finishProofs.tersus`, `frame.tersus`, `keys.tersus`, `proofs.tersus`, `termination.tersus`, `transform.tersus`, `types.tersus`, `worklist.tersus`: generic-function and bounded-trait copy instantiation over proof MIR |
 | `mir/emit/` | `emit.tersus` (entry, direct/one-shot/worker E0 dispatch, `EmitOpts` parsing), `assembly.tersus` (runs `mir::opt::opt::optimizeProgram`, then assembles LLVM IR), `fused.tersus` (fused ownership/verify/emit preparation), `types.tersus` (layouts, mangling, register-aggregate types, cached context), `values.tersus` (operands, constants, `Clone` dispatch, reference places), `operations.tersus` (rvalues, arithmetic, intrinsics, statements), `floats.tersus` (floating-point lowering), `functions.tersus` (calls, terminators, frames, attributes), `helpers.tersus` (generated `drop.*`, `droprange.*`, and `print.*` helpers) |
-| `mir/encode/` | `analysis.tersus`, `calls.tersus`, `checks.tersus`, `composites.tersus`, `constants.tersus`, `contracts.tersus`, `lifetimes.tersus`, `literalfacts.tersus`, `loops.tersus`, `models.tersus`, `notes.tersus`, `pointersteps.tersus`, `program.tersus`, `proofbuilders.tersus`, `proofs.tersus`, `quantifiers.tersus`, `references.tersus`, `request.tersus`, `scalarblocks.tersus`, `sequence.tersus`, `sequencefacts.tersus`, `sites.tersus`, `specs.tersus`, `templatenodes.tersus`, `types.tersus`, `variants.tersus`, `wire.tersus`: proof encoder translating proof MIR to the `data::validator` wire format (`pass validation-encode`, `pass validation-mono-encode`) and on-demand refusal notes (`pass validation-note`, `pass validation-mono-note`) |
+| `mir/encode/` | `analysis.tersus`, `calls.tersus`, `checks.tersus`, `composites.tersus`, `constants.tersus`, `contracts.tersus`, `lifetimes.tersus`, `literalfacts.tersus`, `loops.tersus`, `models.tersus`, `notes.tersus`, `pointersteps.tersus`, `program.tersus`, `proofbuilders.tersus`, `proofs.tersus`, `prooftemplates.tersus`, `quantifiers.tersus`, `references.tersus`, `request.tersus`, `scalarblocks.tersus`, `sequence.tersus`, `sequencefacts.tersus`, `sites.tersus`, `specs.tersus`, `templatenodes.tersus`, `types.tersus`, `variants.tersus`, `wire.tersus`: proof encoder translating proof MIR to the `data::validator` wire format (`pass validation-encode`, `pass validation-mono-encode`) and on-demand refusal notes (`pass validation-note`, `pass validation-mono-note`) |
 | `mir/erase/` | `erase.tersus`, `receipt.tersus`: post-validation ghost erasure (`pass erase` and fused passes), worker-reply erasure receipt checking (`checkErasure`), stripping `Block<T>` and `ghost` types/statements, lowering `Uninit<T>` to `T`, and checking `Block::cast` layout compatibility |
 | `mir/full/` | `full.tersus`, `read.tersus`, `write.tersus`, `tokens.tersus`, `records.tersus`, `environments.tersus`, `equality.tersus`, `handoff.tersus`, `runtimewire.tersus`: lossless proof MIR data structures, parser, printer, shared environments, structural equality, parsed runtime MIR1/2 wire types, and zero-copy direct handoff |
 | `mir/instances/` | `complete.tersus`, `names.tersus`: generic struct/enum instance completion and canonical instance naming |
