@@ -4,14 +4,19 @@ import std::core::types { Option };
 import data::arena::arena { remapNode };
 import data::ast::ast {
     AstAttrArg,
+    AstBounds,
     AstEntry,
+    AstNames,
     AstNode,
     AstProgram,
     AstProof,
     AstStatement,
-    AstValidation
+    AstValidation,
+    AstWherePred
 };
 import data::codec::codec {
+    ParamKind,
+    Type,
     isRegionParamName,
     isUpperName,
     isLifetimeParamName,
@@ -19,7 +24,7 @@ import data::codec::codec {
     pushIntDigits,
     pushQuotedBytes
 };
-import data::defs::defs { ModelKind, modelKindFromWord, modelKindIsFn };
+import data::defs::defs { DefKind, ModelKind, defKindTag, modelKindFromWord, modelKindIsFn };
 import data::meta::meta {
     LocalKind,
     FnKind,
@@ -66,10 +71,12 @@ import elaborate::lowerstate {
     lwBaseName
 };
 import elaborate::records {
+    codecTypeAt,
     isSpecPredHoldsFnName,
     listItems,
     nameText,
     nodeIn,
+    signatureOf,
     validationsMentionFutureSpecOfReturn
 };
 
@@ -212,7 +219,7 @@ fn seedInterfaceFromNodes(ls: LowSt, ifaceNodes: &List<AstNode>, ifaceRoot: Int,
         ls = seedMarks(ls, ifaceNodes, v.copies, v.linearTypes, v.drops, ownTypes);
         ls = emptyBlockPayload(ls);
         emptyPay = ls.id;
-        ls = seedStubs(ls, ifaceNodes, v.functions, v.templates, namesOf(ifaceNodes, v.externs), v.spans, v.attrs, ownFns, emptyPay);
+        ls = seedStubs(ls, ifaceNodes, v.functions, v.templates, namesOf(ifaceNodes, v.externs), v.spans, v.attrs, v.defs, ownFns, emptyPay);
     };
     return ls;
 };
@@ -505,7 +512,15 @@ fn readMirAttrs(src: &List<AstNode>, attrsNode: Int) -> List<MirAttr> ~ {
     };
     return out;
 };
-fn seedStubs(ls: LowSt, src: &List<AstNode>, functions: Int, templates: Int, externs: List<String>, spansNode: Int, attrsNode: Int, own: &HashSet<String>, emptyPay: Int) -> LowSt ~ {
+fn astBoundsEmpty(src: &List<AstNode>, id: Int) -> Bool ~ {
+    nd = nodeIn(src, id);
+    return nd is AstNode::Bounds && ((nd as AstNode::Bounds).value is AstBounds::End);
+};
+fn astNamesEmpty(src: &List<AstNode>, id: Int) -> Bool ~ {
+    nd = nodeIn(src, id);
+    return nd is AstNode::Names && ((nd as AstNode::Names).value is AstNames::End);
+};
+fn seedStubs(ls: LowSt, src: &List<AstNode>, functions: Int, templates: Int, externs: List<String>, spansNode: Int, attrsNode: Int, defsNode: Int, own: &HashSet<String>, emptyPay: Int) -> LowSt ~ {
     let ifaceSpans: HashMap<String, Span> = HashMap::new();
     if spansNode >= 0 {
         for e in listItems(src, spansNode) {
@@ -516,6 +531,8 @@ fn seedStubs(ls: LowSt, src: &List<AstNode>, functions: Int, templates: Int, ext
             };
         };
     };
+    let nonPlainFns: HashSet<String> = HashSet::new();
+    nonPlainBuilt = false;
     let ifaceAttrs: HashMap<String, List<MirAttr>> = HashMap::new();
     if attrsNode >= 0 {
         for e in listItems(src, attrsNode) {
@@ -576,22 +593,92 @@ fn seedStubs(ls: LowSt, src: &List<AstNode>, functions: Int, templates: Int, ext
             };
             atIdx2 = ifaceAttrs.lookupIndex(&name);
             mt = if atIdx2 >= 0 { mirModelAttr(ifaceAttrs.valueRefAt(atIdx2)) } else { String::new() };
-            if size(&mt.bytes) > 0 && !HashSet::contains(own, &name) && !HashSet::contains(&ls.names, &name) {
-                mirName = clone(name);
-                spIdx2 = ifaceSpans.lookupIndex(&name);
-                sp = if spIdx2 >= 0 { *ifaceSpans.valueRefAt(spIdx2) } else { Span { line: 0, col: 0 } };
-                at = if atIdx2 >= 0 { clone(*ifaceAttrs.valueRefAt(atIdx2)) } else { [] };
-                meta = defaultFnMeta(FnKind::Fn); meta.spanLine = sp.line; meta.spanCol = sp.col; meta.attrs = at;
-                ls = stubFunctionWithEmpty(ls, src, clone(mirName), meta, te.ps, te.sig, te.ins, emptyPay);
-                stubTy = ls.ty;
-                ls = setGlobalTy(ls, clone(name), stubTy);
-                ls.globals.insert(name, clone(mirName));
-                ls.stubs.insertBorrowed(&mirName);
-                ls.names.insert(mirName);
+            if !HashSet::contains(own, &name) && !HashSet::contains(&ls.names, &name) {
+                isLtOnly = false;
+                if size(&mt.bytes) = 0 && astBoundsEmpty(src, te.bs) {
+                    teSig = signatureOf(src, te.sig);
+                    if astNamesEmpty(src, teSig.ps) && !astNamesEmpty(src, teSig.ss) {
+                        isLtOnly = true;
+                        if atIdx2 >= 0 {
+                            for ma in ifaceAttrs.valueRefAt(atIdx2) {
+                                if ma.name.eqStr("$async") { isLtOnly = false; };
+                            };
+                        };
+                        if isLtOnly {
+                            if !nonPlainBuilt {
+                                nonPlainBuilt = true;
+                                if defsNode >= 0 {
+                                    kTraitImpl = defKindTag(DefKind::TraitImpl);
+                                    kTraitCheck = defKindTag(DefKind::TraitCheck);
+                                    kTraitStub = defKindTag(DefKind::TraitStub);
+                                    kTraitMethod = defKindTag(DefKind::TraitMethod);
+                                    for deId in listItems(src, defsNode) {
+                                        dEntry = entryAt(src, deId);
+                                        if dEntry is AstEntry::DefEntryNode {
+                                            de = dEntry as AstEntry::DefEntryNode;
+                                            if de.kind = kTraitImpl || de.kind = kTraitCheck || de.kind = kTraitStub || de.kind = kTraitMethod {
+                                                nonPlainFns.insert(nameText(src, de.canonical));
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                            if HashSet::contains(&nonPlainFns, &name) { isLtOnly = false; };
+                        };
+                        if isLtOnly {
+                            teSs = namesOf(src, teSig.ss);
+                            for ssNm in &teSs {
+                                if !isLifetimeParamName(ssNm) { isLtOnly = false; };
+                            };
+                        };
+                        if isLtOnly {
+                            for wpId in listItems(src, te.wh) {
+                                wn = nodeIn(src, wpId);
+                                if !(wn is AstNode::WherePred) {
+                                    isLtOnly = false;
+                                } else {
+                                    wp = (wn as AstNode::WherePred).value;
+                                    if !(wp is AstWherePred::LifetimeOutlives) && !(wp is AstWherePred::TypeOutlives) {
+                                        isLtOnly = false;
+                                    };
+                                };
+                            };
+                        };
+                        if isLtOnly {
+                            for tId in listItems(src, teSig.ts) {
+                                tc = codecTypeAt(src, tId);
+                                if isPackCodecType(&tc) { isLtOnly = false; };
+                            };
+                        };
+                    };
+                };
+                if size(&mt.bytes) > 0 || isLtOnly {
+                    mirName = clone(name);
+                    spIdx2 = ifaceSpans.lookupIndex(&name);
+                    sp = if spIdx2 >= 0 { *ifaceSpans.valueRefAt(spIdx2) } else { Span { line: 0, col: 0 } };
+                    at = if atIdx2 >= 0 { clone(*ifaceAttrs.valueRefAt(atIdx2)) } else { [] };
+                    meta = defaultFnMeta(FnKind::Fn); meta.spanLine = sp.line; meta.spanCol = sp.col; meta.attrs = at;
+                    ls = stubFunctionWithEmpty(ls, src, clone(mirName), meta, te.ps, te.sig, te.ins, emptyPay);
+                    stubTy = ls.ty;
+                    ls = setGlobalTy(ls, clone(name), stubTy);
+                    ls.globals.insert(name, clone(mirName));
+                    ls.stubs.insertBorrowed(&mirName);
+                    ls.names.insert(mirName);
+                };
             };
         };
     };
     return ls;
+};
+
+fn isPackCodecType(t: &Type) -> Bool ~ {
+    if (*t) is Type::TRef { return isPackCodecType(Box::unbox(((*t) as Type::TRef).inner)); };
+    if (*t) is Type::TMutRef { return isPackCodecType(Box::unbox(((*t) as Type::TMutRef).inner)); };
+    if (*t) is Type::TParam {
+        k = ((*t) as Type::TParam).kind;
+        return k is ParamKind::PackParam || k is ParamKind::PackIndexed || k is ParamKind::PackDynamic;
+    };
+    return false;
 };
 
 // An imported function stub: signature, parameters, and borrow metadata only.

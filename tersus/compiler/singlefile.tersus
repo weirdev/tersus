@@ -28,8 +28,12 @@ import compiler::nativeabi::consumer {
     collectConsumerNativeSelection,
     renderCombinedAssumptions
 };
-import compiler::nativeabi::interfaces { toSelectedImport };
-import compiler::nativeabi::store { LoadedNativePackage, loadAndVerifyNativePackage };
+import compiler::nativeabi::interfaces { toSelectedBinding, toSelectedImport };
+import compiler::nativeabi::store {
+    LoadedNativePackage,
+    loadAndVerifyNativePackage,
+    verifyLoadedExportWithE0Bytes
+};
 import compiler::os {
     Worker,
     absPath,
@@ -65,7 +69,7 @@ import compiler::validate {
     extractConsumerConversionsE0,
     validateLinkedProgram,
     validateLinkedProgramDetailed,
-    verifyNativeContractsE0
+    verifyNativeExportsE0
 };
 
 fn parseExitCodeDigits(codeStr: &String) -> Int ~ {
@@ -146,32 +150,49 @@ fn loadAndVerifyNativePackagesForCli(tc: &Toolchain, e0: &Worker, val: &ValInfo,
         loadedPkgs.push((lRes as Result::Ok).value);
     };
 
-    // 2b. Re-verify two-role (provider + caller) contract encoding for every loaded export via E0 op 12.
-    let contractUnits: List<E0DirectUnit> = [];
-    for lp in &loadedPkgs {
-        for ex in &lp.exports {
-            si = toSelectedImport(&ex.checked);
-            sb = SelectedBinding {
-                declaration: si.declaration,
-                params: si.params,
-                result: si.result,
-                from: si.from,
-                writes: si.writes,
-                bindings: si.bindings,
-                requiresNode: si.requiresNode,
-                ensuresNode: si.ensuresNode,
-                terminationNode: si.terminationNode,
-                readsWorld: si.readsWorld,
-                readsInput: si.readsInput
-            };
+    // 2b. Re-verify full D4b.2 checked contract digest, two-role encoding, native call shape,
+    // support conventions, and native ABI fingerprint for every loaded export via E0 op 12.
+    let verifyUnits: List<E0DirectUnit> = [];
+    let verifySyms: List<String> = [];
+    for lpi in 0..size(&loadedPkgs) {
+        lp = &get(loadedPkgs, lpi);
+        for exi in 0..size(&(*lp).exports) {
+            ex = &get((*lp).exports, exi);
             cProg = noFull();
-            cProg.arena = si.arena;
-            cProg.selected = [sb];
-            contractUnits.push(E0DirectUnit { pkg: String::new(), modu: String::new(), hasModule: false, program: cProg });
+            cProg.arena = clone((*ex).checked.arena);
+            cProg.selected = [toSelectedBinding(&(*ex).checked)];
+            verifyUnits.push(E0DirectUnit { pkg: String::new(), modu: String::new(), hasModule: false, program: cProg });
+            verifySyms.push(clone((*ex).native.symbol));
         };
     };
-    encChk = verifyNativeContractsE0(e0, contractUnits);
-    if encChk is Result::Err { return Result::Err { error: (encChk as Result::Err).error }; };
+    if size(&verifyUnits) > 0 {
+        e0Res = verifyNativeExportsE0(e0, verifyUnits, verifySyms, clone(rtShaRes.value));
+        if e0Res is Result::Err { return Result::Err { error: (e0Res as Result::Err).error }; };
+        entries = (e0Res as Result::Ok).value;
+        idx = 0;
+        nEnt = size(&entries);
+        nPkgs = size(&loadedPkgs);
+        for lpi in 0..nPkgs
+            [{ affirm idx >= 0; affirm nEnt = size(entries); affirm nPkgs = size(loadedPkgs); }]
+        {
+            lp = &get(loadedPkgs, lpi);
+            nEx = size(&(*lp).exports);
+            for exi in 0..nEx
+                [{
+                    affirm idx >= 0;
+                    affirm nEnt = size(entries);
+                    affirm nEx = size((*lp).exports);
+                }]
+            {
+                if nEnt < 3 || idx > nEnt - 3 {
+                    return Result::Err { error: String::fromStr("native consumer: malformed E0 export verification response") };
+                };
+                shRes = verifyLoadedExportWithE0Bytes(&get((*lp).exports, exi), &get(entries, idx).text, &get(entries, idx + 1).text, &get(entries, idx + 2).text);
+                if shRes is Result::Err { return Result::Err { error: (shRes as Result::Err).error }; };
+                idx = idx + 3;
+            };
+        };
+    };
     return Result::Ok { value: loadedPkgs };
 };
 
