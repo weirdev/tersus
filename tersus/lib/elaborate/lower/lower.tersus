@@ -112,6 +112,17 @@ import elaborate::lower::lowerstate {
     LangProviders,
     computeFromThrough,
     validationsHaveOutlives,
+    arrayType,
+    fnTypeWithContract,
+    forNameOf,
+    intern,
+    ltyOuterNamedLt,
+    lwBlank,
+    lwCat3S,
+    lwSpS,
+    tupleTypeLw,
+    tyOf,
+    tyText,
     lwInterfaceArg,
     lwLifetimeArg,
     lwRegionArg,
@@ -183,7 +194,7 @@ struct AssignmentScan { pub writes: BitSet, pub definitions: HashMap<Int, Int>, 
 fn lowerStatements(ls: LowSt, src: &List<AstNode>, stmts: &List<Int>) -> LowSt ~ {
     i = 0;
     while i < size(stmts) && ls.ok = true [{ affirm i >= 0; }] shrinks size(stmts) - i {
-        if i = 0 || ls.bHasOpen { ls = lowerStatement(ls, src, get(stmts, i)); } else { ls = skipStatement(ls, src, get(stmts, i)); };
+        if ls.bHasOpen { ls = lowerStatement(ls, src, get(stmts, i)); } else { ls = skipStatement(ls, src, get(stmts, i)); };
         i = i + 1;
     };
     return ls;
@@ -477,7 +488,12 @@ fn fieldsTokens(ls: LowSt, src: &List<AstNode>, fs: Int) -> LowSt ~ {
     cCur = fs;
     while cCur >= 0 && cCur < size(src) [{}] ~ {
         (ch, ct) = nodeConsPair(&get(*src, cCur));
-        if ch < 0 { cCur = 0 - 1; } else { nItems = nItems +| 1; cCur = ct; };
+        if ch < 0 {
+            cCur = 0 - 1;
+        } else {
+            if nodeIn(src, ch) is AstNode::Field { nItems = nItems +| 1; };
+            cCur = ct;
+        };
     };
     text = String::new();
     d0 = pushIntDigits(&mut text, nItems);
@@ -762,21 +778,90 @@ fn emitScopeEnd(ls: LowSt, localMark: Int, guardLocal: Int) -> LowSt ~ {
     localEnd = ls.bNextLocal;
     return emitScopeEndRange(ls, localMark, localEnd, guardLocal);
 };
+fn buildRevLocalRange(localMark: Int, localEnd: Int) -> List<Int>
+    [{}]
+    [{
+        affirm localMark < 0 => size(return) = 0;
+        affirm localEnd <= localMark => size(return) = 0;
+        affirm localMark >= 0 => (localEnd > localMark => size(return) = localEnd - localMark);
+        affirm forall k in 0..size(return): get(return, k) = localEnd - 1 - k;
+        affirm forall k in 0..size(return): get(return, k) >= localMark;
+        affirm forall k in 0..size(return): get(return, k) < localEnd;
+    }]
+{
+    if localMark < 0 { return []; };
+    if localEnd <= localMark { return []; };
+    revCount = localEnd - localMark;
+    let revLocals: List<Int> = List::withCapacity(revCount);
+    i = 0;
+    while i < revCount
+        [{
+            affirm i >= 0;
+            affirm i <= revCount;
+            affirm size(revLocals) = i;
+            affirm forall k in 0..i: get(revLocals, k) = localEnd - 1 - k;
+            affirm forall k in 0..i: get(revLocals, k) >= localMark;
+            affirm forall k in 0..i: get(revLocals, k) < localEnd;
+        }]
+        shrinks revCount - i
+    {
+        revLocals.push(localEnd - 1 - i);
+        i = i + 1;
+    };
+    return revLocals;
+};
+ghost fn lemmaRevRangeLifoOrder(xs: &List<Int>, localMark: Int, localEnd: Int, a: Int, b: Int) -> Int
+    [{
+        affirm localMark >= 0;
+        affirm localEnd > localMark;
+        affirm size(xs) = localEnd - localMark;
+        affirm forall k in 0..size(xs): get(xs, k) = localEnd - 1 - k;
+        affirm a >= 0;
+        affirm a < b;
+        affirm b < size(xs);
+    }]
+    [{
+        affirm get(xs, a) > get(xs, b);
+        affirm get(xs, a) >= localMark;
+        affirm get(xs, a) < localEnd;
+        affirm get(xs, b) >= localMark;
+        affirm get(xs, b) < localEnd;
+    }]
+{
+    affirm get(xs, a) = localEnd - 1 - a;
+    affirm get(xs, b) = localEnd - 1 - b;
+    return 0;
+};
+ghost fn lemmaRevRangeCoversLocal(xs: &List<Int>, localMark: Int, localEnd: Int, loc: Int) -> Int
+    [{
+        affirm localMark >= 0;
+        affirm localEnd > localMark;
+        affirm size(xs) = localEnd - localMark;
+        affirm forall k in 0..size(xs): get(xs, k) = localEnd - 1 - k;
+        affirm loc >= localMark;
+        affirm loc < localEnd;
+    }]
+    [{
+        affirm localEnd - 1 - loc >= 0;
+        affirm localEnd - 1 - loc < size(xs);
+        affirm get(xs, localEnd - 1 - loc) = loc;
+    }]
+{
+    pos = localEnd - 1 - loc;
+    affirm get(xs, pos) = localEnd - 1 - pos;
+    return 0;
+};
 fn emitScopeEndRange(ls: LowSt, localMark: Int, localEnd: Int, guardLocal: Int) -> LowSt ~ {
     if !ls.bHasOpen { return ls; };
     revCount = if localMark >= 0 && localEnd > localMark { localEnd - localMark } else { 0 };
     if revCount > 0 || guardLocal >= 0 {
-        cap = 0;
-        if revCount > 0 { cap = revCount; };
-        let revLocals: List<Int> = List::withCapacity(cap);
-        if localMark >= 0 && localEnd > localMark {
-            idx = localEnd - 1;
-            while idx >= localMark
-                [{ affirm idx >= localMark - 1; affirm idx < localEnd; }]
-                shrinks idx - localMark + 1
-            {
-                revLocals.push(idx);
-                idx = idx - 1;
+        revLocals = buildRevLocalRange(localMark, localEnd);
+        if localMark >= 0 {
+            if localEnd > localMark {
+                ghost dCov = lemmaRevRangeCoversLocal(&revLocals, localMark, localEnd, localMark);
+                if localEnd - localMark >= 2 {
+                    ghost dOrd = lemmaRevRangeLifoOrder(&revLocals, localMark, localEnd, 0, size(&revLocals) - 1);
+                };
             };
         };
         ls = emitStmt(ls, scopeEndStmt(guardLocal, revLocals));
@@ -856,11 +941,41 @@ fn lowerIf(ls: LowSt, src: &List<AstNode>, cond: Int, yes: List<Int>, no: List<I
     if thenOpen || elseOpen { ls = openBlock(ls, joinB); };
     return ls;
 };
-fn decisionTargetBlock(target: Int, stepBlocks: &List<Int>, armBlocks: &List<Int>) -> Int ~ {
-    if target >= 0 && target < size(stepBlocks) { return get(stepBlocks, target); };
+fn planArmTargetId(armIdx: Int) -> Int
+    [{ affirm armIdx >= 0; }]
+    [{ affirm return < 0; affirm 0 - 1 - return = armIdx; }]
+{
+    return (0 - 1) - armIdx;
+};
+fn decisionTargetBlock(target: Int, stepBlocks: &List<Int>, armBlocks: &List<Int>) -> Int
+    [{}]
+    [{
+        affirm target >= 0 => (target < size(stepBlocks) => return = get(stepBlocks, target));
+        affirm target < 0
+            => (0 - 1 - target < size(armBlocks) => return = get(armBlocks, 0 - 1 - target));
+        affirm target >= size(stepBlocks) => return = 0 - 1;
+        affirm target < 0 => (0 - 1 - target >= size(armBlocks) => return = 0 - 1);
+    }]
+{
+    if target >= 0 {
+        if target < size(stepBlocks) { return get(stepBlocks, target); };
+        return 0 - 1;
+    };
     armIdx = 0 - 1 - target;
-    if target < 0 && armIdx >= 0 && armIdx < size(armBlocks) { return get(armBlocks, armIdx); };
+    if armIdx < size(armBlocks) { return get(armBlocks, armIdx); };
     return 0 - 1;
+};
+ghost fn lemmaDecisionTargetRoundtrip(armIdx: Int, stepBlocks: &List<Int>, armBlocks: &List<Int>) -> Int
+    [{ affirm armIdx >= 0; affirm armIdx < size(armBlocks); }]
+    [{
+        affirm planArmTargetId(armIdx) < 0;
+        affirm decisionTargetBlock(planArmTargetId(armIdx), stepBlocks, armBlocks)
+            = get(armBlocks, armIdx);
+    }]
+{
+    t = planArmTargetId(armIdx);
+    affirm 0 - 1 - t = armIdx;
+    return 0;
 };
 fn lowerDecisionSteps(ls: LowSt, src: &List<AstNode>, steps: &List<Int>, stepBlocks: &List<Int>, armBlocks: &List<Int>) -> LowSt ~ {
     let slotLocals: HashMap<String, Int> = HashMap::new();
@@ -946,6 +1061,12 @@ fn lowerMatchPlan(ls: LowSt, src: &List<AstNode>, setup: Int, plan: Int, arms: I
     setupList = listItems(src, setup);
     ls = lowerStatements(ls, src, &setupList);
     if !ls.ok { return ls; };
+    if !ls.bHasOpen {
+        ls = skipDecisionPlan(ls, src, plan);
+        ls = skipStatements(ls, src, listItems(src, arms));
+        if wrapped { ls = leaveScope(ls); };
+        return ls;
+    };
     steps = decisionSteps(src, plan);
     armList = listItems(src, arms);
     let stepBlocks: List<Int> = List::withCapacity(size(&steps));
@@ -1010,7 +1131,12 @@ fn lowerLetElsePlan(ls: LowSt, src: &List<AstNode>, setup: Int, plan: Int, binde
         ls = newBlock(ls);
         elseB = ls.id;
     };
-    armBlocks = if hasElse { [succB, elseB] } else { [succB] };
+    let armBlocks: List<Int> = [succB];
+    ghost dRt0 = lemmaDecisionTargetRoundtrip(0, &stepBlocks, &armBlocks);
+    if hasElse {
+        armBlocks.push(elseB);
+        ghost dRt1 = lemmaDecisionTargetRoundtrip(1, &stepBlocks, &armBlocks);
+    };
     if size(&steps) > 0 && size(&stepBlocks) > 0 {
         ls = terminate(ls, gotoTerm(get(&stepBlocks, 0)));
     } else {
@@ -1040,7 +1166,7 @@ fn lowerLetElsePlan(ls: LowSt, src: &List<AstNode>, setup: Int, plan: Int, binde
 };
 fn planHasArmTarget(src: &List<AstNode>, steps: &List<Int>, armIdx: Int) -> Bool ~ {
     if armIdx < 0 { return false; };
-    target = (0 - 1) -| armIdx;
+    target = planArmTargetId(armIdx);
     for sid in steps {
         snd = nodeIn(src, sid);
         if snd is AstNode::DecisionBind {
@@ -1550,8 +1676,8 @@ fn defineFunction(ls: LowSt, src: &List<AstNode>, var: String, v: Int) -> LowSt 
         if hasText(&sig.froms, &get(params, i)) { fromLocals.push(intAt(&ls.bParams, i)); };
         i = i + 1;
     };
-    isTrImpl = HashSet::contains(&ls.unitMeta.traitImplFns, &ls.bName);
-    hasLtOut = validationsHaveOutlives(src, parts.ins);
+    isTrImpl = ls.bMeta.kind = FnKind::TraitImpl || HashSet::contains(&ls.unitMeta.traitImplFns, &ls.bName);
+    hasLtOut = fnHasOutlives(src, parts.ins, parts.stmts);
     ftRes = computeFromThrough(&ls, isTrImpl, hasLtOut, &params, &sig.ptys, sig.rty, &sig.froms, &ls.bParams);
     ls = buildFunction(ls, src, parts.ins, parts.outs, parts.term, env, clone(sig.writes), mutParams, clone(sig.froms), fromLocals, ftRes.specEntries, ftRes.locals);
     done = swapBuilder(&mut ls, outer);
@@ -1643,8 +1769,18 @@ fn buildFunction(ls: LowSt, src: &List<AstNode>, ins: Int, outs: Int, term: Int,
     ls.functions.insert(key, f);
     return ls;
 };
-fn renamedBlock(mapping: &List<Int>, b: Int) -> Int ~ {
-    m = intAt(mapping, b);
+fn renamedBlock(mapping: &List<Int>, b: Int) -> Int
+    [{}]
+    [{
+        affirm b >= 0 => (b < size(mapping) => (get(mapping, b) >= 0 => return = get(mapping, b)));
+        affirm b < 0 => return = b;
+        affirm b >= size(mapping) => return = b;
+        affirm b >= 0 => (b < size(mapping) => (get(mapping, b) < 0 => return = b));
+    }]
+{
+    if b < 0 { return b; };
+    if b >= size(mapping) { return b; };
+    m = get(mapping, b);
     if m >= 0 { return m; };
     return b;
 };
@@ -1655,8 +1791,18 @@ fn renamedTerm(t: &Term, mapping: &List<Int>) -> Term ~ {
     if t.k = 5 { return Term { k: 5, x: renamedBlock(mapping, t.x), y: t.y, dest: 0 - 1, op: cloneOp(&t.op), args: [] }; };
     return clone(t);
 };
-fn blockPresent(blocks: &List<LBlock>, b: Int) -> Bool ~ {
-    if b < 0 || b >= size(blocks) { return false; };
+fn blockPresent(blocks: &List<LBlock>, b: Int) -> Bool
+    [{}]
+    [{
+        affirm return = true => b >= 0;
+        affirm return = true => b < size(blocks);
+        affirm return = true => get(blocks, b).present = true;
+        affirm b < 0 => return = false;
+        affirm b >= size(blocks) => return = false;
+    }]
+{
+    if b < 0 { return false; };
+    if b >= size(blocks) { return false; };
     return get(blocks, b).present;
 };
 
@@ -1694,8 +1840,10 @@ fn scanWrite(scan: AssignmentScan, bindings: &HashMap<String, Int>, name: &Strin
 fn scanStatements(src: &List<AstNode>, stmts: &List<Int>, tail: Int, bindings: HashMap<String, Int>, scan: AssignmentScan) -> AssignmentScan ~ {
     for s in stmts {
         stmt = stmtAt(src, s);
-        if stmt is AstStatement::AttrDef { stmt = stmtAt(src, (stmt as AstStatement::AttrDef).s); };
-        if stmt is AstStatement::BoundedDef { stmt = stmtAt(src, (stmt as AstStatement::BoundedDef).s); };
+        while stmt is AstStatement::AttrDef || stmt is AstStatement::BoundedDef [{}] ~ {
+            if stmt is AstStatement::AttrDef { stmt = stmtAt(src, (stmt as AstStatement::AttrDef).s); }
+            else if stmt is AstStatement::BoundedDef { stmt = stmtAt(src, (stmt as AstStatement::BoundedDef).s); };
+        };
         if stmt is AstStatement::Assign {
             a = stmt as AstStatement::Assign;
             var = nameText(src, a.n);
@@ -1724,6 +1872,8 @@ fn scanStatements(src: &List<AstNode>, stmts: &List<Int>, tail: Int, bindings: H
         };
         if stmt is AstStatement::Return { scan = scanExpression(src, (stmt as AstStatement::Return).e, &bindings, scan); };
         if stmt is AstStatement::Block { scan = scanStatements(src, listItems(src, (stmt as AstStatement::Block).xs), 0 - 1, clone(bindings), scan); };
+        if stmt is AstStatement::With { scan = scanStatements(src, listItems(src, (stmt as AstStatement::With).xs), 0 - 1, clone(bindings), scan); };
+        if stmt is AstStatement::LoopStep { scan = scanStatements(src, [(stmt as AstStatement::LoopStep).s], 0 - 1, clone(bindings), scan); };
         if stmt is AstStatement::If {
             x = stmt as AstStatement::If;
             scan = scanExpression(src, x.e, &bindings, scan);
@@ -1765,6 +1915,8 @@ fn scanStatements(src: &List<AstNode>, stmts: &List<Int>, tail: Int, bindings: H
                     bl = bst as AstStatement::Let;
                     scan = scanExpression(src, bl.e, &bindings, scan);
                     bindings.remove(nameText(src, bl.n));
+                } else {
+                    scan = scanStatements(src, [bsid], 0 - 1, clone(bindings), scan);
                 };
             };
         };
@@ -1868,6 +2020,82 @@ fn definedParamTypes(ls: LowSt, src: &List<AstNode>, f: Int) -> LowSt ~ {
     return ls;
 };
 
+@noinline
+fn validationNodeHasOutlives(src: &List<AstNode>, vid: Int) -> Bool ~ {
+    vn = nodeIn(src, vid);
+    if !(vn is AstNode::Validation) { return false; };
+    vv = (vn as AstNode::Validation).value;
+    pid = 0 - 1;
+    if vv is AstValidation::ProofAssert { pid = (vv as AstValidation::ProofAssert).p; }
+    else if vv is AstValidation::Assume { pid = (vv as AstValidation::Assume).p; };
+    if pid < 0 { return false; };
+    pn = nodeIn(src, pid);
+    if !(pn is AstNode::Proof) { return false; };
+    pv = (pn as AstNode::Proof).value;
+    if !(pv is AstProof::FApp) { return false; };
+    hn = nodeIn(src, (pv as AstProof::FApp).f);
+    if !(hn is AstNode::Proof) { return false; };
+    hv = (hn as AstNode::Proof).value;
+    if !(hv is AstProof::ATerm) { return false; };
+    op = nameText(src, (hv as AstProof::ATerm).n);
+    return op.eqStr("$outlives") || op.eqStr("$ty_outlives");
+};
+@noinline
+fn fnHasOutlives(src: &List<AstNode>, ins: Int, stmts: Int) -> Bool ~ {
+    if validationsHaveOutlives(src, ins) { return true; };
+    for vid in listItems(src, ins) {
+        if validationNodeHasOutlives(src, vid) { return true; };
+    };
+    for sid in listItems(src, stmts) {
+        st = stmtAt(src, sid);
+        if st is AstStatement::ValidationStatement {
+            if validationNodeHasOutlives(src, (st as AstStatement::ValidationStatement).v) { return true; };
+        };
+    };
+    return false;
+};
+fn instanceHasOutlives(isLocal: Bool, localOutlives: Bool) -> Bool
+    [{}]
+    [{
+        affirm !isLocal => return = true;
+        affirm isLocal => return = localOutlives;
+        affirm localOutlives => return = true;
+    }]
+{
+    if isLocal { return localOutlives; };
+    return true;
+};
+@noinline
+fn setFnFromThrough(fns: &mut HashMap<String, LFn>, name: &String, locs: List<Int>, specs: List<String>) -> Int writes(fns) ~ {
+    idx = (*fns).lookupIndex(name);
+    if idx >= 0 && idx < (*fns).size() {
+        fRef = (*fns).valueMutAt(idx);
+        (*fRef).fromThrough = locs;
+        (*fRef).specFromThrough = specs;
+    };
+    return 0;
+};
+@noinline
+fn collectLocalFnOutlives(src: &List<AstNode>, stmts: &List<Int>, localDefined: &mut HashSet<String>, localOutlives: &mut HashSet<String>) -> Int writes(localDefined, localOutlives) ~ {
+    for s in stmts {
+        stmt = stmtAt(src, s);
+        while stmt is AstStatement::AttrDef || stmt is AstStatement::BoundedDef [{}] ~ {
+            if stmt is AstStatement::AttrDef { stmt = stmtAt(src, (stmt as AstStatement::AttrDef).s); }
+            else if stmt is AstStatement::BoundedDef { stmt = stmtAt(src, (stmt as AstStatement::BoundedDef).s); };
+        };
+        f = definedFunction(src, clone(stmt));
+        if f >= 0 && stmt is AstStatement::Assign {
+            var = nameText(src, (stmt as AstStatement::Assign).n);
+            (*localDefined).insertBorrowed(&var);
+            parts = fnParts(src, f);
+            if fnHasOutlives(src, parts.ins, parts.stmts) {
+                (*localOutlives).insertBorrowed(&var);
+            };
+        };
+    };
+    return 0;
+};
+
 // Every function defined at the top gets its name before any body is lowered, in the order of the definitions
 fn registerTopLevel(ls: LowSt, src: &List<AstNode>, stmts: &List<Int>, providers: &LangProviders) -> LowSt ~ {
     for s in stmts {
@@ -1879,27 +2107,28 @@ fn registerTopLevel(ls: LowSt, src: &List<AstNode>, stmts: &List<Int>, providers
             if ed.line > 0 { ls.externSpans.insert(ename, Span { line: ed.line, col: ed.col }); };
         };
     };
-    for s in stmts { ls = registerOneWith(ls, src, s, false, providers); };
+    localDefined = HashSet::new();
+    localOutlives = HashSet::new();
+    dLoc = collectLocalFnOutlives(src, stmts, &mut localDefined, &mut localOutlives);
+    for s in stmts { ls = registerOneWith(ls, src, s, false, providers, &localDefined, &localOutlives); };
     return ls;
 };
-fn registerOneWith(ls: LowSt, src: &List<AstNode>, s: Int, isAsync: Bool, providers: &LangProviders) -> LowSt ~ {
+fn registerOneWith(ls: LowSt, src: &List<AstNode>, s: Int, isAsync: Bool, providers: &LangProviders, localDefined: &HashSet<String>, localOutlives: &HashSet<String>) -> LowSt ~ {
     if !(nodeIn(src, s) is AstNode::Statement) { return lwMalformed(ls, "a statement"); };
     stmt = stmtAt(src, s);
     if stmt is AstStatement::AttrDef {
         ad = stmt as AstStatement::AttrDef;
-        return registerOneWith(ls, src, ad.s, isAsync || attrsHaveAsync(src, ad.attrs), providers);
+        return registerOneWith(ls, src, ad.s, isAsync || attrsHaveAsync(src, ad.attrs), providers, localDefined, localOutlives);
     };
     if stmt is AstStatement::PredDef { return ls; };
-    if stmt is AstStatement::BoundedDef { return registerOneWith(ls, src, (stmt as AstStatement::BoundedDef).s, isAsync, providers); };
-    if stmt is AstStatement::Instance { return registerInstance(ls, src, stmt); };
+    if stmt is AstStatement::BoundedDef { return registerOneWith(ls, src, (stmt as AstStatement::BoundedDef).s, isAsync, providers, localDefined, localOutlives); };
+    if stmt is AstStatement::Instance { return registerInstance(ls, src, stmt, localDefined, localOutlives); };
     f = definedFunction(src, clone(stmt));
     if f < 0 || !(stmt is AstStatement::Assign) { return ls; };
     var = nameText(src, (stmt as AstStatement::Assign).n);
     parts = fnParts(src, f);
     sizes = namesOf(src, signatureOf(src, parts.sig).ss);
-    hasRealSz = false;
-    for sz in &sizes { if !isRegionParamName(sz) { hasRealSz = true; }; };
-    assigned = functionAssigned(&ls, f) && !hasRealSz;
+    assigned = functionAssigned(&ls, f) && size(&sizes) = 0;
     base = clone(var);
     ls = uniqueName(ls, base);
     name = clone(ls.name);
@@ -1958,7 +2187,7 @@ fn registerOneWith(ls: LowSt, src: &List<AstNode>, s: Int, isAsync: Bool, provid
 
 // A name the program uses for a copy of a function with bounds, or for a function a bound gives, is a stub of its
 // signature while the program is lowered
-fn registerInstance(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt ~ {
+fn registerInstance(ls: LowSt, src: &List<AstNode>, stmt: AstStatement, localDefined: &HashSet<String>, localOutlives: &HashSet<String>) -> LowSt ~ {
     if !(stmt is AstStatement::Instance) { return ls; };
     inst = stmt as AstStatement::Instance;
     name = nameText(src, inst.n);
@@ -1966,6 +2195,24 @@ fn registerInstance(ls: LowSt, src: &List<AstNode>, stmt: AstStatement) -> LowSt
     stubKind = FnKind::Fn;
     if inst.isBuiltin { stubKind = FnKind::BuiltinWrapper; };
     ls = stubFunction(ls, src, clone(name), defaultFnMeta(stubKind), inst.ps, inst.sig);
+    if !inst.isBuiltin {
+        generic0 = nameText(src, inst.f);
+        if size(&generic0.bytes) > 0 {
+            isLoc = HashSet::contains(localDefined, &generic0);
+            locOut = HashSet::contains(localOutlives, &generic0);
+            hasLtOut = instanceHasOutlives(isLoc, locOut);
+            isTrImpl = HashSet::contains(&ls.unitMeta.traitImplFns, &generic0) || generic0.startsWith("<");
+            if hasLtOut || isTrImpl {
+                ls = readSig(ls, src, inst.sig);
+                sigI = clone(ls.sig);
+                paramNamesI = namesOf(src, inst.ps);
+                let stubParamsI: List<Int> = List::withCapacity(size(&sigI.ptys));
+                for pi in 0..size(&sigI.ptys) { stubParamsI.push(pi +| 1); };
+                ftI = computeFromThrough(&ls, isTrImpl, hasLtOut, &paramNamesI, &sigI.ptys, sigI.rty, &sigI.froms, &stubParamsI);
+                dFt = setFnFromThrough(&mut ls.functions, &name, ftI.locals, ftI.specEntries);
+            };
+        };
+    };
     ls.names.insertBorrowed(&name);
     ls.stubs.insertBorrowed(&name);
     ls = setGlobal(ls, clone(name), clone(name));
@@ -2073,7 +2320,12 @@ fn recordBoundedCloneParams(ls: LowSt, src: &List<AstNode>, bounds: Int, var: &S
 
 // A function with bounds is lowered as any function with type parameters, and recorded for the copy step
 fn lowerBounded(ls: LowSt, src: &List<AstNode>, bounds: Int, inner: Int, atProgram: Bool) -> LowSt ~ {
-    stmt = stmtAt(src, inner);
+    curInner = inner;
+    stmt = stmtAt(src, curInner);
+    while stmt is AstStatement::AttrDef [{}] ~ {
+        curInner = (stmt as AstStatement::AttrDef).s;
+        stmt = stmtAt(src, curInner);
+    };
     f = definedFunction(src, clone(stmt));
     if f < 0 || !(stmt is AstStatement::Assign) { return lfailS(ls, "A bound is on something other than a function"); };
     var = nameText(src, (stmt as AstStatement::Assign).n);
@@ -2114,9 +2366,78 @@ fn lowerBounded(ls: LowSt, src: &List<AstNode>, bounds: Int, inner: Int, atProgr
     ls.bounded.insert(name, BoundedRec { sizes: named, copyParams: copyParams, lifted: lifted, packLoops: loops });
     return ls;
 };
-fn lwMentionsSize(ls: &LowSt, n: &String, t: Int) -> Bool ~ {
-    if t < 0 || t >= size(ls.tys) { return false; };
-    match lwKind(ls, t) {
+fn seenHasInt(seen: &List<Int>, target: Int) -> Bool
+    [{}]
+    [{
+        affirm forall i in 0..size(seen): (return = false => get(seen, i) != target);
+        affirm forall i in 0..size(seen): (get(seen, i) = target => return = true);
+    }]
+{
+    i = 0;
+    while i < size(seen)
+        [{
+            affirm i >= 0;
+            affirm i <= size(seen);
+            affirm forall j in 0..i: get(seen, j) != target;
+        }]
+        shrinks size(seen) - i
+    {
+        if get(seen, i) = target { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+ghost fn lemmaSeenPushMatches(old: &List<Int>, next: &List<Int>, x: Int, target: Int) -> Int
+    [{
+        affirm size(next) = size(old) + 1;
+        affirm forall i in 0..size(old): get(next, i) = get(old, i);
+        affirm get(next, size(old)) = x;
+        affirm seenHasInt(old, target) = false;
+    }]
+    [{
+        affirm target = x => seenHasInt(next, target) = true;
+        affirm forall i in 0..size(next): (target != x => get(next, i) != target);
+    }]
+{
+    if target = x {
+        r = seenHasInt(next, target);
+        affirm get(next, size(old)) = target;
+        affirm r = true;
+    } else {
+        r0 = seenHasInt(old, target);
+        affirm r0 = false;
+        affirm forall i in 0..size(old): get(old, i) != target;
+        affirm forall i in 0..size(old): get(next, i) != target;
+        affirm get(next, size(old)) != target;
+    };
+    return 0;
+};
+ghost fn snapIntList(xs: &List<Int>) -> List<Int>
+    [{}]
+    [{ affirm return === xs; }]
+{
+    return clone(*xs);
+};
+fn seenPush(seen: &mut List<Int>, x: Int) -> Int writes(seen)
+    [{ affirm seenHasInt(seen, x) = false; }]
+    [{
+        affirm size(seen) = size(old(seen)) + 1;
+        affirm get(seen, size(old(seen))) = x;
+        affirm seenHasInt(seen, x) = true;
+    }]
+{
+    ghost prevSeen = snapIntList(seen);
+    (*seen).push(x);
+    ghost dS = lemmaSeenPushMatches(&prevSeen, seen, x, x);
+    return 0;
+};
+@noinline
+fn lwMentionsSizeGo(ls: &LowSt, n: &String, t: Int, seen: &mut List<Int>) -> Bool writes(seen) ~ {
+    if t < 0 { return false; };
+    if t >= size(ls.tys) { return false; };
+    if seenHasInt(seen, t) { return false; };
+    k = lwKind(ls, t);
+    match k {
         TyKind::SizeConst => {
             sz = get(ls.tys, t).size;
             return sz is Size::SParam && (sz as Size::SParam).name = clone(n);
@@ -2124,15 +2445,33 @@ fn lwMentionsSize(ls: &LowSt, n: &String, t: Int) -> Bool ~ {
         TyKind::Array => {
             sz = get(ls.tys, t).size;
             if sz is Size::SParam && (sz as Size::SParam).name = clone(n) { return true; };
-            return lwMentionsSize(ls, n, argOf(ls, t, 0));
+            dPush = seenPush(seen, t);
+            res = lwMentionsSizeGo(ls, n, argOf(ls, t, 0), seen);
+            if size(seen) > 0 { dPop = (*seen).pop(); };
+            return res;
         },
-        TyKind::Named | TyKind::Fn => {
-            for a in &get(ls.tys, t).args { if lwMentionsSize(ls, n, a) { return true; }; };
-            return false;
+        TyKind::Named | TyKind::Fn | TyKind::Tuple | TyKind::Forall | TyKind::Variant | TyKind::Proj => {
+            dPush = seenPush(seen, t);
+            found = false;
+            args = &get(ls.tys, t).args;
+            for i in 0..size(args) {
+                if !found && lwMentionsSizeGo(ls, n, get(*args, i), seen) { found = true; };
+            };
+            if size(seen) > 0 { dPop = (*seen).pop(); };
+            return found;
         },
-        TyKind::Addr | TyKind::Block | TyKind::Uninit | TyKind::Ref | TyKind::MutRef => { return lwMentionsSize(ls, n, argOf(ls, t, 0)); },
+        TyKind::Addr | TyKind::Block | TyKind::Uninit | TyKind::Ref | TyKind::MutRef => {
+            dPush = seenPush(seen, t);
+            res = lwMentionsSizeGo(ls, n, argOf(ls, t, 0), seen);
+            if size(seen) > 0 { dPop = (*seen).pop(); };
+            return res;
+        },
         _ => { return false; },
     };
+};
+fn lwMentionsSize(ls: &LowSt, n: &String, t: Int) -> Bool ~ {
+    let seen: List<Int> = [];
+    return lwMentionsSizeGo(ls, n, t, &mut seen);
 };
 fn firstPreregName(prereg: &HashMap<String, List<String>>, var: &String) -> String ~ {
     idx = prereg.lookupIndex(var);
@@ -2141,8 +2480,16 @@ fn firstPreregName(prereg: &HashMap<String, List<String>>, var: &String) -> Stri
     if size(xs) = 0 { return String::new(); };
     return clone(get(*xs, 0));
 };
-fn hasPresentBlock0(blocks: &List<LBlock>) -> Bool ~ {
-    return size(blocks) > 0 && get(blocks, 0).present;
+fn hasPresentBlock0(blocks: &List<LBlock>) -> Bool
+    [{}]
+    [{
+        affirm return = true => size(blocks) > 0;
+        affirm return = true => get(blocks, 0).present = true;
+        affirm size(blocks) = 0 => return = false;
+    }]
+{
+    if size(blocks) = 0 { return false; };
+    return get(blocks, 0).present;
 };
 fn pushBlock0Stmt(blocks: &mut List<LBlock>, gid: Int) -> Int writes(blocks) ~ {
     if size(blocks) = 0 { return 0; };
@@ -2156,8 +2503,13 @@ fn lowerProgramStatement(ls: LowSt, src: &List<AstNode>, s: Int) -> LowSt ~ {
     if ls.bHasOpen { return lowerStatement(ls, src, s); };
     stmt = stmtAt(src, s);
     if stmt is AstStatement::AttrDef { return lowerProgramStatement(ls, src, (stmt as AstStatement::AttrDef).s); };
-    if stmt is AstStatement::PredDef { return ls; };
-    if stmt is AstStatement::GhostFnDef { return lowerMarker(ls, src, stmt); };
+    if stmt is AstStatement::PredDef || stmt is AstStatement::Instance { return ls; };
+    if stmt is AstStatement::CopyDef || stmt is AstStatement::LinearDef || stmt is AstStatement::DropDef || stmt is AstStatement::ExternDef || stmt is AstStatement::GhostDef || stmt is AstStatement::GhostFnDef {
+        return lowerMarker(ls, src, stmt);
+    };
+    if stmt is AstStatement::StructDef || stmt is AstStatement::EnumDef || stmt is AstStatement::GenericEnumDef {
+        return lowerTypeDef(ls, src, stmt);
+    };
     if stmt is AstStatement::BoundedDef { return lowerBounded(ls, src, (stmt as AstStatement::BoundedDef).bs, (stmt as AstStatement::BoundedDef).s, true); };
     f = definedFunction(src, clone(stmt));
     if f < 0 || !(stmt is AstStatement::Assign) { return skipStatement(ls, src, s); };
@@ -2203,52 +2555,291 @@ fn functionNames(ls: &LowSt) -> List<String> ~ {
 };
 
 // The named types inside a type, by their rendered names
-fn namedIn(ls: &LowSt, t: Int, out: HashMap<String, Int>) -> HashMap<String, Int> ~ {
-    if t < 0 || t >= size(ls.tys) { return out; };
+@noinline
+fn namedInGo(ls: &LowSt, t: Int, out: HashMap<String, Int>, seen: &mut List<Int>) -> HashMap<String, Int> writes(seen) ~ {
+    if t < 0 { return out; };
+    if t >= size(ls.tys) { return out; };
+    if seenHasInt(seen, t) { return out; };
     k = lwKind(ls, t);
     if k = TyKind::Named {
         out.insert(typeNameOf(ls, t), t);
-        for a in &get(ls.tys, t).args { if lwKind(ls, a) != TyKind::SizeConst { out = namedIn(ls, a, out); }; };
+        dPush = seenPush(seen, t);
+        args = &get(ls.tys, t).args;
+        for i in 0..size(args) {
+            a = get(*args, i);
+            if lwKind(ls, a) != TyKind::SizeConst { out = namedInGo(ls, a, out, seen); };
+        };
+        if size(seen) > 0 { dPop = (*seen).pop(); };
         return out;
     };
-    if k = TyKind::Array || k = TyKind::Addr || k = TyKind::Block || k = TyKind::Uninit || k = TyKind::Ref { return namedIn(ls, argOf(ls, t, 0), out); };
+    if k = TyKind::Tuple {
+        dPush = seenPush(seen, t);
+        args = &get(ls.tys, t).args;
+        for i in 0..size(args) { out = namedInGo(ls, get(*args, i), out, seen); };
+        if size(seen) > 0 { dPop = (*seen).pop(); };
+        return out;
+    };
+    if k = TyKind::Array || k = TyKind::Addr || k = TyKind::Block || k = TyKind::Uninit || k = TyKind::Ref || k = TyKind::MutRef || k = TyKind::Forall {
+        dPush = seenPush(seen, t);
+        out = namedInGo(ls, argOf(ls, t, 0), out, seen);
+        if size(seen) > 0 { dPop = (*seen).pop(); };
+        return out;
+    };
     if k = TyKind::Fn {
+        dPush = seenPush(seen, t);
         n = size(get(ls.tys, t).args);
-        out = namedIn(ls, argOf(ls, t, n - 1), out);
+        out = namedInGo(ls, argOf(ls, t, n - 1), out, seen);
         i = 0;
-        while i + 1 < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i { out = namedIn(ls, argOf(ls, t, i), out); i = i + 1; };
+        while i + 1 < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i { out = namedInGo(ls, argOf(ls, t, i), out, seen); i = i + 1; };
+        if size(seen) > 0 { dPop = (*seen).pop(); };
         return out;
     };
     return out;
 };
-fn lwArrayElement(ls: &LowSt, t: Int) -> Bool ~ {
+fn namedIn(ls: &LowSt, t: Int, out: HashMap<String, Int>) -> HashMap<String, Int> ~ {
+    let seen: List<Int> = [];
+    return namedInGo(ls, t, out, &mut seen);
+};
+@noinline
+fn lwArrayElementGo(ls: &LowSt, t: Int, seen: &mut List<Int>) -> Bool writes(seen) ~ {
+    if t < 0 { return true; };
+    if t >= size(ls.tys) { return true; };
+    if seenHasInt(seen, t) { return true; };
     k = lwKind(ls, t);
     if k = TyKind::Fn || k = TyKind::Forall || k = TyKind::Ref || k = TyKind::MutRef { return false; };
-    if k = TyKind::Array { return lwArrayElement(ls, argOf(ls, t, 0)); };
+    if k = TyKind::Array {
+        dPush = seenPush(seen, t);
+        res = lwArrayElementGo(ls, argOf(ls, t, 0), seen);
+        if size(seen) > 0 { dPop = (*seen).pop(); };
+        return res;
+    };
     return true;
+};
+fn lwArrayElement(ls: &LowSt, t: Int) -> Bool ~ {
+    let seen: List<Int> = [];
+    return lwArrayElementGo(ls, t, &mut seen);
 };
 
 // The first array in a type (pre-order) whose element has no size, or -1
-fn badArray(ls: &LowSt, t: Int) -> Int ~ {
-    if t < 0 || t >= size(ls.tys) { return 0 - 1; };
+@noinline
+fn badArrayGo(ls: &LowSt, t: Int, seen: &mut List<Int>) -> Int writes(seen) ~ {
+    if t < 0 { return 0 - 1; };
+    if t >= size(ls.tys) { return 0 - 1; };
+    if seenHasInt(seen, t) { return 0 - 1; };
     k = lwKind(ls, t);
     if k = TyKind::Array && !lwArrayElement(ls, argOf(ls, t, 0)) { return argOf(ls, t, 0); };
-    if k = TyKind::Named || k = TyKind::Array {
-        for a in &get(ls.tys, t).args { if lwKind(ls, a) != TyKind::SizeConst { b = badArray(ls, a); if b >= 0 { return b; }; }; };
-        return 0 - 1;
+    if k = TyKind::Named || k = TyKind::Array || k = TyKind::Tuple {
+        dPush = seenPush(seen, t);
+        bad = 0 - 1;
+        args = &get(ls.tys, t).args;
+        for i in 0..size(args) {
+            if bad < 0 {
+                a = get(*args, i);
+                if lwKind(ls, a) != TyKind::SizeConst { bad = badArrayGo(ls, a, seen); };
+            };
+        };
+        if size(seen) > 0 { dPop = (*seen).pop(); };
+        return bad;
+    };
+    if k = TyKind::Ref || k = TyKind::MutRef || k = TyKind::Addr || k = TyKind::Block || k = TyKind::Uninit || k = TyKind::Forall {
+        dPush = seenPush(seen, t);
+        bad = badArrayGo(ls, argOf(ls, t, 0), seen);
+        if size(seen) > 0 { dPop = (*seen).pop(); };
+        return bad;
     };
     if k = TyKind::Fn {
+        dPush = seenPush(seen, t);
         n = size(get(ls.tys, t).args);
-        b = badArray(ls, argOf(ls, t, n - 1));
-        if b >= 0 { return b; };
-        i = 0;
-        while i + 1 < n [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
-            c = badArray(ls, argOf(ls, t, i));
-            if c >= 0 { return c; };
-            i = i + 1;
+        b = badArrayGo(ls, argOf(ls, t, n - 1), seen);
+        if b < 0 {
+            i = 0;
+            while i + 1 < n && b < 0 [{ affirm i >= 0; affirm i <= n; }] shrinks n - i {
+                b = badArrayGo(ls, argOf(ls, t, i), seen);
+                i = i + 1;
+            };
         };
+        if size(seen) > 0 { dPop = (*seen).pop(); };
+        return b;
     };
     return 0 - 1;
+};
+fn badArray(ls: &LowSt, t: Int) -> Int ~ {
+    let seen: List<Int> = [];
+    return badArrayGo(ls, t, &mut seen);
+};
+
+// Default unresolved type variables throughout `t`, including inside `&mut T` / `&'a mut T` and `&'a T`
+// while preserving explicit lifetime qualifiers (`lmutref`, `lref`, `sref`).
+@noinline
+fn resolveDefaultTyGo(ls: LowSt, t: Int, seen: &mut List<Int>) -> LowSt writes(seen) ~ {
+    if t < 0 { ls.ty = t; return ls; };
+    if t >= size(&ls.tys) { ls.ty = t; return ls; };
+    if seenHasInt(seen, t) { ls.ty = t; return ls; };
+    p5i = ls.defaulted.lookupIndex(&t);
+    if p5i >= 0 {
+        ls.ty = *ls.defaulted.valueRefAt(p5i);
+        return ls;
+    };
+    x = tyOf(&ls, t);
+    k = x.kind;
+    if k = TyKind::Var {
+        ls = simpleType(ls, TyKind::Int);
+        ls.defaulted.insert(t, ls.ty);
+        return ls;
+    };
+    if k = TyKind::MutRef {
+        dPush = seenPush(seen, t);
+        orig = intAt(&x.args, 0);
+        ls = resolveDefaultTyGo(ls, orig, seen);
+        elem = ls.ty;
+        if size(seen) > 0 { dPop = (*seen).pop(); };
+        if elem = orig {
+            ls.ty = t;
+            ls.defaulted.insert(t, t);
+            return ls;
+        };
+        outerLt = ltyOuterNamedLt(&ls, t);
+        if size(&outerLt.bytes) > 0 {
+            bt = lwBlank(TyKind::MutRef, lwSp(lwSpS("lmutref", quote(&outerLt)), tyText(&ls, elem)), lwCat3S("&", lwCat(clone(outerLt), String::fromStr(" mut ")), forNameOf(&ls, elem)));
+            bt.args = [elem];
+            ls = intern(ls, bt);
+        } else {
+            ls = wrapType(ls, TyKind::MutRef, elem);
+        };
+        ls.defaulted.insert(t, ls.ty);
+        return ls;
+    };
+    if k = TyKind::Ref {
+        dPush = seenPush(seen, t);
+        orig = intAt(&x.args, 0);
+        ls = resolveDefaultTyGo(ls, orig, seen);
+        elem = ls.ty;
+        if size(seen) > 0 { dPop = (*seen).pop(); };
+        if elem = orig {
+            ls.ty = t;
+            ls.defaulted.insert(t, t);
+            return ls;
+        };
+        if x.text.startsWith("sref ") {
+            bt = lwBlank(TyKind::Ref, lwSpS("sref", tyText(&ls, elem)), lwCatS("&'static ", forNameOf(&ls, elem)));
+            bt.args = [elem];
+            ls = intern(ls, bt);
+        } else {
+            outerLt = ltyOuterNamedLt(&ls, t);
+            if size(&outerLt.bytes) > 0 {
+                bt = lwBlank(TyKind::Ref, lwSp(lwSpS("lref", quote(&outerLt)), tyText(&ls, elem)), lwCat3S("&", lwCat(clone(outerLt), String::fromStr(" ")), forNameOf(&ls, elem)));
+                bt.args = [elem];
+                ls = intern(ls, bt);
+            } else {
+                ls = wrapType(ls, TyKind::Ref, elem);
+            };
+        };
+        ls.defaulted.insert(t, ls.ty);
+        return ls;
+    };
+    if k = TyKind::Named {
+        dPush = seenPush(seen, t);
+        args = [];
+        changed = false;
+        for a in &x.args {
+            if lwKind(&ls, a) = TyKind::SizeConst {
+                args.push(a);
+            } else {
+                ls = resolveDefaultTyGo(ls, a, seen);
+                if ls.ty != a { changed = true; };
+                args.push(ls.ty);
+            };
+        };
+        if size(seen) > 0 { dPop = (*seen).pop(); };
+        if !changed {
+            ls.ty = t;
+            ls.defaulted.insert(t, t);
+            return ls;
+        };
+        ls = namedType(ls, clone(x.name), args);
+        ls.defaulted.insert(t, ls.ty);
+        return ls;
+    };
+    if k = TyKind::Tuple {
+        dPush = seenPush(seen, t);
+        elems = [];
+        changed = false;
+        for a in &x.args {
+            ls = resolveDefaultTyGo(ls, a, seen);
+            if ls.ty != a { changed = true; };
+            elems.push(ls.ty);
+        };
+        if size(seen) > 0 { dPop = (*seen).pop(); };
+        if !changed {
+            ls.ty = t;
+            ls.defaulted.insert(t, t);
+            return ls;
+        };
+        ls = tupleTypeLw(ls, elems);
+        ls.defaulted.insert(t, ls.ty);
+        return ls;
+    };
+    if k = TyKind::Array {
+        dPush = seenPush(seen, t);
+        orig = intAt(&x.args, 0);
+        ls = resolveDefaultTyGo(ls, orig, seen);
+        elem = ls.ty;
+        if size(seen) > 0 { dPop = (*seen).pop(); };
+        if elem = orig {
+            ls.ty = t;
+            ls.defaulted.insert(t, t);
+            return ls;
+        };
+        ls = arrayType(ls, elem, clone(x.size));
+        ls.defaulted.insert(t, ls.ty);
+        return ls;
+    };
+    if k = TyKind::Fn {
+        dPush = seenPush(seen, t);
+        args = [];
+        changed = false;
+        for a in &x.args {
+            ls = resolveDefaultTyGo(ls, a, seen);
+            if ls.ty != a { changed = true; };
+            args.push(ls.ty);
+        };
+        if size(seen) > 0 { dPop = (*seen).pop(); };
+        if !changed {
+            ls.ty = t;
+            ls.defaulted.insert(t, t);
+            return ls;
+        };
+        ret = intAt(&args, size(&args) - 1);
+        params = [];
+        i = 0;
+        while i + 1 < size(&args) [{ affirm i >= 0; }] shrinks size(&args) - i {
+            params.push(get(&args, i));
+            i = i + 1;
+        };
+        ls = fnTypeWithContract(ls, params, ret, clone(x.name));
+        ls.defaulted.insert(t, ls.ty);
+        return ls;
+    };
+    if k = TyKind::Addr || k = TyKind::Uninit {
+        dPush = seenPush(seen, t);
+        orig = intAt(&x.args, 0);
+        ls = resolveDefaultTyGo(ls, orig, seen);
+        elem = ls.ty;
+        if size(seen) > 0 { dPop = (*seen).pop(); };
+        if elem = orig {
+            ls.ty = t;
+            ls.defaulted.insert(t, t);
+            return ls;
+        };
+        ls = wrapType(ls, k, elem);
+        ls.defaulted.insert(t, ls.ty);
+        return ls;
+    };
+    return defaultTy(ls, t);
+};
+fn resolveDefaultTy(ls: LowSt, t: Int) -> LowSt ~ {
+    let seen: List<Int> = [];
+    return resolveDefaultTyGo(ls, t, &mut seen);
 };
 
 // One type variable the checker never learned is an Int; a struct named by types not known when it was made has the
@@ -2262,14 +2853,14 @@ fn resolveFunction(ls: LowSt, key: String) -> LowSt ~ {
     locals = [];
     for d in &f.locals {
         if d.present {
-            ls = defaultTy(ls, d.ty);
+            ls = resolveDefaultTy(ls, d.ty);
             base = clone(d);
             t = ls.ty;
             base.ty = t; locals.push(base);
         } else { locals.push(clone(d)); };
     };
     returns = f.returns;
-    if f.hasReturns { ls = defaultTy(ls, f.returns); returns = ls.ty; };
+    if f.hasReturns { ls = resolveDefaultTy(ls, f.returns); returns = ls.ty; };
     for blk in &f.blocks {
         for id in &blk.stmts {
             if id >= 0 && id < size(ls.stmts) {
@@ -2291,8 +2882,19 @@ fn resolveFunction(ls: LowSt, key: String) -> LowSt ~ {
     ls.functions.insert(key, resolved);
     return ls;
 };
-fn localTy(locals: &List<LDecl>, l: Int) -> Int ~ {
-    if l < 0 || l >= size(locals) || !get(locals, l).present { return 0 - 1; };
+fn localTy(locals: &List<LDecl>, l: Int) -> Int
+    [{}]
+    [{
+        affirm l < 0 => return = 0 - 1;
+        affirm l >= size(locals) => return = 0 - 1;
+        affirm l >= 0 => (l < size(locals) => (get(locals, l).present = false => return = 0 - 1));
+        affirm l >= 0
+            => (l < size(locals) => (get(locals, l).present = true => return = get(locals, l).ty));
+    }]
+{
+    if l < 0 { return 0 - 1; };
+    if l >= size(locals) { return 0 - 1; };
+    if !get(locals, l).present { return 0 - 1; };
     return get(locals, l).ty;
 };
 
@@ -2311,7 +2913,7 @@ fn resolveDataTypeName(ls: LowSt, rawName: &String, l: Int, locals: &List<LDecl>
         } else {
             p5i11 = oldNamed.lookupIndex(&vownerV);
             if p5i11 >= 0 {
-                ls = defaultTy(ls, clone(*oldNamed.valueRefAt(p5i11)));
+                ls = resolveDefaultTy(ls, clone(*oldNamed.valueRefAt(p5i11)));
                 nm = typeNameOf(&ls, ls.ty);
                 dn = nm.pushStrView(vsufV);
                 name = nm;
@@ -2324,7 +2926,7 @@ fn resolveDataTypeName(ls: LowSt, rawName: &String, l: Int, locals: &List<LDecl>
         } else {
             p5i12 = oldNamed.lookupIndex(rawName);
             if p5i12 >= 0 {
-                ls = defaultTy(ls, clone(*oldNamed.valueRefAt(p5i12)));
+                ls = resolveDefaultTy(ls, clone(*oldNamed.valueRefAt(p5i12)));
                 name = typeNameOf(&ls, ls.ty);
             };
         };
