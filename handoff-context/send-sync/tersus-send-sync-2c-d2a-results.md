@@ -1,0 +1,44 @@
+# Tersus Send/Sync — D2a implementation readback
+
+> Historical plan snapshot. See [CONTEXT.md](CONTEXT.md) for the current branch map and resume steps. Recovery archives and scratch files mentioned here are not included.
+
+**Dec 30 owner-approved RSS change and local certification.** Commit `1b6770cf` raises only `bootstrap_max_rss_kb.frontend` from 8,400,000 to 8,650,000 KiB and records `budget-increase-approved`. Both saved cold profiles pass under the new cap, and the self-hosted T2 repeat passed at 8,593,608 KiB. Compiler and emitter RSS and validator-time guards also passed. All other caps and the runtime pin are unchanged.
+
+D2a was accepted into Track 2 as **MT-527**, dependent on **MT-481**, with both reviews passed. Bundle, seed, and body were verified in `staging/MT-527/`. No GitHub PR or Track 1 assignment yet. Tip `9ddc3d2cee5dadbb0f6561257e555e16c9ee7375` is based on staged D1 `a4a6a793`. `T1 == T2` byte for byte; seed `a52fce6901d4e0ac4d1bc913c25e67d9a2171cad139fb4e970dabdbe88e3526e`. Full corpus passed **8,979/8,979** across 16 shards. `validate-self`, `check-alloc`, `check-ir`, formatting, strict lint, matched driver A/B (46.32s → 47.25s, pass), and the eight scoped regressions passed. The earlier matched typed pre-link readout remains separate from the staged-D1 no-dump route test. The verified bundle, seed, body, and logs are in `local-archives/send-sync-phase2c-d2a/approved-rss/`. Submit with `depends_on: MT-481`; no result is claimed on newer master and no GitHub actions were taken.
+
+**Dec 30 submission prep on staged D1 `a4a6a793` (old cap).** D2a port `ab9a4d45` passed formatting (9 changed `.tersus` files), strict perf lint, and two independent source re-reviews; neither found a blocker. Final draft `a96b6be7` changes only the trait-default fixture to return its linear `self`. The targeted probe passed all eight fixtures on the staged-D1 port, with byte-identical ordinary and linked proof MIR against D1 and `run=42` in both normal modes. `check-ir` passed. The optional direct typed pre-link readout was already verified on `dd70cfb3`; this run checked typed dispatch and no post-link leakage. No fixpoint or full corpus was run on this port. Using the same staged D1 compiler, Clang/LLD 23.1.3 and four validator workers, fresh frontend builds measured:
+
+| | D1 only | D1 + D2a | Unchanged cap |
+|---|---:|---:|---:|
+| Frontend IR (bytes) | 58,746,940 | 58,777,691 | 59,663,974 |
+| Cold peak RSS (KiB) | 8,573,972 | 8,582,524 | 8,400,000 |
+| Validator time (s) | 188.58 | 188.84 | 420 |
+
+D2a added 30,751 bytes of IR and 8,552 KiB of peak RSS in this pair; D1 alone was already 173,972 KiB over the memory cap. Do not queue D2a or start D2b. Recheck on the base D1 is assigned and resolve the baseline memory miss before spending time on full certification. No pin or budget changed. historical recovery in the same folder: `d2a-on-a4a6a793-v2.bundle` (SHA-256 `b1c84a84eaf42364ef38b5788a29b40e826f4144fd12f53bf85111f7492b03c9`), `d2a-on-a4a6a793-measurements.tar.gz` (candidate F1 and both cold logs), and `d2a-on-a4a6a793-targeted.log`.
+
+**Earlier Dec 30 preview on `dd70cfb3` — IR passed; RSS did not.** Recovered D2a and ported D1 + D2a locally to `dd70cfb3`. D1 `MT-481` remains queued with no Track 1 assignment; nothing in the queue has changed. The newer validator required explicit bounds on the D1 decoder cursor and a small helper for stripping the proof suffix from ownership MIR. The focused decoder, manual ambiguous-anchor regression, and all 17 integration-runner tests passed. All three preview units emitted after validation, and the combined seed passed `check-ir` (including `llvm.memcpy` and zero `clone.*`).
+
+- Cold frontend IR: **58,243,842 B on master → 58,394,414 B with D1 + D2a**, leaving **1,269,560 B** under the unchanged **59,663,974 B** cap. The cold master output matched its pinned frontend byte for byte.
+- Cold frontend peak RSS: **8,471,460 KiB on master → 8,479,644 KiB with D1 + D2a**, against **8,400,000 KiB**. The baseline already missed the cap by 71,460 KiB; the preview was 8,184 KiB higher in one matched run. This does not establish a D2a-only regression or clear the gate. Recheck the official D1 base and D1-alone control before attributing it.
+- All eight candidate fixtures passed through the real typed `finish-lowered` entry and framed E0, with byte-identical replies including position removal. Both normal modes built and returned `42`; link removed the evidence. The ordinary and linked proof MIR outputs matched the clean `dd70cfb3` master binary, which was the explicit `--baseline` for this run (the log's baseline label still says D1). The seed was built for preview tests only; no fixpoint, new pin, or queue certification is claimed.
+- historical recovery: `d2a-dd70cfb3-checked-v2-preview.bundle` (`cac6a0c84580646702e82fbf3d5dd31e43d4b0697bfa8eb6f0c4e3e8daf8aba8`), D1 preview `2ebc55e1`, D2a preview `05f4cf5d`, and `dd70cfb3-preview-measurements.tar.gz` in the same folder below. Earlier bundles and the Dec 29 measurements are historical, not the candidate to resume.
+
+**Dec 29 — implemented locally; frontend IR gate failed.** Work is stacked on the submitted D1 commit `da6c50d102b503ce2eafac0d906148abba9ee0b7` (base `87d13b83`, Track 2 `MT-481`), not rebased onto `f100d267`. D2a was not committed, pinned, or queued. D1 was submitted and staged separately.
+
+The elaborator records the original resolved `System` before compact type serialization for the supported direct, by-value shape. It retains the checked application ID and explicit type text in declaration state; arena remapping drops unreachable records. Lowering carries the ID on the call term, then writes the `unlinked` proof suffix from the finalized block and call. Nested regions, borrowed parameters, trait defaults and ambiguous duplicate occurrences are not marked. V1 serializes only calls with a single by-value local operand. D1's link drop and legacy isolation are unchanged; no transport to a runtime worker or transfer enforcement was enabled.
+
+## Exact candidate evidence
+
+Candidate F1 `eee42f5f0a0e16985f75c3bdc8a0e2f298b2a7e6934c44e7b8c6305fc37f6dda` was emitted and validated by the verified D1 compiler. The checked test compiler combined it with D1's byte-identical C1 and E1. Its SHA-256 is `82c1ab2cea39d140bea0817efdb6e15ab37bc6017b5f99dc1cef7704082d0aa0`. This is a single-stage test build, not a new compiler pin or fixpoint certificate.
+
+- Combined fixture: two exact sites; isolated `List<Int>` and `String`: one each. Same-specialization duplicate calls have two distinct sites. The loop body's call has one site after arena remapping. Nested-region, borrowed-parameter, and actual by-value trait-default calls have none.
+- Exact site identities and explicit `System` survived the F0 reply, framed `finish-lowered`, the live link input, and the actual typed `finish-lowered` E0 entry (separate test-only C1 caller, opcode 1, unmodified D1 E1). The normal no-dump runs also proved both route profiles. No evidence survives link.
+- Both normal modes pass `check`/`owned`/`build`/`run`; the combined native `run` prints `42`. Plain MIR and linked proof MIR stdout are byte-identical to D1 in each mode. Strict performance lint passed. Independent source review identified a trait-default classification gap; the final build excludes trait template names and the trait-default control passes.
+
+## Performance stop
+
+`perf_guard.py check-ir` failed **only** the frontend IR size gate: **59,687,108 bytes against 59,663,974**, an overage of **23,134 bytes**. The measured D1 frontend was 59,653,942 bytes. Cold frontend RSS was 7,893,156 KiB against 8,400,000; all `llvm.memcpy` and zero-`clone.*` checks passed. The compiler, emitter, and unified IR checks passed. The first checked candidate was 59,835,852 bytes; sparse records, reusing the structured call formatter, and not pulling in a second frontend codec reduced it by 148,744 bytes. No budget was changed. Do not start D2b or queue D2a on this result. Rebase once the D1 head is assigned or landed and make a behavior-preserving frontend IR reduction against that base's actual budget.
+
+## historical recovery
+
+On the Mac under `local-archives/send-sync-phase2c-d2a/`: `d2a-da6c50d1-draft.tar.gz` (SHA-256 `541ef439a16c48a2b0daadd7f1a762bd9f228c122be76cf7bb4e566b36b512fb`) contains the exact source/test patch (SHA-256 `57f8f0924e6c6097e901ee543bf8419626d85c0f10a2f3279c2627e13f773f01`), F1 IR, measurement logs, test-build recipe, and typed caller source. `probe-trim.log` is alongside it. Scratch checkout `scratch/d2a/work` and binaries `scratch/d2a/bin/{d1,trim,typed-finish-probe}` were used with Clang/LLD 23.1.3 on Linux x86-64. The exact gate is `python3 scripts/perf_guard.py check-ir scratch/d2a/d1-compiler.ll scratch/d2a/trim-frontend.ll scratch/d2a/d1-emitter.ll scratch/d2a/trim-hybrid.ll`.
