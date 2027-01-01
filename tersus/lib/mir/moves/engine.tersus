@@ -77,6 +77,9 @@ import mir::moves::base {
     placeTypeOf,
     projectedTypeFrom
 };
+import mir::moves::borrow { widenLoan, Mode, occurrence, addEvidence };
+import mir::moves::borrowstate { factsAt, setFacts, pruneBorrows };
+import mir::moves::borrowtransfer { entryFacts };
 import mir::moves::domain {
     FnCx,
     isCopyLocal,
@@ -623,6 +626,9 @@ fn transferGhostPermLoans(
                 for row in &lrows {
                     if HashSet::contains(liveNow, &row.refLocal) && !row.mutable && row.refLocal != ml && row.refLocal != dest && overlaps(q, &row.place) {
                         dp = Place { root: dest, steps: [] };
+                        value = factsAt(&out.borrow.facts, row.refLocal);
+                        addEvidence(&mut value, occurrence(clone(dp), [], 0, true, Mode::Shared));
+                        setFacts(&mut out.borrow.facts, row.refLocal, value);
                         d0 = pushUniqueExtraLoan(&mut (*out).extraLoans, row.refLocal, dp);
                     };
                 };
@@ -1414,7 +1420,7 @@ fn defineState(st: &mut MoveState, d: Int, view0: &List<Place>) -> Int ~ {
         };
     };
     (*st).directBorrows.remove(&d);
-    (*st).exact.remove(&d);
+    (*st).borrow.exact.remove(&d);
     (*st).shared.remove(&d);
     return 0;
 };
@@ -1482,6 +1488,17 @@ fn narrowRebindPlaceList(fnInfo: &FnInfo, ps: &List<Place>) -> List<Place> ~ {
     return out;
 };
 fn narrowRebindLoans(fnInfo: &FnInfo, st: &mut MoveState, d: Int) -> Int ~ {
+    split = (*st).borrow.facts.lookupIndex(&d);
+    if split >= 0 {
+        current = (*st).borrow.facts.valueRefAt(split);
+        for alt in &(*current).alts {
+            if !keepReboundOriginRoot(fnInfo, alt.target.root) {
+                after = widenLoan(current, true);
+                setFacts(&mut (*st).borrow.facts, d, after);
+                break;
+            };
+        };
+    };
     removedPrimary = false;
     primaryMut = false;
     primaryPos = noPos();
@@ -1519,10 +1536,10 @@ fn narrowRebindLoans(fnInfo: &FnInfo, st: &mut MoveState, d: Int) -> Int ~ {
         keptV = narrowRebindPlaceList(fnInfo, (*st).views.valueRefAt(vIdx));
         if size(&keptV) > 0 { (*st).views.insert(d, keptV); } else { (*st).views.remove(&d); };
     };
-    exIdx = (*st).exact.lookupIndex(&d);
+    exIdx = (*st).borrow.exact.lookupIndex(&d);
     if exIdx >= 0 {
-        exP = clone(*(*st).exact.valueRefAt(exIdx));
-        if !keepReboundOriginRoot(fnInfo, exP.root) { (*st).exact.remove(&d); };
+        exP = clone(*(*st).borrow.exact.valueRefAt(exIdx));
+        if !keepReboundOriginRoot(fnInfo, exP.root) { (*st).borrow.exact.remove(&d); };
     };
     if (*st).fieldLoans.size() > 0 {
         let rmKeys: List<String> = [];
@@ -1702,16 +1719,16 @@ fn runBlock(
                 pr = parseRefSteps(row, 2);
                 if (*st).mayLiveDrop.size() = 0 {
                     if i < size(&liveInfo.afters) {
-                        dUpd = updatePlace(mp, cache, fnInfo, cx0, get(&liveInfo.afters, i), &pos, collectErrs, &mut *st, &mut *errs, root, &pr.steps, row, pr.next);
+                        dUpd = updatePlace(mp, cache, fnInfo, cx0, get(&liveInfo.afters, i), &pos, collectErrs, &mut *st, &mut *errs, root, &pr.steps, row, pr.next, block.id, i);
                     } else {
-                        dUpd = updatePlace(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &pos, collectErrs, &mut *st, &mut *errs, root, &pr.steps, row, pr.next);
+                        dUpd = updatePlace(mp, cache, fnInfo, cx0, &liveInfo.liveOut, &pos, collectErrs, &mut *st, &mut *errs, root, &pr.steps, row, pr.next, block.id, i);
                     };
                 } else {
                     effLiveU = if i < size(&liveInfo.afters) { clone(get(&liveInfo.afters, i)) } else { clone(liveInfo.liveOut) };
                     for mli in 0..(*st).mayLiveDrop.size() {
                         if mli < (*st).mayLiveDrop.size() { effLiveU.insert(*(*st).mayLiveDrop.elementRef(mli)); };
                     };
-                    dUpd = updatePlace(mp, cache, fnInfo, cx0, &effLiveU, &pos, collectErrs, &mut *st, &mut *errs, root, &pr.steps, row, pr.next);
+                    dUpd = updatePlace(mp, cache, fnInfo, cx0, &effLiveU, &pos, collectErrs, &mut *st, &mut *errs, root, &pr.steps, row, pr.next, block.id, i);
                 };
             } else if wordIs(row, 0, "scopeend") {
                 seGuard = integerAt(row, 1).unwrapOr(0 - 1);
@@ -1765,6 +1782,7 @@ fn runBlock(
                 if seGuard >= 0 - 1 {
                     for seL in &seLocs {
                         (*st).mayLiveDrop.remove(&seL);
+                        (*st).borrow.facts.remove(&seL);
                     };
                 };
             } else if wordIs(row, 0, "peek") {
@@ -2004,6 +2022,7 @@ fn buildEntryState(
         };
     };
     entrySt = emptyMoveState();
+    for p in &fnInfo.params { setFacts(&mut entrySt.borrow.facts, p, entryFacts(mp, cache, fnInfo, cx, p)); };
     entrySt.held = entryHeld;
     entrySt.fieldLoans = incomingFields;
     entrySt.extraLoans = incomingExtras;
@@ -2071,7 +2090,8 @@ fn isPruneParam(params: &List<Int>, k: Int) -> Bool ~ {
 fn pruneDeadMoveState(st: &mut MoveState, liveOut: &HashSet<Int>, params: &List<Int>) -> Int ~ {
     tot = (*st).moved.size() +| (*st).views.size() +| (*st).may.size() +| (*st).loans.size() +| (*st).extraLoans.size()
         +| (*st).consts.size() +| (*st).fnAlias.size() +| (*st).parents.size() +| (*st).through.size()
-        +| (*st).reborrowedThrough.size() +| (*st).directBorrows.size() +| (*st).exact.size();
+        +| (*st).reborrowedThrough.size() +| (*st).directBorrows.size() +| (*st).borrow.exact.size();
+    preserveLegacy = false;
     if tot <= 48 {
         // Still prune when a dead loan would otherwise survive a loop back-edge in a small function.
         hasDeadLoan = false;
@@ -2109,7 +2129,10 @@ fn pruneDeadMoveState(st: &mut MoveState, liveOut: &HashSet<Int>, params: &List<
                 };
             };
         };
-        if !hasDeadLoan { return 0; };
+        if !hasDeadLoan {
+            if st.borrow.facts.size() = 0 { return 0; };
+            preserveLegacy = true;
+        };
     };
 
     let keep: HashSet<Int> = HashSet::new();
@@ -2155,8 +2178,8 @@ fn pruneDeadMoveState(st: &mut MoveState, liveOut: &HashSet<Int>, params: &List<
         };
         il = (*st).loans.lookupIndex(&k);
         if il >= 0 { da = addKeepWork(&mut keep, &mut work, (*(*st).loans.valueRefAt(il)).place.root); };
-        ie = (*st).exact.lookupIndex(&k);
-        if ie >= 0 { da = addKeepWork(&mut keep, &mut work, (*(*st).exact.valueRefAt(ie)).root); };
+        ie = (*st).borrow.exact.lookupIndex(&k);
+        if ie >= 0 { da = addKeepWork(&mut keep, &mut work, (*(*st).borrow.exact.valueRefAt(ie)).root); };
         iv = (*st).views.lookupIndex(&k);
         if iv >= 0 {
             vs = (*st).views.valueRefAt(iv);
@@ -2191,6 +2214,9 @@ fn pruneDeadMoveState(st: &mut MoveState, liveOut: &HashSet<Int>, params: &List<
         };
     };
 
+    // Reuse the same roots, but never extend or force a legacy prune.
+    pruneBorrows(&mut st.borrow.facts, &keep);
+    if preserveLegacy { return 0; };
     dp1 = pruneIntPlaceListMap(&mut (*st).views, &keep);
     dp2 = pruneIntPlaceListMap(&mut (*st).may, &keep);
     dp3 = pruneIntLoanMap(&mut (*st).loans, &keep);
@@ -2201,7 +2227,7 @@ fn pruneDeadMoveState(st: &mut MoveState, liveOut: &HashSet<Int>, params: &List<
     dp8 = pruneIntIntListMap(&mut (*st).through, &keep);
     dp9 = pruneIntIntListMap(&mut (*st).reborrowedThrough, &keep);
     dp9b = pruneIntIntListMap(&mut (*st).directBorrows, &keep);
-    dp10 = pruneIntPlaceMap(&mut (*st).exact, &keep);
+    dp10 = pruneIntPlaceMap(&mut (*st).borrow.exact, &keep);
 
     if (*st).moved.size() > 0 {
         mks = (*st).moved.keys();
@@ -2259,71 +2285,22 @@ fn setMoveStateAt(known: &mut HashMap<Int, MoveState>, ki: Int, st: MoveState) -
     };
     return 0;
 };
-fn checkFunction(
-    mp: &MoveProgram,
-    cache: &MoveCache,
-    copies: &HashSet<String>,
-    baseCopies: Bool,
-    linearTypes: &HashSet<String>,
-    drops: &HashSet<String>,
-    fnInfo: &FnInfo
-) -> List<String> ~ {
+fn moveContext(
+    mp: &MoveProgram, cache: &MoveCache, copies: &HashSet<String>, baseCopies: Bool,
+    linearTypes: &HashSet<String>, drops: &HashSet<String>, fnInfo: &FnInfo, liveMap: &HashMap<Int, LocalBlockLiveness>
+) -> FnCx ~ {
     isGhostFn = isGhostFnName(mp, &fnInfo.name);
-    if isGhostFn {
-        ghostParamErrs = [];
-        gpPos = noPos();
-        for p in &fnInfo.params {
-            if !intListContains(&fnInfo.borrowed, p) && !isReferenceLocal(fnInfo, p) {
-                pTy = localTypeRefOr(fnInfo, p, &mp.intTy);
-                if !isGhostType(mp, pTy) && !isCopyType(copies, mp, pTy) && (cachedHasRuntimeLinearPart(mp, cache, linearTypes, drops, pTy) || hasCustomDropType(mp, drops, pTy)) {
-                    txtGp = "ghost function parameter ".concatString(describeLocal(fnInfo, p)).concatStr(" cannot take a runtime linear or Drop value by value: borrow it (&T) instead");
-                    ghostParamErrs.push(message(fnInfo, &gpPos, &txtGp));
-                };
-            };
-        };
-        if size(&ghostParamErrs) > 0 { return ghostParamErrs; };
-        hasLinearOrMut = false;
-        for pG in &fnInfo.params {
-            if !hasLinearOrMut {
-                pGTy = localTypeRefOr(fnInfo, pG, &mp.intTy);
-                if mayHoldUpdate(mp, pGTy) { hasLinearOrMut = true; };
-            };
-        };
-        for li in 0..size(&fnInfo.localIds) {
-            if !hasLinearOrMut {
-                lid = get(&fnInfo.localIds, li);
-                lIdx = fnInfo.locals.lookupIndex(&lid);
-                if lIdx >= 0 {
-                    lTy = &(*fnInfo.locals.valueRefAt(lIdx)).ty;
-                    k = typeKey(lTy);
-                    fIdx = cache.flags.lookupIndex(&k);
-                    if fIdx >= 0 {
-                        fb = *cache.flags.valueRefAt(fIdx);
-                        if intrinsic::bitAnd(fb, 64) != 0 { hasLinearOrMut = true; };
-                    } else {
-                        lpsG = linearParts(mp, linearTypes, drops, lTy);
-                        if size(&lpsG) > 0 { hasLinearOrMut = true; };
-                    };
-                };
-            };
-        };
-        if !hasLinearOrMut { return []; };
-    };
-
     let lent: HashSet<Int> = HashSet::new();
     for b in &fnInfo.borrowed { lent.insert(b); };
     hasDropSelf = false;
     dropSelf = 0;
-    dropOwnerBase = String::new();
     doIdx = mp.dropOwnerByFn.lookupIndex(&fnInfo.name);
     if doIdx >= 0 && size(&fnInfo.params) > 0 {
         hasDropSelf = true;
         dropSelf = get(&fnInfo.params, 0);
-        dropOwnerBase = baseNameOf(mp.dropOwnerByFn.valueRefAt(doIdx));
         lent.insert(dropSelf);
     };
 
-    liveMap = localLiveness(&fnInfo.blocks);
     let nonCopyLocals: HashSet<Int> = HashSet::new();
     let nonLinearGhostLocals: HashSet<Int> = HashSet::new();
     let ghostSnapUnsafeLocals: HashSet<Int> = HashSet::new();
@@ -2433,12 +2410,72 @@ fn checkFunction(
     };
     cx.fusedCasts = allFused;
     let consumingBoxes: HashSet<Int> = HashSet::new();
-    fnTakes = computeTakes(mp, cache, fnInfo, &cx, &liveMap, &fnAsVar, &mut consumingBoxes);
+    fnTakes = computeTakes(mp, cache, fnInfo, &cx, liveMap, &fnAsVar, &mut consumingBoxes);
     cx.consumingBoxBlocks = consumingBoxes;
     cx.takes = fnTakes;
     cx.fusedProjs = computeFusedProjs(mp, cache, fnInfo, &cx);
     allViews = computeSelfReprojectingAllViews(mp, fnInfo, &cx);
     cx.allViewLocals = allViews;
+    return cx;
+};
+fn checkFunction(
+    mp: &MoveProgram,
+    cache: &MoveCache,
+    copies: &HashSet<String>,
+    baseCopies: Bool,
+    linearTypes: &HashSet<String>,
+    drops: &HashSet<String>,
+    fnInfo: &FnInfo
+) -> List<String> ~ {
+    isGhostFn = isGhostFnName(mp, &fnInfo.name);
+    if isGhostFn {
+        ghostParamErrs = [];
+        gpPos = noPos();
+        for p in &fnInfo.params {
+            if !intListContains(&fnInfo.borrowed, p) && !isReferenceLocal(fnInfo, p) {
+                pTy = localTypeRefOr(fnInfo, p, &mp.intTy);
+                if !isGhostType(mp, pTy) && !isCopyType(copies, mp, pTy) && (cachedHasRuntimeLinearPart(mp, cache, linearTypes, drops, pTy) || hasCustomDropType(mp, drops, pTy)) {
+                    txtGp = "ghost function parameter ".concatString(describeLocal(fnInfo, p)).concatStr(" cannot take a runtime linear or Drop value by value: borrow it (&T) instead");
+                    ghostParamErrs.push(message(fnInfo, &gpPos, &txtGp));
+                };
+            };
+        };
+        if size(&ghostParamErrs) > 0 { return ghostParamErrs; };
+        hasLinearOrMut = false;
+        for pG in &fnInfo.params {
+            if !hasLinearOrMut {
+                pGTy = localTypeRefOr(fnInfo, pG, &mp.intTy);
+                if mayHoldUpdate(mp, pGTy) { hasLinearOrMut = true; };
+            };
+        };
+        for li in 0..size(&fnInfo.localIds) {
+            if !hasLinearOrMut {
+                lid = get(&fnInfo.localIds, li);
+                lIdx = fnInfo.locals.lookupIndex(&lid);
+                if lIdx >= 0 {
+                    lTy = &(*fnInfo.locals.valueRefAt(lIdx)).ty;
+                    k = typeKey(lTy);
+                    fIdx = cache.flags.lookupIndex(&k);
+                    if fIdx >= 0 {
+                        fb = *cache.flags.valueRefAt(fIdx);
+                        if intrinsic::bitAnd(fb, 64) != 0 { hasLinearOrMut = true; };
+                    } else {
+                        lpsG = linearParts(mp, linearTypes, drops, lTy);
+                        if size(&lpsG) > 0 { hasLinearOrMut = true; };
+                    };
+                };
+            };
+        };
+        if !hasLinearOrMut { return []; };
+    };
+
+    liveMap = localLiveness(&fnInfo.blocks);
+    cx = moveContext(mp, cache, copies, baseCopies, linearTypes, drops, fnInfo, &liveMap);
+    hasDropSelf = cx.hasDropSelf;
+    dropSelf = cx.dropSelf;
+    dropOwnerBase = String::new();
+    doIdx = mp.dropOwnerByFn.lookupIndex(&fnInfo.name);
+    if hasDropSelf && doIdx >= 0 { dropOwnerBase = baseNameOf(mp.dropOwnerByFn.valueRefAt(doIdx)); };
     entry = buildEntryState(mp, cache, linearTypes, drops, fnInfo, &cx, hasDropSelf, dropSelf, &dropOwnerBase);
 
     let blockById: HashMap<Int, Int> = HashMap::new();

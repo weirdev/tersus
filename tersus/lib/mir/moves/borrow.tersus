@@ -1,0 +1,410 @@
+import mir::moves::base {
+    Place, Step, samePlace, sameIntList, placeListHas, containsPlace, concatSteps, intListContains
+};
+
+// Bucket is a prefix length of the supplying field path. Zero is the pool.
+// A guard's target is only a filter key; walk gives the supported owner prefix.
+enum Mode { Shared, Exclusive, Unresolved, Excluded };
+impl Clone for Mode { };
+impl Copy for Mode { };
+impl Eq for Mode { };
+enum Motion { Visible, Fixed, Filter, Direct };
+impl Clone for Motion { };
+impl Copy for Motion { };
+impl Eq for Motion { };
+struct Bounds { pub deps: List<Place>, pub locks: List<Place> };
+impl Clone for Bounds { };
+struct Enclosing { pub owner: Int, pub bounds: Bounds };
+impl Clone for Enclosing { };
+struct Evidence {
+    pub path: List<String>, pub bucket: Int, pub target: Place, pub opaque: Bool,
+    pub motion: Motion, pub walk: Int,
+    pub shared: Bool, pub exclusive: Bool, pub unresolved: Bool, pub excluded: Bool,
+    pub carried: Bounds, pub context: List<Enclosing>,
+    // Descendants of sibling fields present when this pool member was packed.
+    pub spill: List<List<String>>
+};
+impl Clone for Evidence { };
+struct Alternative {
+    pub path: List<String>, pub binding: Int, pub source: Int, pub parents: List<Int>,
+    pub target: Place, pub footprint: Place, pub mutable: Bool
+};
+impl Clone for Alternative { };
+struct BorrowFacts {
+    pub rows: List<Evidence>, pub alts: List<Alternative>, pub unknown: List<List<String>>,
+    pub guards: List<List<String>>, pub fields: List<List<String>>
+};
+impl Clone for BorrowFacts { };
+fn noFacts() -> BorrowFacts ~ {
+    return BorrowFacts { rows: [], alts: [], unknown: [], guards: [], fields: [] };
+};
+fn emptyBounds() -> Bounds ~ { return Bounds { deps: [], locks: [] }; };
+fn addBound(out: &mut Bounds, p: &Place, lock: Bool) -> Int ~ {
+    if !placeListHas(&out.deps, p) { out.deps.push(clone(p)); };
+    if lock && !placeListHas(&out.locks, p) { out.locks.push(clone(p)); };
+    return 0;
+};
+fn addBounds(out: &mut Bounds, more: &Bounds) -> Int ~ {
+    for p in &more.deps { addBound(out, p, false); };
+    for p in &more.locks { addBound(out, p, true); };
+    return 0;
+};
+fn sameBounds(a: &Bounds, b: &Bounds) -> Bool ~ {
+    if size(&a.deps) != size(&b.deps) || size(&a.locks) != size(&b.locks) { return false; };
+    for p in &a.deps { if !placeListHas(&b.deps, p) { return false; }; };
+    for p in &a.locks { if !placeListHas(&b.locks, p) { return false; }; };
+    return true;
+};
+fn occurrence(target: Place, path: List<String>, bucket: Int, opaque: Bool, mode: Mode) -> Evidence ~ {
+    carried = emptyBounds();
+    if mode = Mode::Exclusive { addBound(&mut carried, &target, true); };
+    n = size(&target.steps);
+    return Evidence { path: path, bucket: bucket, target: target, opaque: opaque, motion: Motion::Visible,
+        walk: n, shared: mode = Mode::Shared, exclusive: mode = Mode::Exclusive,
+        unresolved: mode = Mode::Unresolved, excluded: mode = Mode::Excluded, carried: carried, context: [], spill: [] };
+};
+fn retained(e: &Evidence) -> Bool ~ {
+    return e.motion != Motion::Visible || e.shared || e.exclusive || e.unresolved;
+};
+fn discharge(e: &Evidence) -> Bounds ~ {
+    b = clone(e.carried);
+    if e.motion = Motion::Visible && retained(e) { addBound(&mut b, &e.target, e.unresolved); };
+    return b;
+};
+fn resolved(e: &Evidence, owner: Int) -> Bounds ~ {
+    b = discharge(e);
+    for c in &e.context { if c.owner != owner { addBounds(&mut b, &c.bounds); }; };
+    return b;
+};
+fn addContext(e: &mut Evidence, owner: Int, b: &Bounds) -> Int ~ {
+    for i in 0..size(&e.context) {
+        if i < size(&e.context) && get(&e.context, i).owner = owner {
+            c = &mut get(e.context, i);
+            return addBounds(&mut (*c).bounds, b);
+        };
+    };
+    e.context.push(Enclosing { owner: owner, bounds: clone(b) });
+    return 0;
+};
+fn underPath(p: &List<String>, prefix: &List<String>) -> Bool ~ {
+    if size(p) < size(prefix) { return false; };
+    for i in 0..size(prefix) { if get(p, i) != get(prefix, i) { return false; }; };
+    return true;
+};
+fn samePath(p: &List<String>, q: &List<String>) -> Bool ~ { return size(p) = size(q) && underPath(p, q); };
+fn hasPath(xs: &List<List<String>>, path: &List<String>) -> Bool ~ {
+    for x in xs { if samePath(x, path) { return true; }; };
+    return false;
+};
+fn markPath(xs: &mut List<List<String>>, p: &List<String>) -> Int ~ {
+    if !hasPath(xs, p) { xs.push(clone(p)); };
+    return 0;
+};
+fn samePaths(xs: &List<List<String>>, ys: &List<List<String>>) -> Bool ~ {
+    if size(xs) != size(ys) { return false; };
+    for x in xs { if !hasPath(ys, x) { return false; }; };
+    return true;
+};
+fn sameKey(a: &Evidence, b: &Evidence) -> Bool ~ {
+    return a.bucket = b.bucket && a.opaque = b.opaque && a.motion = b.motion && a.walk = b.walk &&
+        samePlace(&a.target, &b.target) && samePath(&a.path, &b.path) && samePaths(&a.spill, &b.spill);
+};
+fn evidenceIndex(rows: &List<Evidence>, e: &Evidence) -> Int ~ {
+    for i in 0..size(rows) { if sameKey(get(rows, i), e) { return i; }; };
+    return size(rows);
+};
+fn mergeCell(r: &mut Evidence, e: &Evidence) -> Int ~ {
+    r.shared = r.shared || e.shared;
+    r.exclusive = r.exclusive || e.exclusive;
+    r.unresolved = r.unresolved || e.unresolved;
+    r.excluded = r.excluded || e.excluded;
+    addBounds(&mut r.carried, &e.carried);
+    for c in &e.context { addContext(r, c.owner, &c.bounds); };
+    return 0;
+};
+fn addEvidence(s: &mut BorrowFacts, e: Evidence) -> Int ~ {
+    if e.motion != Motion::Visible { markPath(&mut s.guards, &e.path); };
+    i = evidenceIndex(&s.rows, &e);
+    if i >= 0 && i < size(&s.rows) { return mergeCell(&mut get(s.rows, i), &e); };
+    s.rows.push(e);
+    return 0;
+};
+// Only a single producer may bind fresh children. Forwarded rows arrive bound.
+fn bindEnclosing(fresh: &mut BorrowFacts) -> Int ~ {
+    for i in 0..size(&fresh.rows) {
+        if i >= size(&fresh.rows) { break; };
+        parent = get(&fresh.rows, i);
+        if parent.opaque && parent.bucket = size(&parent.path) && retained(parent) {
+            path = clone(parent.path);
+            owner = parent.target.root;
+            b = discharge(parent);
+            for j in 0..size(&fresh.rows) {
+                if j >= size(&fresh.rows) { break; };
+                child = &mut get(fresh.rows, j);
+                if retained(&*child) && size(&(*child).path) > size(&path) && underPath(&(*child).path, &path) {
+                    addContext(&mut *child, owner, &b);
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn sameCell(a: &Evidence, b: &Evidence) -> Bool ~ {
+    if !sameKey(a, b) || a.shared != b.shared || a.exclusive != b.exclusive || a.unresolved != b.unresolved ||
+        a.excluded != b.excluded || !sameBounds(&a.carried, &b.carried) || size(&a.context) != size(&b.context) { return false; };
+    for c in &a.context {
+        found = false;
+        for d in &b.context { if c.owner = d.owner && sameBounds(&c.bounds, &d.bounds) { found = true; }; };
+        if !found { return false; };
+    };
+    return true;
+};
+fn hasAlt(s: &BorrowFacts, a: &Alternative) -> Bool ~ {
+    for b in &s.alts {
+        if a.binding = b.binding && a.source = b.source && a.mutable = b.mutable &&
+            sameIntList(&a.parents, &b.parents) && samePlace(&a.target, &b.target) &&
+            samePlace(&a.footprint, &b.footprint) && samePath(&a.path, &b.path) { return true; };
+    };
+    return false;
+};
+fn addAlt(s: &mut BorrowFacts, a: Alternative) -> Int ~ {
+    if !hasAlt(s, &a) { s.alts.push(a); };
+    return 0;
+};
+fn sameFacts(a: &BorrowFacts, b: &BorrowFacts) -> Bool ~ {
+    if size(&a.rows) != size(&b.rows) || size(&a.alts) != size(&b.alts) || !samePaths(&a.unknown, &b.unknown) ||
+        !samePaths(&a.guards, &b.guards) || !samePaths(&a.fields, &b.fields) { return false; };
+    for x in &a.alts { if !hasAlt(b, x) { return false; }; };
+    for e in &a.rows {
+        found = false;
+        for r in &b.rows { if sameCell(e, r) { found = true; }; };
+        if !found { return false; };
+    };
+    return true;
+};
+fn includeFacts(s: &mut BorrowFacts, more: &BorrowFacts) -> Int ~ {
+    for e in &more.rows { addEvidence(s, clone(e)); };
+    for a in &more.alts { addAlt(s, clone(a)); };
+    for p in &more.unknown { markPath(&mut s.unknown, p); };
+    for p in &more.guards { markPath(&mut s.guards, p); };
+    for p in &more.fields { markPath(&mut s.fields, p); };
+    return 0;
+};
+fn missingLeaves(out: &mut BorrowFacts, a: &BorrowFacts, b: &BorrowFacts) -> Int ~ {
+    for x in &a.alts {
+        found = false;
+        for y in &b.alts { if samePath(&x.path, &y.path) { found = true; }; };
+        if !found { markPath(&mut out.unknown, &x.path); };
+    };
+    return 0;
+};
+// Both states here are reachable. An unvisited predecessor is not an empty arm.
+fn joinFacts(a: &BorrowFacts, b: &BorrowFacts) -> BorrowFacts ~ {
+    out = clone(a);
+    includeFacts(&mut out, b);
+    missingLeaves(&mut out, a, b);
+    missingLeaves(&mut out, b, a);
+    return out;
+};
+fn directLoan(site: Int, target: Place, mutable: Bool) -> BorrowFacts ~ {
+    s = noFacts();
+    mode = if mutable { Mode::Exclusive } else { Mode::Shared };
+    addEvidence(&mut s, occurrence(clone(target), [], 0, false, mode));
+    s.alts.push(Alternative { path: [], binding: site, source: site, parents: [], mutable: mutable,
+        footprint: clone(target), target: target });
+    return s;
+};
+fn expireSite(s: &mut BorrowFacts, site: Int) -> Int ~ {
+    for i in 0..size(&s.alts) {
+        if i < size(&s.alts) {
+            a = get(&s.alts, i);
+            if a.binding = site || a.source = site || intListContains(&a.parents, site) {
+                path = clone(a.path);
+                markPath(&mut s.unknown, &path);
+            };
+        };
+    };
+    return 0;
+};
+fn hasKnownAccess(s: &BorrowFacts) -> Bool ~ {
+    if hasPath(&s.guards, []) || hasPath(&s.unknown, []) { return false; };
+    for a in &s.alts { if size(&a.path) = 0 { return true; }; };
+    return false;
+};
+
+// Saturation hides only the affected prefix. It never drops its bounds.
+fn borrowLimit() -> Int [{}] [{ affirm return = 8; }] { return 8; };
+fn hidden(e: &Evidence, path: List<String>, motion: Motion) -> Evidence ~ {
+    return Evidence { path: path, bucket: 0, opaque: false, target: clone(e.target), motion: motion,
+        walk: e.walk, shared: false, exclusive: false, unresolved: false, excluded: false,
+        carried: discharge(e), context: clone(e.context), spill: [] };
+};
+fn carrier(s: &BorrowFacts) -> Bool ~ {
+    if size(&s.fields) > 0 { return true; };
+    for e in &s.rows { if e.motion = Motion::Visible && size(&e.path) > 0 { return true; }; };
+    return false;
+};
+fn widenLoan(s: &BorrowFacts, lost: Bool) -> BorrowFacts ~ {
+    out = noFacts();
+    out.unknown.push([]);
+    out.guards.push([]);
+    aggregate = carrier(s);
+    for e in &s.rows {
+        if retained(e) {
+            motion = e.motion;
+            if lost || size(&e.path) > 0 { motion = Motion::Fixed; }
+            else if motion = Motion::Visible {
+                if !e.opaque { motion = Motion::Direct; }
+                else if aggregate { motion = Motion::Fixed; }
+                else { motion = Motion::Filter; };
+            };
+            addEvidence(&mut out, hidden(e, [], motion));
+        };
+    };
+    return out;
+};
+fn validLineage(a: &Alternative) -> Bool ~ {
+    n = size(&a.parents);
+    if n > borrowLimit() || size(&a.target.steps) > borrowLimit() || !containsPlace(&a.footprint, &a.target) { return false; };
+    if n = 0 { return a.binding = a.source; };
+    if get(&a.parents, 0) != a.source || intListContains(&a.parents, a.binding) { return false; };
+    for i in 0..n {
+        for j in 0..i { if get(&a.parents, i) = get(&a.parents, j) { return false; }; };
+    };
+    return true;
+};
+fn advanceRow(e: &mut Evidence, suffix: &List<Step>, mutable: Bool) -> Int ~ {
+    if e.motion = Motion::Fixed { return 0; };
+    if size(&suffix) > borrowLimit() - size(&e.target.steps) { e.motion = Motion::Fixed; return 0; };
+    if e.shared || e.exclusive {
+        addBound(&mut e.carried, &e.target, false);
+        e.shared = !mutable;
+        e.exclusive = mutable;
+    };
+    steps = concatSteps(&e.target.steps, suffix);
+    if e.motion != Motion::Filter { e.walk = size(&steps); };
+    e.target.steps = steps;
+    return 0;
+};
+fn projectLoan(s: &BorrowFacts, site: Int, suffix: &List<Step>, mutable: Bool, stored: Bool) -> BorrowFacts ~ {
+    if stored || carrier(s) { return widenLoan(s, true); };
+    for e in &s.rows {
+        if e.motion = Motion::Visible && (size(suffix) > borrowLimit() - size(&e.target.steps) || (mutable && e.shared)) {
+            return widenLoan(s, true);
+        };
+    };
+    overflow = false;
+    for a in &s.alts {
+        if !validLineage(a) || size(suffix) > borrowLimit() - size(&a.target.steps) || (mutable && !a.mutable) {
+            return widenLoan(s, true);
+        };
+        if size(&a.parents) >= borrowLimit() || a.binding = site || intListContains(&a.parents, site) { overflow = true; };
+    };
+    if overflow {
+        wide = widenLoan(s, false);
+        return projectLoan(&wide, site, suffix, mutable, false);
+    };
+    out = noFacts();
+    out.guards = clone(s.guards);
+    if !hasKnownAccess(s) { out.unknown.push([]); };
+    for a in &s.alts {
+        path = clone(a.parents);
+        path.push(a.binding);
+        target = Place { root: a.target.root, steps: concatSteps(&a.target.steps, suffix) };
+        addAlt(&mut out, Alternative { path: [], binding: site, source: a.source, parents: path,
+            footprint: clone(target), target: target, mutable: mutable });
+    };
+    for e in &s.rows {
+        row = clone(e);
+        advanceRow(&mut row, suffix, mutable);
+        addEvidence(&mut out, row);
+    };
+    return out;
+};
+fn prefixed(field: &String, path: &List<String>) -> List<String> ~ {
+    out = [clone(field)];
+    for f in path { if size(&out) < borrowLimit() { out.push(clone(f)); }; };
+    return out;
+};
+fn packField(out: &mut BorrowFacts, field: &String, s: &BorrowFacts) -> Int ~ {
+    markPath(&mut out.fields, [clone(field)]);
+    for p in &s.fields {
+        if size(p) < borrowLimit() { markPath(&mut out.fields, prefixed(field, p)); };
+    };
+    for e in &s.rows {
+        path = prefixed(field, &e.path);
+        if size(&e.path) >= borrowLimit() || e.bucket >= borrowLimit() {
+            if retained(e) { addEvidence(out, hidden(e, path, Motion::Fixed)); };
+        } else {
+            row = clone(e);
+            row.path = path;
+            if e.motion = Motion::Visible {
+                if e.bucket = 0 { addEvidence(out, clone(row)); };
+                row.bucket = e.bucket + 1;
+            };
+            addEvidence(out, row);
+        };
+    };
+    for a in &s.alts {
+        p = prefixed(field, &a.path);
+        if size(&a.path) >= borrowLimit() { markPath(&mut out.guards, &p); }
+        else {
+            next = clone(a);
+            next.path = p;
+            addAlt(out, next);
+        };
+    };
+    for p in &s.unknown {
+        q = prefixed(field, p);
+        if size(p) >= borrowLimit() { markPath(&mut out.guards, &q); } else { markPath(&mut out.unknown, &q); };
+    };
+    for p in &s.guards { markPath(&mut out.guards, prefixed(field, p)); };
+    return 0;
+};
+fn startsAt(path: &List<String>, field: &String) -> Bool ~ {
+    return size(path) > 0 && get(path, 0) = field;
+};
+fn restPath(path: &List<String>) -> List<String> ~ {
+    out = [];
+    for i in 0..size(path) { if i > 0 { out.push(clone(get(path, i))); }; };
+    return out;
+};
+fn selectField(s: &BorrowFacts, field: &String, forward: &List<String>) -> BorrowFacts ~ {
+    out = noFacts();
+    for p in &s.guards {
+        if size(p) = 0 || startsAt(p, field) { markPath(&mut out.guards, restPath(p)); };
+    };
+    for e in &s.rows {
+        if size(&e.path) = 0 {
+            if (e.opaque || e.motion != Motion::Visible) && retained(e) { addEvidence(&mut out, hidden(e, [], Motion::Fixed)); };
+        } else if startsAt(&e.path, field) && (e.motion != Motion::Visible || e.bucket > 0) {
+            row = clone(e);
+            row.path = restPath(&e.path);
+            if e.bucket > 0 {
+                row.bucket = e.bucket - 1;
+                if row.bucket = 0 {
+                    for f in forward {
+                        if startsAt(&row.path, f) {
+                            dest = clone(row);
+                            dest.bucket = 1;
+                            // The promoted child is not the producer of its parent's sibling spills.
+                            dest.spill = [];
+                            addEvidence(&mut out, dest);
+                        };
+                    };
+                };
+            };
+            addEvidence(&mut out, row);
+        };
+    };
+    for a in &s.alts {
+        if startsAt(&a.path, field) {
+            next = clone(a);
+            next.path = restPath(&a.path);
+            addAlt(&mut out, next);
+        };
+    };
+    for p in &s.unknown { if startsAt(p, field) { markPath(&mut out.unknown, restPath(p)); }; };
+    for p in &s.fields { if size(p) > 1 && startsAt(p, field) { markPath(&mut out.fields, restPath(p)); }; };
+    return out;
+};

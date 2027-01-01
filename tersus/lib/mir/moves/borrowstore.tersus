@@ -1,0 +1,201 @@
+import std::core::types { Option };
+import std::map::map { HashMap };
+
+import data::codec::codec { Token };
+
+import mir::analysis::fninfo { FnInfo, fnTableIndex };
+import mir::analysis::rows { operandLocalTok };
+import mir::moves::base { MoveProgram, Place, intListContains, placeListHas };
+import mir::moves::borrow {
+    BorrowFacts, Mode, Motion, noFacts, occurrence, addEvidence, markPath, includeFacts
+};
+import mir::moves::borrowstate { hasFacts, factsAt, setFacts };
+import mir::moves::borrowtransfer { loweredBinding };
+import mir::moves::borrowwalk { Delivery, deliveries, outsideOwner };
+import mir::moves::domain {
+    MoveState, DirectHolder, RecField, placesOf, ownPlacesOf, isReferenceLocal, storeablePlaces
+};
+
+// A slot's declared loan is independent of update eligibility and any
+// exclusive loan the actual already carries through a shared formal.
+struct StoreSlot {
+    pub index: Int, pub local: Int, pub formal: Option<Int>, pub lent: Bool, pub updates: Bool,
+    pub mode: Mode, pub binding: BorrowFacts
+};
+struct StoreInputs {
+    pub slots: List<StoreSlot>,
+    pub missing: HashMap<Int, BorrowFacts>
+};
+fn emptyStores() -> StoreInputs ~ { return StoreInputs { slots: [], missing: HashMap::new() }; };
+
+// Only absent owners use the fallback graph. Each legacy occurrence here
+// has its own known bucket, but no evidence of its mode or access identity.
+fn missingOwners(st: &MoveState) -> HashMap<Int, BorrowFacts> ~ {
+    let gaps: HashMap<Int, BorrowFacts> = HashMap::new();
+    for i in 0..st.extraLoans.size() {
+        if i < st.extraLoans.size() {
+            entry = st.extraLoans.entryRef(i);
+            owner = (*entry).key;
+            if !st.borrow.facts.contains(&owner) {
+                value = noFacts();
+                for p in &(*entry).value { addEvidence(&mut value, occurrence(clone(p), [], 0, true, Mode::Unresolved)); };
+                setFacts(&mut gaps, owner, value);
+            };
+        };
+    };
+    for i in 0..st.fieldLoans.size() {
+        if i < st.fieldLoans.size() {
+            entry = st.fieldLoans.valueRefAt(i);
+            owner = (*entry).local;
+            if !st.borrow.facts.contains(&owner) {
+                value = factsAt(&gaps, owner);
+                for p in &(*entry).places {
+                    addEvidence(&mut value, occurrence(clone(p), [clone((*entry).field)], 1, true, Mode::Unresolved));
+                };
+                setFacts(&mut gaps, owner, value);
+            };
+        };
+    };
+    for i in 0..st.loans.size() {
+        if i < st.loans.size() {
+            entry = st.loans.entryRef(i);
+            owner = (*entry).key;
+            if !st.borrow.facts.contains(&owner) {
+                value = factsAt(&gaps, owner);
+                addEvidence(&mut value, occurrence(clone((*entry).value.place), [], 0, true, Mode::Unresolved));
+                setFacts(&mut gaps, owner, value);
+            };
+        };
+    };
+    return gaps;
+};
+fn captureStores(mp: &MoveProgram, st: &MoveState, callName: &Option<String>, args: &List<List<Token>>,
+    lent: &List<Bool>, updates: &List<Bool>) -> StoreInputs ~ {
+    inputs = emptyStores();
+    inputs.missing = missingOwners(st);
+    fi = if callName is Option::Some { fnTableIndex(&mp.fns, (callName as Option::Some).value) } else { 0 - 1 };
+    for i in 0..size(args) {
+        arg = operandLocalTok(get(args, i));
+        if arg is Option::Some {
+            id = (arg as Option::Some).value;
+            isLent = i < size(lent) && get(lent, i);
+            update = i < size(updates) && get(updates, i);
+            mode = Mode::Unresolved;
+            let formal: Option<Int> = Option::None;
+            if fi >= 0 && fi < size(&mp.fns.items) {
+                callee = get(&mp.fns.items, fi);
+                if i < size(&callee.params) {
+                    p = get(&callee.params, i);
+                    formal = Option::Some { value: p };
+                    if intListContains(&callee.mutBorrowed, p) { mode = Mode::Exclusive; }
+                    else if intListContains(&callee.borrowed, p) { mode = Mode::Shared; };
+                };
+            };
+            value = if st.borrow.facts.contains(&id) { factsAt(&st.borrow.facts, id) } else { factsAt(&inputs.missing, id) };
+            inputs.slots.push(StoreSlot { index: i, local: id, formal: formal, lent: isLent, updates: update, mode: mode, binding: value });
+        };
+    };
+    return inputs;
+};
+fn storeInput(fnInfo: &FnInfo, st: &MoveState, slot: &StoreSlot, boundary: Bool) -> BorrowFacts ~ {
+    reference = isReferenceLocal(fnInfo, slot.local);
+    own = slot.lent || (boundary && reference);
+    if own && !st.loans.contains(&slot.local) {
+        if reference && hasFacts(&slot.binding) { return clone(slot.binding); };
+        out = noFacts();
+        starts = if boundary { ownPlacesOf(st, slot.local) } else { placesOf(st, slot.local) };
+        for p in &starts { addEvidence(&mut out, occurrence(clone(p), [], 0, false, slot.mode)); };
+        includeFacts(&mut out, loweredBinding(fnInfo, slot.local));
+        if !boundary { includeFacts(&mut out, &slot.binding); };
+        return out;
+    };
+    if !own && reference && !st.extraLoans.contains(&slot.local) {
+        // A by-value reference with no extras contributes no primary to the
+        // typed route. Hidden bounds remain restrictions, never named proof.
+        out = noFacts();
+        for e in &slot.binding.rows {
+            if e.motion != Motion::Visible || e.bucket > 0 { addEvidence(&mut out, clone(e)); };
+        };
+        return out;
+    };
+    return clone(slot.binding);
+};
+
+// A store is weak and never carries access. Narrow only the tested target;
+// keep enclosing restrictions and the last supported walk of hidden rows.
+fn retainStore(out: &mut BorrowFacts, d: &Delivery, owner: Int, target: &Place, path: List<String>, reflect: Bool) -> Int ~ {
+    if d.blocked || target.root = owner { return 0; };
+    row = clone(d.source);
+    row.path = path;
+    row.context = [];
+    row.spill = [];
+    row.carried = outsideOwner(&d.bounds, owner);
+    if d.hidden {
+        row.motion = Motion::Fixed;
+        row.bucket = 0;
+        row.opaque = false;
+        row.exclusive = false; row.shared = false; row.unresolved = false; row.excluded = false;
+    } else {
+        row.opaque = true;
+        row.bucket = size(&row.path);
+        row.target = clone(*target);
+        row.walk = size(&target.steps);
+    };
+    if reflect && !d.hidden {
+        pool = clone(row);
+        pool.bucket = 0;
+        addEvidence(out, pool);
+    };
+    markPath(&mut out.unknown, &row.path);
+    addEvidence(out, row);
+    return 0;
+};
+fn typedEffects(mp: &MoveProgram, fnInfo: &FnInfo, st: &MoveState, inputs: &StoreInputs,
+    owner: Int, fields: &List<RecField>) -> BorrowFacts ~ {
+    out = noFacts();
+    broad = size(fields) = 0;
+    for f in fields { if !f.hasTy { broad = true; }; };
+    for slot in &inputs.slots {
+        if slot.local = owner { continue; };
+        value = storeInput(fnInfo, st, slot, false);
+        for d in deliveries(&st.borrow.facts, &inputs.missing, &value, owner, false) {
+            if d.blocked { continue; };
+            for field in fields {
+                places = if field.hasTy { storeablePlaces(mp, fnInfo, [clone(d.source.target)], &field.ty) }
+                    else { [clone(d.source.target)] };
+                for p in &places {
+                    retainStore(&mut out, d, owner, p, [clone(field.name)], !broad);
+                };
+            };
+            if broad { retainStore(&mut out, d, owner, &d.source.target, [], false); };
+        };
+    };
+    return out;
+};
+fn boundaryEffects(fnInfo: &FnInfo, st: &MoveState, inputs: &StoreInputs, holder: &DirectHolder, via: &List<Place>) -> BorrowFacts ~ {
+    out = noFacts();
+    for slot in &inputs.slots {
+        if slot.local = holder.root || (holder.hasVia && slot.local = holder.via) { continue; };
+        value = storeInput(fnInfo, st, slot, true);
+        for d in deliveries(&st.borrow.facts, &inputs.missing, &value, holder.root, false) {
+            if d.blocked || placeListHas(via, &d.source.target) { continue; };
+            retainStore(&mut out, d, holder.root, &d.source.target, [], false);
+            for i in 0..st.fieldLoans.size() {
+                if i < st.fieldLoans.size() {
+                    field = st.fieldLoans.valueRefAt(i);
+                    if (*field).local = holder.root {
+                        retainStore(&mut out, d, holder.root, &d.source.target, [clone((*field).field)], false);
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
+fn applyEffects(st: &mut MoveState, owner: Int, additions: &BorrowFacts) -> Int ~ {
+    if !hasFacts(additions) { return 0; };
+    idx = st.borrow.facts.lookupIndex(&owner);
+    if idx >= 0 { includeFacts(st.borrow.facts.valueMutAt(idx), additions); }
+    else { st.borrow.facts.insert(owner, clone(*additions)); };
+    return 0;
+};

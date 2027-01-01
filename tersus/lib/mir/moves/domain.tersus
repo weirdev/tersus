@@ -82,6 +82,9 @@ import mir::moves::base {
     localTypeRefOr,
     placeTypeOf
 };
+import mir::moves::borrow { BorrowFacts, Mode };
+import mir::moves::borrowstate { joinBorrows, sameBorrows };
+import mir::moves::borrowstore { StoreInputs, typedEffects, boundaryEffects, applyEffects };
 
 struct FnCx {
     pub copies: HashSet<String>,
@@ -176,6 +179,12 @@ impl Clone for Loan { };
 struct FieldLoanEntry { pub local: Int, pub field: String, pub places: List<Place> };
 impl Clone for FieldLoanEntry { };
 
+struct BorrowState {
+    pub exact: HashMap<Int, Place>,
+    pub facts: HashMap<Int, BorrowFacts>
+};
+impl Clone for BorrowState { };
+
 struct MoveState {
     pub moved: HashMap<String, MovedEntry>,
     pub views: HashMap<Int, List<Place>>,
@@ -190,7 +199,7 @@ struct MoveState {
     pub through: HashMap<Int, List<Int>>,
     pub reborrowedThrough: HashMap<Int, List<Int>>,
     pub directBorrows: HashMap<Int, List<Int>>,
-    pub exact: HashMap<Int, Place>,
+    pub borrow: BorrowState,
     pub shared: HashSet<Int>,
     pub mayLiveDrop: HashSet<Int>,
     pub isVarTests: List<IsVarTestEntry>,
@@ -213,7 +222,7 @@ fn emptyMoveState() -> MoveState ~ {
         through: HashMap::new(),
         reborrowedThrough: HashMap::new(),
         directBorrows: HashMap::new(),
-        exact: HashMap::new(),
+        borrow: BorrowState { exact: HashMap::new(), facts: HashMap::new() },
         shared: HashSet::new(),
         mayLiveDrop: HashSet::new(),
         isVarTests: [],
@@ -371,7 +380,8 @@ fn sameShape(a: &MoveState, b: &MoveState) -> Bool ~ {
     if !sameIntListMap(&a.through, &b.through) { return false; };
     if !sameIntListMap(&a.reborrowedThrough, &b.reborrowedThrough) { return false; };
     if !sameIntListMap(&a.directBorrows, &b.directBorrows) { return false; };
-    if !sameExactMap(&a.exact, &b.exact) { return false; };
+    if !sameExactMap(&a.borrow.exact, &b.borrow.exact) { return false; };
+    if !sameBorrows(&a.borrow.facts, &b.borrow.facts) { return false; };
     if !sameIntSet(&a.shared, &b.shared) { return false; };
     if !sameIntSet(&a.mayLiveDrop, &b.mayLiveDrop) { return false; };
     if !sameIsVarTestList(&a.isVarTests, &b.isVarTests) { return false; };
@@ -433,7 +443,8 @@ fn sameState(a: &MoveState, b: &MoveState) -> Bool ~ {
     if !sameIntListMap(&a.through, &b.through) { return false; };
     if !sameIntListMap(&a.reborrowedThrough, &b.reborrowedThrough) { return false; };
     if !sameIntListMap(&a.directBorrows, &b.directBorrows) { return false; };
-    if !sameExactMap(&a.exact, &b.exact) { return false; };
+    if !sameExactMap(&a.borrow.exact, &b.borrow.exact) { return false; };
+    if !sameBorrows(&a.borrow.facts, &b.borrow.facts) { return false; };
     if !sameIntSet(&a.shared, &b.shared) { return false; };
     if !sameIntSet(&a.mayLiveDrop, &b.mayLiveDrop) { return false; };
     if !sameIsVarTestList(&a.isVarTests, &b.isVarTests) { return false; };
@@ -650,12 +661,12 @@ fn joinState(a: &MoveState, b: &MoveState) -> MoveState ~ {
         };
     };
     let exact: HashMap<Int, Place> = HashMap::new();
-    for i in 0..a.exact.size() {
-        if i < a.exact.size() {
-            e = a.exact.entryRef(i);
-            ib = b.exact.lookupIndex(&(*e).key);
+    for i in 0..a.borrow.exact.size() {
+        if i < a.borrow.exact.size() {
+            e = a.borrow.exact.entryRef(i);
+            ib = b.borrow.exact.lookupIndex(&(*e).key);
             if ib >= 0 {
-                if samePlace(&(*e).value, b.exact.valueRefAt(ib)) {
+                if samePlace(&(*e).value, b.borrow.exact.valueRefAt(ib)) {
                     exact.insert((*e).key, clone((*e).value));
                 };
             };
@@ -707,7 +718,7 @@ fn joinState(a: &MoveState, b: &MoveState) -> MoveState ~ {
         through: through,
         reborrowedThrough: reborrowedThrough,
         directBorrows: directBorrows,
-        exact: exact,
+        borrow: BorrowState { exact: exact, facts: joinBorrows(&a.borrow.facts, &b.borrow.facts) },
         shared: shared,
         mayLiveDrop: mayLiveDrop,
         isVarTests: joinIsVarTests(&a.isVarTests, &b.isVarTests),
@@ -1276,7 +1287,7 @@ fn knownCallee(st: &MoveState, callee: &List<Token>) -> Option<String> ~ {
     return Option::None;
 };
 
-struct SourceArg { pub op: List<Token>, pub borrowed: Bool, pub throughOnly: Bool, pub throughFields: List<String> };
+struct SourceArg { pub op: List<Token>, pub borrowed: Bool, pub mode: Mode, pub throughOnly: Bool, pub throughFields: List<String> };
 impl Clone for SourceArg { };
 struct ThroughLookup { pub found: Bool, pub fields: List<String> };
 fn splitCommaFields(s: &String) -> List<String> ~ {
@@ -1375,6 +1386,7 @@ fn resultFromArgs(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &Mov
         if p5i144 >= 0 && i < size(args) {
             d = (*f).locals.valueRefAt(p5i144);
             if (*d).hasName {
+                mode = if intListContains(&(*f).mutBorrowed, p) { Mode::Exclusive } else { Mode::Shared };
                 usedThrough = false;
                 if retAllowsThrough {
                     th = lookupThroughSpec(&(*f).specFromThrough, &(*d).name);
@@ -1383,14 +1395,14 @@ fn resultFromArgs(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &Mov
                         argOl = operandLocalTok(argOp);
                         checkTy = if argOl is Option::Some { localTypeRefOr(fnInfo, (argOl as Option::Some).value, d) } else { &(*d).ty };
                         if !projectedFieldsHoldMutRef(mp, checkTy, &th.fields) {
-                            out.push(SourceArg { op: clone(argOp), borrowed: true, throughOnly: true, throughFields: th.fields });
+                            out.push(SourceArg { op: clone(argOp), borrowed: true, mode: mode, throughOnly: true, throughFields: th.fields });
                             usedThrough = true;
                         };
                     };
                 };
                 if !usedThrough && listHasString(&(*f).specFrom, &(*d).name) {
                     isRefParam = intListContains(&(*f).borrowed, p) || intListContains(&(*f).mutBorrowed, p);
-                    out.push(SourceArg { op: clone(get(args, i)), borrowed: isRefParam, throughOnly: false, throughFields: [] });
+                    out.push(SourceArg { op: clone(get(args, i)), borrowed: isRefParam, mode: mode, throughOnly: false, throughFields: [] });
                 };
             };
         };
@@ -1635,17 +1647,22 @@ fn storeablePlaces(mp: &MoveProgram, fnInfo: &FnInfo, places: &List<Place>, fiel
 
 struct RecField { pub name: String, pub hasTy: Bool, pub ty: List<Token> };
 impl Clone for RecField { };
+struct TypedStore { pub owner: Int, pub fields: List<RecField>, pub effects: BorrowFacts };
+struct ReturnedLoans { pub sources: List<Place>, pub stores: List<TypedStore> };
+// Compute both the ordered compatibility inputs and the per-receiver additions
+// before any argument access or earlier receiver write can affect a source.
 fn returnedArgumentLoans(
     mp: &MoveProgram,
     cache: &MoveCache,
     fnInfo: &FnInfo,
-    st: &mut MoveState,
+    st: &MoveState,
     callee: &List<Token>,
     args: &List<List<Token>>,
     borrowed: &List<Bool>,
-    mutable: &List<Bool>
-) -> Int ~ {
-    flSorted = sortedFieldLoanEntries(&*st);
+    mutable: &List<Bool>,
+    inputs: &StoreInputs
+) -> ReturnedLoans ~ {
+    flSorted = sortedFieldLoanEntries(st);
     srcRaw = [];
     nb = size(args);
     if size(borrowed) < nb { nb = size(borrowed); };
@@ -1654,9 +1671,9 @@ fn returnedArgumentLoans(
             ol = operandLocalTok(get(args, i));
             if (ol is Option::Some) {
                 l = (ol as Option::Some).value;
-                p5i150 = (*st).extraLoans.lookupIndex(&l);
+                p5i150 = st.extraLoans.lookupIndex(&l);
                 if p5i150 >= 0 {
-                    xs = (*st).extraLoans.valueRefAt(p5i150);
+                    xs = st.extraLoans.valueRefAt(p5i150);
                     for xi in 0..size(xs) { if xi < size(xs) { srcRaw.push(clone(*(&get(*xs, xi)))); }; };
                 };
                 for fe in &flSorted {
@@ -1665,22 +1682,22 @@ fn returnedArgumentLoans(
                     };
                 };
                 if get(borrowed, i) {
-                    p5i151 = (*st).loans.lookupIndex(&l);
+                    p5i151 = st.loans.lookupIndex(&l);
                     if p5i151 >= 0 {
-                        srcRaw.push(clone((*(*st).loans.valueRefAt(p5i151)).place));
-                        p5i152 = (*st).extraLoans.lookupIndex(&l);
+                        srcRaw.push(clone((*st.loans.valueRefAt(p5i151)).place));
+                        p5i152 = st.extraLoans.lookupIndex(&l);
                         if p5i152 >= 0 {
-                            xs = (*st).extraLoans.valueRefAt(p5i152);
+                            xs = st.extraLoans.valueRefAt(p5i152);
                             for xi in 0..size(xs) { if xi < size(xs) { srcRaw.push(clone(*(&get(*xs, xi)))); }; };
                         };
                     } else {
-                        for p in placesOf(&*st, l) { srcRaw.push(clone(p)); };
+                        for p in placesOf(st, l) { srcRaw.push(clone(p)); };
                     };
                 };
             };
         };
     };
-    sources = referenceBounds(&*st, &srcRaw);
+    sources = referenceBounds(st, &srcRaw);
 
     receivers = [];
     nm = size(args);
@@ -1694,16 +1711,16 @@ fn returnedArgumentLoans(
                     inner = unref(localTypeRefOr(fnInfo, l, &mp.intTy));
                     if cachedRefContents(mp, cache, &inner) {
                         rts = [];
-                        p5i153 = (*st).loans.lookupIndex(&l);
+                        p5i153 = st.loans.lookupIndex(&l);
                         if p5i153 >= 0 {
-                            rts.push(clone((*(*st).loans.valueRefAt(p5i153)).place));
-                            p5i154 = (*st).extraLoans.lookupIndex(&l);
+                            rts.push(clone((*st.loans.valueRefAt(p5i153)).place));
+                            p5i154 = st.extraLoans.lookupIndex(&l);
                             if p5i154 >= 0 {
-                                xs = (*st).extraLoans.valueRefAt(p5i154);
+                                xs = st.extraLoans.valueRefAt(p5i154);
                                 for xi in 0..size(xs) { if xi < size(xs) { rts.push(clone(*(&get(*xs, xi)))); }; };
                             };
                         } else {
-                            rts = placesOf(&*st, l);
+                            rts = placesOf(st, l);
                         };
                         for rt in &rts {
                             receivers.push(ReceiverEntry { owner: rt.root, path: clone(rt.steps), referent: clone(inner) });
@@ -1713,14 +1730,14 @@ fn returnedArgumentLoans(
             };
         };
     };
-    heldMuts = heldMutationPlaces(mp, fnInfo, &*st, callee, args);
+    heldMuts = heldMutationPlaces(mp, fnInfo, st, callee, args);
     for hm in &heldMuts {
         objs = nubInts(concatInts([hm.arg], &hm.owners));
         for obj in &objs {
             rfields = referenceFields(mp, localTypeRefOr(fnInfo, obj, &mp.intTy));
             for rf in &rfields {
                 refs = mutableReferenceReferents(mp, &rf.ty);
-                fls = fieldLoansLookup(&*st, obj, &rf.name);
+                fls = fieldLoansLookup(st, obj, &rf.name);
                 for refTy in &refs {
                     for p in &fls {
                         receivers.push(ReceiverEntry { owner: p.root, path: clone(p.steps), referent: clone(refTy) });
@@ -1735,9 +1752,9 @@ fn returnedArgumentLoans(
             objTy = localTypeRefOr(fnInfo, obj, &mp.intTy);
             if size(referenceFields(mp, objTy)) = 0 {
                 refs = mutableReferenceReferents(mp, unref(objTy));
-                elIdx = (*st).extraLoans.lookupIndex(&obj);
+                elIdx = st.extraLoans.lookupIndex(&obj);
                 if elIdx >= 0 {
-                    els = (*st).extraLoans.valueRefAt(elIdx);
+                    els = st.extraLoans.valueRefAt(elIdx);
                     for refTy in &refs {
                         for ei in 0..size(els) {
                             if ei < size(els) {
@@ -1752,6 +1769,7 @@ fn returnedArgumentLoans(
     };
     receivers = nubReceivers(&receivers);
 
+    let stores: List<TypedStore> = [];
     for rec in &receivers {
         fields = [];
         if size(&rec.path) > 0 {
@@ -1780,11 +1798,20 @@ fn returnedArgumentLoans(
                 };
             };
         };
+        effects = typedEffects(mp, fnInfo, st, inputs, rec.owner, &fields);
+        stores.push(TypedStore { owner: rec.owner, fields: fields, effects: effects });
+    };
+    return ReturnedLoans { sources: sources, stores: stores };
+};
+fn applyReturnedLoans(mp: &MoveProgram, fnInfo: &FnInfo, st: &mut MoveState, plan: &ReturnedLoans) -> Int ~ {
+    sources = &plan.sources;
+    for rec in &plan.stores {
+        applyEffects(st, rec.owner, &rec.effects);
         allReceived = [];
         anyUntyped = false;
-        for f in &fields {
-            places = clone(sources);
-            if f.hasTy { places = storeablePlaces(mp, fnInfo, &sources, &f.ty); }
+        for f in &rec.fields {
+            places = clone(*sources);
+            if f.hasTy { places = storeablePlaces(mp, fnInfo, sources, &f.ty); }
             else { anyUntyped = true; };
             for p in &places { allReceived.push(clone(p)); };
             k = fieldLoanKey(rec.owner, &f.name);
@@ -1797,8 +1824,8 @@ fn returnedArgumentLoans(
                 (*st).fieldLoans.insert(k, FieldLoanEntry { local: rec.owner, field: clone(f.name), places: places });
             };
         };
-        addExtras = clone(sources);
-        if size(&fields) > 0 && !anyUntyped { addExtras = nubPlaces(&allReceived); };
+        addExtras = clone(*sources);
+        if size(&rec.fields) > 0 && !anyUntyped { addExtras = nubPlaces(&allReceived); };
         p5i156 = (*st).extraLoans.lookupIndex(&rec.owner);
         if p5i156 >= 0 {
             exMut = (*st).extraLoans.valueMutAt(p5i156);
@@ -1847,7 +1874,7 @@ fn storingCallee(mp: &MoveProgram, cache: &MoveCache, callName: &Option<String>)
     return fnTableIndex(&mp.fns, &cn) < 0;
 };
 
-struct BoundaryHolder { pub holder: Int, pub from: List<Int>, pub places: List<Place> };
+struct BoundaryHolder { pub holder: Int, pub from: List<Int>, pub places: List<Place>, pub effects: BorrowFacts };
 impl Clone for BoundaryHolder { };
 
 struct DirectHolder { pub root: Int, pub hasVia: Bool, pub via: Int };
@@ -1867,8 +1894,6 @@ fn nubDirectHolders(ds: &List<DirectHolder>) -> List<DirectHolder> ~ {
     return out;
 };
 
-struct BoundaryArgLocal { pub idx: Int, pub local: Int, pub isLent: Bool, pub isMut: Bool };
-impl Clone for BoundaryArgLocal { };
 fn ownPlacesOf(st: &MoveState, l: Int) -> List<Place> ~ {
     p5i158 = st.loans.lookupIndex(&l);
     if p5i158 >= 0 {
@@ -1889,28 +1914,15 @@ fn boundaryHolders(
     cx: &FnCx,
     st: &MoveState,
     callName: &Option<String>,
-    args: &List<List<Token>>,
-    lent: &List<Bool>,
-    updFlags: &List<Bool>
+    inputs: &StoreInputs
 ) -> List<BoundaryHolder> ~ {
     if !storingCallee(mp, cache, callName) { return []; };
     flSorted = sortedFieldLoanEntries(st);
-    argLocals = [];
-    for i in 0..size(args) {
-        ol = operandLocalTok(get(args, i));
-        if (ol is Option::Some) {
-            isL = false;
-            if i < size(lent) { isL = get(lent, i); };
-            isM = false;
-            if i < size(updFlags) { isM = get(updFlags, i); };
-            argLocals.push(BoundaryArgLocal { idx: i, local: (ol as Option::Some).value, isLent: isL, isMut: isM });
-        };
-    };
     startPlaces = [];
     sources = [];
-    for a in &argLocals {
+    for a in &inputs.slots {
         stPs = [];
-        if a.isLent || isReferenceLocal(fnInfo, a.local) {
+        if a.lent || isReferenceLocal(fnInfo, a.local) {
             stPs = ownPlacesOf(st, a.local);
         } else {
             p5i160 = st.extraLoans.lookupIndex(&a.local);
@@ -1953,12 +1965,12 @@ fn boundaryHolders(
     };
 
     direct = [];
-    for a in &argLocals {
-        upd = a.isMut;
+    for a in &inputs.slots {
+        upd = a.updates;
         argTy = localTypeRefOr(fnInfo, a.local, &mp.intTy);
         if !upd && isMutRef(argTy) {
-            if a.idx >= 0 && a.idx < size(&calleeParamHas) && a.idx < size(&calleeParamTys) && get(&calleeParamHas, a.idx) {
-                upd = isMutRef(get(&calleeParamTys, a.idx));
+            if a.index >= 0 && a.index < size(&calleeParamHas) && a.index < size(&calleeParamTys) && get(&calleeParamHas, a.index) {
+                upd = isMutRef(get(&calleeParamTys, a.index));
             } else {
                 upd = true;
             };
@@ -2033,8 +2045,8 @@ fn boundaryHolders(
             for p in loansOfState(st, d.root) { work.push(p.root); };
         };
     };
-    for a in &argLocals {
-        if !a.isLent && !isReferenceLocal(fnInfo, a.local) && HashSet::contains(&cx.mayHoldUpdateLocals, &a.local) {
+    for a in &inputs.slots {
+        if !a.lent && !isReferenceLocal(fnInfo, a.local) && HashSet::contains(&cx.mayHoldUpdateLocals, &a.local) {
             for p in loansOfState(st, a.local) { work.push(p.root); };
         };
     };
@@ -2102,7 +2114,8 @@ fn boundaryHolders(
             };
         };
         if !skipEmptyCellGuard {
-            out.push(BoundaryHolder { holder: c.root, from: from, places: ps });
+            effects = boundaryEffects(fnInfo, st, inputs, c, &viaOwn);
+            out.push(BoundaryHolder { holder: c.root, from: from, places: ps, effects: effects });
         };
     };
     return out;
@@ -2357,9 +2370,9 @@ fn ownerPlacesGo(fnInfo: &FnInfo, st: &MoveState, n: Int, seen: HashSet<Int>, q:
                 exRef = st.extraLoans.valueRefAt(p5i162);
                 for ei in 0..size(exRef) { if ei < size(exRef) { cands.push(clone(get(*exRef, ei))); }; };
             };
-            p5i163 = st.exact.lookupIndex(&q.root);
+            p5i163 = st.borrow.exact.lookupIndex(&q.root);
             if p5i163 >= 0 {
-                cands.push(clone(*st.exact.valueRefAt(p5i163)));
+                cands.push(clone(*st.borrow.exact.valueRefAt(p5i163)));
             };
             cands = nubPlaces(&cands);
             out = [clone(q)];

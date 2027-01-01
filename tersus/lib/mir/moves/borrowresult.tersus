@@ -1,0 +1,84 @@
+import std::core::types { Option };
+
+import data::codec::codec { Token };
+
+import mir::analysis::fninfo { FnInfo };
+import mir::analysis::rows { operandLocalTok };
+import mir::moves::base { MoveProgram, MoveCache, Step };
+import mir::moves::borrow {
+    BorrowFacts, Motion, noFacts, addEvidence, occurrence, includeFacts, selectField, retained, widenLoan, hidden, addBounds, hasPath
+};
+import mir::moves::borrowstate { hasFacts };
+import mir::moves::borrowstore { missingOwners };
+import mir::moves::borrowtransfer { emitOpaque, borrowFields, loweredBinding, operandFacts };
+import mir::moves::borrowwalk { deliveries };
+import mir::moves::domain { MoveState, SourceArg, isReferenceLocal, mayPlacesOf };
+
+fn throughFields(st: &MoveState, owner: Int, names: &List<String>, out: &mut BorrowFacts) -> Bool ~ {
+    value = operandFacts(st, owner);
+    supported = size(names) > 0;
+    for name in names {
+        part = selectField(&value, name, []);
+        if !hasFacts(&part) && !hasPath(&value.fields, [clone(name)]) { supported = false; };
+        includeFacts(out, &part);
+    };
+    if !supported { includeFacts(out, widenLoan(&value, true)); };
+    return supported;
+};
+fn resultValue(fnInfo: &FnInfo, st: &MoveState, source: &SourceArg, id: Int) -> BorrowFacts ~ {
+    if !source.throughOnly {
+        value = operandFacts(st, id);
+        if source.borrowed && !st.loans.contains(&id) {
+            includeFacts(&mut value, loweredBinding(fnInfo, id));
+            for place in mayPlacesOf(st, id) {
+                addEvidence(&mut value, occurrence(clone(place), [], 0, false, source.mode));
+            };
+        };
+        return value;
+    };
+    value = operandFacts(st, id);
+    selected = noFacts();
+    if isReferenceLocal(fnInfo, id) && size(&value.rows) > 0 {
+        for e in &value.rows {
+            if !retained(e) { continue; };
+            chosen = noFacts();
+            supported = if e.walk > 0 && size(&e.target.steps) > 0 && get(&e.target.steps, 0) is Step::SField {
+                sf = get(&e.target.steps, 0) as Step::SField;
+                throughFields(st, e.target.root, [clone(sf.field)], &mut chosen)
+            } else { throughFields(st, e.target.root, &source.throughFields, &mut chosen) };
+            // A hidden alias does not invalidate a supported field selection.
+            // Seeding the holder here would also walk its unselected siblings.
+            if e.motion != Motion::Visible || !supported {
+                includeFacts(&mut selected, widenLoan(&chosen, true));
+                if !supported { addEvidence(&mut selected, hidden(e, [], Motion::Fixed)); };
+            } else { includeFacts(&mut selected, &chosen); };
+        };
+    } else { throughFields(st, id, &source.throughFields, &mut selected); };
+    return selected;
+};
+// Resolve only selected result operands. Stores take their own pre-call view.
+fn resultFacts(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &MoveState,
+    sources: &List<SourceArg>, ty: &List<Token>) -> BorrowFacts ~ {
+    out = noFacts();
+    if size(sources) = 0 { return out; };
+    fields = borrowFields(mp, cache, ty);
+    missing = missingOwners(st);
+    for src in sources {
+        ol = operandLocalTok(&src.op);
+        if ol is Option::Some {
+            input = resultValue(fnInfo, st, src, (ol as Option::Some).value);
+            expanded = noFacts();
+            for d in deliveries(&st.borrow.facts, &missing, &input, 0 - 2, false) {
+                if d.blocked { continue; };
+                row = clone(d.source);
+                row.bucket = 0;
+                row.path = [];
+                addBounds(&mut row.carried, &d.bounds);
+                if d.hidden { addEvidence(&mut expanded, hidden(&row, [], Motion::Fixed)); }
+                else { addEvidence(&mut expanded, row); };
+            };
+            emitOpaque(&mut out, &expanded, &fields);
+        };
+    };
+    return out;
+};

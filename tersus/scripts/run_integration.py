@@ -83,6 +83,7 @@ def manifest(compiler):
         Bucket('integration-heavy-b1', [
             Lane(2, [
                 python('native_declarations'),
+                native('mir_join_child', ('data', 'mir'), entry_finish=True),
             ]),
             Lane(2, [
                 python('protected_payloads'),

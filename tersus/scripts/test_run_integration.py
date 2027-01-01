@@ -120,7 +120,7 @@ class ManifestTest(unittest.TestCase):
             ['mir_passes_and_cli_p2:checked', 'cache_and_seed_refusal:checked'],
         ])
         self.assertEqual([s.name for s in heavy_b1.lanes[0].suites],
-                         ['native_declarations'])
+                         ['native_declarations', 'mir_join_child:checked'])
         self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
                          ['protected_payloads', 'protected_payload_units:checked', 'selected_imports:fast'])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_b2.lanes], [

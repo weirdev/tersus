@@ -65,6 +65,10 @@ import mir::moves::base {
     projectedPlaceType,
     projectedTypeFrom
 };
+import mir::moves::borrow { BorrowFacts, includeFacts, noFacts, widenLoan };
+import mir::moves::borrowstate { setFacts };
+import mir::moves::borrowtransfer { assignedFacts, operandFacts, unclassifiedRead };
+import mir::moves::borrowwrite { swapFacts, takeBorrowField, writeBorrowFacts };
 import mir::moves::domain {
     carriedBy,
     FnCx,
@@ -403,7 +407,8 @@ fn assignListLoans(
     d: Int,
     ty: &List<Token>,
     line: &List<Token>,
-    rvPos: Int
+    rvPos: Int,
+    incoming: &mut BorrowFacts
 ) -> Bool ~ {
     op = textStrAt(line, rvPos +| 1);
     ops = rvalueOperands(line, rvPos);
@@ -483,6 +488,7 @@ fn assignListLoans(
                     ps.push(res.place);
                 };
                 if size(&ps) = 0 { ps.push(Place { root: srcLoc, steps: [] }); };
+                unclassifiedRead(incoming, &ps);
                 return readOutLoanRule(mp, cache, ty, pos, d, &base.loans, &mut *outLoans, &mut *outExtras, &mut *outFields, &ps);
             };
         };
@@ -528,6 +534,7 @@ fn assignListLoans(
                 };
             };
             if size(&ps) > 0 {
+                unclassifiedRead(incoming, &ps);
                 return readOutLoanRule(mp, cache, ty, pos, d, &base.loans, &mut *outLoans, &mut *outExtras, &mut *outFields, &ps);
             };
             return true;
@@ -562,7 +569,7 @@ fn assignListLoans(
     };
     if op.same("blockAssumeShared") {
         ps = [];
-        if foreignSharedBlock(ty) { ps = [incomingRoot()]; };
+        if foreignSharedBlock(ty) { ps = [incomingRoot()]; unclassifiedRead(incoming, &ps); };
         dEx = setExtrasIn(&mut *outExtras, d, ps);
         return true;
     };
@@ -574,6 +581,7 @@ fn assignListLoans(
             if isCoroutineSelfStateTargets(mp, fnInfo, &swapTargets, ty)
                 && swapReplacementOnlyIncoming(st1, line, rvPos) {
                 inc = [incomingRoot()];
+                unclassifiedRead(incoming, &inc);
                 dPf = putRefFieldLoansInto(mp, cache, ty, &mut *outFields, d, &inc);
                 (*outExtras).insert(d, inc);
                 return true;
@@ -681,7 +689,8 @@ fn assignLoanRule(
     d: Int,
     ty: &List<Token>,
     line: &List<Token>,
-    rvPos: Int
+    rvPos: Int,
+    incoming: &mut BorrowFacts
 ) -> Bool ~ {
     tag = textStrAt(line, rvPos);
     if tag.same("use") {
@@ -855,7 +864,7 @@ fn assignLoanRule(
         return false;
     };
     if tag.same("listop") {
-        return assignListLoans(mp, cache, fnInfo, pos, st1, base, &mut *outLoans, &mut *outExtras, &mut *outFields, d, ty, line, rvPos);
+        return assignListLoans(mp, cache, fnInfo, pos, st1, base, &mut *outLoans, &mut *outExtras, &mut *outFields, d, ty, line, rvPos, incoming);
     };
     return false;
 };
@@ -1639,6 +1648,10 @@ fn assignStmt(
         };
     };
     savedSt0 = if needSt0 { clone(*stIn) } else { emptyMoveState() };
+    incomingFacts = if isSwapAssign {
+        swapFacts(&mut *stIn, &swapAllTargets, swapStrong, line, rvPos)
+    } else { assignedFacts(mp, cache, fnInfo, &mut *stIn, bid, stmtIdx, ty, line, rvPos) };
+    takeBorrowField(&mut *stIn, line, rvPos, tuplePart && !dIsCopy);
     for a in &used { dAs = accessStep(mp, cache, fnInfo, cx, liveNow, pos, collectErrs, false, [], isGhostMerge, &mut *stIn, &mut sameStmt, a); };
     dTa = assignTakenApart(mp, fnInfo, cx, &mut *stIn, line, rvPos);
     errs = sameStmt;
@@ -1732,7 +1745,7 @@ fn assignStmt(
         slowExtrasOut = clone((*stIn).extraLoans);
         slowExtrasOut.remove(&d);
         slowFieldsOut = if (*stIn).fieldLoans.size() = 0 { HashMap::new() } else { removeFieldLoansFor(&(*stIn).fieldLoans, d) };
-        lrModelled = assignLoanRule(mp, cache, fnInfo, pos, &*stIn, &*stIn, &mut slowLoansOut, &mut slowExtrasOut, &mut slowFieldsOut, d, ty, line, rvPos);
+        lrModelled = assignLoanRule(mp, cache, fnInfo, pos, &*stIn, &*stIn, &mut slowLoansOut, &mut slowExtrasOut, &mut slowFieldsOut, d, ty, line, rvPos, &mut incomingFacts);
     };
 
     parentsVal = assignParentsVal(fnInfo, cx, &*stIn, d, &borrowParents, line, rvPos);
@@ -1761,8 +1774,8 @@ fn assignStmt(
     if tag.same("use") || tag.same("clone") {
         ol = operandLocalAt(line, rvPos +| 1);
         if ol is Option::Some {
-            eidx = (*stIn).exact.lookupIndex((ol as Option::Some).value);
-            if eidx >= 0 { exactOut = Option::Some { value: clone(*(*stIn).exact.valueRefAt(eidx)) }; };
+            eidx = (*stIn).borrow.exact.lookupIndex((ol as Option::Some).value);
+            if eidx >= 0 { exactOut = Option::Some { value: clone(*(*stIn).borrow.exact.valueRefAt(eidx)) }; };
         };
     };
 
@@ -1877,6 +1890,14 @@ fn assignStmt(
 
     // Mutate stIn directly in place without cloning or copying MoveState!
     dDef0 = defineState(&mut *stIn, d, &view);
+    // A projected take already retired its own supplier, not its siblings.
+    for access in &used {
+        if access.consume && size(&access.steps) = 0 && !isCopyLocal(mp, cache, fnInfo, cx, access.local) {
+            (*stIn).borrow.facts.remove(&access.local);
+        };
+    };
+    if viewSrcWidened { incomingFacts = widenLoan(&incomingFacts, true); };
+    setFacts(&mut (*stIn).borrow.facts, d, incomingFacts);
     if viewSrcWidened { dAwV = addWidenedLocal(&mut *stIn, d); };
     if size(&view) = 0 && hasPreMoveHeld {
         dClrP = clearHeldForLocal(&mut *stIn, d);
@@ -1957,7 +1978,7 @@ fn assignStmt(
             };
         };
     };
-    if exactOut is Option::Some { (*stIn).exact.insert(d, (exactOut as Option::Some).value); };
+    if exactOut is Option::Some { (*stIn).borrow.exact.insert(d, (exactOut as Option::Some).value); };
     if markSharedD { (*stIn).shared.insert(d); };
     for srRoot in &swapSharedRoots { (*stIn).shared.insert(srRoot); };
 
@@ -2317,9 +2338,9 @@ fn assignRefTargets(fnInfo: &FnInfo, st: &MoveState, root: Int, steps: &List<Ste
         return [Place { root: root, steps: clone(steps) }];
     };
     bases = [];
-    p5i176 = st.exact.lookupIndex(&root);
+    p5i176 = st.borrow.exact.lookupIndex(&root);
     if p5i176 >= 0 {
-        bases = [clone(*st.exact.valueRefAt(p5i176))];
+        bases = [clone(*st.borrow.exact.valueRefAt(p5i176))];
     } else if st.loans.contains(&root) {
         bases = [clone((*st.loans.lookupRef(&root)).place)];
         p5i177 = st.extraLoans.lookupIndex(&root);
@@ -2349,7 +2370,9 @@ fn updatePlace(
     root: Int,
     steps: &List<RefStepVal>,
     line: &List<Token>,
-    rvPos: Int
+    rvPos: Int,
+    bid: Int,
+    stmtIdx: Int
 ) -> Int ~ {
     mappedSteps = mapRefSteps(steps);
     rvAcc = rvalueAccesses(line, rvPos);
@@ -2369,13 +2392,25 @@ fn updatePlace(
     rootIsMutRefU = isMutRef(rootTyU);
     rootRefInnerU = if rootIsMutRefU && size(rootTyU) > 1 { unref(rootTyU) } else { [] };
     hasUpPreHeld = false;
+    rhsFacts = noFacts();
+    typedRhs = false;
     let upPreHeld: List<HeldEntry> = [];
     if !mutation {
         uRootU = unref(rootTyU);
         tgtTyOptU = projectedTypeFrom(mp, &uRootU, &mappedSteps, false);
         if tgtTyOptU is Option::Some {
+            typedRhs = true;
             tgtTyU = (tgtTyOptU as Option::Some).value;
+            rhsFacts = assignedFacts(mp, cache, fnInfo, &mut *stIn, bid, stmtIdx, &tgtTyU, line, rvPos);
             hasUpPreHeld = extractRvaluePreMoveHeld(mp, cache, fnInfo, cx, &*stIn, pos, &tgtTyU, line, rvPos, false, false, &mut upPreHeld);
+        };
+    };
+    if mutation {
+        rhsFacts = assignedFacts(mp, cache, fnInfo, &mut *stIn, bid, stmtIdx, rootTyU, line, rvPos);
+    } else if !typedRhs {
+        // An unsupported destination cannot justify dropping a consumed RHS.
+        for a in &rvAcc {
+            if a.consume { includeFacts(&mut rhsFacts, widenLoan(operandFacts(stIn, a.local), true)); };
         };
     };
     accErrs = same;
@@ -2397,7 +2432,7 @@ fn updatePlace(
     if size(&mappedSteps) = 0 {
         dDefU = defineState(&mut *stIn, root, []);
         dRb = mem::replace(&mut (*stIn).reborrowedThrough, clone(st1.reborrowedThrough));
-        dEx0 = mem::replace(&mut (*stIn).exact, clone(st1.exact));
+        dEx0 = mem::replace(&mut (*stIn).borrow.exact, clone(st1.borrow.exact));
     } else if !isReferenceLocal(fnInfo, root) && !intListContains(&fnInfo.mutBorrowed, root) {
         (*stIn).views.remove(&root);
         (*stIn).may.remove(&root);
@@ -2437,6 +2472,10 @@ fn updatePlace(
         };
     };
 
+    for l in &rvConsumed {
+        if !isCopyLocal(mp, cache, fnInfo, cx, l) { (*stIn).borrow.facts.remove(&l); };
+    };
+    writeBorrowFacts(&mut *stIn, &targets, &rhsFacts, strong && typedRhs);
     st1Fields = sortedFieldLoanEntries(&st1);
     oldFl = mem::replace(&mut (*stIn).fieldLoans, HashMap::new());
     fieldsAfter = updatePlaceFields(&st1Fields, oldFl, &targets, &src, &incoming, strong);

@@ -1,0 +1,1363 @@
+import std::core::types { Option };
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+import std::sys::exit { rtEntryFinish };
+
+import data::codec::codec { Token };
+import data::reader::reader { tokenizeMir };
+import mir::analysis::fninfo { FnInfo, parseFnInfo };
+import mir::analysis::liveness { localLiveness };
+import mir::analysis::rows { parseCallTerm };
+import mir::full::full { FullFunction, FullBlock, FullRecord, FullProgram };
+import mir::full::read { noFull, noFunction };
+import mir::moves::base {
+    MoveProgram,
+    MoveCache,
+    noPos,
+    localTypeRefOr,
+    buildMoveProgram,
+    buildMoveCache,
+    Place, Step, placeListHas, samePlace
+};
+import mir::moves::borrow {
+    Bounds, emptyBounds, addBound, addBounds, retained,
+    BorrowFacts, Motion, Mode, noFacts, occurrence, addEvidence, bindEnclosing,
+    joinFacts, sameFacts, directLoan, projectLoan, expireSite, selectField, packField, widenLoan,
+    hasKnownAccess, resolved, markPath, hasPath
+};
+import mir::moves::borrowresult { resultFacts };
+import mir::moves::borrowstate { factsAt, setFacts };
+import mir::moves::borrowstore { captureStores, boundaryEffects };
+import mir::moves::borrowwalk { deliveries, ownerContents };
+import mir::moves::domain {
+    SourceArg, DirectHolder, FnCx, MoveState, emptyMoveState, joinState, sameState, sameShape, loansOfState, fieldLoansLookup, fieldLoansHas, putFieldLoan,
+    lentArguments, mutArguments, knownCallee, callersPlace, returnedArgumentLoans, applyReturnedLoans, boundaryHolders
+};
+import mir::moves::engine { moveContext, buildEntryState, runBlock, pruneDeadMoveState };
+import mir::moves::enginecalls { callApplyResultState };
+
+fn root(n: Int) -> Place ~ { return Place { root: n, steps: [] }; };
+fn field<'a>(f: Str<'a>) -> Step ~ {
+    return Step::SField { owner: String::fromStr("Record"), field: String::fromStr(f) };
+};
+fn arm(n: Int, named: Bool, gap: Bool) -> BorrowFacts ~ {
+    s = noFacts();
+    addEvidence(&mut s, occurrence(root(n), [], 0, true, Mode::Shared));
+    markPath(&mut s.unknown, []);
+    if named {
+        addEvidence(&mut s, occurrence(root(n), [String::fromStr("i")], 1, true, Mode::Shared));
+        markPath(&mut s.unknown, [String::fromStr("i")]);
+    };
+    if gap {
+        addEvidence(&mut s, occurrence(root(2), [], 0, true, Mode::Unresolved));
+        addEvidence(&mut s, occurrence(root(2), [String::fromStr("i")], 1, true, Mode::Unresolved));
+    };
+    return s;
+};
+fn mixed(a: &BorrowFacts, b: &BorrowFacts, c: &BorrowFacts) -> Bool ~ {
+    ab = joinFacts(a, b);
+    left = joinFacts(&ab, c);
+    right = joinFacts(a, joinFacts(b, c));
+    if !sameFacts(&left, &right) || !sameFacts(&right, &left) || !sameFacts(&left, joinFacts(&left, &left)) { return false; };
+    if size(&left.rows) != 4 || size(&left.alts) != 0 || hasKnownAccess(&left) || size(&left.guards) != 0 { return false; };
+    if !hasPath(&left.unknown, []) || !hasPath(&left.unknown, [String::fromStr("i")]) { return false; };
+    pool = false;
+    named = false;
+    for e in &left.rows {
+        if e.target.root = 2 && e.unresolved && e.shared && e.opaque && e.motion = Motion::Visible {
+            if e.bucket = 0 { pool = true; };
+            if e.bucket = 1 && size(&e.path) = 1 && get(&e.path, 0).eqStr("i") { named = true; };
+        };
+    };
+    return pool && named;
+};
+fn children() -> Bool ~ {
+    a = directLoan(1, root(11), true);
+    b = directLoan(2, root(12), true);
+    both = joinFacts(&a, &b);
+    if !sameFacts(&both, joinFacts(&b, &a)) { return false; };
+    child = projectLoan(&both, 3, [field("n")], true, false);
+    if !hasKnownAccess(&child) || size(&child.alts) != 2 { return false; };
+    for x in &child.alts {
+        if !x.mutable || x.binding != 3 || size(&x.parents) != 1 || get(&x.parents, 0) != x.source { return false; };
+        if !((x.source = 1 && x.target.root = 11) || (x.source = 2 && x.target.root = 12)) || size(&x.target.steps) != 1 { return false; };
+    };
+    if hasKnownAccess(joinFacts(&a, noFacts())) || hasKnownAccess(projectLoan(&child, 1, [], false, false)) { return false; };
+    before = clone(child);
+    expireSite(&mut child, 1);
+    return !hasKnownAccess(&child) && !sameFacts(&before, &child) && size(&child.alts) = 2;
+};
+fn scope() -> Bool ~ {
+    s = noFacts();
+    addEvidence(&mut s, occurrence(root(19), [], 0, true, Mode::Exclusive));
+    t = Place { root: 19, steps: [field("n")] };
+    i = String::fromStr("i");
+    addEvidence(&mut s, occurrence(t, [clone(i)], 1, true, Mode::Shared));
+    bindEnclosing(&mut s);
+    other = arm(7, true, false);
+    joined = joinFacts(&s, &other);
+    picked = selectField(&joined, &i, []);
+    hidden = widenLoan(&picked, false);
+    projected = projectLoan(&hidden, 8, [field("x")], false, false);
+    frozen = projectLoan(&hidden, 8, [field("x")], false, true);
+    if sameFacts(&projected, &frozen) || hasKnownAccess(&projected) { return false; };
+    ok = false;
+    for e in &projected.rows {
+        if e.motion = Motion::Visible { return false; };
+        held = resolved(e, 0);
+        if e.target.root = 7 && size(&held.locks) != 0 { return false; };
+        if e.motion = Motion::Filter && e.target.root = 19 && size(&e.target.steps) = 2 && e.walk = 1 {
+            ok = placeListHas(&held.locks, root(19)) && !placeListHas(&held.deps, &e.target);
+        };
+    };
+    box = noFacts();
+    packField(&mut box, &i, &projected);
+    j = String::fromStr("j");
+    packField(&mut box, &j, &other);
+    return ok && sameFacts(&projected, selectField(&box, &i, [])) && sameFacts(&other, selectField(&box, &j, []));
+};
+enum Presence { EmptyGuard, UnknownAccess, DeclaredEmpty, Unavailable };
+impl Clone for Presence { };
+impl Copy for Presence { };
+impl Eq for Presence { };
+
+// A marker without a seed is still a known projection. Only an unavailable
+// projection needs the wider, bounds-only walk that reaches sibling b.
+fn siblingProbe(kind: Presence) -> Bool ~ {
+    value = noFacts();
+    addEvidence(&mut value, occurrence(root(9), [String::fromStr("b")], 1, false, Mode::Exclusive));
+    path = [String::fromStr("i")];
+    expected = noFacts();
+    if kind = Presence::EmptyGuard {
+        markPath(&mut value.guards, &path);
+        markPath(&mut expected.guards, []);
+    } else if kind = Presence::UnknownAccess {
+        markPath(&mut value.unknown, &path);
+        markPath(&mut expected.unknown, []);
+    } else if kind = Presence::DeclaredEmpty { markPath(&mut value.fields, &path); };
+    place = Place { root: 18, steps: [field("i")] };
+    selected = ownerContents(&value, &place);
+    if hasKnownAccess(&selected) || size(&selected.alts) > 0 { return false; };
+    missing = kind = Presence::Unavailable;
+    if !missing && !sameFacts(&selected, &expected) { return false; };
+    let current: HashMap<Int, BorrowFacts> = HashMap::new();
+    current.insert(18, value);
+    src = directLoan(1, clone(place), false);
+    reached = false;
+    for d in deliveries(&current, HashMap::new(), &src, 36, false) {
+        if d.source.target.root = 9 {
+            if !d.hidden || !placeListHas(&d.bounds.locks, root(9)) || !placeListHas(&d.bounds.deps, &place) { return false; };
+            reached = true;
+        };
+    };
+    return reached = missing;
+};
+// These are transfer probes over constructed MIR, not source-level generic instantiations.
+fn row<'a>(source: Str<'a>) -> List<Token> ~ {
+    parsed = tokenizeMir(source.toString());
+    return parsed.out.unwrapOr([]);
+};
+fn decl<'a, 'b>(name: Str<'a>, source: Str<'b>) -> FullRecord ~ {
+    return FullRecord { name: name.toString(), defId: 0 - 1, tokens: row(source) };
+};
+fn local<'a>(f: &mut FullFunction, source: Str<'a>) -> Int ~ {
+    f.locals.push(decl("", source));
+    return 0;
+};
+fn receiver<'a, 'b>(header: Str<'a>, actual: Str<'b>, third: Bool) -> FullFunction ~ {
+    f = noFunction();
+    f.header = row(header);
+    f.spec = row("spec requires 0 ensures 0 termination none writes 1 \"w\" mutparams 1 \"w\" from 0");
+    local(&mut f, "local 0 return none int");
+    local(&mut f, "local 1 user some \"w\" named \"W\" 0");
+    local(&mut f, actual);
+    if third { local(&mut f, "local 3 user some \"other\" int"); };
+    return f;
+};
+fn prior(st: &MoveState, localId: Int) -> Bounds ~ {
+    out = emptyBounds();
+    idx = st.borrow.facts.lookupIndex(&localId);
+    if idx >= 0 {
+        value = st.borrow.facts.valueRefAt(idx);
+        for e in &(*value).rows { if retained(e) { addBounds(&mut out, resolved(e, localId)); }; };
+    };
+    return out;
+};
+fn contains(b: &Bounds, id: Int, locked: Bool) -> Bool ~ {
+    return placeListHas(&b.deps, root(id)) && placeListHas(&b.locks, root(id)) = locked;
+};
+fn pairedBlock(mp: &MoveProgram, cache: &MoveCache, info: &FnInfo, cx: &FnCx, state: &mut MoveState, block: &FullBlock) -> Bool ~ {
+    map = localLiveness(&info.blocks);
+    idx = map.lookupIndex(&block.id);
+    if idx < 0 { return false; };
+    live = map.valueRefAt(idx);
+    diag = clone(*state);
+    let errs: List<String> = [];
+    runBlock(mp, cache, info, cx, live, false, state, &mut errs, block);
+    runBlock(mp, cache, info, cx, live, true, &mut diag, &mut errs, block);
+    for e in &errs { e.printError(); "\n".printError(); };
+    return size(&errs) = 0 && sameState(state, &diag) && sameState(&diag, state) && sameShape(state, &diag) && sameShape(&diag, state);
+};
+fn keepOnly(st: &mut MoveState, id: Int) -> Int ~ {
+    let live: HashSet<Int> = HashSet::new();
+    live.insert(id);
+    return pruneDeadMoveState(st, &live, []);
+};
+fn isolated(mp: &MoveProgram, cache: &MoveCache, info: &FnInfo, cx: &FnCx, st: &mut MoveState, term: &List<Token>, typed: Bool) -> Bool ~ {
+    call = parseCallTerm(term);
+    name = knownCallee(st, &call.calleeOp);
+    lent = lentArguments(mp, info, &call.calleeOp, size(&call.args));
+    update = mutArguments(mp, info, &call.calleeOp, size(&call.args));
+    inputs = captureStores(mp, st, &name, &call.args, &lent, &update);
+    if size(&inputs.slots) != size(&call.args) || size(&inputs.slots) < 2 { return false; };
+    firstSlot = get(&inputs.slots, 0);
+    secondSlot = get(&inputs.slots, 1);
+    if !firstSlot.lent || !firstSlot.updates || firstSlot.mode != Mode::Exclusive || firstSlot.formal is Option::None { return false; };
+    if !secondSlot.lent || secondSlot.updates || secondSlot.mode != Mode::Shared || secondSlot.formal is Option::None { return false; };
+    if typed {
+        plan = returnedArgumentLoans(mp, cache, info, st, &call.calleeOp, &call.args, &lent, &update, &inputs);
+        if size(&plan.stores) = 0 { return false; };
+        applyReturnedLoans(mp, info, st, &plan);
+    } else {
+        boundary = boundaryHolders(mp, cache, info, cx, st, &name, &inputs);
+        if size(&boundary) = 0 { return false; };
+        keep = [];
+        for h in &boundary { keep.push(!callersPlace(info, cx, st, root(h.holder))); };
+        ty = localTypeRefOr(info, call.dest, &mp.intTy);
+        callApplyResultState(mp, cache, info, cx, noPos(), st, call.dest, ty, [], [], &boundary, &keep);
+    };
+    return true;
+};
+fn duoChecks(st: &MoveState, form: Int, route: Int) -> Bool ~ {
+    typed = route = 1;
+    b = prior(st, 10);
+    if !contains(&b, 31, form = 39) || !contains(&b, 19, true) || !contains(&b, 1, false) || !contains(&b, 27, false) || placeListHas(&b.locks, root(10)) { return false; };
+    legacy = loansOfState(st, 10);
+    n = Place { root: 19, steps: [Step::SField { owner: String::fromStr("Node"), field: String::fromStr("n") }] };
+    v = factsAt(&st.borrow.facts, 10);
+    expected = if route = 0 { 10 } else { if typed { 6 } else { 8 } };
+    if size(&v.rows) != expected { return false; };
+    for e in &v.rows {
+        if e.motion != Motion::Visible || e.excluded || e.unresolved { return false; };
+        if e.bucket < 0 || e.bucket > 1 || size(&e.path) > 1 { return false; };
+        named = size(&e.path) = 1 && get(&e.path, 0).eqStr("r");
+        if (e.bucket = 1 || typed) && !named { return false; };
+        if !named && size(&e.path) != 0 { return false; };
+        own = samePlace(&e.target, root(31));
+        old = samePlace(&e.target, root(27));
+        if !old && !own && !samePlace(&e.target, root(1)) && !samePlace(&e.target, &n) { return false; };
+        if own && (typed || (e.bucket = 0 && named)) { return false; };
+        if old && !named { return false; };
+        if !old && route = 2 && e.bucket = 0 && named { return false; };
+        exclusive = own && form = 39;
+        if e.opaque = old || e.shared = exclusive || e.exclusive != exclusive { return false; };
+    };
+    return placeListHas(&legacy, root(31)) != typed && placeListHas(&legacy, &n) && placeListHas(&legacy, root(1)) && placeListHas(&b.deps, &n);
+};
+fn storeCase(form: Int) -> Int ~ {
+    prg = noFull();
+    prg.types = [decl("Node", "struct \"Node\" 1 \"n\" int"), decl("Duo", "struct \"Duo\" 2 \"a\" ref int \"b\" ref int"), decl("W", "struct \"W\" 1 \"r\" ref int")];
+    prg.functions.push(receiver("function \"putDuo\" params 2 1 2 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 2 1 2 mutborrowed 1 1 from 0", "local 2 user some \"d\" named \"Duo\" 0", false));
+    f = noFunction();
+    f.header = row("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0");
+    local(&mut f, "local 0 return none int");
+    local(&mut f, "local 1 user some \"a\" int");
+    local(&mut f, "local 2 user some \"b\" int");
+    local(&mut f, "local 5 temp none ref int");
+    local(&mut f, "local 6 temp none ref int");
+    local(&mut f, "local 7 temp none ref int");
+    local(&mut f, "local 8 temp none ref int");
+    local(&mut f, "local 10 user some \"w\" named \"W\" 0");
+    local(&mut f, "local 19 user some \"node\" named \"Node\" 0");
+    local(&mut f, "local 20 temp none mutref named \"Node\" 0");
+    local(&mut f, "local 26 temp none mutref named \"W\" 0");
+    local(&mut f, "local 27 user some \"prior\" int");
+    local(&mut f, "local 28 temp none int");
+    local(&mut f, "local 31 user some \"duo\" named \"Duo\" 0");
+    if form = 32 { local(&mut f, "local 32 temp none ref named \"Duo\" 0"); };
+    if form = 39 { local(&mut f, "local 39 temp none mutref named \"Duo\" 0"); };
+    lines = [
+        row("assign 8 borrow 27 0"),
+        row("assign 10 makedata \"W\" 1 \"r\" copy 8"),
+        row("assign 26 borrowmut 10 0"),
+        row("assign 20 borrowmut 19 0"),
+        row("assign 5 borrow 20 1 field \"Node\" \"n\""),
+        row("assign 6 borrow 1 0"),
+    ];
+    if form = 39 {
+        lines.push(row("assign 7 borrow 2 0"));
+        lines.push(row("assign 31 makedata \"Duo\" 2 \"a\" copy 7 \"b\" copy 6"));
+        lines.push(row("assign 39 borrowmut 31 0"));
+        lines.push(row("assignref 39 1 field \"Duo\" \"a\" use copy 5"));
+    } else {
+        lines.push(row("assign 31 makedata \"Duo\" 2 \"a\" copy 5 \"b\" copy 6"));
+        if form = 32 { lines.push(row("assign 32 borrow 31 0")); };
+    };
+    lines.push(row("goto 1"));
+    target = "call const fn \"putDuo\" 2 copy 26 copy ".concatString(String::fromInt(form)).concatStr(" 28 75");
+    term = row(target.asStr());
+    setup = FullBlock { id: 0, lines: lines };
+    call = FullBlock { id: 1, lines: [clone(term)] };
+    f.blocks = [clone(setup), clone(call), FullBlock { id: 75, lines: [row("return")] }];
+    prg.entry = f;
+    mp = buildMoveProgram(&prg);
+    info = parseFnInfo(&prg.entry);
+    let copies: HashSet<String> = HashSet::new();
+    copies.insert(String::fromStr("Duo")); copies.insert(String::fromStr("W")); copies.insert(String::fromStr("Node"));
+    let plain: HashSet<String> = HashSet::new();
+    cache = buildMoveCache(&mp, &copies, &plain, &plain, [parseFnInfo(&prg.entry)]);
+    live = localLiveness(&info.blocks);
+    cx = moveContext(&mp, &cache, &copies, true, &plain, &plain, &info, &live);
+    pre = buildEntryState(&mp, &cache, &plain, &plain, &info, &cx, false, 0, String::new());
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut pre, &setup) { return 21; };
+    if !contains(prior(&pre, 31), 19, true) || contains(prior(&pre, 10), 19, true) { return 22; };
+    for route in 0..3 {
+        state = clone(pre);
+        if route = 0 {
+            if !pairedBlock(&mp, &cache, &info, &cx, &mut state, &call) { return 23; };
+        } else if !isolated(&mp, &cache, &info, &cx, &mut state, &term, route = 1) { return 24; };
+        if !duoChecks(&state, form, route) { return 25 + route; };
+        keepOnly(&mut state, 10);
+        if !duoChecks(&state, form, route) { return 28 + route; };
+    };
+    return 0;
+};
+
+fn lockCase(changed: Bool, missing: Bool) -> Int ~ {
+    prg = noFull();
+    prg.types = [decl("Lock", "struct \"Lock\" 1 \"r\" mutref int")];
+    fn0 = noFunction();
+    fn0.header = if missing {
+        row("function \"mixed\" params 3 1 2 3 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 3 1 2 3 mutborrowed 1 1 from 0")
+    } else { row("function \"putLock\" params 2 1 2 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 2 1 2 mutborrowed 1 1 from 0") };
+    fn0.spec = row("spec requires 0 ensures 0 termination none writes 1 \"w\" mutparams 1 \"w\" from 0");
+    local(&mut fn0, "local 0 return none int");
+    local(&mut fn0, "local 1 user some \"w\" named \"Lock\" 0");
+    local(&mut fn0, "local 2 user some \"source\" named \"Lock\" 0");
+    if missing { local(&mut fn0, "local 3 user some \"other\" int"); };
+    prg.functions.push(fn0);
+    f = noFunction();
+    f.header = row("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0");
+    local(&mut f, "local 0 return none int");
+    local(&mut f, "local 1 user some \"x\" int");
+    local(&mut f, "local 2 user some \"y\" int");
+    local(&mut f, "local 5 temp none ref int");
+    local(&mut f, "local 6 temp none mutref int");
+    local(&mut f, "local 7 temp none mutref int");
+    local(&mut f, "local 8 temp none mutref int");
+    local(&mut f, "local 18 user some \"held\" named \"Lock\" 0");
+    local(&mut f, "local 27 user some \"prior\" int");
+    local(&mut f, "local 28 temp none int");
+    local(&mut f, "local 35 temp none mutref named \"Lock\" 0");
+    local(&mut f, "local 36 user some \"destination\" named \"Lock\" 0");
+    local(&mut f, "local 37 temp none mutref named \"Lock\" 0");
+    local(&mut f, "local 38 user some \"other\" int");
+    lines = [
+        row("assign 6 borrowmut 1 0"),
+        row("assign 18 makedata \"Lock\" 1 \"r\" move 6"),
+        row("assign 35 borrowmut 18 0"),
+        row("assign 8 borrowmut 27 0"),
+        row("assign 36 makedata \"Lock\" 1 \"r\" move 8"),
+        row("assign 37 borrowmut 36 0"),
+    ];
+    if changed {
+        lines.push(row("assign 7 borrowmut 2 0"));
+        lines.push(row("assignref 35 1 field \"Lock\" \"r\" use move 7"));
+    };
+    if missing { lines.push(row("assign 5 borrow 38 0")); };
+    lines.push(row("goto 1"));
+    term = if missing { row("call const fn \"mixed\" 3 copy 37 copy 35 copy 5 28 75") }
+        else { row("call const fn \"putLock\" 2 copy 37 copy 35 28 75") };
+    setup = FullBlock { id: 0, lines: lines };
+    call = FullBlock { id: 1, lines: [clone(term)] };
+    f.blocks = [clone(setup), clone(call), FullBlock { id: 75, lines: [row("return")] }];
+    prg.entry = f;
+    mp = buildMoveProgram(&prg);
+    info = parseFnInfo(&prg.entry);
+    let plain: HashSet<String> = HashSet::new();
+    cache = buildMoveCache(&mp, &plain, &plain, &plain, [parseFnInfo(&prg.entry)]);
+    live = localLiveness(&info.blocks);
+    cx = moveContext(&mp, &cache, &plain, true, &plain, &plain, &info, &live);
+    pre = buildEntryState(&mp, &cache, &plain, &plain, &info, &cx, false, 0, String::new());
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut pre, &setup) { return 31; };
+    stale = prior(&pre, 35);
+    current = prior(&pre, 18);
+    if !contains(&stale, 1, true) || !contains(&stale, 18, true) || placeListHas(&stale.deps, root(2)) { return 32; };
+    if contains(&current, 2, true) != changed || contains(&current, 1, true) = changed { return 33; };
+    if changed && pre.borrow.facts.contains(7) { return 34; };
+    // Remove only the current proof; the actual legacy edge must still be present.
+    if missing {
+        if !placeListHas(fieldLoansLookup(&pre, 18, String::fromStr("r")), root(2)) { return 35; };
+        pre.borrow.facts.remove(18);
+    };
+    for route in 0..3 {
+        state = clone(pre);
+        if route = 0 {
+            if !pairedBlock(&mp, &cache, &info, &cx, &mut state, &call) { return 36; };
+        } else if !isolated(&mp, &cache, &info, &cx, &mut state, &term, route = 1) { return 37; };
+        for phase in 0..2 {
+            if phase = 1 { keepOnly(&mut state, 36); };
+            b = prior(&state, 36);
+            if !contains(&b, 1, true) || !contains(&b, 18, true) || !contains(&b, 27, true) || placeListHas(&b.locks, root(36)) { return 38 + route; };
+            if contains(&b, 2, true) != changed || (missing && !contains(&b, 38, false)) { return 41 + route; };
+        };
+    };
+    return 0;
+};
+
+fn resultCase(through: Bool, replaceSibling: Bool) -> Int ~ {
+    prg = noFull();
+    prg.types = [decl("Node", "struct \"Node\" 1 \"n\" int"), decl("Duo", "struct \"Duo\" 2 \"a\" ref int \"b\" ref int")];
+    callee = noFunction();
+    local(&mut callee, "local 0 return none ref int");
+    if through {
+        callee.header = row("function \"throughA\" params 1 1 returns some ref int sizeparams 0 typeparams 0 borrowed 1 1 mutborrowed 0 from 1 1 fromthrough 1 1");
+        callee.spec = row("spec requires 0 ensures 0 termination none writes 0 mutparams 0 from 1 \"d\" fromthrough 1 \"d:a\"");
+        local(&mut callee, "local 1 user some \"d\" named \"Duo\" 0");
+    } else {
+        callee.header = row("function \"wrap\" params 1 1 returns some ref int sizeparams 0 typeparams 0 borrowed 1 1 mutborrowed 0 from 1 1");
+        callee.spec = row("spec requires 0 ensures 0 termination none writes 0 mutparams 0 from 1 \"d\"");
+        local(&mut callee, "local 1 user some \"d\" int");
+    };
+    prg.functions.push(callee);
+    f = noFunction();
+    f.header = row("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0");
+    local(&mut f, "local 0 return none int");
+    local(&mut f, "local 1 user some \"a\" int");
+    local(&mut f, "local 2 user some \"b\" int");
+    local(&mut f, "local 5 temp none ref int");
+    local(&mut f, "local 6 temp none ref int");
+    local(&mut f, "local 7 temp none ref int");
+    local(&mut f, "local 9 temp none ref int");
+    local(&mut f, "local 19 user some \"node\" named \"Node\" 0");
+    local(&mut f, "local 20 temp none mutref named \"Node\" 0");
+    local(&mut f, "local 31 user some \"duo\" named \"Duo\" 0");
+    local(&mut f, "local 39 temp none mutref named \"Duo\" 0");
+    let lines: List<List<Token>> = [];
+    if through {
+        lines.push(row("assign 20 borrowmut 19 0"));
+        lines.push(row("assign 5 borrow 20 1 field \"Node\" \"n\""));
+        lines.push(row("assign 6 borrow 1 0"));
+        lines.push(row("assign 31 makedata \"Duo\" 2 \"a\" copy 5 \"b\" copy 6"));
+        lines.push(row("assign 39 borrowmut 31 0"));
+        if replaceSibling {
+            lines.push(row("assign 7 borrow 2 0"));
+            lines.push(row("assignref 39 1 field \"Duo\" \"b\" use copy 7"));
+        };
+        lines.push(row("call const fn \"throughA\" 1 copy 39 9 75"));
+    } else { lines.push(row("call const fn \"wrap\" 1 copy 1 9 75")); };
+    call = FullBlock { id: 0, lines: lines };
+    f.blocks = [clone(call), FullBlock { id: 75, lines: [row("return")] }];
+    prg.entry = f;
+    mp = buildMoveProgram(&prg);
+    info = parseFnInfo(&prg.entry);
+    let plain: HashSet<String> = HashSet::new();
+    cache = buildMoveCache(&mp, &plain, &plain, &plain, [parseFnInfo(&prg.entry)]);
+    live = localLiveness(&info.blocks);
+    cx = moveContext(&mp, &cache, &plain, true, &plain, &plain, &info, &live);
+    state = buildEntryState(&mp, &cache, &plain, &plain, &info, &cx, false, 0, String::new());
+    if cx.mayHoldUpdateLocals.contains(1) || !cx.mayHoldUpdateLocals.contains(39) { return 45; };
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut state, &call) { return 46; };
+    keepOnly(&mut state, 9);
+    b = prior(&state, 9);
+    v = factsAt(&state.borrow.facts, 9);
+    if hasKnownAccess(&v) || size(&v.alts) != 0 { return 47; };
+    if !through {
+        if !contains(&b, 1, false) || size(&b.deps) != 1 { return 48; };
+    } else {
+        n = Place { root: 19, steps: [Step::SField { owner: String::fromStr("Node"), field: String::fromStr("n") }] };
+        if !contains(&b, 19, true) || !placeListHas(&b.deps, &n) || size(&b.deps) != 2 || size(&b.locks) != 1 { return 49; };
+        if !placeListHas(loansOfState(&state, 9), &n) { return 50; };
+    };
+    return 0;
+};
+
+// Same two reads as the full-MIR replay: the legacy bucket is broad, but
+// only a supplier with a remaining component may reach the named leaf.
+fn projectedCase(deep: Bool, reversed: Bool) -> Int ~ {
+    prg = noFull();
+    prg.types = [decl("Inner", "struct \"Inner\" 1 \"r\" ref int"), decl("Outer", "struct \"Outer\" 1 \"i\" named \"Inner\" 0")];
+    f = noFunction();
+    f.header = row("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0");
+    local(&mut f, "local 0 return none int");
+    local(&mut f, "local 3 user some \"x\" int");
+    local(&mut f, "local 4 user some \"y\" int");
+    local(&mut f, "local 20 temp none named \"Outer\" 0");
+    local(&mut f, "local 21 temp none named \"Inner\" 0");
+    local(&mut f, "local 22 temp none ref int");
+    read = FullBlock { id: 0, lines: [row("assign 21 readfield copy 20 \"Outer\" \"i\""), row("assign 22 readfield copy 21 \"Inner\" \"r\""), row("return")] };
+    f.blocks = [clone(read)];
+    prg.entry = f;
+    mp = buildMoveProgram(&prg);
+    info = parseFnInfo(&prg.entry);
+    let plain: HashSet<String> = HashSet::new();
+    let copies: HashSet<String> = HashSet::new();
+    copies.insert(String::fromStr("Outer")); copies.insert(String::fromStr("Inner"));
+    cache = buildMoveCache(&mp, &copies, &plain, &plain, [parseFnInfo(&prg.entry)]);
+    live = localLiveness(&info.blocks);
+    cx = moveContext(&mp, &cache, &copies, true, &plain, &plain, &info, &live);
+    let arms: List<MoveState> = [];
+    for k in 0..3 {
+        part = emptyMoveState();
+        name = String::fromStr("i");
+        target = if k = 0 { 3 } else { 4 };
+        places = if k = 0 { [root(3), root(4)] } else { [root(4)] };
+        part.extraLoans.insert(20, clone(places));
+        v = noFacts();
+        markPath(&mut v.unknown, []);
+        addEvidence(&mut v, occurrence(root(target), [], 0, true, Mode::Shared));
+        if k != 1 {
+            putFieldLoan(&mut part.fieldLoans, 20, clone(name), places);
+            markPath(&mut v.fields, [clone(name)]);
+            markPath(&mut v.unknown, [clone(name)]);
+            path = if deep && k = 2 { [clone(name), String::fromStr("r")] } else { [clone(name)] };
+            addEvidence(&mut v, occurrence(root(target), path, 1, true, Mode::Shared));
+        };
+        if k = 0 {
+            addEvidence(&mut v, occurrence(root(4), [], 0, true, Mode::Unresolved));
+            path = if deep { [clone(name), String::fromStr("r")] } else { [clone(name)] };
+            addEvidence(&mut v, occurrence(root(4), path, 1, true, Mode::Unresolved));
+        };
+        setFacts(&mut part.borrow.facts, 20, v);
+        arms.push(part);
+    };
+    if size(&arms) != 3 { return 51; };
+    ai = if reversed { 2 } else { 0 };
+    ci = if reversed { 0 } else { 2 };
+    a = get(&arms, ai); b = get(&arms, 1); c = get(&arms, ci);
+    st = joinState(joinState(a, b), c);
+    other = joinState(a, joinState(b, c));
+    if !sameState(&st, &other) || !sameState(&other, &st) { return 52; };
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut st, &read) { return 53; };
+    if !placeListHas(fieldLoansLookup(&st, 21, String::fromStr("r")), root(4)) { return 54; };
+    if !deep && !terminalUses(&mp, &cache, &info, &st) { return 140; };
+    keepOnly(&mut st, 22);
+    result = factsAt(&st.borrow.facts, 22);
+    bounds = prior(&st, 22);
+    if hasKnownAccess(&result) || size(&result.alts) > 0 || !contains(&bounds, 3, false) || !contains(&bounds, 4, true) { return 55; };
+    liveGap = false;
+    for e in &result.rows {
+        if e.motion = Motion::Visible {
+            if e.target.root != 4 || !e.unresolved { return 56; };
+            liveGap = true;
+        };
+    };
+    if liveGap != deep { return 57; };
+    return 0;
+};
+
+// Same synthetic continuation as the separate replay of emitted local 21.
+fn terminalUses(mp: &MoveProgram, cache: &MoveCache, info: &FnInfo, st: &MoveState) -> Bool ~ {
+    op = row("copy 21");
+    sources = [SourceArg { op: clone(op), borrowed: true, mode: Mode::Shared, throughOnly: true, throughFields: [String::fromStr("r")] }];
+    ret = resultFacts(mp, cache, info, st, &sources, row("ref int"));
+    let name: Option<String> = Option::None;
+    inputs = captureStores(mp, st, &name, [op], [false], [false]);
+    holder = DirectHolder { root: 101, hasVia: false, via: 0 };
+    broad = boundaryEffects(info, st, &inputs, &holder, []);
+    for which in 0..2 {
+        v = if which = 0 { &ret } else { &broad };
+        bounds = emptyBounds();
+        for e in &(*v).rows {
+            addBounds(&mut bounds, resolved(e, 101));
+            if e.motion = Motion::Visible && (which = 0 || (e.target.root = 3 && e.unresolved)) { return false; };
+        };
+        if hasKnownAccess(v) || !contains(&bounds, 3, false) || !contains(&bounds, 4, true) { return false; };
+    };
+    return true;
+};
+fn localTransfers() -> Int ~ {
+    prg = noFull();
+    prg.types = [decl("Duo", "struct \"Duo\" 2 \"a\" lmutref \"'a\" int \"b\" ref int")];
+    f = noFunction();
+    f.header = row("function \"changes\" params 1 10 returns some int sizeparams 0 typeparams 0 borrowed 1 10 mutborrowed 1 10 from 0");
+    f.spec = row("spec requires 0 ensures 0 termination none writes 1 \"w\" mutparams 1 \"w\" from 0");
+    local(&mut f, "local 0 return none int");
+    local(&mut f, "local 1 user some \"one\" int");
+    local(&mut f, "local 2 user some \"two\" int");
+    local(&mut f, "local 3 user some \"three\" int");
+    local(&mut f, "local 4 temp none lmutref \"'a\" int");
+    local(&mut f, "local 5 temp none ref int");
+    local(&mut f, "local 6 destructure some \"parts\" named \"Duo\" 0");
+    local(&mut f, "local 7 temp none lmutref \"'a\" int");
+    local(&mut f, "local 8 temp none ref int");
+    local(&mut f, "local 9 temp none ref int");
+    local(&mut f, "local 10 user some \"w\" named \"Duo\" 0");
+    local(&mut f, "local 11 temp none ref named \"Duo\" 0");
+    local(&mut f, "local 12 user some \"array\" array int n 2");
+    local(&mut f, "local 13 temp none ref int");
+    local(&mut f, "local 14 temp none ref int");
+    local(&mut f, "local 15 temp none ref int");
+    setup = FullBlock { id: 0, lines: [row("assign 11 borrow 10 0"), row("assign 4 borrowmut 1 0"), row("assign 5 borrow 2 0"),
+        row("assign 6 makedata \"Duo\" 2 \"a\" move 4 \"b\" copy 5"), row("assign 7 readfield copy 6 \"Duo\" \"a\""), row("goto 1")] };
+    update = FullBlock { id: 1, lines: [row("assignref 10 1 field \"Duo\" \"a\" use move 7"), row("goto 2")] };
+    loopBody = FullBlock { id: 2, lines: [row("assign 8 borrow 3 0"), row("goto 3")] };
+    child = FullBlock { id: 3, lines: [row("assign 9 borrow 8 0"), row("goto 2")] };
+    indices = FullBlock { id: 4, lines: [row("assign 13 borrow 12 1 index const int 0"),row("assign 14 borrow 10 1 field \"Duo\" \"b\""),row("goto 2")] };
+    f.blocks = [clone(setup),clone(update),clone(loopBody),clone(child),clone(indices)];
+    prg.functions.push(clone(f));
+    mp = buildMoveProgram(&prg);
+    info = parseFnInfo(&f);
+    let plain: HashSet<String> = HashSet::new();
+    cache = buildMoveCache(&mp, &plain, &plain, &plain, [parseFnInfo(&f)]);
+    live = localLiveness(&info.blocks);
+    cx = moveContext(&mp, &cache, &plain, true, &plain, &plain, &info, &live);
+    state = buildEntryState(&mp, &cache, &plain, &plain, &info, &cx, false, 0, String::new());
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut state, &setup) { return 61; };
+    if !contains(prior(&state, 11), 10, true) || contains(prior(&state, 10), 10, true) { return 60; };
+    leftover = prior(&state, 6);
+    if !contains(prior(&state, 7), 1, true) || !contains(&leftover, 2, false) || placeListHas(&leftover.deps, root(1)) { return 62; };
+    // Recording the incoming edge must not make a caller-owned store legal.
+    diag = clone(state);
+    let errors: List<String> = [];
+    liveIdx = live.lookupIndex(&update.id);
+    if liveIdx < 0 { return 80; };
+    updateLive = live.valueRefAt(liveIdx);
+    runBlock(&mp, &cache, &info, &cx, updateLive, false, &mut state, &mut errors, &update);
+    if size(&errors) != 0 { return 63; };
+    runBlock(&mp, &cache, &info, &cx, updateLive, true, &mut diag, &mut errors, &update);
+    if size(&errors) != 1 || !get(&errors, 0).contains("a reference cannot be stored through w, which is the caller's") { return 78; };
+    if !sameState(&diag, &state) || !sameState(&state, &diag) { return 79; };
+    if state.borrow.facts.contains(7) || !contains(prior(&state, 10), 1, true) { return 64; };
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut state, &indices) { return 65; };
+    if !hasKnownAccess(factsAt(&state.borrow.facts, 13)) || hasKnownAccess(factsAt(&state.borrow.facts, 14)) { return 66; };
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut state, &loopBody) || !pairedBlock(&mp, &cache, &info, &cx, &mut state, &child) { return 67; };
+    if !hasKnownAccess(factsAt(&state.borrow.facts, 9)) { return 68; };
+    before = clone(state);
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut state, &loopBody) { return 69; };
+    if hasKnownAccess(factsAt(&state.borrow.facts, 9)) || !contains(prior(&state, 9), 3, false) { return 70; };
+    fixed = joinState(&state, &before);
+    if !sameState(&fixed, joinState(&fixed, &before)) { return 71; };
+    return 0;
+};
+
+fn collisions(reverse: Bool, absent: Bool) -> Int ~ {
+    prg = noFull();
+    prg.types = [decl("W", "struct \"W\" 1 \"r\" ref int")];
+    prg.functions.push(receiver("function \"put\" params 3 1 2 3 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 3 1 2 3 mutborrowed 1 1 from 0", "local 2 user some \"d\" int", true));
+    f = noFunction();
+    f.header = row("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0");
+    local(&mut f, "local 0 return none int");
+    local(&mut f, "local 1 user some \"x\" int");
+    local(&mut f, "local 5 temp none ref int");
+    local(&mut f, "local 6 temp none ref int");
+    local(&mut f, "local 10 user some \"w\" named \"W\" 0");
+    local(&mut f, "local 26 temp none mutref named \"W\" 0");
+    local(&mut f, "local 28 temp none int");
+    term = if absent { row("call const fn \"put\" 3 copy 26 copy 5 copy 5 28 75") }
+        else { if reverse { row("call const fn \"put\" 3 copy 26 copy 6 copy 5 28 75") }
+            else { row("call const fn \"put\" 3 copy 26 copy 5 copy 6 28 75") } };
+    setup = FullBlock { id: 0, lines: [row("assign 5 borrow 1 0"), row("assign 6 borrow 1 0"), row("assign 26 borrowmut 10 0"), row("goto 1")] };
+    call = FullBlock { id: 1, lines: [clone(term)] };
+    f.blocks = [clone(setup),clone(call),FullBlock { id: 75, lines: [row("return")] }];
+    prg.entry = f;
+    mp = buildMoveProgram(&prg);
+    info = parseFnInfo(&prg.entry);
+    let plain: HashSet<String> = HashSet::new();
+    cache = buildMoveCache(&mp, &plain, &plain, &plain, [parseFnInfo(&prg.entry)]);
+    live = localLiveness(&info.blocks);
+    cx = moveContext(&mp, &cache, &plain, true, &plain, &plain, &info, &live);
+    pre = buildEntryState(&mp, &cache, &plain, &plain, &info, &cx, false, 0, String::new());
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut pre, &setup) { return 72; };
+    // Both slots reach 1; only one is missing its mode. Backings stay shared.
+    for slot in [5,6] {
+        input = noFacts();
+        e = occurrence(root(1), [], 0, false, if slot = 5 { Mode::Shared } else { Mode::Unresolved });
+        addBound(&mut e.carried, root(if slot = 5 { 19 } else { 38 }), false);
+        addEvidence(&mut input, e);
+        setFacts(&mut pre.borrow.facts, slot, input);
+    };
+    for route in 0..3 {
+        value = clone(pre);
+        if route = 0 {
+            if !pairedBlock(&mp, &cache, &info, &cx, &mut value, &call) { return 73; };
+        } else if !isolated(&mp, &cache, &info, &cx, &mut value, &term, route = 1) { return 74; };
+        keepOnly(&mut value, 10);
+        b = prior(&value, 10);
+        if !contains(&b, 1, !absent) || !contains(&b, 19, false) || contains(&b, 38, false) = absent || placeListHas(&b.deps, root(10)) { return 75 + route; };
+    };
+    return 0;
+};
+
+// Constructed blocks exercise the same production transfers as runBlock.
+// No split rows are injected: the extra roots come from actual MIR operands.
+fn addedTypes() -> FullProgram ~ {
+    p = noFull();
+    p.types = [decl("Node", "struct \"Node\" 1 \"n\" int"), decl("Duo", "struct \"Duo\" 2 \"a\" ref int \"b\" ref int"),
+        decl("W", "struct \"W\" 1 \"r\" ref int"), decl("Pair", "struct \"Pair\" 2 \"i\" named \"W\" 0 \"b\" ref int"),
+        decl("Pack", "struct \"Pack\" 1 \"f\" named \"Pair\" 0"), decl("Boxed", "struct \"Boxed\" 1 \"r\" mutref named \"Duo\" 0")];
+    return p;
+};
+fn addedLocals() -> FullFunction ~ {
+    f = noFunction();
+    f.header = row("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0");
+    local(&mut f, "local 0 return none int");
+    local(&mut f, "local 1 user some \"x\" int");
+    local(&mut f, "local 2 user some \"y\" int");
+    local(&mut f, "local 3 user some \"z\" int");
+    local(&mut f, "local 4 temp none ref int");
+    local(&mut f, "local 5 temp none ref int");
+    local(&mut f, "local 6 temp none ref int");
+    local(&mut f, "local 7 temp none ref int");
+    local(&mut f, "local 8 temp none ref int");
+    local(&mut f, "local 9 temp none ref int");
+    local(&mut f, "local 10 user some \"dest\" named \"W\" 0");
+    local(&mut f, "local 11 temp none named \"W\" 0");
+    local(&mut f, "local 12 temp none named \"Pair\" 0");
+    local(&mut f, "local 13 temp none named \"Pack\" 0");
+    local(&mut f, "local 14 temp none named \"Pair\" 0");
+    local(&mut f, "local 15 temp none named \"W\" 0");
+    local(&mut f, "local 16 temp none ref int");
+    local(&mut f, "local 17 temp none named \"Duo\" 0");
+    local(&mut f, "local 18 user some \"d\" named \"Duo\" 0");
+    local(&mut f, "local 19 user some \"node\" named \"Node\" 0");
+    local(&mut f, "local 20 temp none mutref named \"Node\" 0");
+    local(&mut f, "local 21 temp none named \"Boxed\" 0");
+    local(&mut f, "local 22 temp none mutref named \"Duo\" 0");
+    local(&mut f, "local 26 temp none mutref named \"W\" 0");
+    local(&mut f, "local 27 user some \"prior\" int");
+    local(&mut f, "local 28 temp none int");
+    local(&mut f, "local 29 temp none mutref int");
+    local(&mut f, "local 30 user some \"value\" int");
+    local(&mut f, "local 31 user some \"duo\" named \"Duo\" 0");
+    local(&mut f, "local 32 temp none ref named \"Duo\" 0");
+    local(&mut f, "local 35 temp none mutref named \"Duo\" 0");
+    local(&mut f, "local 36 user some \"second\" named \"W\" 0");
+    local(&mut f, "local 37 temp none mutref named \"W\" 0");
+    local(&mut f, "local 39 temp none mutref named \"Duo\" 0");
+    return f;
+};
+fn copiesForProbes() -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    for name in ["Node", "Duo", "W", "Pair", "Pack"] { out.insert(name.toString()); };
+    return out;
+};
+fn readChain(mp: &MoveProgram, cache: &MoveCache, info: &FnInfo, cx: &FnCx, st: &mut MoveState, block: &FullBlock) -> Bool ~ {
+    if !pairedBlock(mp, cache, info, cx, st, block) { return false; };
+    return placeListHas(fieldLoansLookup(st, 15, String::fromStr("r")), root(2)) || placeListHas(fieldLoansLookup(st, 15, String::fromStr("r")), root(3));
+};
+// The cell and permission operands are scalar stand-ins. The independent
+// emitted replay uses the actual cell and ghost permission.
+fn spillDiamond(replace: Bool) -> Int ~ {
+    p = addedTypes();
+    f = addedLocals();
+    left = FullBlock { id: 1, lines: [row("assign 4 borrow 1 0"), row("assign 5 borrow 2 0"),
+        row("assign 11 listop cellIntoInner 2 copy 4 copy 30"), row("assign 12 makedata \"Pair\" 2 \"i\" copy 11 \"b\" copy 5"),
+        row("assign 13 makedata \"Pack\" 1 \"f\" copy 12"), row("goto 3")] };
+    right = FullBlock { id: 2, lines: [row("assign 4 borrow 1 0"), row("assign 5 borrow 3 0"),
+        row("assign 11 makedata \"W\" 1 \"r\" copy 4"), row("assign 12 makedata \"Pair\" 2 \"i\" copy 11 \"b\" copy 5"),
+        row("assign 13 makedata \"Pack\" 1 \"f\" copy 12"), row("goto 3")] };
+    read = FullBlock { id: 3, lines: [row("assign 14 readfield copy 13 \"Pack\" \"f\""), row("assign 15 readfield copy 14 \"Pair\" \"i\""),
+        row("assign 16 readfield copy 15 \"W\" \"r\""), row("return")] };
+    update = FullBlock { id: 4, lines: [row("assign 4 borrow 1 0"), row("assign 5 borrow 2 0"),
+        row("assign 11 makedata \"W\" 1 \"r\" copy 4"), row("assign 12 makedata \"Pair\" 2 \"i\" copy 11 \"b\" copy 5"),
+        row("assign 11 listop cellIntoInner 2 copy 4 copy 30"), row("assignref 12 1 field \"Pair\" \"i\" use copy 11"),
+        row("assign 13 makedata \"Pack\" 1 \"f\" copy 12"), row("goto 3")] };
+    f.blocks = [clone(left), clone(right), clone(read), clone(update)];
+    p.entry = f;
+    mp = buildMoveProgram(&p); info = parseFnInfo(&p.entry);
+    let plain: HashSet<String> = HashSet::new();
+    copies = copiesForProbes();
+    cache = buildMoveCache(&mp, &copies, &plain, &plain, [parseFnInfo(&p.entry)]);
+    cx = moveContext(&mp, &cache, &copies, true, &plain, &plain, &info, localLiveness(&info.blocks));
+    a = emptyMoveState(); b = emptyMoveState();
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut a, &left) || !pairedBlock(&mp, &cache, &info, &cx, &mut b, &right) { return 81; };
+    if replace {
+        c = emptyMoveState();
+        if !pairedBlock(&mp, &cache, &info, &cx, &mut c, &update) { return 135; };
+        if !readChain(&mp, &cache, &info, &cx, &mut a, &read) || !readChain(&mp, &cache, &info, &cx, &mut c, &read) { return 136; };
+        v = factsAt(&c.borrow.facts, 16);
+        for e in &v.rows { if e.motion = Motion::Visible && e.target.root = 2 { return 137; }; };
+        if !sameFacts(&v, factsAt(&a.borrow.facts, 16)) { return 138; };
+        return 0;
+    };
+    both = joinState(&a, &b); rev = joinState(&b, &a);
+    if !readChain(&mp, &cache, &info, &cx, &mut a, &read) || !readChain(&mp, &cache, &info, &cx, &mut b, &read) { return 82; };
+    if !readChain(&mp, &cache, &info, &cx, &mut both, &read) || !readChain(&mp, &cache, &info, &cx, &mut rev, &read) { return 83; };
+    expected = joinFacts(factsAt(&a.borrow.facts, 16), factsAt(&b.borrow.facts, 16));
+    actual = factsAt(&both.borrow.facts, 16);
+    if !sameFacts(&actual, &expected) || !sameFacts(&actual, factsAt(&rev.borrow.facts, 16)) { return 84; };
+    for e in &actual.rows { if e.motion = Motion::Visible && e.target.root = 2 { return 85; }; };
+    return 0;
+};
+// A spill into Pair.i.r is relative to Pair. Neither a new Pack.i nor
+// a write to Pair.i.n retires that destination.
+fn spillScope(outer: Bool, supplier: Bool) -> Int ~ {
+    p = noFull();
+    p.types = [decl("W", "struct \"W\" 2 \"r\" ref int \"n\" int"),
+        decl("Pair", "struct \"Pair\" 2 \"i\" named \"W\" 0 \"b\" ref int"),
+        decl("Pack", "struct \"Pack\" 2 \"f\" named \"Pair\" 0 \"i\" int")];
+    f = addedLocals();
+    if supplier {
+        p.types = [decl("W", "struct \"W\" 2 \"r\" ref int \"n\" int"),
+            decl("Pair", "struct \"Pair\" 2 \"i\" named \"W\" 0 \"b\" named \"W\" 0"),
+            decl("Pack", "struct \"Pack\" 2 \"f\" named \"Pair\" 0 \"i\" int")];
+    };
+    setup = FullBlock { id: 0, lines: [row("assign 4 borrow 1 0"), row("assign 5 borrow 3 0"),
+        row("assign 11 makedata \"W\" 2 \"r\" copy 4 \"n\" const int 0"),
+        row("assign 12 makedata \"Pair\" 2 \"i\" copy 11 \"b\" copy 5"), row("goto 1")] };
+    innerWrite = FullBlock { id: 1, lines: [row("assignref 12 2 field \"Pair\" \"i\" field \"W\" \"n\" use const int 1"), row("goto 2")] };
+    if supplier {
+        setup.lines = [row("assign 4 borrow 1 0"), row("assign 5 borrow 3 0"),
+            row("assign 11 makedata \"W\" 2 \"r\" copy 4 \"n\" const int 0"),
+            row("assign 10 makedata \"W\" 2 \"r\" copy 5 \"n\" const int 0"),
+            row("assign 12 makedata \"Pair\" 2 \"i\" copy 11 \"b\" copy 10"), row("goto 1")];
+        innerWrite.lines = [row("assignref 12 2 field \"Pair\" \"b\" field \"W\" \"n\" use const int 1"), row("goto 2")];
+    };
+    pack = FullBlock { id: 2, lines: [row("assign 13 makedata \"Pack\" 2 \"f\" copy 12 \"i\" const int 0"), row("goto 3")] };
+    outerWrite = FullBlock { id: 3, lines: [row("assignref 13 1 field \"Pack\" \"i\" use const int 1"), row("goto 4")] };
+    read = FullBlock { id: 4, lines: [row("assign 14 readfield copy 13 \"Pack\" \"f\""),
+        row("assign 15 readfield copy 14 \"Pair\" \"i\""), row("assign 16 readfield copy 15 \"W\" \"r\""), row("return")] };
+    f.blocks = [clone(setup), clone(innerWrite), clone(pack), clone(outerWrite), clone(read)];
+    p.entry = f; mp = buildMoveProgram(&p); info = parseFnInfo(&p.entry);
+    let plain: HashSet<String> = HashSet::new(); copies = copiesForProbes();
+    cache = buildMoveCache(&mp, &copies, &plain, &plain, [parseFnInfo(&p.entry)]);
+    cx = moveContext(&mp, &cache, &copies, true, &plain, &plain, &info, localLiveness(&info.blocks));
+    direct = emptyMoveState();
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut direct, &setup) { return 146; };
+    changed = clone(direct);
+    if !outer && !pairedBlock(&mp, &cache, &info, &cx, &mut changed, &innerWrite) { return 147; };
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut direct, &pack) || !pairedBlock(&mp, &cache, &info, &cx, &mut changed, &pack) { return 148; };
+    if outer && !pairedBlock(&mp, &cache, &info, &cx, &mut changed, &outerWrite) { return 149; };
+    if !readChain(&mp, &cache, &info, &cx, &mut direct, &read) || !readChain(&mp, &cache, &info, &cx, &mut changed, &read) { return 150; };
+    expected = factsAt(&direct.borrow.facts, 16);
+    actual = factsAt(&changed.borrow.facts, 16);
+    found = false;
+    for e in &expected.rows {
+        if e.motion = Motion::Visible && e.unresolved && samePlace(&e.target, root(3)) { found = true; };
+    };
+    if !found { return 151; };
+    if !sameFacts(&expected, &actual) || !sameFacts(&actual, &expected) { return 152; };
+    return 0;
+};
+fn resultFn(mutable: Bool, through: Bool) -> FullFunction ~ {
+    f = noFunction();
+    if mutable {
+        f.header = row("function \"lend\" params 1 1 returns some mutref int sizeparams 0 typeparams 0 borrowed 1 1 mutborrowed 1 1 from 1 1");
+        f.spec = row("spec requires 0 ensures 0 termination none writes 1 \"d\" mutparams 1 \"d\" from 1 \"d\"");
+        local(&mut f, "local 0 return none mutref int"); local(&mut f, "local 1 user some \"d\" int");
+    } else {
+        f.header = row("function \"read\" params 1 1 returns some ref int sizeparams 0 typeparams 0 borrowed 1 1 mutborrowed 0 from 1 1");
+        f.spec = if through { row("spec requires 0 ensures 0 termination none writes 0 mutparams 0 from 1 \"d\" fromthrough 1 \"d:a\"") }
+            else { row("spec requires 0 ensures 0 termination none writes 0 mutparams 0 from 1 \"d\"") };
+        local(&mut f, "local 0 return none ref int"); local(&mut f, "local 1 user some \"d\" named \"Duo\" 0");
+    };
+    return f;
+};
+fn changedOwner() -> List<List<Token>> ~ {
+    return [
+        row("assign 20 borrowmut 19 0"),
+        row("assign 5 borrow 20 1 field \"Node\" \"n\""),
+        row("assign 6 borrow 1 0"),
+        row("assign 7 borrow 2 0"),
+        row("assign 31 makedata \"Duo\" 2 \"a\" copy 7 \"b\" copy 6"),
+        row("assign 39 borrowmut 31 0"),
+        row("assignref 39 1 field \"Duo\" \"a\" use copy 5"),
+    ];
+};
+fn currentResult(wide: Bool, load: Bool) -> Int ~ {
+    p = addedTypes(); f = addedLocals();
+    p.functions.push(resultFn(false, wide));
+    p.functions.push(receiver("function \"putDuo\" params 2 1 2 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 2 1 2 mutborrowed 1 1 from 0", "local 2 user some \"d\" named \"Duo\" 0", false));
+    lines = changedOwner();
+    if wide {
+        lines.push(row("assign 8 borrow 3 0"));
+        lines.push(row("assignref 39 1 field \"Duo\" \"b\" use copy 8"));
+        lines.push(row("assign 32 borrow 39 0"));
+        for i in 0..8 {
+            id = i + 40;
+            spec = "local ".concatString(String::fromInt(id)).concatStr(" temp none ref named \"Duo\" 0");
+            local(&mut f, spec.asStr());
+            parent = if i = 0 { 32 } else { id - 1 };
+            op = "assign ".concatString(String::fromInt(id)).concatStr(" borrow ").concat(String::fromInt(parent)).concatStr(" 0");
+            lines.push(row(op.asStr()));
+        };
+        if load {
+            lines.push(row("assign 9 readfield copy 47 \"Duo\" \"a\""));
+            lines.push(row("assignref 39 1 field \"Duo\" \"a\" use copy 7"));
+            lines.push(row("goto 75"));
+        } else { lines.push(row("call const fn \"read\" 1 copy 47 9 75")); };
+    } else if load {
+        lines.push(row("assign 17 deref copy 39"));
+        lines.push(row("assignref 39 1 field \"Duo\" \"a\" use copy 7"));
+        lines.push(row("goto 75"));
+    } else { lines.push(row("call const fn \"read\" 1 copy 39 9 75")); };
+    block = FullBlock { id: 0, lines: lines };
+    f.blocks = [clone(block), FullBlock { id: 75, lines: [row("return")] }];
+    p.entry = f; mp = buildMoveProgram(&p); info = parseFnInfo(&p.entry);
+    let plain: HashSet<String> = HashSet::new(); copies = copiesForProbes();
+    cache = buildMoveCache(&mp, &copies, &plain, &plain, [parseFnInfo(&p.entry)]);
+    cx = moveContext(&mp, &cache, &copies, true, &plain, &plain, &info, localLiveness(&info.blocks));
+    state = emptyMoveState();
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut state, &block) { return 86; };
+    if wide && hasKnownAccess(factsAt(&state.borrow.facts, 47)) { return 87; };
+    id = if load && !wide {17} else {9};
+    n = Place { root: 19, steps: [Step::SField { owner: String::fromStr("Node"), field: String::fromStr("n") }] };
+    if !placeListHas(loansOfState(&state, id), &n) { return 88; };
+    b = prior(&state, id);
+    if !contains(&b, 19, true) || !placeListHas(&b.deps, &n) { return 89; };
+    if wide {
+        if !contains(prior(&state, 31), 3, false) || placeListHas(&b.deps, root(3)) { return 139; };
+        stored = factsAt(&state.borrow.facts, id);
+        if hasKnownAccess(&stored) || size(&stored.alts) != 0 { return 90; };
+        for e in &stored.rows { if e.motion = Motion::Visible { return 90; }; };
+    };
+    if load && contains(prior(&state, 31), 19, true) { return 91; };
+    if load && !wide {
+        term = row("call const fn \"putDuo\" 2 copy 10 copy 17 28 75");
+        if !isolated(&mp, &cache, &info, &cx, &mut state, &term, false) { return 118; };
+        keepOnly(&mut state, 10);
+        if !contains(prior(&state, 10), 19, true) { return 119; };
+    };
+    return 0;
+};
+// The stored-reference step stops the walk at Outer. Duo.a cannot be
+// selected relative to Outer, and a subsequent write must not erase the read.
+fn storedFieldRead() -> Int ~ {
+    p = addedTypes();
+    p.types.push(decl("Outer", "struct \"Outer\" 1 \"slot\" ref named \"Duo\" 0"));
+    f = noFunction();
+    f.header = row("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0");
+    local(&mut f, "local 0 return none int");
+    local(&mut f, "local 1 user some \"x\" int");
+    local(&mut f, "local 5 temp none ref int");
+    local(&mut f, "local 6 temp none ref int");
+    local(&mut f, "local 7 temp none ref named \"Duo\" 0");
+    local(&mut f, "local 9 temp none ref int");
+    local(&mut f, "local 17 user some \"oldValue\" named \"Duo\" 0");
+    local(&mut f, "local 18 user some \"newValue\" named \"Duo\" 0");
+    local(&mut f, "local 19 user some \"node\" named \"Node\" 0");
+    local(&mut f, "local 20 temp none mutref named \"Node\" 0");
+    local(&mut f, "local 31 user some \"holder\" named \"Outer\" 0");
+    local(&mut f, "local 32 temp none ref named \"Duo\" 0");
+    local(&mut f, "local 39 temp none mutref named \"Outer\" 0");
+    local(&mut f, "local 47 temp none ref named \"Duo\" 0");
+    setup = FullBlock { id: 0, lines: [row("assign 6 borrow 1 0"),
+        row("assign 17 makedata \"Duo\" 2 \"a\" copy 6 \"b\" copy 6"), row("assign 7 borrow 17 0"),
+        row("assign 31 makedata \"Outer\" 1 \"slot\" copy 7"), row("assign 39 borrowmut 31 0"),
+        row("assign 20 borrowmut 19 0"), row("assign 5 borrow 20 1 field \"Node\" \"n\""),
+        row("assign 18 makedata \"Duo\" 2 \"a\" copy 5 \"b\" copy 6"), row("assign 32 borrow 18 0"),
+        row("assignref 39 1 field \"Outer\" \"slot\" use copy 32"),
+        row("assign 47 borrow 39 1 field \"Outer\" \"slot\""), row("goto 1")] };
+    read = FullBlock { id: 1, lines: [row("assign 9 readfield copy 47 \"Duo\" \"a\""),
+        row("assignref 39 1 field \"Outer\" \"slot\" use copy 7"), row("return")] };
+    f.blocks = [clone(setup), clone(read)]; p.entry = f;
+    mp = buildMoveProgram(&p); info = parseFnInfo(&p.entry);
+    let plain: HashSet<String> = HashSet::new(); copies = copiesForProbes();
+    cache = buildMoveCache(&mp, &copies, &plain, &plain, [parseFnInfo(&p.entry)]);
+    cx = moveContext(&mp, &cache, &copies, true, &plain, &plain, &info, localLiveness(&info.blocks));
+    st = emptyMoveState();
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut st, &setup) { return 161; };
+    frozen = factsAt(&st.borrow.facts, 47);
+    if size(&frozen.rows) != 1 || hasKnownAccess(&frozen) { return 162; };
+    e = get(&frozen.rows, 0);
+    if e.motion != Motion::Fixed || e.walk != 0 || e.target.root != 31 { return 163; };
+    if !contains(prior(&st, 31), 19, true) || contains(prior(&st, 47), 19, true) { return 164; };
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut st, &read) || contains(prior(&st, 31), 19, true) { return 165; };
+    keepOnly(&mut st, 9);
+    b = prior(&st, 9);
+    n = Place { root: 19, steps: [Step::SField { owner: String::fromStr("Node"), field: String::fromStr("n") }] };
+    if !contains(&b, 19, true) || !placeListHas(&b.deps, &n) { return 166; };
+    result = factsAt(&st.borrow.facts, 9);
+    if hasKnownAccess(&result) || size(&result.alts) != 0 { return 167; };
+    for row in &result.rows { if row.motion = Motion::Visible { return 168; }; };
+    return 0;
+};
+fn scalarCase(param: Bool) -> Int ~ {
+    p = addedTypes(); f = addedLocals();
+    if param {
+        f.header = row("function \"param\" params 1 30 returns some int sizeparams 0 typeparams 0 borrowed 1 30 mutborrowed 1 30 from 0");
+        f.spec = row("spec requires 0 ensures 0 termination none writes 1 \"value\" mutparams 1 \"value\" from 0");
+        local(&mut f, "local 33 temp none int");
+    };
+    p.functions.push(resultFn(true, false));
+    p.functions.push(receiver("function \"shared\" params 2 1 2 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 2 1 2 mutborrowed 1 1 from 0", "local 2 user some \"d\" int", false));
+    lines = if param { [row("assign 33 use copy 30"), row("assignref 30 0 use const int 0"), row("assign 4 borrow 30 0"), row("goto 75")] }
+        else { [row("call const fn \"lend\" 1 copy 30 29 75")] };
+    block = FullBlock { id: 0, lines: lines };
+    f.blocks = [clone(block), FullBlock { id: 75, lines: [row("return")] }];
+    p.entry = f; mp = buildMoveProgram(&p); info = parseFnInfo(&p.entry);
+    let plain: HashSet<String> = HashSet::new();
+    cache = buildMoveCache(&mp, &plain, &plain, &plain, [parseFnInfo(&p.entry)]);
+    cx = moveContext(&mp, &cache, &plain, true, &plain, &plain, &info, localLiveness(&info.blocks));
+    state = buildEntryState(&mp, &cache, &plain, &plain, &info, &cx, false, 0, String::new());
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut state, &block) { return 92; };
+    if param {
+        if state.borrow.facts.contains(33) { return 93; };
+        if state.borrow.facts.contains(30) || !contains(prior(&state, 4), 30, true) { return 94; };
+        term = row("call const fn \"shared\" 2 copy 10 copy 30 28 75");
+        if !isolated(&mp, &cache, &info, &cx, &mut state, &term, false) || !contains(prior(&state, 10), 30, true) { return 120; };
+    } else if !contains(prior(&state, 29), 30, true) { return 95; };
+    return 0;
+};
+
+fn probeBlock(mp: &MoveProgram, cache: &MoveCache, info: &FnInfo, cx: &FnCx, state: &mut MoveState, block: &FullBlock, diagnostic: &String) -> Bool ~ {
+    if size(&diagnostic.bytes) = 0 { return pairedBlock(mp, cache, info, cx, state, block); };
+    liveMap = localLiveness(&info.blocks);
+    idx = liveMap.lookupIndex(&block.id);
+    if idx < 0 { return false; };
+    live = liveMap.valueRefAt(idx);
+    diag = clone(*state);
+    let errs: List<String> = [];
+    runBlock(mp, cache, info, cx, live, false, state, &mut errs, block);
+    if size(&errs) != 0 { return false; };
+    runBlock(mp, cache, info, cx, live, true, &mut diag, &mut errs, block);
+    found = false;
+    for msg in &errs { if msg = *diagnostic { found = true; }; };
+    return found && sameState(state, &diag) && sameState(&diag, state);
+};
+fn otherCases(kind: Int) -> Int ~ {
+    p = addedTypes(); f = addedLocals();
+    p.functions.push(receiver("function \"putDuo\" params 2 1 2 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 2 1 2 mutborrowed 1 1 from 0", "local 2 user some \"d\" named \"Duo\" 0", false));
+    dual = receiver("function \"dual\" params 3 1 2 3 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 3 1 2 3 mutborrowed 2 1 2 from 0", "local 2 user some \"second\" named \"W\" 0", true);
+    dual.spec = row("spec requires 0 ensures 0 termination none writes 2 \"w\" \"second\" mutparams 2 \"w\" \"second\" from 0");
+    p.functions.push(dual);
+    let lines: List<List<Token>> = [];
+    diagnostic = String::new();
+    term = row("call const fn \"putDuo\" 2 copy 26 copy 31 28 75");
+    if kind = 0 {
+        lines = [
+            row("assign 4 listop cellBorrow 2 copy 2 copy 3"),
+            row("assign 6 borrow 1 0"),
+            row("assign 31 makedata \"Duo\" 2 \"a\" copy 4 \"b\" copy 6"),
+            row("assign 26 borrowmut 10 0"),
+        ];
+    } else if kind = 1 {
+        lines = changedOwner();
+        lines.push(row("assign 26 borrowmut 10 0"));
+        term = row("call const fn \"putDuo\" 2 copy 26 copy 39 28 75");
+    } else if kind = 2 {
+        lines = [
+            row("assign 4 borrow 1 0"),
+            row("assign 5 borrow 2 0"),
+            row("assign 18 makedata \"Duo\" 2 \"a\" copy 4 \"b\" copy 4"),
+            row("assign 35 borrowmut 18 0"),
+            row("assignref 35 1 field \"Duo\" \"a\" use copy 5"),
+            row("assign 21 makedata \"Boxed\" 1 \"r\" move 35"),
+            row("assign 22 takefield 21 \"Boxed\" \"r\""),
+        ];
+        diagnostic = String::fromStr("in main: the loans of the value in _22 are not modelled for this operation, and it can hold a reference");
+        term = row("call const fn \"putDuo\" 2 copy 10 copy 22 28 75");
+    } else if kind = 3 {
+        lines = [
+            row("assign 4 borrow 1 0"),
+            row("assign 5 borrow 2 0"),
+            row("assign 31 makedata \"Duo\" 2 \"a\" copy 4 \"b\" copy 4"),
+            row("assign 18 makedata \"Duo\" 2 \"a\" copy 5 \"b\" copy 5"),
+            row("assign 39 borrowmut 31 0"),
+            row("assign 17 listop swapRef 2 copy 39 copy 18"),
+        ];
+        diagnostic = String::fromStr("in main: mem::replace requires a value type known not to hold references");
+    } else if kind = 4 || kind = 6 {
+        lines = [
+            row("assign 4 borrow 1 0"),
+            row("assign 5 borrow 2 0"),
+            row("assign 6 borrow 3 0"),
+            row("assign 10 makedata \"W\" 1 \"r\" copy 5"),
+            row("assign 36 makedata \"W\" 1 \"r\" copy 6"),
+            row("assign 26 borrowmut 10 0"),
+            row("assign 37 borrowmut 36 0"),
+        ];
+        term = if kind = 4 { row("call const fn \"dual\" 3 copy 26 copy 37 copy 4 28 75") }
+            else { row("call const fn \"dual\" 3 copy 37 copy 26 copy 4 28 75") };
+    } else {
+        lines = [
+            row("assign 4 borrow 1 0"),
+            row("assign 31 makedata \"Duo\" 2 \"a\" copy 4 \"b\" copy 4"),
+        ];
+        term = row("call const fn \"putDuo\" 2 copy 10 copy 31 28 75");
+    };
+    lines.push(row("goto 1"));
+    setup = FullBlock { id: 0, lines: lines };
+    call = FullBlock { id: 1, lines: [clone(term)] };
+    replace = FullBlock { id: 75, lines: [row("assign 8 borrow 27 0"), row("assignref 10 1 field \"W\" \"r\" use copy 8"), row("return")] };
+    f.blocks = [clone(setup), clone(call), clone(replace)];
+    p.entry = f; mp = buildMoveProgram(&p); info = parseFnInfo(&p.entry);
+    let plain: HashSet<String> = HashSet::new(); copies = copiesForProbes();
+    cache = buildMoveCache(&mp, &copies, &plain, &plain, [parseFnInfo(&p.entry)]);
+    cx = moveContext(&mp, &cache, &copies, true, &plain, &plain, &info, localLiveness(&info.blocks));
+    st = emptyMoveState();
+    if !probeBlock(&mp, &cache, &info, &cx, &mut st, &setup, &diagnostic) { return 102; };
+    if kind = 0 {
+        if !placeListHas(loansOfState(&st, 31), root(2)) || !placeListHas(loansOfState(&st, 31), root(3)) { return 103; };
+        packed = factsAt(&st.borrow.facts, 31);
+        a = String::fromStr("a");
+        cell = selectField(&packed, &a, []);
+        if size(&cell.rows) != 2 || hasKnownAccess(&cell) { return 105; };
+        for e in &cell.rows { if !e.unresolved || e.shared || e.exclusive { return 105; }; };
+        if !isolated(&mp, &cache, &info, &cx, &mut st, &term, false) { return 104; };
+        bounds = prior(&st, 10);
+        if !contains(&bounds, 2, true) || !contains(&bounds, 3, true) || !contains(&bounds, 1, false) { return 105; };
+    } else if kind = 1 {
+        if !isolated(&mp, &cache, &info, &cx, &mut st, &term, true) || !contains(prior(&st, 10), 19, true) { return 106; };
+        if !pairedBlock(&mp, &cache, &info, &cx, &mut st, &replace) { return 107; };
+        b = prior(&st, 10);
+        if !contains(&b, 27, false) || size(&b.deps) != 1 { return 108; };
+    } else if kind = 2 {
+        if !contains(prior(&st, 22), 18, true) || !contains(prior(&st, 18), 2, false) { return 109; };
+        keepOnly(&mut st, 22);
+        if !st.borrow.facts.contains(18) || st.extraLoans.contains(18) { return 110; };
+        if !isolated(&mp, &cache, &info, &cx, &mut st, &term, false) || !contains(prior(&st, 10), 2, false) { return 111; };
+    } else if kind = 3 {
+        old = prior(&st, 17); fresh = prior(&st, 31);
+        if !contains(&old, 1, false) || !contains(&fresh, 2, false) || placeListHas(&old.deps, root(2)) || placeListHas(&fresh.deps, root(1)) { return 112; };
+    } else {
+        if kind = 4 || kind = 6 {
+            beforeLeft = prior(&st, 10); beforeRight = prior(&st, 36);
+            if size(&beforeLeft.deps) != 1 || !contains(&beforeLeft, 2, false) ||
+                size(&beforeRight.deps) != 1 || !contains(&beforeRight, 3, false) { return 141; };
+        };
+        if !pairedBlock(&mp, &cache, &info, &cx, &mut st, &call) { return 113; };
+        if !contains(prior(&st, 10), 1, false) { return 114; };
+        if kind = 4 || kind = 6 {
+            for own in [10, 36] {
+                other = if own = 10 { 36 } else { 10 };
+                after = prior(&st, own);
+                stored = factsAt(&st.borrow.facts, own);
+                // If the first receiver fed the second, the independent new
+                // argument would acquire a path through the other receiver.
+                for e in &stored.rows {
+                    if e.target.root = 1 && placeListHas(&e.carried.deps, root(other)) { return 142; };
+                };
+                if size(&after.deps) != 4 || size(&after.locks) != 1 || !contains(&after, other, true) ||
+                    !contains(&after, 1, false) || !contains(&after, 2, false) || !contains(&after, 3, false) { return 115; };
+            };
+        } else {
+            if cx.mayHoldUpdateLocals.contains(10) || cx.mayHoldUpdateLocals.contains(31) { return 116; };
+            if !fieldLoansHas(&st, 10, String::fromStr("r")) { return 117; };
+        };
+    };
+    return 0;
+};
+
+// Drop the proof at the input, not after the producer has handed off its
+// result. Both arms must carry their own mode into the same bucket and pool.
+fn joinedStore() -> Int ~ {
+    // Scalar stand-ins for the two intrinsic operands; 4 is the actual
+    // reference result. Only the fault twin discards its split proof.
+    p = addedTypes(); f = addedLocals();
+    p.functions.push(receiver("function \"putDuo\" params 2 1 2 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 2 1 2 mutborrowed 1 1 from 0", "local 2 user some \"d\" named \"Duo\" 0", false));
+    setup = FullBlock { id: 0, lines: [row("assign 4 listop cellBorrow 2 copy 2 copy 3"), row("assign 5 borrow 2 0"),
+        row("assign 6 borrow 1 0"), row("assign 31 makedata \"Duo\" 2 \"a\" copy 6 \"b\" copy 6"), row("goto 1")] };
+    a = FullBlock { id: 1, lines: [row("assignref 31 1 field \"Duo\" \"a\" use copy 4"), row("goto 3")] };
+    b = FullBlock { id: 2, lines: [row("assignref 31 1 field \"Duo\" \"a\" use copy 5"), row("goto 3")] };
+    term = row("call const fn \"putDuo\" 2 copy 10 copy 31 28 75");
+    f.blocks = [clone(setup), clone(a), clone(b), FullBlock { id: 3, lines: [clone(term)] }, FullBlock { id: 75, lines: [row("return")] }];
+    p.entry = f; mp = buildMoveProgram(&p); info = parseFnInfo(&p.entry);
+    let plain: HashSet<String> = HashSet::new(); copies = copiesForProbes();
+    cache = buildMoveCache(&mp, &copies, &plain, &plain, [parseFnInfo(&p.entry)]);
+    cx = moveContext(&mp, &cache, &copies, true, &plain, &plain, &info, localLiveness(&info.blocks));
+    initial = emptyMoveState();
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut initial, &setup) { return 122; };
+    right = clone(initial);
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut right, &b) { return 123; };
+    for fault in [false, true] {
+        left = clone(initial);
+        if fault { left.borrow.facts.remove(4); };
+        if !pairedBlock(&mp, &cache, &info, &cx, &mut left, &a) { return 124; };
+        name = String::fromStr("a");
+        loans = fieldLoansLookup(&left, 31, &name);
+        if !placeListHas(&loans, root(2)) || !placeListHas(&loans, root(3)) { return 125; };
+        for reverse in [false, true] {
+            joined = if reverse { joinState(&right, &left) } else { joinState(&left, &right) };
+            v = factsAt(&joined.borrow.facts, 31);
+            if !isolated(&mp, &cache, &info, &cx, &mut joined, &term, false) { return 126; };
+            bounds = prior(&joined, 10);
+            if !contains(&bounds, 2, true) || !contains(&bounds, 3, true) || !contains(&bounds, 1, false) { return 127; };
+            for bucket in 0..2 {
+                shared = false; unresolved = false;
+                for e in &v.rows {
+                    if e.bucket = bucket && e.target.root = 2 && size(&e.path) = 1 && get(&e.path, 0) = name {
+                        shared = shared || e.shared;
+                        unresolved = unresolved || e.unresolved;
+                    };
+                };
+                if !shared || !unresolved { return 128; };
+            };
+        };
+    };
+    return 0;
+};
+// A different owner is a different reachable arm, even when its payload
+// contributes no reference to the selected path.
+fn loadDiamond() -> Int ~ {
+    // Both owners exist before the fork; only 43 varies across it.
+    p = addedTypes(); f = addedLocals();
+    p.types.push(decl("Choice", "enum \"Choice\" 2 \"Some\" 1 \"value\" named \"W\" 0 \"None\" 0"));
+    p.types.push(decl("Carrier", "struct \"Carrier\" 2 \"c\" named \"Choice\" 0 \"b\" ref int"));
+    local(&mut f, "local 40 temp none named \"Choice\" 0");
+    local(&mut f, "local 41 user some \"some\" named \"Carrier\" 0");
+    local(&mut f, "local 42 user some \"none\" named \"Carrier\" 0");
+    local(&mut f, "local 43 temp none ref named \"Carrier\" 0");
+    local(&mut f, "local 44 temp none named \"Carrier\" 0");
+    setup = FullBlock { id: 0, lines: [row("assign 4 borrow 1 0"), row("assign 5 borrow 2 0"),
+        row("assign 11 makedata \"W\" 1 \"r\" copy 4"), row("assign 40 makedata \"Some\" 1 \"value\" copy 11"),
+        row("assign 41 makedata \"Carrier\" 2 \"c\" copy 40 \"b\" copy 5"), row("assign 40 makedata \"None\" 0"),
+        row("assign 42 makedata \"Carrier\" 2 \"c\" copy 40 \"b\" copy 5"),row("goto 1")] };
+    left = FullBlock { id: 1, lines: [row("assign 43 borrow 41 0"),row("goto 3")] };
+    right = FullBlock { id: 2, lines: [row("assign 43 borrow 42 0"),row("goto 3")] };
+    read = FullBlock { id: 3, lines: [row("assign 44 deref copy 43"),row("return")] };
+    f.blocks = [clone(setup),clone(left),clone(right),clone(read)]; p.entry = f;
+    mp = buildMoveProgram(&p); info = parseFnInfo(&p.entry);
+    let plain: HashSet<String> = HashSet::new(); copies = copiesForProbes();
+    copies.insert(String::fromStr("Choice")); copies.insert(String::fromStr("Carrier"));
+    cache = buildMoveCache(&mp, &copies, &plain, &plain, [parseFnInfo(&p.entry)]);
+    cx = moveContext(&mp, &cache, &copies, true, &plain, &plain, &info, localLiveness(&info.blocks));
+    a = emptyMoveState();
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut a, &setup) { return 129; };
+    b = clone(a);
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut a, &left) || !pairedBlock(&mp, &cache, &info, &cx, &mut b, &right) { return 130; };
+    together = joinState(&a, &b); reversed = joinState(&b, &a);
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut a, &read) || !pairedBlock(&mp, &cache, &info, &cx, &mut b, &read) { return 131; };
+    expected = joinFacts(factsAt(&a.borrow.facts, 44), factsAt(&b.borrow.facts, 44));
+    path = [String::fromStr("c"), String::fromStr("value"), String::fromStr("r")];
+    if !hasPath(&expected.unknown, &path) || hasPath(&expected.unknown, [String::fromStr("b")]) { return 132; };
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut together, &read) || !pairedBlock(&mp, &cache, &info, &cx, &mut reversed, &read) { return 133; };
+    if !sameFacts(&expected, factsAt(&together.borrow.facts, 44)) || !sameFacts(&expected, factsAt(&reversed.borrow.facts, 44)) { return 134; };
+    return 0;
+};
+
+// A synthetic address and backing operand have no earlier split values.
+// The intrinsic itself produces the loan, before any later join or store.
+fn addressOrigin() -> Int ~ {
+    p = addedTypes(); f = addedLocals();
+    block = FullBlock { id: 0, lines: [row("assign 9 listop addrGetRef 3 copy 2 const int 0 copy 3"), row("return")] };
+    f.blocks = [clone(block)]; p.entry = f;
+    mp = buildMoveProgram(&p); info = parseFnInfo(&p.entry);
+    let plain: HashSet<String> = HashSet::new(); copies = copiesForProbes();
+    cache = buildMoveCache(&mp, &copies, &plain, &plain, [parseFnInfo(&p.entry)]);
+    cx = moveContext(&mp, &cache, &copies, true, &plain, &plain, &info, localLiveness(&info.blocks));
+    st = emptyMoveState();
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut st, &block) { return 143; };
+    if !placeListHas(loansOfState(&st, 9), root(3)) { return 144; };
+    v = factsAt(&st.borrow.facts, 9);
+    if size(&v.rows) != 1 || !get(&v.rows, 0).unresolved || !contains(prior(&st, 9), 3, true) || hasKnownAccess(&v) { return 145; };
+    return 0;
+};
+fn loweredView() -> Int ~ {
+    p = noFull();
+    p.types = [decl("Inner", "struct \"Inner\" 1 \"n\" int"), decl("Outer", "struct \"Outer\" 1 \"inner\" named \"Inner\" 0")];
+    f = noFunction();
+    f.header = row("function \"view\" params 1 10 returns some int sizeparams 0 typeparams 0 borrowed 1 10 mutborrowed 1 10 from 0");
+    f.spec = row("spec requires 0 ensures 0 termination none writes 1 \"o\" mutparams 1 \"o\" from 0");
+    local(&mut f, "local 0 return none int");
+    local(&mut f, "local 4 temp none named \"Inner\" 0");
+    local(&mut f, "local 5 temp none ref int");
+    local(&mut f, "local 6 temp none ref int");
+    local(&mut f, "local 10 user some \"o\" named \"Outer\" 0");
+    reads = FullBlock { id: 0, lines: [row("assign 6 borrow 10 2 field \"Outer\" \"inner\" field \"Inner\" \"n\""),
+        row("assign 4 readfield copy 10 \"Outer\" \"inner\""), row("assign 5 borrow 4 1 field \"Inner\" \"n\""), row("return")] };
+    f.blocks = [clone(reads)]; p.functions.push(clone(f));
+    mp = buildMoveProgram(&p); info = parseFnInfo(&f);
+    let plain: HashSet<String> = HashSet::new();
+    cache = buildMoveCache(&mp, &plain, &plain, &plain, [parseFnInfo(&f)]);
+    cx = moveContext(&mp, &cache, &plain, true, &plain, &plain, &info, localLiveness(&info.blocks));
+    st = buildEntryState(&mp, &cache, &plain, &plain, &info, &cx, false, 0, String::new());
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut st, &reads) || !st.views.contains(4) { return 153; };
+    target = Place { root: 10, steps: [Step::SField { owner: String::fromStr("Outer"), field: String::fromStr("inner") },
+        Step::SField { owner: String::fromStr("Inner"), field: String::fromStr("n") }] };
+    for id in [6,5] {
+        value = factsAt(&st.borrow.facts, id);
+        bounds = prior(&st, id);
+        if !hasKnownAccess(&value) || size(&value.alts) != 1 { return 154; };
+        a = get(&value.alts, 0);
+        if !samePlace(&a.target, &target) || !samePlace(&a.footprint, &target) || !placeListHas(&bounds.deps, &target) { return 155; };
+        if !contains(&bounds, 10, true) || a.source != 0 - 11 || size(&a.parents) != 1 || get(&a.parents, 0) != a.source {
+            return if id = 6 { 156 } else { 157 };
+        };
+    };
+    return 0;
+};
+fn lengthResult() -> Int ~ {
+    p = noFull(); f = noFunction();
+    f.header = row("main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0");
+    local(&mut f, "local 0 return none int");
+    local(&mut f, "local 4 temp none ref int");
+    local(&mut f, "local 30 temp none int");
+    local(&mut f, "local 31 user some \"array\" array int n 2");
+    local(&mut f, "local 32 temp none mutref array int n 2");
+    block = FullBlock { id: 0, lines: [row("assign 32 borrowmut 31 0"), row("assign 30 listop length 1 copy 32"),
+        row("assign 4 borrow 30 0"), row("return")] };
+    f.blocks = [clone(block)]; p.entry = f;
+    mp = buildMoveProgram(&p); info = parseFnInfo(&p.entry);
+    let plain: HashSet<String> = HashSet::new();
+    cache = buildMoveCache(&mp, &plain, &plain, &plain, [parseFnInfo(&p.entry)]);
+    cx = moveContext(&mp, &cache, &plain, true, &plain, &plain, &info, localLiveness(&info.blocks));
+    st = emptyMoveState();
+    if !pairedBlock(&mp, &cache, &info, &cx, &mut st, &block) || !contains(prior(&st, 32), 31, true) { return 158; };
+    bounds = prior(&st, 4);
+    if size(&bounds.deps) != 1 || !contains(&bounds, 30, false) || size(&bounds.locks) != 0 { return 159; };
+    if st.borrow.facts.contains(30) || !hasKnownAccess(factsAt(&st.borrow.facts, 4)) { return 160; };
+    return 0;
+};
+
+fn reportProbe<'a>(name: Str<'a>, code: Int) -> Bool ~ {
+    if code != 0 { name.printError(); " ".printError(); String::fromInt(code).printError(); "\n".printError(); };
+    return code = 0;
+};
+fn testAll() -> Int ~ {
+    failed = false;
+    if !reportProbe("stored field read", storedFieldRead()) { failed = true; };
+    if !reportProbe("hidden field read", currentResult(true, true)) { failed = true; };
+    if !reportProbe("supplying sibling spill", spillScope(false, true)) { failed = true; };
+    if !reportProbe("lowered projected view", loweredView()) { failed = true; };
+    if !reportProbe("length result", lengthResult()) { failed = true; };
+    if !reportProbe("outer same-name spill", spillScope(true, false)) { failed = true; };
+    if !reportProbe("nested sibling spill", spillScope(false, false)) { failed = true; };
+    if !reportProbe("terminal uses",projectedCase(false, false)) { failed = true; };
+    if !reportProbe("address operand",addressOrigin()) { failed = true; };
+    if !reportProbe("spill diamond",spillDiamond(false)) { failed = true; };
+    if !reportProbe("replace spill",spillDiamond(true)) { failed = true; };
+    if !reportProbe("joined store",joinedStore()) { failed = true; };
+    if !reportProbe("joined load",loadDiamond()) { failed = true; };
+    if !reportProbe("reversed receivers",otherCases(6)) { failed = true; };
+    if !reportProbe("hidden through",currentResult(true,false)) { failed = true; };
+    if !reportProbe("ordinary current owner",currentResult(false,false)) { failed = true; };
+    if !reportProbe("mutable return",scalarCase(false)) { failed = true; };
+    if !reportProbe("lowered parameter",scalarCase(true)) { failed = true; };
+    if !reportProbe("load snapshot",currentResult(false,true)) { failed = true; };
+    if !reportProbe("cell and perm",otherCases(0)) { failed = true; };
+    if !reportProbe("typed overwrite",otherCases(1)) { failed = true; };
+    if !reportProbe("bare take after prune",otherCases(2)) { failed = true; };
+    if !reportProbe("swap",otherCases(3)) { failed = true; };
+    if !reportProbe("two receivers",otherCases(4)) { failed = true; };
+    if !reportProbe("fast typed",otherCases(5)) { failed = true; };
+    if failed { return 101; };
+
+    for slot in 0..3 {
+        clash = collisions(slot = 1, slot = 2);
+        if clash != 0 { return clash; };
+    };
+    transfers = localTransfers(); if transfers != 0 { return transfers; };
+    for rev in [true,false] {
+        for deep in [true,false] {
+            if !deep && !rev { continue; };
+            q = projectedCase(deep, rev);
+            if q != 0 { return q; };
+        };
+    };
+    for ix in 0..3 {
+        r = resultCase(ix > 0, ix = 2);
+        if r != 0 { String::fromInt(ix).printError(); return r; };
+    };
+    for phase in 0..3 {
+        rc = lockCase(phase > 0, phase = 2);
+        if rc != 0 { String::fromInt(phase).printError(); return rc; };
+    };
+    for form in [31,32,39] {
+        code = storeCase(form);
+        if code != 0 { String::fromInt(form).printError(); return code; };
+    };
+    a = arm(1, true, true);
+    b = arm(2, false, false);
+    c = arm(2, true, false);
+    if !mixed(&a, &b, &c) || !mixed(&a, &c, &b) || !mixed(&b, &a, &c) || !mixed(&b, &c, &a) || !mixed(&c, &a, &b) || !mixed(&c, &b, &a) { return 11; };
+    if !children() { return 12; };
+    if !scope() { return 13; };
+    if !siblingProbe(Presence::EmptyGuard) { return 14; };
+    if !siblingProbe(Presence::UnknownAccess) { return 15; };
+    if !siblingProbe(Presence::DeclaredEmpty) { return 16; };
+    if !siblingProbe(Presence::Unavailable) { return 17; };
+    return 0;
+};
+rtEntryFinish(testAll());

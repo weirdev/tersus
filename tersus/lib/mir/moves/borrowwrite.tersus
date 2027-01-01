@@ -1,0 +1,112 @@
+import std::core::types { Option };
+
+import data::codec::codec { Token };
+
+import mir::analysis::rows { operandLocalAt };
+import mir::full::tokens { integerAt, operandEnd, textAt, textStrAt };
+import mir::moves::base { Place, Step };
+import mir::moves::borrow {
+    BorrowFacts, noFacts, underPath, addEvidence, addAlt, markPath, includeFacts, joinFacts,
+    packField, widenLoan, borrowLimit
+};
+import mir::moves::borrowstate { factsAt, setFacts, hasFacts };
+import mir::moves::borrowtransfer { operandFacts };
+import mir::moves::borrowwalk { ownerContents };
+import mir::moves::domain { MoveState };
+
+// Spill destinations are relative to the bucket that produced this row.
+fn spillUnderWrite(source: &List<String>, bucket: Int, spill: &List<String>, path: &List<String>) -> Bool ~ {
+    if bucket < 0 || bucket >= size(path) || bucket > size(source) { return false; };
+    for i in 0..size(path) {
+        if i < bucket {
+            if get(source, i) != get(path, i) { return false; };
+        } else {
+            j = i - bucket;
+            if j < 0 || j >= size(spill) || get(spill, j) != get(path, i) { return false; };
+        };
+    };
+    return true;
+};
+fn withoutPath(s: &BorrowFacts, path: &List<String>) -> BorrowFacts ~ {
+    out = noFacts();
+    for e in &s.rows {
+        if underPath(&e.path, path) { continue; };
+        row = clone(e);
+        if size(&e.spill) > 0 {
+            row.spill = [];
+            for p in &e.spill {
+                if !spillUnderWrite(&e.path, e.bucket, p, path) { row.spill.push(clone(p)); };
+            };
+        };
+        addEvidence(&mut out, row);
+    };
+    for a in &s.alts { if !underPath(&a.path, path) { addAlt(&mut out, clone(a)); }; };
+    for p in &s.unknown { if !underPath(p, path) { markPath(&mut out.unknown, p); }; };
+    for p in &s.guards { if !underPath(p, path) { markPath(&mut out.guards, p); }; };
+    for p in &s.fields { if !underPath(p, path) { markPath(&mut out.fields, p); }; };
+    return out;
+};
+// Rebuild only the incoming subtree. Selecting and repacking its siblings
+// would reconstruct their pool rows without their original spill scope.
+fn replacePath(oldValue: &BorrowFacts, steps: &List<Step>, rhs: &BorrowFacts) -> BorrowFacts ~ {
+    if size(steps) = 0 { return clone(*rhs); };
+    let path: List<String> = [];
+    for step in steps {
+        if size(&path) >= borrowLimit() || !(step is Step::SField) { break; };
+        path.push(clone((step as Step::SField).field));
+    };
+    exact = size(&path) = size(steps);
+    out = if exact { withoutPath(oldValue, &path) } else { clone(*oldValue) };
+    incoming = if exact { clone(*rhs) } else { widenLoan(rhs, true) };
+    for i in 0..size(&path) {
+        packed = noFacts();
+        packField(&mut packed, get(&path, size(&path) - 1 - i), &incoming);
+        incoming = packed;
+    };
+    includeFacts(&mut out, &incoming);
+    return out;
+};
+fn writeBorrowFacts(st: &mut MoveState, targets: &List<Place>, rhs: &BorrowFacts, strong: Bool) -> Int ~ {
+    for t in targets {
+        if hasFacts(rhs) || st.borrow.facts.contains(&t.root) {
+            prior = factsAt(&st.borrow.facts, t.root);
+            written = replacePath(&prior, &t.steps, rhs);
+            if strong { setFacts(&mut st.borrow.facts, t.root, written); }
+            else { setFacts(&mut st.borrow.facts, t.root, joinFacts(&prior, &written)); };
+        };
+    };
+    return 0;
+};
+fn swapFacts(st: &mut MoveState, targets: &List<Place>, strong: Bool, line: &List<Token>, at: Int) -> BorrowFacts ~ {
+    oldValue = noFacts();
+    for t in targets {
+        idx = st.borrow.facts.lookupIndex(&t.root);
+        if idx >= 0 {
+            value = ownerContents(st.borrow.facts.valueRefAt(idx), t);
+            if strong { includeFacts(&mut oldValue, &value); }
+            else { includeFacts(&mut oldValue, widenLoan(&value, true)); };
+        };
+    };
+    replacement = operandLocalAt(line, operandEnd(line, at +| 3));
+    rhs = noFacts();
+    if replacement is Option::Some { rhs = operandFacts(st, (replacement as Option::Some).value); };
+    writeBorrowFacts(st, targets, &rhs, strong);
+    return oldValue;
+};
+fn takeBorrowField(st: &mut MoveState, line: &List<Token>, at: Int, taking: Bool) -> Int ~ {
+    tag = textStrAt(line, at);
+    bare = tag.same("takefield") || tag.same("taketupleindex");
+    if !bare && !(taking && (tag.same("readfield") || tag.same("tupleindex"))) { return 0; };
+    src = if bare { integerAt(line, at +| 1) } else { operandLocalAt(line, at +| 1) };
+    if src is Option::Some {
+        local = (src as Option::Some).value;
+        idx = st.borrow.facts.lookupIndex(&local);
+        if idx >= 0 {
+            end = if bare { at +| 2 } else { operandEnd(line, at +| 1) };
+            field = if tag.same("tupleindex") || tag.same("taketupleindex") { textAt(line, end) } else { textAt(line, end +| 1) };
+            after = withoutPath(st.borrow.facts.valueRefAt(idx), [field]);
+            setFacts(&mut st.borrow.facts, local, after);
+        };
+    };
+    return 0;
+};

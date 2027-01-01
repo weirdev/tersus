@@ -1,0 +1,376 @@
+import std::core::types { Option };
+
+import data::codec::codec { Token };
+import data::intrinsics::intrinsics {
+    MirIntrinsic, mirIntrinsicFromStr, isPureIntrinsic, mirIntrinsicIsCarry, mirIntrinsicIsReadOut, mirIntrinsicIsSlotRead
+};
+
+import mir::analysis::fninfo { FnInfo };
+import mir::analysis::rows { operandLocalTok, operandLocalAt, parseRefSteps, rvalueOperands };
+import mir::analysis::types { isMutRef, referenceType, unref };
+import mir::full::tokens { isPrimitiveTypeTag, textAt, textStrAt, integerAt, operandEnd, numberAt };
+import mir::moves::base {
+    Place, Step, MoveCache, MoveProgram, intListContains, concatSteps, localTypeRefOr,
+    cachedRefFieldNamesIndex, refFieldNamesUncached, cachedMayHoldRef, projectedTypeFrom, takeSteps
+};
+import mir::moves::borrow {
+    BorrowFacts, Mode, Motion, noFacts, markPath, addEvidence, occurrence, includeFacts, packField, selectField,
+    retained, emptyBounds, addBounds, bindEnclosing, resolved, directLoan, projectLoan, widenLoan, hidden, startsAt,
+    borrowLimit, joinFacts
+};
+import mir::moves::borrowstate { hasFacts, expireDefinition };
+import mir::moves::borrowwalk { ownerContents };
+import mir::moves::domain {
+    FnCx,
+    MoveState,
+    isReferenceLocal,
+    placesOf,
+    fieldLoansHas,
+    resolvePlace,
+    loansOfState,
+    incomingRoot
+};
+import mir::moves::engine { isPassThroughListOp };
+import mir::moves::operands { mapRefStepsConst };
+
+fn borrowFields(mp: &MoveProgram, cache: &MoveCache, ty: &List<Token>) -> List<String> ~ {
+    i = cachedRefFieldNamesIndex(cache, ty);
+    if i >= 0 && i < cache.refFieldNames.size() { return clone(*cache.refFieldNames.valueRefAt(i)); };
+    if i < 0 - 1 { return refFieldNamesUncached(mp, ty); };
+    return [];
+};
+// Bind a single opaque supplier before it can meet another argument or field.
+fn emitOpaque(out: &mut BorrowFacts, value: &BorrowFacts, fields: &List<String>) -> Int ~ {
+    for e in &value.rows {
+        if e.motion != Motion::Visible {
+            addEvidence(out, hidden(e, [], Motion::Fixed));
+        } else if e.bucket = 0 {
+            fresh = noFacts();
+            root = clone(e);
+            root.path = [];
+            root.spill = [];
+            root.opaque = true;
+            for name in fields {
+                field = clone(root);
+                field.path = [clone(name)];
+                field.bucket = 1;
+                addEvidence(&mut fresh, field);
+                markPath(&mut fresh.unknown, [clone(name)]);
+                markPath(&mut fresh.fields, [clone(name)]);
+            };
+            addEvidence(&mut fresh, root);
+            bindEnclosing(&mut fresh);
+            includeFacts(out, &fresh);
+        };
+    };
+    if hasFacts(out) { markPath(&mut out.unknown, []); };
+    return 0;
+};
+// A lowered formal denotes caller storage even when its current payload is
+// scalar. The binding comes from the function, not from the last assignment.
+fn loweredBinding(info: &FnInfo, id: Int) -> BorrowFacts ~ {
+    if id < 0 || !intListContains(&info.borrowed, id) || isReferenceLocal(info, id) { return noFacts(); };
+    return directLoan(0 - 1 - id, Place { root: id, steps: [] }, intListContains(&info.mutBorrowed, id));
+};
+fn entryFacts(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnCx, local: Int) -> BorrowFacts ~ {
+    ty = localTypeRefOr(fnInfo, local, &mp.intTy);
+    value = noFacts();
+    if local >= 0 && referenceType(ty) {
+        mutable = intListContains(&fnInfo.mutBorrowed, local) || isMutRef(ty);
+        value = directLoan(0 - 1 - local, Place { root: local, steps: [] }, mutable);
+    };
+    if !referenceType(ty) && cx.mayHoldRefLocals.contains(&local) {
+        supplied = noFacts();
+        addEvidence(&mut supplied, occurrence(incomingRoot(), [], 0, true, Mode::Unresolved));
+        emitOpaque(&mut value, &supplied, borrowFields(mp, cache, ty));
+    };
+    return value;
+};
+// Only this constructor knows which siblings were present together. Seal
+// the reflected pool, never infer a broadcast from a later joined shape.
+fn sealPool(value: &mut BorrowFacts) -> Int ~ {
+    rekey = false;
+    for i in 0..size(&value.rows) {
+        if i < size(&value.rows) {
+            e = &mut get(value.rows, i);
+            if (*e).motion = Motion::Visible && (*e).bucket = 0 && size(&(*e).path) > 0 {
+                if size(&(*e).spill) > 0 { rekey = true; };
+                let spill: List<List<String>> = [];
+                for p in &value.fields {
+                    if size(p) > 1 && get(p, 0) != get(&(*e).path, 0) { spill.push(clone(p)); };
+                };
+                (*e).spill = spill;
+            };
+        };
+    };
+    // Repacking can erase the sole distinction between two pool keys.
+    if rekey {
+        prior = mem::replace(&mut value.rows, []);
+        for row in &prior { addEvidence(value, clone(row)); };
+    };
+    return 0;
+};
+// Opaque intrinsic read-outs have no access identity. Capture their own
+// resolved places before readOutLoanRule reduces them to primary/extras.
+fn unclassifiedRead(out: &mut BorrowFacts, places: &List<Place>) -> Int ~ {
+    if size(places) > 0 { markPath(&mut out.unknown, []); };
+    for p in places { addEvidence(out, occurrence(clone(p), [], 0, true, Mode::Unresolved)); };
+    return 0;
+};
+// Freeze an unavailable operand at this producer. A present value, even
+// a root-only or guard-only value, already describes its own correspondence.
+fn operandFacts(st: &MoveState, id: Int) -> BorrowFacts ~ {
+    idx = st.borrow.facts.lookupIndex(&id);
+    if idx >= 0 { return clone(*st.borrow.facts.valueRefAt(idx)); };
+    out = noFacts();
+    if st.loans.contains(&id) || st.extraLoans.contains(&id) { unclassifiedRead(&mut out, loansOfState(st, id)); };
+    if st.fieldLoans.size() > 0 {
+        for i in 0..st.fieldLoans.size() {
+            if i < st.fieldLoans.size() {
+                entry = st.fieldLoans.valueRefAt(i);
+                if (*entry).local = id {
+                    for p in &(*entry).places {
+                        addEvidence(&mut out, occurrence(clone(p), [clone((*entry).field)], 1, true, Mode::Unresolved));
+                    };
+                    markPath(&mut out.fields, [clone((*entry).field)]);
+                    if size(&(*entry).places) > 0 { markPath(&mut out.unknown, [clone((*entry).field)]); };
+                };
+            };
+        };
+    };
+    return out;
+};
+fn packOperands(st: &MoveState, line: &List<Token>, at: Int, tupleForm: Bool) -> BorrowFacts ~ {
+    countPos = if tupleForm { at +| 1 } else { at +| 2 };
+    count = numberAt(line, countPos);
+    pos = countPos +| 1;
+    out = noFacts();
+    if count > 0 {
+        for i in 0..count {
+            field = if tupleForm { String::fromInt(i) } else { textAt(line, pos) };
+            if !tupleForm { pos = pos +| 1; };
+            src = operandLocalAt(line, pos);
+            if src is Option::Some {
+                local = (src as Option::Some).value;
+                idx = st.borrow.facts.lookupIndex(&local);
+                if idx >= 0 { packField(&mut out, &field, st.borrow.facts.valueRefAt(idx)); }
+                else { packField(&mut out, &field, operandFacts(st, local)); };
+            } else { markPath(&mut out.fields, [clone(field)]); };
+            pos = operandEnd(line, pos);
+        };
+    };
+    sealPool(&mut out);
+    return out;
+};
+fn forwardRead(value: &BorrowFacts, field: &String, forward: &List<String>) -> BorrowFacts ~ {
+    out = selectField(value, field, forward);
+    for child in forward {
+        markPath(&mut out.fields, [clone(child)]);
+        // Attribute a sibling spill once, at the broadcast. A supplier that
+        // stops here contributes enclosing bounds, not a new child edge.
+        for e in &value.rows {
+            if e.motion != Motion::Visible || e.bucket != 1 || !retained(e) { continue; };
+            if size(&e.path) < 2 || !startsAt(&e.path, field) || get(&e.path, 1) = child { continue; };
+            gap = occurrence(clone(e.target), [clone(child)], 1, true, Mode::Unresolved);
+            gap.carried = clone(e.carried);
+            gap.context = clone(e.context);
+            for path in &e.spill {
+                if startsAt(path, child) {
+                    nested = clone(gap);
+                    nested.path = clone(path);
+                    nested.bucket = size(&nested.path);
+                    addEvidence(&mut out, nested);
+                };
+            };
+            addEvidence(&mut out, gap);
+        };
+    };
+    return out;
+};
+fn fieldRead(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &MoveState, id: Int, field: &String, ty: &List<Token>) -> BorrowFacts ~ {
+    value = operandFacts(st, id);
+    if !isReferenceLocal(fnInfo, id) {
+        forward = if !referenceType(ty) && fieldLoansHas(st, id, field) { borrowFields(mp, cache, ty) } else { [] };
+        return forwardRead(&value, field, &forward);
+    };
+    out = widenLoan(&value, true);
+    for e in &value.rows {
+        if !retained(e) { continue; };
+        idx = st.borrow.facts.lookupIndex(&e.target.root);
+        if idx >= 0 {
+            walk = Place { root: e.target.root, steps: takeSteps(&e.target.steps, e.walk) };
+            owner = ownerContents(st.borrow.facts.valueRefAt(idx), &walk);
+            // Beyond a stored reference or a frozen walk, the field belongs
+            // to the referent, not to this owner.
+            picked = if e.motion = Motion::Fixed || e.walk != size(&e.target.steps) { owner }
+                else { selectField(&owner, field, []) };
+            includeFacts(&mut out, widenLoan(&picked, true));
+        };
+    };
+    return out;
+};
+// Reserve negative sites for parameters. Do not treat an overflowing ordinal
+// or an absent block as evidence that two dynamic definitions are identical.
+fn statementSite(info: &FnInfo, bid: Int, index: Int) -> Int ~ {
+    n = index;
+    for block0 in &info.blocks {
+        if block0.id = bid { return n; };
+        n = n +| size(&block0.lines);
+        if n = 9223372036854775807 { return 0 - 1; };
+    };
+    return 0 - 1;
+};
+fn storedStep(mp: &MoveProgram, ty: &List<Token>, steps: &List<Step>) -> Bool ~ {
+    for i in 0..size(steps) {
+        prefix = takeSteps(steps, i + 1);
+        projected = projectedTypeFrom(mp, ty, &prefix, true);
+        if projected is Option::None || referenceType((projected as Option::Some).value) { return true; };
+    };
+    return false;
+};
+fn captureBacking(loan: &mut BorrowFacts, value: &BorrowFacts, owner: Int) -> Int ~ {
+    backing = emptyBounds();
+    for e in &value.rows {
+        if retained(e) { addBounds(&mut backing, resolved(e, owner)); };
+    };
+    if size(&loan.rows) > 0 {
+        firstRow = &mut get(loan.rows, 0);
+        addBounds(&mut (*firstRow).carried, &backing);
+    };
+    return 0;
+};
+fn newBorrow(mp: &MoveProgram, fnInfo: &FnInfo, st: &MoveState, site: Int, local: Int, suffix: &List<Step>, mutable: Bool) -> BorrowFacts ~ {
+    ty = localTypeRefOr(fnInfo, local, &mp.intTy);
+    stale = site < 0 || intListContains(&st.widenedLocals, local);
+    if referenceType(ty) {
+        lost = stale || storedStep(mp, unref(ty), suffix);
+        idx = st.borrow.facts.lookupIndex(&local);
+        if idx >= 0 { return projectLoan(st.borrow.facts.valueRefAt(idx), site, suffix, mutable, lost); };
+        missing = operandFacts(st, local);
+        if hasFacts(&missing) { return widenLoan(&missing, true); };
+        addEvidence(&mut missing, occurrence(Place { root: local, steps: [] }, [], 0, true, Mode::Unresolved));
+        return widenLoan(&missing, true);
+    };
+    out = noFacts();
+    for base in placesOf(st, local) {
+        t = Place { root: base.root, steps: concatSteps(&base.steps, suffix) };
+        // A view changes the operand local but not the caller's binding.
+        ownerTy = localTypeRefOr(fnInfo, base.root, &mp.intTy);
+        lost = stale || intListContains(&st.widenedLocals, base.root) || size(&t.steps) > borrowLimit() ||
+            storedStep(mp, unref(ownerTy), &t.steps);
+        loan = if intListContains(&fnInfo.borrowed, base.root) && !referenceType(ownerTy) {
+            binding = loweredBinding(fnInfo, base.root);
+            projectLoan(&binding, site, &t.steps, mutable, lost)
+        } else { directLoan(site, clone(t), mutable) };
+        idx = st.borrow.facts.lookupIndex(&t.root);
+        if idx >= 0 {
+            owner = ownerContents(st.borrow.facts.valueRefAt(idx), &t);
+            captureBacking(&mut loan, &owner, t.root);
+        };
+        if lost { includeFacts(&mut out, widenLoan(&loan, true)); }
+        else { includeFacts(&mut out, &loan); };
+    };
+    return out;
+};
+fn cellBounds(fnInfo: &FnInfo, st: &MoveState, args: &List<List<Token>>) -> BorrowFacts ~ {
+    out = noFacts();
+    for i in 0..size(args) {
+        if i < 2 {
+            op = operandLocalTok(get(args, i));
+            if op is Option::Some {
+                id = (op as Option::Some).value;
+                for p in placesOf(st, id) {
+                    addEvidence(&mut out, occurrence(resolvePlace(fnInfo, st, p), [], 0, true, Mode::Unresolved));
+                };
+                value = operandFacts(st, id);
+                if hasFacts(&value) { includeFacts(&mut out, widenLoan(&value, true)); };
+            };
+        };
+    };
+    markPath(&mut out.unknown, []);
+    return out;
+};
+// Read the current contents once. An old alias is not the loaded value,
+// and a later write must not change which backing the copy retained.
+fn loadedValue(st: &MoveState, id: Int) -> BorrowFacts ~ {
+    out = noFacts();
+    haveArm = false;
+    src = operandFacts(st, id);
+    for e in &src.rows {
+        if !retained(e) { continue; };
+        owner = operandFacts(st, e.target.root);
+        arm = noFacts();
+        if hasFacts(&owner) {
+            walk = Place { root: e.target.root, steps: takeSteps(&e.target.steps, e.walk) };
+            current = ownerContents(&owner, &walk);
+            arm = if e.motion = Motion::Visible { current } else { widenLoan(&current, true) };
+        } else { addEvidence(&mut arm, hidden(e, [], Motion::Fixed)); };
+        // Empty is a reachable payload, not the unvisited initial state.
+        if haveArm { out = joinFacts(&out, &arm); } else { out = arm; };
+        haveArm = true;
+    };
+    return out;
+};
+fn assignedFacts(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, st: &mut MoveState,
+    bid: Int, index: Int, ty: &List<Token>, line: &List<Token>, at: Int) -> BorrowFacts ~ {
+    tag = textStrAt(line, at);
+    if tag.same("borrow") || tag.same("borrowmut") {
+        site = statementSite(fnInfo, bid, index);
+        expireDefinition(&mut st.borrow.facts, site);
+        local = integerAt(line, at +| 1).unwrapOr(0);
+        pr = parseRefSteps(line, at +| 2);
+        steps = mapRefStepsConst(&st.consts, &pr.steps);
+        return newBorrow(mp, fnInfo, st, site, local, &steps, tag.same("borrowmut"));
+    };
+    if tag.same("listop") {
+        op = mirIntrinsicFromStr(textStrAt(line, at +| 1));
+        if op is Option::Some {
+            kind = (op as Option::Some).value;
+            if kind is MirIntrinsic::CellBorrow || kind is MirIntrinsic::CellBorrowMut {
+                return cellBounds(fnInfo, st, rvalueOperands(line, at));
+            };
+            if isPureIntrinsic(kind) && isPrimitiveTypeTag(textStrAt(ty, 0)) && !cachedMayHoldRef(mp, cache, ty) &&
+                !mirIntrinsicIsCarry(kind) && !mirIntrinsicIsReadOut(kind) && !mirIntrinsicIsSlotRead(kind) {
+                return noFacts();
+            };
+        };
+    };
+    if tag.same("deref") && cachedMayHoldRef(mp, cache, ty) {
+        src = operandLocalAt(line, at +| 1);
+        if src is Option::Some { return loadedValue(st, (src as Option::Some).value); };
+    };
+    if tag.same("use") || tag.same("clone") || tag.same("asvariant") {
+        src = operandLocalAt(line, at +| 1);
+        if src is Option::Some { return operandFacts(st, (src as Option::Some).value); };
+        return noFacts();
+    };
+    if !cachedMayHoldRef(mp, cache, ty) && !tag.same("listop") { return noFacts(); };
+    if tag.same("maketuple") || tag.same("makedata") { return packOperands(st, line, at, tag.same("maketuple")); };
+    take = tag.same("takefield") || tag.same("taketupleindex");
+    if take || tag.same("readfield") || tag.same("tupleindex") {
+        tupleForm = tag.same("tupleindex") || tag.same("taketupleindex");
+        src = if take { integerAt(line, at +| 1) } else { operandLocalAt(line, at +| 1) };
+        if src is Option::Some {
+            end = if take { at +| 2 } else { operandEnd(line, at +| 1) };
+            field = if tupleForm { textAt(line, end) } else { textAt(line, end +| 1) };
+            return fieldRead(mp, cache, fnInfo, st, (src as Option::Some).value, &field, ty);
+        };
+    };
+    out = noFacts();
+    pass = tag.same("listop") && isPassThroughListOp(textStrAt(line, at +| 1));
+    for op in rvalueOperands(line, at) {
+        src = operandLocalTok(op);
+        if src is Option::Some {
+            idx = st.borrow.facts.lookupIndex((src as Option::Some).value);
+            if idx >= 0 {
+                input = st.borrow.facts.valueRefAt(idx);
+                if pass { emitOpaque(&mut out, input, []); }
+                else { includeFacts(&mut out, widenLoan(input, true)); };
+            } else {
+                missing = operandFacts(st, (src as Option::Some).value);
+                includeFacts(&mut out, &missing);
+            };
+        };
+    };
+    return out;
+};

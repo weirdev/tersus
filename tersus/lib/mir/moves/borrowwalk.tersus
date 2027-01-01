@@ -1,0 +1,93 @@
+import std::map::map { HashMap, findEntryMap };
+
+import mir::moves::base { Place, Step, samePlace, takeSteps, placeListHas };
+import mir::moves::borrow {
+    BorrowFacts, Bounds, Evidence, Motion, emptyBounds, addBound, addBounds, resolved, retained, hasPath,
+    selectField, widenLoan, sameFacts, noFacts
+};
+
+// One traversal per contributing argument and receiver. Filtering the current
+// probe never blocks a descendant, and backing bounds are not traversal seeds.
+struct Delivery { pub source: Evidence, pub hidden: Bool, pub blocked: Bool, pub bounds: Bounds };
+struct Visit { pub place: Place, pub hidden: Bool, pub via: Bounds, pub pending: Bool };
+struct Walk { pub visits: List<Visit>, pub effects: List<Delivery> };
+fn enqueue(w: &mut Walk, e: &Evidence, hidden: Bool, via: &Bounds) -> Int ~ {
+    p = Place { root: e.target.root, steps: takeSteps(&e.target.steps, e.walk) };
+    for i in 0..size(&w.visits) {
+        if i >= size(&w.visits) { break; };
+        v = &mut get(w.visits, i);
+        if (*v).hidden = hidden && samePlace(&(*v).place, &p) {
+            deps = size(&(*v).via.deps);
+            locks = size(&(*v).via.locks);
+            addBounds(&mut (*v).via, via);
+            if deps != size(&(*v).via.deps) || locks != size(&(*v).via.locks) { (*v).pending = true; };
+            return 0;
+        };
+    };
+    w.visits.push(Visit { place: p, hidden: hidden, via: clone(via), pending: true });
+    return 0;
+};
+fn expandRows(w: &mut Walk, s: &BorrowFacts, owner: Int, via: &Bounds, hidden: Bool, skip: Bool) -> Int ~ {
+    for e in &s.rows {
+        blocked = skip || e.target.root = owner;
+        guard = hidden || e.motion != Motion::Visible;
+        if blocked || !retained(e) {
+            if !guard {
+                w.effects.push(Delivery { source: clone(e), hidden: false, blocked: true, bounds: emptyBounds() });
+            };
+        } else {
+            b = resolved(e, owner);
+            addBounds(&mut b, via);
+            enqueue(w, e, guard, &b);
+            w.effects.push(Delivery { source: clone(e), hidden: guard, blocked: false, bounds: b });
+        };
+    };
+    return 0;
+};
+fn ownerContents(s: &BorrowFacts, p: &Place) -> BorrowFacts ~ {
+    current = clone(s);
+    for step in &p.steps {
+        if !(step is Step::SField) { return widenLoan(&current, true); };
+        sf = step as Step::SField;
+        f = clone(sf.field);
+        next = selectField(&current, f, []);
+        // A guard without seeds or an unknown leaf still identifies this projection.
+        if !hasPath(&current.fields, [clone(f)]) && sameFacts(&next, noFacts()) {
+            return widenLoan(&current, true);
+        };
+        current = next;
+    };
+    return current;
+};
+fn nextVisit(w: &Walk) -> Int ~ {
+    for i in 0..size(&w.visits) { if get(&w.visits, i).pending { return i; }; };
+    return size(&w.visits);
+};
+// All live owners must be supplied. A terminal outside the map is never
+// evidence for an empty store or an exemption.
+fn deliveries(current: &HashMap<Int, BorrowFacts>, missing: &HashMap<Int, BorrowFacts>, src: &BorrowFacts, owner: Int, skip: Bool) -> List<Delivery> ~ {
+    w = Walk { visits: [], effects: [] };
+    expandRows(&mut w, src, owner, emptyBounds(), false, skip);
+    i = nextVisit(&w);
+    while i >= 0 && i < size(&w.visits) ~ {
+        item = &mut get(w.visits, i);
+        (*item).pending = false;
+        idx = findEntryMap(current, &(*item).place.root);
+        other = findEntryMap(missing, &(*item).place.root);
+        if idx >= 0 || other >= 0 {
+            contents = noFacts();
+            if idx >= 0 { contents = ownerContents(current.valueRefAt(idx), &(*item).place); }
+            else if other >= 0 { contents = ownerContents(missing.valueRefAt(other), &(*item).place); };
+            via = clone((*item).via);
+            guard = (*item).hidden;
+            expandRows(&mut w, &contents, owner, &via, guard, false);
+        };
+        i = nextVisit(&w);
+    };
+    return w.effects;
+};
+fn outsideOwner(b: &Bounds, owner: Int) -> Bounds ~ {
+    out = emptyBounds();
+    for p in &b.deps { if p.root != owner { addBound(&mut out, p, placeListHas(&b.locks, p)); }; };
+    return out;
+};

@@ -46,6 +46,11 @@ import mir::moves::base {
     localTypeRefOr,
     placeTypeOf
 };
+import mir::moves::borrow { occurrence, addEvidence, Mode, projectLoan, widenLoan };
+import mir::moves::borrowresult { resultFacts };
+import mir::moves::borrowstate { setFacts, factsAt };
+import mir::moves::borrowstore { captureStores, emptyStores, applyEffects };
+import mir::moves::borrowtransfer { operandFacts };
 import mir::moves::domain {
     FnCx,
     isCopyLocal,
@@ -77,7 +82,7 @@ import mir::moves::domain {
     SourceArg,
     resultSourcePlaces,
     heldMutationPlaces,
-    returnedArgumentLoans,
+    returnedArgumentLoans, ReturnedLoans, applyReturnedLoans,
     genericCallee,
     storingCallee,
     BoundaryHolder,
@@ -347,7 +352,9 @@ fn callApplyResultState(
 ) -> Int ~ {
     resultPlaces = resultSourcePlaces(fnInfo, &*st, sources);
     declaredPlaces = resultSourcePlaces(fnInfo, &*st, declared);
+    bounds = resultFacts(mp, cache, fnInfo, st, sources, resultType);
     dDefC = defineState(&mut *st, dest, []);
+    setFacts(&mut (*st).borrow.facts, dest, bounds);
     (*st).loans.remove(&dest);
     (*st).extraLoans.remove(&dest);
     (*st).consts.remove(&dest);
@@ -469,6 +476,7 @@ fn callApplyResultState(
         bh = &get(*boundary, bi);
         keep = bi < size(boundaryKeep) && get(boundaryKeep, bi);
         if size(&(*bh).places) > 0 && (*bh).holder != dest && keep {
+            applyEffects(&mut *st, (*bh).holder, &(*bh).effects);
             if trackCallDirect {
                 let bhDbs: List<Int> = [];
                 for bfr in &(*bh).from {
@@ -514,7 +522,7 @@ fn callApplyResultState(
         innerTarget = sliceTokens(resultType, 1, size(resultType));
         ec = exactCandidate(mp, fnInfo, &innerTarget, &declaredPlaces);
         if ec is Option::Some {
-            (*st).exact.insert(dest, (ec as Option::Some).value);
+            (*st).borrow.exact.insert(dest, (ec as Option::Some).value);
         };
     };
     dHldC = holdState(mp, cache, fnInfo, cx, pos, &mut *st, dest, []);
@@ -723,6 +731,18 @@ fn callPostErrors(
     return appendErrs(out, lostErrors(mp, fnInfo, pos, stPrime, dest));
 };
 struct CallSourcesRes { pub declared: List<SourceArg>, pub sources: List<SourceArg> };
+fn defaultLending(mp: &MoveProgram, callee: &String, slot: Int) -> Mode ~ {
+    fi = fnTableIndex(&mp.fns, callee);
+    if fi >= 0 && fi < size(&mp.fns.items) {
+        f = get(&mp.fns.items, fi);
+        if slot >= 0 && slot < size(&f.params) {
+            p = get(&f.params, slot);
+            if intListContains(&f.mutBorrowed, p) { return Mode::Exclusive; };
+            if intListContains(&f.borrowed, p) { return Mode::Shared; };
+        };
+    };
+    return Mode::Unresolved;
+};
 fn computeCallSources(
     mp: &MoveProgram,
     cache: &MoveCache,
@@ -746,7 +766,8 @@ fn computeCallSources(
             if (ol is Option::Some) {
                 argTy = localTypeRefOr(fnInfo, (ol as Option::Some).value, &mp.intTy);
                 if b || cachedMayHoldRef(mp, cache, argTy) || cachedMayHoldThreadHandle(mp, cache, argTy) || (wordIs(argTy, 0, "param") && HashSet::contains(&mp.boundCalls, callNameEarly)) {
-                    defaultSources.push(SourceArg { op: clone(aOp), borrowed: b, throughOnly: false, throughFields: [] });
+                    mode = defaultLending(mp, callNameEarly, i);
+                    defaultSources.push(SourceArg { op: clone(aOp), borrowed: b, mode: mode, throughOnly: false, throughFields: [] });
                 };
             };
         };
@@ -764,6 +785,15 @@ fn markForwardedPackIn(moved: &mut HashMap<String, MovedEntry>, pk: &String) -> 
         me = moved.valueMutAt(p5i);
         (*me).hasVia = true;
         (*me).via = String::fromStr("$forwarded");
+    };
+    return 0;
+};
+fn retireArguments(mp: &MoveProgram, cache: &MoveCache, fnInfo: &FnInfo, cx: &FnCx,
+    st: &mut MoveState, args: &List<ArgLocalItem>, dest: Int) -> Int ~ {
+    for a in args {
+        if a.local != dest && !a.borrowed && !isCopyLocal(mp, cache, fnInfo, cx, a.local) {
+            st.borrow.facts.remove(&a.local);
+        };
     };
     return 0;
 };
@@ -839,7 +869,12 @@ fn checkCallTerminator(
         || modelKindIs(modelTag, ModelKind::SeqGet) || modelKindIs(modelTag, ModelKind::SeqGetRef) || modelKindIs(modelTag, ModelKind::SeqFirst)
         || modelKindIs(modelTag, ModelKind::SeqFirstRef) || modelKindIs(modelTag, ModelKind::SeqLast) || modelKindIs(modelTag, ModelKind::SeqLastRef)
         || modelKindIs(modelTag, ModelKind::SeqPop);
-    boundary = if noBoundaryModel { [] } else { boundaryHolders(mp, cache, fnInfo, cx, &*stIn, &callName, &call.args, &lent, &updFlags) };
+    stores = storingCallee(mp, cache, &callName);
+    inputs = if stores { captureStores(mp, stIn, &callName, &call.args, &lent, &updFlags) } else { emptyStores() };
+    boundary = if noBoundaryModel { [] } else { boundaryHolders(mp, cache, fnInfo, cx, stIn, &callName, &inputs) };
+    typed = if stores {
+        returnedArgumentLoans(mp, cache, fnInfo, stIn, &call.calleeOp, &call.args, &lent, &updFlags, &inputs)
+    } else { ReturnedLoans { sources: [], stores: [] } };
     let boundaryKeep: List<Bool> = [];
     for bi in 0..size(&boundary) {
         bh = &get(boundary, bi);
@@ -876,10 +911,9 @@ fn checkCallTerminator(
                 dMf = markForwardedPackIn(&mut (*stIn).moved, &pk);
             };
         };
-        if storingCallee(mp, cache, &callName) {
-            dRalF = returnedArgumentLoans(mp, cache, fnInfo, &mut *stIn, &call.calleeOp, &call.args, &lent, &updFlags);
-        };
+        if stores { applyReturnedLoans(mp, fnInfo, &mut *stIn, &typed); };
         dCaF = callApplyResultState(mp, cache, fnInfo, cx, pos, &mut *stIn, call.dest, resultTypeF, &declaredF, &sourcesF, &boundary, &boundaryKeep);
+        retireArguments(mp, cache, fnInfo, cx, stIn, &argLocals, call.dest);
         return 0;
     };
     st = clone(*stIn);
@@ -943,15 +977,15 @@ fn checkCallTerminator(
             dMs = markForwardedPackIn(&mut (*stIn).moved, &pk);
         };
     };
-    if storingCallee(mp, cache, &callName) {
-        dRal = returnedArgumentLoans(mp, cache, fnInfo, &mut *stIn, &call.calleeOp, &call.args, &lent, &updFlags);
-    };
+    if stores { applyReturnedLoans(mp, fnInfo, &mut *stIn, &typed); };
     dCa = callApplyResultState(mp, cache, fnInfo, cx, pos, &mut *stIn, call.dest, resultType, &declared, &sources, &boundary, &boundaryKeep);
     if isReadOutModel && size(&call.args) >= 1 {
         olSrc = operandLocalTok(get(&call.args, 0));
         if olSrc is Option::Some {
             srcLoc = (olSrc as Option::Some).value;
             srcLoans = loansOfState(&st, srcLoc);
+            input = operandFacts(&st, srcLoc);
+            setFacts(&mut stIn.borrow.facts, call.dest, widenLoan(&input, true));
             clearedFl = removeFieldLoansFor(&(*stIn).fieldLoans, call.dest);
             baseLoans = clone((*stIn).loans); baseLoans.remove(&call.dest);
             outEx = clone((*stIn).extraLoans); outEx.remove(&call.dest);
@@ -978,6 +1012,14 @@ fn checkCallTerminator(
         } else if modelKindIs(modelTag, ModelKind::SeqFirstRef) {
             elemStep = Step::SElem { hasIdx: true, idx: String::fromStr("0") };
         };
+        value = factsAt(&stIn.borrow.facts, call.dest);
+        if size(&value.rows) = 0 && size(&call.args) > 0 {
+            ol = operandLocalTok(get(&call.args, 0));
+            if ol is Option::Some {
+                addEvidence(&mut value, occurrence(Place { root: (ol as Option::Some).value, steps: [] }, [], 0, true, Mode::Shared));
+            };
+        };
+        setFacts(&mut stIn.borrow.facts, call.dest, projectLoan(&value, blockId, [clone(elemStep)], false, false));
         lIdx = (*stIn).loans.lookupIndex(&call.dest);
         if lIdx >= 0 {
             curLoan = (*stIn).loans.valueMutAt(lIdx);
@@ -1046,6 +1088,7 @@ fn checkCallTerminator(
         for al in &argLocals { if !al.borrowed { movedCallArgs.push(al.local); }; };
         dTgpC = transferGhostPermLoans(mp, cache, fnInfo, liveNow, &st, &mut *stIn, &movedCallArgs, call.dest);
     };
+    retireArguments(mp, cache, fnInfo, cx, stIn, &argLocals, call.dest);
     for oe in &outErrs { (*errsOut).push(clone(oe)); };
     return 0;
 };
