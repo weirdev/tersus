@@ -30,10 +30,14 @@ Base `master` when certified: `d9e60aeea45afc427b174ad0ab876b7b56c9a936`.
 
 ### Remaining Option 1 Slices (Not Yet Submitted)
 
-1. **PR 3a (`adopt-opt1-pr3a-stdlib-iter-collection-matrix`):**
-   - **Status:** In progress (will be pushed to `handoff/work/aea72cad/adopt-opt1-pr3a-stdlib-iter-collection-matrix` once current `OptionRefIter`/`ResultRefIter` proof settles; this doc will be updated with its exact SHA).
+1. **PR 3a (`adopt-opt1-pr3a-stdlib-iter-collection-matrix` — CERTIFIED, READY FOR 2x REVIEW):**
+   - **GitHub Branch:** `handoff/work/aea72cad/adopt-opt1-pr3a-stdlib-iter-collection-matrix` (`d39770e85973cf1651e4f97cae337a90f7db61d2`, self-contained 3-commit stack off `d9e60aeea45a`: PR 1 + PR 2 + PR 3a)
    - **Dependencies:** `MT-451` (`phase6c-for-in`), `MT-542`, `MT-602` (PR 1 `BitSetIter`), `MT-600` (PR 2 `intoEntries`/`intoKeys`).
-   - **Scope:** Complete `IntoIterator` / `Iterable` / `IndexedIterator` matrix in `lib/std/iter/iter.tersus` (`BitSet`, `HashMap`/`HashSet` consuming, zero-`Clone` `ArrayRefIter`, allocator-generic `List<T, a>`, `BoxSlice`, `Interner`, `MultiMap`, `String`/`Str`/`Slice`/`Cow`/`CowStr` `BytesIter`, `Option`/`Result`, `IndexedIterator` for `HashMapKeysIter`/`HashMapValuesIter`/`Windows` — **no** blanket `impl<I: FiniteIterator> IntoIterator for I`, which coherence rejects at `lib/elaborate/traitimplhead.tersus:1311`).
+   - **Certification:** Exact `T1 == T2` (`7ee13e81dbca`), `R0 == R1 == R2` unchanged, `check_format.py` 4/4 OK, fresh `validate-self` OK, `0` `clone.*` defs, `perf_guard lint --strict-base` 0 anti-patterns, `check-ir` 4/4 OK, `check-alloc` 19/19 OK, **`9,572/9,572` 16/16 corpus shards PASS** (12 new collection-matrix cases including genuinely non-`Clone` types, `No assumptions`, and 3 borrow-rejection `check-fail` cases). Needs 2x independent review before submitting to the next merge train.
+   - **Empirical compiler constraints documented during PR 3a:**
+     - `ghost fn listIntoIterAt` kept `T: Clone` (`at(it.blk, i)` is contract-only; `Addr::get` and `*Addr::getRef` are rejected by `MirMoves` inside `ghost fn`).
+     - `IntoIterator for List<T>` kept `System`-only (`processImplAssocTypes` at `lib/elaborate/traitimplassoc.tersus:916-1000` does not bind impl-level `a: Alloc` into `st.regionScope` for assoc-type RHS, and `Slice<'a, T>` / `listAsSlice` are `System`-only).
+     - Pre-existing `validationmono` limitation on size-parameterized `FiniteIterator` impls (`ArrayIter<T, n>`, `ArrayRefIter<'a, T, n>`) inside generic adapters (`Filter`/`Map`/`fold`).
 2. **PR 3b (`adopt-opt1-pr3b-stdlib-lending-and-rev-iters`):**
    - **Status:** Not yet started (depends on PR 3a + PR 2's strengthened `HashMap::valueMutAt` postcondition).
    - **Scope:** First real stdlib `LendingFiniteIterator` impls (`SliceMutIter<'m, T, r>`, `HashMapValuesMutIter<'m, K, V>`, `MutWindow<'a, T, r>` + `WindowsMut`/`ChunksMut`, plus non-HRTB `LendingTake`/`LendingSkip`/`LendingEnumerate`), and `DoubleEndedFiniteIterator` + `Rev<I>` + provable adapters/consumers (`Copied`, `Cloned`, `TakeWhile`, `SkipWhile`, `StepBy`, `Inspect`, `Peekable`, `Empty`, `Once`, `RepeatN`, `position`, `advanceBy`, `tryFold`, `partition`, `IndexedIterator::collectListExact`). **0 B `tersus.ll` impact.**
