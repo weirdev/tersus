@@ -5,6 +5,7 @@ import data::meta::meta { hasMirAttr };
 
 import mir::opt::cfg { simplifyFunctionCfg };
 import mir::opt::common { OptIndex, isExternFn };
+import mir::opt::inline { collectAddressTaken };
 import mir::reader::reader {
     Program, Function, LocalDecl, MirBlock, Statement, Terminator,
     Operand, Constant, Rvalue, StorageRole, TypeDecl, declIndex, declStorageRoleOf, swapRefRoot
@@ -162,7 +163,7 @@ fn lshrHi(shift: Int) -> Int [{}] [{}] {
     return IMaxVal;
 };
 
-struct IntIndex { pub map: List<Int>, pub count: Int };
+struct IntIndex { pub map: List<Int>, pub count: Int, pub mutBorrowed: List<Bool>, pub byteLocals: List<Bool> };
 impl Clone for IntIndex { };
 fn buildIntIndex(f: &Function, span: Int) -> IntIndex
     [{ affirm span >= 0; }]
@@ -190,15 +191,17 @@ fn buildIntIndex(f: &Function, span: Int) -> IntIndex
         };
     };
     mp = makeInts(span, 0 - 1);
+    bytes = makeBools(span, false);
     cnt = 0;
     for d in &f.locals {
+        if d.ty is Type::TByte { bytes = safeSetBool(bytes, d.id, true); };
         if d.ty is Type::TInt && d.id >= 0 && d.id < span && (d.id >= size(&mbor) || !get(&mbor, d.id)) {
             mp = safeSetInt(mp, d.id, cnt);
             cnt = cnt +| 1;
         };
     };
     if cnt < 0 { cnt = 0; };
-    return IntIndex { map: mp, count: cnt };
+    return IntIndex { map: mp, count: cnt, mutBorrowed: mbor, byteLocals: bytes };
 };
 fn fnHasIntBinOp(f: &Function) -> Bool [{}] [{}] {
     for blk in &f.blocks {
@@ -297,7 +300,8 @@ fn isNonNegModelSlot(p: &Program, declName: &String, fieldName: &String) -> Bool
     };
     return false;
 };
-fn evalRvalueRange(p: &Program, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>, rv: &Rvalue) -> Range ~ {
+fn evalRvalueRange(p: &Program, ii: &IntIndex, lo: &List<Int>, hi: &List<Int>, rv: &Rvalue) -> Range ~ {
+    imap = &ii.map;
     if rv is Rvalue::Use { ru = rv as Rvalue::Use; return opRange(imap, lo, hi, &ru.o); };
     if rv is Rvalue::Copy { rc = rv as Rvalue::Copy; return opRange(imap, lo, hi, &rc.o); };
     if rv is Rvalue::ReadField {
@@ -337,7 +341,10 @@ fn evalRvalueRange(p: &Program, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>
         args = &loOp.args;
         if op is MirIntrinsic::Length || op is MirIntrinsic::ArgCount { return nonNegRange(); };
         if op is MirIntrinsic::ReadByte || op is MirIntrinsic::ArgByte || op is MirIntrinsic::FileByte { return Range { lo: 0 - 1, hi: 255 }; };
-        if op is MirIntrinsic::FromByte { return Range { lo: 0, hi: 255 }; };
+        // The same opcode widens signed and wider words; only Byte has these bounds.
+        if op is MirIntrinsic::FromByte && size(args) = 1 && boolAt(&ii.byteLocals, opLocalId(&get(args, 0))) {
+            return Range { lo: 0, hi: 255 };
+        };
         if op is MirIntrinsic::BitAnd && size(args) = 2 {
             ra = opRange(imap, lo, hi, &get(args, 0));
             rb = opRange(imap, lo, hi, &get(args, 1));
@@ -531,26 +538,38 @@ fn evalOneStmtRange(p: &Program, ii: &IntIndex, nInt: Int, st: &Statement, stOut
     addDest = stOut.addDest;
     addBase = stOut.addBase;
     addK = stOut.addK;
+    written = 0 - 1;
+    if st is Statement::Assign { written = (st as Statement::Assign).local; }
+    else if st is Statement::Peek { written = (st as Statement::Peek).local; }
+    else if st is Statement::AssignRef { written = (st as Statement::AssignRef).local; };
+    if written >= 0 {
+        if cmpLocal >= 0 && (written = cmpLocal || written = opLocalId(&cmpA) || written = opLocalId(&cmpB)) {
+            cmpLocal = 0 - 1;
+        };
+        if written = addDest || written = addBase { addDest = 0 - 1; };
+    };
     if st is Statement::Assign {
         sa = st as Statement::Assign;
         slot = intAtDef(&ii.map, sa.local, 0 - 1);
         if slot >= 0 {
-            r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sa.rv);
+            r = evalRvalueRange(p, ii, &cur.lo, &cur.hi, &sa.rv);
             cur = setSlotRange(cur, slot, r);
             if sa.rv is Rvalue::BinaryOp {
                 bo1 = sa.rv as Rvalue::BinaryOp;
                 if (bo1.op is MirBinOp::Add || bo1.op is MirBinOp::AddNsw) && bo1.b is Operand::Const {
                     c1 = (bo1.b as Operand::Const).value;
-                    if c1 is Constant::CInt && (c1 as Constant::CInt).n > 0 {
+                    base = opLocalId(&bo1.a);
+                    if c1 is Constant::CInt && (c1 as Constant::CInt).n > 0 && base >= 0 && base != sa.local {
                         addDest = sa.local;
-                        addBase = opLocalId(&bo1.a);
+                        addBase = base;
                         addK = (c1 as Constant::CInt).n;
                     };
                 };
             };
         } else if sa.rv is Rvalue::BinaryOp {
             bo2 = sa.rv as Rvalue::BinaryOp;
-            if isCmpBinOp(bo2.op) && isIntOperandIdx(&ii.map, &bo2.a) && isIntOperandIdx(&ii.map, &bo2.b) {
+            // An indirect write can change the Bool without redefining this local in MIR.
+            if !boolAt(&ii.mutBorrowed, sa.local) && isCmpBinOp(bo2.op) && isIntOperandIdx(&ii.map, &bo2.a) && isIntOperandIdx(&ii.map, &bo2.b) {
                 cmpLocal = sa.local;
                 cmpOp = bo2.op;
                 cmpA = clone(bo2.a);
@@ -568,7 +587,7 @@ fn evalOneStmtRange(p: &Program, ii: &IntIndex, nInt: Int, st: &Statement, stOut
         sp = st as Statement::Peek;
         slot = intAtDef(&ii.map, sp.local, 0 - 1);
         if slot >= 0 {
-            r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sp.rv);
+            r = evalRvalueRange(p, ii, &cur.lo, &cur.hi, &sp.rv);
             cur = setSlotRange(cur, slot, r);
         };
     } else if st is Statement::AssignRef {
@@ -789,6 +808,10 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
         };
     };
 
+    // A queued block can still widen any of the facts, including the return range.
+    if qHead < size(queue) {
+        return FlowOut { envs: [], visited: [], retRange: topRange(), hasRet: false };
+    };
     hasRet = false;
     retR = topRange();
     retSlot = intAtDef(&ii.map, 0, 0 - 1);
@@ -798,24 +821,8 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
             if boolAt(&visited, bi) {
                 blk = &get(f.blocks, bi);
                 if (*blk).term is Terminator::Return {
-                    cur = clone(get(&envs, bi));
-                    for st2 in &(*blk).stmts {
-                        if st2 is Statement::Assign {
-                            sa2 = st2 as Statement::Assign;
-                            slot = intAtDef(&ii.map, sa2.local, 0 - 1);
-                            if slot >= 0 {
-                                r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sa2.rv);
-                                cur = setSlotRange(cur, slot, r);
-                            };
-                        } else if st2 is Statement::Peek {
-                            sp2 = st2 as Statement::Peek;
-                            slot = intAtDef(&ii.map, sp2.local, 0 - 1);
-                            if slot >= 0 {
-                                r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sp2.rv);
-                                cur = setSlotRange(cur, slot, r);
-                            };
-                        };
-                    };
+                    // Return summaries must see the same writes as outgoing CFG edges.
+                    cur = evalBlockStmtsRange(p, ii, nInt, *blk, clone(get(&envs, bi))).cur;
                     if retSlot < size(cur.lo) && retSlot < size(cur.hi) {
                         rr = Range { lo: get(&cur.lo, retSlot), hi: get(&cur.hi, retSlot) };
                         if !hasRet { retR = rr; hasRet = true; } else { retR = joinRange(retR, rr); };
@@ -827,64 +834,6 @@ fn analyzeFunctionRanges(p: &Program, f: &Function, ii: &IntIndex, lpos: &List<I
     };
     return FlowOut { envs: envs, visited: visited, retRange: retR, hasRet: hasRet };
 };
-fn collectAddrTakenConst(c: &Constant, out: HashSet<String>) -> HashSet<String> ~ {
-    if c is Constant::CFn { cf = c as Constant::CFn; out.insert(clone(cf.name)); return out; };
-    if c is Constant::CArray {
-        ca = c as Constant::CArray;
-        acc = out;
-        for x in &ca.items { acc = collectAddrTakenConst(x, acc); };
-        return acc;
-    };
-    if c is Constant::CData {
-        cd = c as Constant::CData;
-        acc = out;
-        for v in &cd.values { acc = collectAddrTakenConst(v, acc); };
-        return acc;
-    };
-    return out;
-};
-fn collectAddrTakenOp(o: &Operand, out: HashSet<String>) -> HashSet<String> ~ {
-    if o is Operand::Const { oc = o as Operand::Const; return collectAddrTakenConst(&oc.value, out); };
-    return out;
-};
-fn collectAddrTakenRv(rv: &Rvalue, out: HashSet<String>) -> HashSet<String> ~ {
-    acc = out;
-    if rv is Rvalue::Use { ru = rv as Rvalue::Use; return collectAddrTakenOp(&ru.o, acc); };
-    if rv is Rvalue::Copy { rc = rv as Rvalue::Copy; return collectAddrTakenOp(&rc.o, acc); };
-    if rv is Rvalue::PackClosure {
-        pc = rv as Rvalue::PackClosure;
-        acc = collectAddrTakenOp(&pc.env, acc);
-        acc.insert(clone(pc.thunk));
-        return acc;
-    };
-    if rv is Rvalue::MakeData {
-        md = rv as Rvalue::MakeData;
-        for v in &md.values { acc = collectAddrTakenOp(v, acc); };
-        return acc;
-    };
-    if rv is Rvalue::ListOp {
-        lo = rv as Rvalue::ListOp;
-        for a in &lo.args { acc = collectAddrTakenOp(a, acc); };
-        return acc;
-    };
-    return acc;
-};
-fn collectAddrTakenFn(f: &Function, out: HashSet<String>) -> HashSet<String> ~ {
-    acc = out;
-    for blk in &f.blocks {
-        for st in &blk.stmts {
-            if st is Statement::Assign { sa = st as Statement::Assign; acc = collectAddrTakenRv(&sa.rv, acc); }
-            else if st is Statement::Peek { sp = st as Statement::Peek; acc = collectAddrTakenRv(&sp.rv, acc); }
-            else if st is Statement::AssignRef { sr = st as Statement::AssignRef; acc = collectAddrTakenRv(&sr.rv, acc); };
-        };
-        if blk.term is Terminator::Call {
-            tc = blk.term as Terminator::Call;
-            for a in &tc.args { acc = collectAddrTakenOp(a, acc); };
-        };
-    };
-    return acc;
-};
-
 fn mergeParamLoInPlace(m: &mut HashMap<String, List<Int>>, cname: &String, imap: &List<Int>, lo: &List<Int>, hi: &List<Int>, args: &List<Operand>) -> Int ~ {
     na = size(args);
     loIdx = (*m).lookupIndex(cname);
@@ -1003,7 +952,7 @@ fn collectSimpleCallArgs(p: &Program, f: &Function, intParamFns: &HashSet<String
                 sa = st as Statement::Assign;
                 slot = intAtDef(&ii.map, sa.local, 0 - 1);
                 if slot >= 0 && intAtDef(&defs, slot, 0) = 1 {
-                    r = evalRvalueRange(p, &ii.map, &lo, &hi, &sa.rv);
+                    r = evalRvalueRange(p, &ii, &lo, &hi, &sa.rv);
                     lo = safeSetInt(lo, slot, r.lo);
                     hi = safeSetInt(hi, slot, r.hi);
                 };
@@ -1046,8 +995,8 @@ fn collectSimpleCallArgs(p: &Program, f: &Function, intParamFns: &HashSet<String
 struct RewriteFnRes { pub f: Function, pub foldedCmp: Bool };
 impl Clone for RewriteFnRes { };
 fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> RewriteFnRes ~ {
+    if size(fl.visited) = 0 { return RewriteFnRes { f: f, foldedCmp: false }; };
     nb = size(f.blocks);
-    if nb = 0 { return RewriteFnRes { f: f, foldedCmp: false }; };
     outBlocks = [];
     folded = false;
     bi = 0;
@@ -1130,7 +1079,7 @@ fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> Re
                     };
                     slot = intAtDef(&ii.map, sa.local, 0 - 1);
                     if slot >= 0 {
-                        r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &newRv);
+                        r = evalRvalueRange(p, ii, &cur.lo, &cur.hi, &newRv);
                         cur = setSlotRange(cur, slot, r);
                     };
                     if swapRefRoot(st) >= 0 {
@@ -1141,7 +1090,7 @@ fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> Re
                     sp = st as Statement::Peek;
                     slot = intAtDef(&ii.map, sp.local, 0 - 1);
                     if slot >= 0 {
-                        r = evalRvalueRange(p, &ii.map, &cur.lo, &cur.hi, &sp.rv);
+                        r = evalRvalueRange(p, ii, &cur.lo, &cur.hi, &sp.rv);
                         cur = setSlotRange(cur, slot, r);
                     };
                     newStmts.push(clone(st));
@@ -1162,13 +1111,11 @@ fn rewriteArithInFn(p: &Program, f: Function, ii: &IntIndex, fl: &FlowOut) -> Re
 };
 fn optimizeArithmetic(p: Program, ix: &OptIndex) -> Program ~ {
     // 1. Collect address-taken & @export functions, plus identify Int-param callees
-    let addrTaken: HashSet<String> = HashSet::new();
-    addrTaken = collectAddrTakenFn(&p.entry, addrTaken);
+    addrTaken = collectAddressTaken(&p);
     for f in &p.functions {
         if hasMirAttr(&f.meta.attrs, "export") || isExternFn(f) {
             addrTaken.insertBorrowed(&f.name);
         };
-        addrTaken = collectAddrTakenFn(f, addrTaken);
     };
 
     let intParamFns: HashSet<String> = HashSet::new();

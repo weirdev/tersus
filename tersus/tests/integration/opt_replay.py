@@ -46,6 +46,28 @@ return spin(3);
 '''
 
 
+def range_budget_case(in_caller):
+    # More loop-carried definitions than the range worklist can propagate before its cap.
+    initialize = ''.join(f'    c{i} = 0;\n' for i in range(30))
+    shift = ''.join(f'        c{i} = c{i - 1};\n' for i in range(29, 0, -1))
+    branch = 'if c29 > 0 { return 1; }; return 0;'
+    callee = 'return c29;' if in_caller else branch
+    caller = 'n = f(43 + k); if n > 0 { return 1; }; return 0;' if in_caller else 'return f(43 + k);'
+    return f'''@noinline
+fn f(m: Int) -> Int [{{ affirm m >= 0; affirm m <= 1000; }}] [{{ }}] {{
+{initialize}    t = 0;
+    while t < m [{{ affirm t >= 0; affirm t <= m; }}] shrinks m - t {{
+{shift}        c0 = 1;
+        t = t + 1;
+    }};
+    {callee}
+}};
+k = argCount();
+if k < 0 || k > 8 {{ return 99; }};
+{caller}
+'''.encode()
+
+
 def command(args, *, env=None, timeout=90):
     return subprocess.run(args, cwd=REPO, env=env, capture_output=True, timeout=timeout)
 
@@ -106,7 +128,7 @@ def exercise(tersus, clang, root, *, extra_cases=()):
                 raise
             return None, exc.stdout or b'', exc.stderr or b''
 
-    def compare(name, source, expected, *, pack=False, changed=False, nonreturn=False, trap=False, borrow_work=None, trap_stdout=b'', check_ir=None):
+    def compare(name, source, expected, *, pack=False, changed=False, nonreturn=False, trap=False, borrow_work=None, trap_stdout=b'', check_ir=None, edit_body=None):
         directory = root / name
         directory.mkdir()
         file = directory / 'input.tersus'
@@ -138,8 +160,11 @@ def exercise(tersus, clang, root, *, extra_cases=()):
 
         out = succeed([tersus, 'replay-pass', 'em', req, '-o', '-'], env=env)
         assert out == META + normal, f'{name}: normal replay differs from llvm'
+        if edit_body is not None:
+            body = edit_body(body)
         optimized = replay('replay-check-opt')
-        assert optimized == normal, f'{name}: verification changed LLVM'
+        if edit_body is None:
+            assert optimized == normal, f'{name}: verification changed LLVM'
         plain = replay('replay-no-opt')
         if check_ir is not None:
             check_ir(optimized, plain)
@@ -179,6 +204,103 @@ def exercise(tersus, clang, root, *, extra_cases=()):
     kind, expected, source = corpus_case('copies.tests', 'testCopies / peeks / immutable borrow of projection across owner overwrite stays sound')
     assert kind == b'KIND run-eq'
     compare('alias', source, expected)
+    compare('range-reassigned-cmp', b'''@noinline
+fn f(i0: Int, y: Int) -> Int [{ affirm i0 >= 0; affirm i0 <= 1000; affirm y >= 0; affirm y <= 1000; }] [{ }] {
+    i = i0;
+    c = i < 10;
+    i = y;
+    if c { if i < 10 { return 1; }; return 2; };
+    return 3;
+};
+k = argCount();
+if k < 0 || k > 8 { return 99; };
+return f(k, 50 + k);
+''', b'2\n')
+    compare('range-reassigned-add', b'''@noinline
+fn f(i0: Int, y: Int) -> Int [{ affirm i0 >= 0; affirm i0 <= 1000; affirm y >= 0; affirm y <= 1000; }] [{ }] {
+    i = i0;
+    x = i + 1;
+    i = y;
+    if x <= 10 { if i <= 9 { return 1; }; return 2; };
+    return 3;
+};
+k = argCount();
+if k < 0 || k > 8 { return 99; };
+return f(k, 50 + k);
+''', b'2\n')
+    compare('range-self-assigned-add', b'''@noinline
+fn f(i: Int) -> Int [{ affirm i >= 0; affirm i <= 1000; }] [{ }] {
+    k = i;
+    k = k + 1;
+    if k <= 10 { if k <= 9 { return 1; }; return 2; };
+    return 3;
+};
+k = argCount();
+if k < 0 || k > 8 { return 99; };
+return f(9 + k);
+''', b'2\n')
+    compare('range-borrowed-cmp', b'''@noinline
+fn f(i: Int) -> Int {
+    c = i < 10;
+    p = &mut c;
+    *p = true;
+    if c { if i < 10 { return 1; }; return 2; };
+    return 3;
+};
+k = argCount();
+if k < 0 || k > 8 { return 99; };
+return f(50 + k);
+''', b'2\n')
+    compare('range-widened-word', b'''@noinline
+fn signed(x: I32) -> Int {
+    n = x.toInt();
+    if n < 0 { return 1; };
+    return 0;
+};
+@noinline
+fn unsigned(x: U32) -> Int {
+    n = x.toInt();
+    if n > 255 { return 2; };
+    return 0;
+};
+k = argCount();
+if k < 0 || k > 8 { return 99; };
+return signed(I32::from(0 - 1 - k)) +% unsigned(U32::from(1000 + k));
+''', b'3\n')
+    compare('range-budget-local', range_budget_case(in_caller=False), b'1\n')
+    compare('range-budget-return', range_budget_case(in_caller=True), b'1\n')
+
+    def write_return_slot(body):
+        # Verified MIR permits a direct write to an Int place with no projections.
+        initial = b'assign 0 use const int 3\n'
+        end = b'return\nend\n'
+        assert body.count(initial + end) == 1, 'unexpected return slot in the test fixture'
+        return body.replace(initial + end, initial + b'assignref 0 0 use const int 50\n' + end)
+
+    compare('range-return-write', b'''@noinline
+fn f() -> Int { return 3; };
+n = f();
+if n < 10 { return 1; };
+return 2;
+''', b'2\n', edit_body=write_return_slot)
+
+    def put_function_in_tuple(body):
+        # The wire format also permits a function constant directly in a tuple operand.
+        old = b'assign 1 use const fn "f"\nassign 2 maketuple 2 copy 1 const int 7\n'
+        assert body.count(old) == 1, 'unexpected tuple operand in the test fixture'
+        return body.replace(old, b'assign 2 maketuple 2 const fn "f" const int 7\n')
+
+    compare('range-indirect-call-from-tuple', b'''@noinline
+fn f(x: Int) -> Int {
+    if x < 10 { return 1; };
+    return 2;
+};
+pair = (f, 7);
+(g, unused) = pair;
+a = f(3);
+b = g(50);
+return a *% 10 +% b;
+''', b'12\n', edit_body=put_function_in_tuple)
     for name, source, expected in extra_cases:
         compare('extra-' + name, source, expected)
     compare('clone', PURE.encode(), b'3\n', changed=True)
