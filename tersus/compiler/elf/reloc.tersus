@@ -227,6 +227,68 @@ fn auditRelocRelaSections<R: ElfReader>(
     return relocOk([], []);
 };
 
+fn checkRelocBasicSym(
+    globalIdx: Int,
+    stName: Int,
+    stInfo: Int,
+    stShndx: Int,
+    stValue: Int,
+    stSize: Int,
+    bind: Int,
+    symType: Int,
+    symFirstGlobal: Int,
+    shnum: Int
+) -> RelocAuditResult ~ {
+    if globalIdx = 0 {
+        if stName != 0 || stInfo != 0 || stShndx != 0 || stValue != 0 || stSize != 0 {
+            return relocErr(4, String::fromStr("reloc-audit: non-null STN_UNDEF entry"));
+        };
+        return relocOk([], []);
+    };
+    if bind > 1 { return relocErr(7, String::fromStr("reloc-audit: forbidden non-local/non-global symbol binding (e.g. STB_WEAK)")); };
+    if symType > 4 { return relocErr(7, String::fromStr("reloc-audit: forbidden symbol type (COMMON/TLS/IFUNC/non-standard)")); };
+    if stShndx = 65522 { return relocErr(7, String::fromStr("reloc-audit: forbidden SHN_COMMON tentative symbol")); };
+    if bind = 0 && globalIdx >= symFirstGlobal { return relocErr(4, String::fromStr("reloc-audit: STB_LOCAL symbol after sh_info")); };
+    if bind = 1 && globalIdx < symFirstGlobal { return relocErr(4, String::fromStr("reloc-audit: STB_GLOBAL symbol before sh_info")); };
+    if bind = 0 {
+        if stShndx = 0 { return relocErr(7, String::fromStr("reloc-audit: undefined STB_LOCAL symbol")); };
+        if stShndx = 65521 {
+            if symType != 4 { return relocErr(7, String::fromStr("reloc-audit: SHN_ABS local symbol is not STT_FILE")); };
+        } else if stShndx >= 65280 || stShndx >= shnum {
+            return relocErr(7, String::fromStr("reloc-audit: STB_LOCAL symbol has reserved or out-of-range section index"));
+        };
+    };
+    return relocOk([], []);
+};
+
+fn checkRelocDefinedGlobal(
+    symName: &String,
+    symType: Int,
+    stShndx: Int,
+    stValue: Int,
+    stSize: Int,
+    shnum: Int,
+    secTypes: &List<Int>,
+    secFlags: &List<Int>,
+    secSizes: &List<Int>,
+    expectedExports: &HashSet<String>
+) -> RelocAuditResult ~ {
+    if stShndx < 0 || stShndx >= 65280 || stShndx >= shnum || stShndx >= size(secTypes) || stShndx >= size(secFlags) || stShndx >= size(secSizes) {
+        return relocErr(7, "reloc-audit: global symbol has invalid section index: ".concatString(symName));
+    };
+    if symType != 2 || get(*secTypes, stShndx) != 1 || intrinsic::bitAnd(get(*secFlags, stShndx), 6) != 6 {
+        return relocErr(7, "reloc-audit: defined global symbol is not an executable SHT_PROGBITS function: ".concatString(symName));
+    };
+    sLim = get(*secSizes, stShndx);
+    if stValue < 0 || stSize < 0 || sLim < 0 || stValue > sLim || stSize > sLim - stValue {
+        return relocErr(7, "reloc-audit: defined global symbol value/size outside section bounds: ".concatString(symName));
+    };
+    if !expectedExports.contains(symName) {
+        return relocErr(8, "reloc-audit: unexpected defined global symbol (private helper leaked): ".concatString(symName));
+    };
+    return relocOk([], []);
+};
+
 fn auditRelocSymtab<R: ElfReader>(
     src: &R,
     shnum: Int,
@@ -273,80 +335,22 @@ fn auditRelocSymtab<R: ElfReader>(
             bind = stInfo / 16;
             symType = stInfo % 16;
 
-            if globalIdx = 0 {
-                if stName != 0 || stInfo != 0 || stShndx != 0 || stValue != 0 || stSize != 0 {
-                    return relocErr(4, String::fromStr("reloc-audit: non-null STN_UNDEF entry"));
-                };
-            } else {
-                // Reject weak/unknown bindings, non-standard symbol types (COMMON=5, TLS=6, IFUNC=10, 11..15), and SHN_COMMON.
-                if bind > 1 {
-                    return relocErr(7, String::fromStr("reloc-audit: forbidden non-local/non-global symbol binding (e.g. STB_WEAK)"));
-                };
-                if symType > 4 {
-                    return relocErr(7, String::fromStr("reloc-audit: forbidden symbol type (COMMON/TLS/IFUNC/non-standard)"));
-                };
-                if stShndx = 65522 {
-                    return relocErr(7, String::fromStr("reloc-audit: forbidden SHN_COMMON tentative symbol"));
-                };
-                if bind = 0 && globalIdx >= symFirstGlobal {
-                    return relocErr(4, String::fromStr("reloc-audit: STB_LOCAL symbol after sh_info"));
-                };
-                if bind = 1 && globalIdx < symFirstGlobal {
-                    return relocErr(4, String::fromStr("reloc-audit: STB_GLOBAL symbol before sh_info"));
-                };
-
-                if bind = 0 {
-                    if stShndx = 0 {
-                        return relocErr(7, String::fromStr("reloc-audit: undefined STB_LOCAL symbol"));
-                    };
-                    if stShndx = 65521 {
-                        if symType != 4 {
-                            return relocErr(7, String::fromStr("reloc-audit: SHN_ABS local symbol is not STT_FILE"));
-                        };
-                    } else if stShndx >= 65280 || stShndx >= shnum {
-                        return relocErr(7, String::fromStr("reloc-audit: STB_LOCAL symbol has reserved or out-of-range section index"));
-                    };
-                };
-
-                if bind = 1 {
-                    if stName <= 0 || stName >= strSize {
-                        return relocErr(4, String::fromStr("reloc-audit: global symbol missing valid name"));
-                    };
-                    ns = scanName(src, strOff + stName, strSize - stName);
-                    if ns.code < 0 || ns.code >= ElfNameChunk {
-                        return relocErr(4, String::fromStr("reloc-audit: unreadable or overlong global symbol name"));
-                    };
-                    if forbiddenSymbolAt(&ns.name, 0, ns.code) {
-                        return relocErr(8, String::fromStr("reloc-audit: forbidden C runtime symbol"));
-                    };
-                    symName = String::fromBytes(ns.name);
-                    if stShndx = 0 {
-                        if !allowedUndefined.contains(&symName) {
-                            return relocErr(8, "reloc-audit: unexpected undefined symbol: ".concatString(&symName));
-                        };
-                        if undefSet.insert(clone(symName)) {
-                            undefList.push(symName);
-                        };
-                    } else {
-                        if stShndx < 0 || stShndx >= 65280 || stShndx >= shnum || stShndx >= size(secTypes) || stShndx >= size(secFlags) || stShndx >= size(secSizes) {
-                            return relocErr(7, "reloc-audit: global symbol has invalid section index: ".concatString(&symName));
-                        };
-                        // Defined globals must be STT_FUNC in SHT_PROGBITS with SHF_ALLOC|SHF_EXECINSTR (2|4=6).
-                        if symType != 2 || get(secTypes, stShndx) != 1 || intrinsic::bitAnd(get(secFlags, stShndx), 6) != 6 {
-                            return relocErr(7, "reloc-audit: defined global symbol is not an executable SHT_PROGBITS function: ".concatString(&symName));
-                        };
-                        sLim = get(secSizes, stShndx);
-                        if stValue < 0 || stSize < 0 || sLim < 0 || stValue > sLim || stSize > sLim - stValue {
-                            return relocErr(7, "reloc-audit: defined global symbol value/size outside section bounds: ".concatString(&symName));
-                        };
-                        if !expectedExports.contains(&symName) {
-                            return relocErr(8, "reloc-audit: unexpected defined global symbol (private helper leaked): ".concatString(&symName));
-                        };
-                        if !definedSet.insert(clone(symName)) {
-                            return relocErr(8, "reloc-audit: duplicate defined global symbol: ".concatString(&symName));
-                        };
-                        definedList.push(symName);
-                    };
+            bRes = checkRelocBasicSym(globalIdx, stName, stInfo, stShndx, stValue, stSize, bind, symType, symFirstGlobal, shnum);
+            if !bRes.ok { return bRes; };
+            if globalIdx > 0 && bind = 1 {
+                if stName <= 0 || stName >= strSize { return relocErr(4, String::fromStr("reloc-audit: global symbol missing valid name")); };
+                ns = scanName(src, strOff + stName, strSize - stName);
+                if ns.code < 0 || ns.code >= ElfNameChunk { return relocErr(4, String::fromStr("reloc-audit: unreadable or overlong global symbol name")); };
+                if forbiddenSymbolAt(&ns.name, 0, ns.code) { return relocErr(8, String::fromStr("reloc-audit: forbidden C runtime symbol")); };
+                symName = String::fromBytes(ns.name);
+                if stShndx = 0 {
+                    if !allowedUndefined.contains(&symName) { return relocErr(8, "reloc-audit: unexpected undefined symbol: ".concatString(&symName)); };
+                    if undefSet.insert(clone(symName)) { undefList.push(symName); };
+                } else {
+                    gRes = checkRelocDefinedGlobal(&symName, symType, stShndx, stValue, stSize, shnum, secTypes, secFlags, secSizes, expectedExports);
+                    if !gRes.ok { return gRes; };
+                    if !definedSet.insert(clone(symName)) { return relocErr(8, "reloc-audit: duplicate defined global symbol: ".concatString(&symName)); };
+                    definedList.push(symName);
                 };
             };
         };
@@ -360,6 +364,21 @@ fn auditRelocSymtab<R: ElfReader>(
     };
 
     return relocOk(definedList, undefList);
+};
+
+fn checkRelocSectionRule(i: Int, sType: Int, sFlags: Int, sSize: Int, secName: &String) -> RelocAuditResult ~ {
+    if i = 0 {
+        if sType != 0 || sFlags != 0 || sSize != 0 || !secName.eqStr("") { return relocErr(4, String::fromStr("reloc-audit: section 0 must be SHT_NULL")); };
+    } else if sType = 0 {
+        return relocErr(4, String::fromStr("reloc-audit: unexpected SHT_NULL section at non-zero index"));
+    };
+    if !isAllowedRelocSectionType(sType) { return relocErr(5, "reloc-audit: forbidden section type in ".concatString(secName)); };
+    if !isAllowedRelocSectionName(secName) { return relocErr(5, "reloc-audit: forbidden section name: ".concatString(secName)); };
+    if intrinsic::bitAnd(sFlags, 1) != 0 && intrinsic::bitAnd(sFlags, 4) != 0 { return relocErr(6, "reloc-audit: writable and executable section: ".concatString(secName)); };
+    if intrinsic::bitAnd(sFlags, 1024) != 0 { return relocErr(6, "reloc-audit: forbidden SHF_TLS section: ".concatString(secName)); };
+    if sType = 8 && intrinsic::bitAnd(sFlags, 4) != 0 { return relocErr(6, "reloc-audit: executable SHT_NOBITS section: ".concatString(secName)); };
+    if secName.eqStr(".note.GNU-stack") && intrinsic::bitAnd(sFlags, 4) != 0 { return relocErr(6, String::fromStr("reloc-audit: executable GNU-stack note")); };
+    return relocOk([], []);
 };
 
 fn auditRelocReader<R: ElfReader>(src: &R, expectedExports: &HashSet<String>, allowedUndefined: &HashSet<String>) -> RelocAuditResult ~ {
@@ -430,74 +449,49 @@ fn auditRelocReader<R: ElfReader>(src: &R, expectedExports: &HashSet<String>, al
     let secInfos: List<Int> = [];
     let secEnts: List<Int> = [];
 
+    loopErr = relocOk([], []);
     for i in 0..shnum {
-        s = i * 64;
-        sNameOff = load32(&shBuf, s);
-        sType = load32(&shBuf, s + 4);
-        sFlags = load64(&shBuf, s + 8);
-        sOff = load64(&shBuf, s + 24);
-        sSize = load64(&shBuf, s + 32);
-        sLink = load32(&shBuf, s + 40);
-        sInfo = load32(&shBuf, s + 44);
-        sEnt = load64(&shBuf, s + 56);
-        if sOff < 0 || sSize < 0 || sEnt < 0 || sFlags < 0 {
-            return relocErr(4, String::fromStr("reloc-audit: section field out of range"));
-        };
-        if sType != 8 && (sOff > fileSize || sSize > fileSize - sOff) {
-            return relocErr(4, String::fromStr("reloc-audit: section runs past end of file"));
-        };
-        if sNameOff < 0 || sNameOff >= shstrSize {
-            return relocErr(4, String::fromStr("reloc-audit: section name offset out of range"));
-        };
-        ns = scanName(src, shstrOff + sNameOff, shstrSize - sNameOff);
-        if ns.code < 0 || ns.code >= ElfNameChunk {
-            return relocErr(4, String::fromStr("reloc-audit: unreadable, unterminated, or overlong section name"));
-        };
-        secName = String::fromBytes(ns.name);
-        if i = 0 {
-            if sType != 0 || sFlags != 0 || sSize != 0 || !secName.eqStr("") {
-                return relocErr(4, String::fromStr("reloc-audit: section 0 must be SHT_NULL"));
+        if loopErr.ok {
+            s = i * 64;
+            sNameOff = load32(&shBuf, s);
+            sType = load32(&shBuf, s + 4);
+            sFlags = load64(&shBuf, s + 8);
+            sOff = load64(&shBuf, s + 24);
+            sSize = load64(&shBuf, s + 32);
+            sLink = load32(&shBuf, s + 40);
+            sInfo = load32(&shBuf, s + 44);
+            sEnt = load64(&shBuf, s + 56);
+            if sOff < 0 || sSize < 0 || sEnt < 0 || sFlags < 0 {
+                loopErr = relocErr(4, String::fromStr("reloc-audit: section field out of range"));
+            } else if sType != 8 && (sOff > fileSize || sSize > fileSize - sOff) {
+                loopErr = relocErr(4, String::fromStr("reloc-audit: section runs past end of file"));
+            } else if sNameOff < 0 || sNameOff >= shstrSize {
+                loopErr = relocErr(4, String::fromStr("reloc-audit: section name offset out of range"));
+            } else {
+                ns = scanName(src, shstrOff + sNameOff, shstrSize - sNameOff);
+                if ns.code < 0 || ns.code >= ElfNameChunk {
+                    loopErr = relocErr(4, String::fromStr("reloc-audit: unreadable, unterminated, or overlong section name"));
+                } else {
+                    secName = String::fromBytes(ns.name);
+                    sr = checkRelocSectionRule(i, sType, sFlags, sSize, &secName);
+                    if !sr.ok {
+                        loopErr = sr;
+                    } else if sType = 2 && symIdx >= 0 {
+                        loopErr = relocErr(4, String::fromStr("reloc-audit: multiple SHT_SYMTAB sections"));
+                    } else if sType = 2 && sEnt != 24 {
+                        loopErr = relocErr(4, String::fromStr("reloc-audit: unsupported symbol entry size"));
+                    } else {
+                        if sType = 2 {
+                            symIdx = i; symOff = sOff; symSize = sSize; symLink = sLink; symFirstGlobal = sInfo;
+                        };
+                        secTypes.push(sType); secFlags.push(sFlags); secOffs.push(sOff); secSizes.push(sSize);
+                        secLinks.push(sLink); secInfos.push(sInfo); secEnts.push(sEnt);
+                    };
+                };
             };
-        } else {
-            if sType = 0 {
-                return relocErr(4, String::fromStr("reloc-audit: unexpected SHT_NULL section at non-zero index"));
-            };
         };
-        if !isAllowedRelocSectionType(sType) {
-            return relocErr(5, "reloc-audit: forbidden section type in ".concatString(&secName));
-        };
-        if !isAllowedRelocSectionName(&secName) {
-            return relocErr(5, "reloc-audit: forbidden section name: ".concatString(&secName));
-        };
-        if intrinsic::bitAnd(sFlags, 1) != 0 && intrinsic::bitAnd(sFlags, 4) != 0 {
-            return relocErr(6, "reloc-audit: writable and executable section: ".concatString(&secName));
-        };
-        if intrinsic::bitAnd(sFlags, 1024) != 0 {
-            return relocErr(6, "reloc-audit: forbidden SHF_TLS section: ".concatString(&secName));
-        };
-        if sType = 8 && intrinsic::bitAnd(sFlags, 4) != 0 {
-            return relocErr(6, "reloc-audit: executable SHT_NOBITS section: ".concatString(&secName));
-        };
-        if secName.eqStr(".note.GNU-stack") && intrinsic::bitAnd(sFlags, 4) != 0 {
-            return relocErr(6, String::fromStr("reloc-audit: executable GNU-stack note"));
-        };
-        if sType = 2 {
-            if symIdx >= 0 { return relocErr(4, String::fromStr("reloc-audit: multiple SHT_SYMTAB sections")); };
-            if sEnt != 24 { return relocErr(4, String::fromStr("reloc-audit: unsupported symbol entry size")); };
-            symIdx = i;
-            symOff = sOff;
-            symSize = sSize;
-            symLink = sLink;
-            symFirstGlobal = sInfo;
-        };
-        secTypes.push(sType);
-        secFlags.push(sFlags);
-        secOffs.push(sOff);
-        secSizes.push(sSize);
-        secLinks.push(sLink);
-        secInfos.push(sInfo);
-        secEnts.push(sEnt);
     };
+    if !loopErr.ok { return loopErr; };
 
     if symIdx < 0 || symLink < 0 || symLink >= shnum {
         return relocErr(4, String::fromStr("reloc-audit: missing SHT_SYMTAB"));

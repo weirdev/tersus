@@ -5,20 +5,26 @@ import std::set::set { HashSet };
 
 import data::ast::ast {
     AstExpression,
+    AstExpressions,
     AstName,
     AstNames,
     AstNode,
     AstOptTermination,
+    AstProof,
+    AstProofs,
+    AstRule,
     AstStatement,
     AstStatements,
     AstTermination,
     AstTypes,
+    AstValidation,
     AstValidations,
     AstValue
 };
 import data::codec::codec { Type };
 
 fn maxContractClauses() -> Int ~ { return 256; };
+fn maxContractDepth() -> Int ~ { return 128; };
 fn maxContractNameBytes() -> Int ~ { return 4096; };
 
 struct ContractErr {
@@ -207,22 +213,45 @@ fn strictValidationList(arena: &List<AstNode>, root: Int) -> Result<List<Int>, S
     return Result::Ok { value: v };
 };
 
-fn ceStrictSourceTerm(st: &mut ContractErr, arena: &List<AstNode>, optTermNode: Int) -> Bool writes(st) ~ {
-    if !(*st).ok { return false; };
-    if optTermNode < 0 || optTermNode >= size(arena) { d = ceFail(st, "source termination index out of range"); return false; };
+enum TerminationKind {
+    None,
+    MayDiverge,
+    Counting { exprId: Int },
+    Parts { exprId: Int },
+    Shrinks { exprId: Int }
+};
+impl Clone for TerminationKind { };
+
+fn ceStrictSourceTermKind(st: &mut ContractErr, arena: &List<AstNode>, optTermNode: Int) -> TerminationKind writes(st) ~ {
+    if !(*st).ok { return TerminationKind::None; };
+    if optTermNode < 0 || optTermNode >= size(arena) { d = ceFail(st, "source termination index out of range"); return TerminationKind::None; };
     optNode = get(arena, optTermNode);
-    if !(optNode is AstNode::OptTermination) { d = ceFail(st, "expected AstOptTermination node"); return false; };
+    if !(optNode is AstNode::OptTermination) { d = ceFail(st, "expected AstOptTermination node"); return TerminationKind::None; };
     opt = (optNode as AstNode::OptTermination).value;
-    if opt is AstOptTermination::NoTermination { return false; };
+    if opt is AstOptTermination::NoTermination { return TerminationKind::None; };
     tid = (opt as AstOptTermination::SomeTermination).t;
-    if tid < 0 || tid >= size(arena) { d = ceFail(st, "termination target out of range"); return false; };
+    if tid < 0 || tid >= size(arena) { d = ceFail(st, "termination target out of range"); return TerminationKind::None; };
     tNode = get(arena, tid);
-    if !(tNode is AstNode::Termination) { d = ceFail(st, "expected AstTermination node"); return false; };
-    if !((tNode as AstNode::Termination).value is AstTermination::MayDiverge) {
-        d = ceFail(st, "unsupported termination mode");
-        return false;
-    };
-    return true;
+    if !(tNode is AstNode::Termination) { d = ceFail(st, "expected AstTermination node"); return TerminationKind::None; };
+    tv = (tNode as AstNode::Termination).value;
+    if tv is AstTermination::MayDiverge { return TerminationKind::MayDiverge; };
+    if tv is AstTermination::Counting { return TerminationKind::Counting { exprId: (tv as AstTermination::Counting).e }; };
+    if tv is AstTermination::Parts { return TerminationKind::Parts { exprId: (tv as AstTermination::Parts).e }; };
+    if tv is AstTermination::Shrinks { return TerminationKind::Shrinks { exprId: (tv as AstTermination::Shrinks).e }; };
+    d = ceFail(st, "unsupported termination mode");
+    return TerminationKind::None;
+};
+
+fn strictSourceTerminationKind(arena: &List<AstNode>, optTermNode: Int) -> Result<TerminationKind, String> ~ {
+    st = ContractErr { ok: true, error: String::new() };
+    v = ceStrictSourceTermKind(&mut st, arena, optTermNode);
+    if !st.ok { return Result::Err { error: st.error }; };
+    return Result::Ok { value: v };
+};
+
+fn ceStrictSourceTerm(st: &mut ContractErr, arena: &List<AstNode>, optTermNode: Int) -> Bool writes(st) ~ {
+    tk = ceStrictSourceTermKind(st, arena, optTermNode);
+    return tk is TerminationKind::MayDiverge;
 };
 
 fn strictSourceTermination(arena: &List<AstNode>, optTermNode: Int) -> Result<Bool, String> ~ {
@@ -232,46 +261,256 @@ fn strictSourceTermination(arena: &List<AstNode>, optTermNode: Int) -> Result<Bo
     return Result::Ok { value: v };
 };
 
-fn ceStrictTermPayload(st: &mut ContractErr, arena: &List<AstNode>, termNode: Int) -> Bool writes(st) ~ {
-    if !(*st).ok { return false; };
-    if termNode = -1 { return false; };
-    if termNode < 0 || termNode >= size(arena) { d = ceFail(st, "termination payload root out of range"); return false; };
+fn ceStrictTermPayloadKind(st: &mut ContractErr, arena: &List<AstNode>, termNode: Int) -> TerminationKind writes(st) ~ {
+    if !(*st).ok { return TerminationKind::None; };
+    if termNode = (0 - 1) { return TerminationKind::None; };
+    if termNode < 0 || termNode >= size(arena) { d = ceFail(st, "termination payload root out of range"); return TerminationKind::None; };
     node = get(arena, termNode);
     if !(node is AstNode::Statement) || !((node as AstNode::Statement).value is AstStatement::While) {
         d = ceFail(st, "expected While wrapper for termination payload");
-        return false;
+        return TerminationKind::None;
     };
     w = (node as AstNode::Statement).value as AstStatement::While;
-    if w.e < 0 || w.e >= size(arena) { d = ceFail(st, "invalid termination wrapper condition"); return false; };
+    if w.e < 0 || w.e >= size(arena) { d = ceFail(st, "invalid termination wrapper condition"); return TerminationKind::None; };
     eNode = get(arena, w.e);
     if !(eNode is AstNode::Expression) || !((eNode as AstNode::Expression).value is AstExpression::Val) {
         d = ceFail(st, "invalid termination wrapper condition");
-        return false;
+        return TerminationKind::None;
     };
     vid = ((eNode as AstNode::Expression).value as AstExpression::Val).v;
-    if vid < 0 || vid >= size(arena) { d = ceFail(st, "invalid termination wrapper value"); return false; };
+    if vid < 0 || vid >= size(arena) { d = ceFail(st, "invalid termination wrapper value"); return TerminationKind::None; };
     vNode = get(arena, vid);
     if !(vNode is AstNode::Value) || !((vNode as AstNode::Value).value is AstValue::VBool) || !(((vNode as AstNode::Value).value as AstValue::VBool).b) {
         d = ceFail(st, "invalid termination wrapper value");
-        return false;
+        return TerminationKind::None;
     };
     if w.vs < 0 || w.vs >= size(arena) || !(get(arena, w.vs) is AstNode::Validations) || !((get(arena, w.vs) as AstNode::Validations).value is AstValidations::End) {
         d = ceFail(st, "invalid termination wrapper validations");
-        return false;
+        return TerminationKind::None;
     };
     if w.xs < 0 || w.xs >= size(arena) || !(get(arena, w.xs) is AstNode::Statements) || !((get(arena, w.xs) as AstNode::Statements).value is AstStatements::End) {
         d = ceFail(st, "invalid termination wrapper body");
-        return false;
+        return TerminationKind::None;
     };
-    res = ceStrictSourceTerm(st, arena, w.t);
-    if !(*st).ok { return false; };
-    if !res { d = ceFail(st, "termination payload missing MayDiverge"); return false; };
-    return true;
+    res = ceStrictSourceTermKind(st, arena, w.t);
+    if !(*st).ok { return TerminationKind::None; };
+    if res is TerminationKind::None { d = ceFail(st, "termination payload missing termination mode"); return TerminationKind::None; };
+    return res;
 };
 
-fn strictTerminationPayload(arena: &List<AstNode>, termNode: Int) -> Result<Bool, String> ~ {
+fn strictTerminationPayloadKind(arena: &List<AstNode>, termNode: Int) -> Result<TerminationKind, String> ~ {
     st = ContractErr { ok: true, error: String::new() };
-    v = ceStrictTermPayload(&mut st, arena, termNode);
+    v = ceStrictTermPayloadKind(&mut st, arena, termNode);
     if !st.ok { return Result::Err { error: st.error }; };
     return Result::Ok { value: v };
+};
+
+fn ceStrictArgListMax(st: &mut ContractErr, arena: &List<AstNode>, root: Int, expectProof: Bool, maxArgs: Int) -> List<Int> writes(st) ~ {
+    out = [];
+    if !(*st).ok { return out; };
+    id = root;
+    let seen: HashSet<Int> = HashSet::new();
+    while id >= 0 && id < size(arena) ~ {
+        if !seen.insert(id) { d = ceFail(st, "cyclic argument chain in contract"); return out; };
+        node = get(arena, id);
+        head = 0 - 1;
+        tail = 0 - 1;
+        if expectProof {
+            if !(node is AstNode::Proofs) { d = ceFail(st, "expected AstProofs argument list"); return out; };
+            xs = (node as AstNode::Proofs).value;
+            if xs is AstProofs::End { return out; };
+            cell = xs as AstProofs::Cons;
+            head = cell.head;
+            tail = cell.tail;
+            if head < 0 || head >= size(arena) || !(get(arena, head) is AstNode::Proof) {
+                d = ceFail(st, "expected AstProof argument element");
+                return out;
+            };
+        } else {
+            if !(node is AstNode::Expressions) { d = ceFail(st, "expected AstExpressions argument list"); return out; };
+            xs = (node as AstNode::Expressions).value;
+            if xs is AstExpressions::End { return out; };
+            cell = xs as AstExpressions::Cons;
+            head = cell.head;
+            tail = cell.tail;
+            if head < 0 || head >= size(arena) || !(get(arena, head) is AstNode::Expression) {
+                d = ceFail(st, "expected AstExpression argument element");
+                return out;
+            };
+        };
+        if size(&out) >= maxArgs { d = ceFail(st, "unsupported contract builtin arity"); return out; };
+        out.push(head);
+        id = tail;
+    };
+    d = ceFail(st, "unterminated or out-of-range argument chain in contract");
+    return out;
+};
+
+struct DirectProofRefs {
+    pub helperCalls: List<String>,
+    pub ruleCalls: List<String>
+};
+
+fn ceCollectTermProofRefs(
+    st: &mut ContractErr,
+    arena: &List<AstNode>,
+    id: Int,
+    expectProof: Bool,
+    bound: &HashSet<String>,
+    visiting: &mut HashSet<Int>,
+    seenHelper: &mut HashSet<String>,
+    helperOut: &mut List<String>,
+    depth: Int
+) -> Int writes(st, visiting, seenHelper, helperOut) ~ {
+    if !(*st).ok { return 0; };
+    if depth > maxContractDepth() { return ceFail(st, "contract term depth exceeds limit"); };
+    if id < 0 || id >= size(arena) { return ceFail(st, "contract term index out of range"); };
+    if visiting.contains(&id) { return ceFail(st, "cyclic contract term"); };
+    visiting.insert(id);
+    node = get(arena, id);
+    if expectProof {
+        if !(node is AstNode::Proof) { d = ceFail(st, "expected AstProof term"); }
+        else {
+            pv = (node as AstNode::Proof).value;
+            if pv is AstProof::FApp {
+                fa = pv as AstProof::FApp;
+                if fa.f < 0 || fa.f >= size(arena) || !(get(arena, fa.f) is AstNode::Proof) {
+                    d = ceFail(st, "unsupported proof call head");
+                } else {
+                    hpv = (get(arena, fa.f) as AstNode::Proof).value;
+                    if hpv is AstProof::ATerm {
+                        nm = ceStrictName(st, arena, (hpv as AstProof::ATerm).n);
+                        if (*st).ok {
+                            if HashSet::contains(bound, &nm) { d = ceFail(st, "first-class callable invocation in contract is out of Phase 1 scope"); }
+                            else if nm.eqStr("get") { d = ceFail(st, "partial list/array indexing in contracts is deferred"); }
+                            else if seenHelper.insert(clone(nm)) { helperOut.push(nm); };
+                        };
+                    } else if !(hpv is AstProof::CTerm) {
+                        d = ceFail(st, "unsupported proof call head");
+                    };
+                };
+                if (*st).ok {
+                    args = ceStrictArgListMax(st, arena, fa.xs, true, 32);
+                    for argId in &args {
+                        if (*st).ok {
+                            dA = ceCollectTermProofRefs(st, arena, argId, true, bound, visiting, seenHelper, helperOut, depth +| 1);
+                        };
+                    };
+                };
+            } else if pv is AstProof::TupleIndex {
+                dT = ceCollectTermProofRefs(st, arena, (pv as AstProof::TupleIndex).target, true, bound, visiting, seenHelper, helperOut, depth +| 1);
+            };
+        };
+    } else {
+        if !(node is AstNode::Expression) { d = ceFail(st, "expected AstExpression term"); }
+        else {
+            ev = (node as AstNode::Expression).value;
+            if ev is AstExpression::F {
+                fc = ev as AstExpression::F;
+                if fc.f < 0 || fc.f >= size(arena) || !(get(arena, fc.f) is AstNode::Expression) {
+                    d = ceFail(st, "unsupported expression call head");
+                } else {
+                    hev = (get(arena, fc.f) as AstNode::Expression).value;
+                    if hev is AstExpression::Var {
+                        nm = ceStrictName(st, arena, (hev as AstExpression::Var).n);
+                        if (*st).ok {
+                            if HashSet::contains(bound, &nm) { d = ceFail(st, "first-class callable invocation in contract is out of Phase 1 scope"); }
+                            else if nm.eqStr("get") { d = ceFail(st, "partial list/array indexing in contracts is deferred"); }
+                            else if seenHelper.insert(clone(nm)) { helperOut.push(nm); };
+                        };
+                    } else if !(hev is AstExpression::Val) {
+                        d = ceFail(st, "unsupported expression call head");
+                    };
+                };
+                if (*st).ok {
+                    args = ceStrictArgListMax(st, arena, fc.xs, false, 32);
+                    for argId in &args {
+                        if (*st).ok {
+                            dA = ceCollectTermProofRefs(st, arena, argId, false, bound, visiting, seenHelper, helperOut, depth +| 1);
+                        };
+                    };
+                };
+            } else if ev is AstExpression::TupleIndex {
+                dT = ceCollectTermProofRefs(st, arena, (ev as AstExpression::TupleIndex).target, false, bound, visiting, seenHelper, helperOut, depth +| 1);
+            };
+        };
+    };
+    visiting.remove(&id);
+    return 0;
+};
+
+fn collectDirectProofRefs(
+    arena: &List<AstNode>,
+    clauses: &List<Int>,
+    boundParams: &HashSet<String>,
+    allowAssume: Bool
+) -> Result<DirectProofRefs, String> ~ {
+    st = ContractErr { ok: true, error: String::new() };
+    let bound = clone(*boundParams);
+    let seenHelper: HashSet<String> = HashSet::new();
+    let helperOut: List<String> = [];
+    let seenRule: HashSet<String> = HashSet::new();
+    let ruleOut: List<String> = [];
+    let visiting: HashSet<Int> = HashSet::new();
+    for cid in clauses {
+        if st.ok {
+            if cid < 0 || cid >= size(arena) || !(get(arena, cid) is AstNode::Validation) {
+                d = ceFail(&mut st, "invalid contract clause node");
+            } else {
+                v = (get(arena, cid) as AstNode::Validation).value;
+                if v is AstValidation::AssignProofVar {
+                    def = v as AstValidation::AssignProofVar;
+                    dR = ceCollectTermProofRefs(&mut st, arena, def.e, false, &bound, &mut visiting, &mut seenHelper, &mut helperOut, 0);
+                    nm = ceStrictName(&mut st, arena, def.n);
+                    if st.ok { bound.insert(nm); };
+                } else if v is AstValidation::ProofAssert {
+                    dR = ceCollectTermProofRefs(&mut st, arena, (v as AstValidation::ProofAssert).p, true, &bound, &mut visiting, &mut seenHelper, &mut helperOut, 0);
+                } else if allowAssume && (v is AstValidation::Assume) {
+                    dR = ceCollectTermProofRefs(&mut st, arena, (v as AstValidation::Assume).p, true, &bound, &mut visiting, &mut seenHelper, &mut helperOut, 0);
+                } else if v is AstValidation::Rewrite {
+                    rid = (v as AstValidation::Rewrite).r;
+                    if rid < 0 || rid >= size(arena) || !(get(arena, rid) is AstNode::Rule) {
+                        d = ceFail(&mut st, "invalid rewrite rule node");
+                    } else {
+                        rv = (get(arena, rid) as AstNode::Rule).value;
+                        if rv is AstRule::Refl {
+                            dR = ceCollectTermProofRefs(&mut st, arena, (rv as AstRule::Refl).p, true, &bound, &mut visiting, &mut seenHelper, &mut helperOut, 0);
+                        } else if rv is AstRule::CheckGtZero {
+                            dR = ceCollectTermProofRefs(&mut st, arena, (rv as AstRule::CheckGtZero).p, true, &bound, &mut visiting, &mut seenHelper, &mut helperOut, 0);
+                        } else if rv is AstRule::CheckRel {
+                            dR = ceCollectTermProofRefs(&mut st, arena, (rv as AstRule::CheckRel).p, true, &bound, &mut visiting, &mut seenHelper, &mut helperOut, 0);
+                        } else if rv is AstRule::UserRewrite {
+                            ur = rv as AstRule::UserRewrite;
+                            rName = ceStrictName(&mut st, arena, ur.n);
+                            if st.ok && seenRule.insert(clone(rName)) { ruleOut.push(rName); };
+                            args = ceStrictArgListMax(&mut st, arena, ur.xs, true, 32);
+                            for argId in &args {
+                                if st.ok {
+                                    dR = ceCollectTermProofRefs(&mut st, arena, argId, true, &bound, &mut visiting, &mut seenHelper, &mut helperOut, 0);
+                                };
+                            };
+                        };
+                    };
+                } else {
+                    d = ceFail(&mut st, "unsupported contract clause kind");
+                };
+            };
+        };
+    };
+    if !st.ok { return Result::Err { error: st.error }; };
+    return Result::Ok { value: DirectProofRefs { helperCalls: helperOut, ruleCalls: ruleOut } };
+};
+
+fn collectExprProofRefs(
+    arena: &List<AstNode>,
+    exprId: Int,
+    boundParams: &HashSet<String>
+) -> Result<DirectProofRefs, String> ~ {
+    st = ContractErr { ok: true, error: String::new() };
+    let seenHelper: HashSet<String> = HashSet::new();
+    let helperOut: List<String> = [];
+    let visiting: HashSet<Int> = HashSet::new();
+    dR = ceCollectTermProofRefs(&mut st, arena, exprId, false, boundParams, &mut visiting, &mut seenHelper, &mut helperOut, 0);
+    if !st.ok { return Result::Err { error: st.error }; };
+    return Result::Ok { value: DirectProofRefs { helperCalls: helperOut, ruleCalls: [] } };
 };

@@ -4,7 +4,14 @@ import std::map::map { HashMap };
 import std::set::set { HashSet };
 import std::sync::parallel { parallel };
 
-import data::ast::ast { AstNode, AstExpression, AstProof };
+import data::ast::ast {
+    AstNode,
+    AstExpression,
+    AstOptTermination,
+    AstProof,
+    AstStatement,
+    AstTermination
+};
 import data::codec::codec { Token, closureModeConsumes, quoteName };
 import data::defs::defs {
     DefEntry,
@@ -28,7 +35,7 @@ import data::validator::validator {
     emptyValidatorContext
 };
 
-import mir::abi::selected { validSelectedBinding };
+import mir::abi::selected { ProofClosureHelper, ProofClosureInvariant, validSelectedBinding };
 import mir::analysis::fninfo {
     FnInfo,
     FnTable,
@@ -48,7 +55,11 @@ import mir::analysis::fninfo {
     isModelSliceNameStr,
     ownSplitEnv,
     parseFnInfo,
+    proofEnvBindingsToEntries,
+    proofHelperToFnInfo,
     protocolStorageOf,
+    selectedBindingToFnInfo,
+    sourceSuffix,
     SplitEnv,
     isFnConstTokens,
     splitEnvOf
@@ -100,10 +111,13 @@ import mir::encode::contracts {
     RuleState,
     certifyAcyclicRuleAcceptance,
     checkRulesAcyclicity,
+    collectAxiomClauseRefs,
     collectRules,
     contractClauses,
     genericClauses,
     hasDistinctNames,
+    isAxiomBuiltinName,
+    isAxiomKeywordName,
     ruleCycleName
 };
 import mir::encode::loops { mayDivergeFn };
@@ -142,8 +156,10 @@ import mir::encode::wire {
     serializeFunction,
     validatorSymbol
 };
+import mir::full::equality { sameAst };
 import mir::full::full { FullProgram };
-import mir::full::records { EnvEntry, beforeText, envEnd, nodeRef };
+import mir::full::records { EnvEntry, beforeText, envEnd, envEntries, nodeRef };
+import mir::full::selected { sameProofClosureHelper, sameProofClosureInvariant };
 import mir::full::tokens {
     argEnd,
     intToken,
@@ -164,6 +180,8 @@ import mir::full::tokens {
 };
 import mir::instances::names { instanceNameAt };
 import mir::pack::proofs { ghostValidationAt };
+import mir::reachability::prune { exprRefs };
+import mir::validationmono::mono { eraseRegionTokens };
 
 // Program-level proof MIR encoder matching SelfHostedMir.encodeMono / encodePrepared and obligationNotePrepared.
 
@@ -2559,7 +2577,16 @@ fn applyPhysicalOverlay(prog: &FullProgram, penv: &mut ProgramEnv) -> Bool
 ~ {
     rawPhysInvs = buildInvariantsMap(prog);
     if !rawPhysInvs.ok { return false; };
-    canonInvs = addCanonicalModelInvariants(&(*penv).baseArena, [], &(*penv).storage, rawPhysInvs.clauses);
+    physBaseInvs = rawPhysInvs.clauses;
+    let emptyExtraP: List<AstNode> = [];
+    for sel in &prog.selected {
+        for inv in &sel.closure.invariants {
+            cls = contractClauses(&prog.arena, &emptyExtraP, inv.invariantNode);
+            if !cls.ok { return false; };
+            physBaseInvs.insert(clone(inv.structName), cls.items);
+        };
+    };
+    canonInvs = addCanonicalModelInvariants(&(*penv).baseArena, [], &(*penv).storage, physBaseInvs);
     arena = mem::replace(&mut (*penv).baseArena, []);
     for node in &canonInvs.extra { arena.push(clone(node)); };
     (*penv).baseArena = arena;
@@ -2665,6 +2692,209 @@ fn encodeProgramEntries(
     return finishProgramEntries(&mut penv, ruleNames, false, orderedEntries, mainEntry);
 };
 
+fn sameTokenSliceEnc(a: &List<Token>, b: &List<Token>) -> Bool ~ {
+    na = eraseRegionTokens(a);
+    nb = eraseRegionTokens(b);
+    if size(&na) != size(&nb) { return false; };
+    for i in 0..size(&na) {
+        if i < size(&na) && i < size(&nb) {
+            if get(&na, i).text != get(&nb, i).text || get(&na, i).quoted != get(&nb, i).quoted { return false; };
+        };
+    };
+    return true;
+};
+fn fnParamBindingPairs(info: &FnInfo) -> HashMap<String, Int> ~ {
+    let localToSlot: HashMap<Int, Int> = HashMap::new();
+    for i in 0..size(&info.params) {
+        localToSlot.insert(get(&info.params, i), i);
+    };
+    let out: HashMap<String, Int> = HashMap::new();
+    for e in &info.env.own {
+        if wordIs(&e.value, 0, "copy") {
+            locOpt = integerAt(&e.value, 1);
+            if locOpt is Option::Some {
+                slot = localToSlot.lookup((locOpt as Option::Some).value, 0 - 1);
+                if slot >= 0 { out.insertIfAbsent(clone(e.name), slot); };
+            };
+        };
+    };
+    return out;
+};
+fn sameParamBindingMaps(a: &HashMap<String, Int>, b: &HashMap<String, Int>) -> Bool ~ {
+    if a.size() != b.size() { return false; };
+    let ks = a.keys();
+    for k in &ks {
+        ia = a.lookupIndex(k);
+        ib = b.lookupIndex(k);
+        if ia < 0 || ib < 0 || *a.valueRefAt(ia) != *b.valueRefAt(ib) { return false; };
+    };
+    return true;
+};
+fn unwrapTerminationExprId(arena: &List<AstNode>, nodeId: Int) -> Int ~ {
+    cur = nodeId;
+    if cur >= 0 && cur < size(arena) {
+        nd = get(arena, cur);
+        if nd is AstNode::Statement && (nd as AstNode::Statement).value is AstStatement::While {
+            cur = ((nd as AstNode::Statement).value as AstStatement::While).t;
+        };
+    };
+    if cur >= 0 && cur < size(arena) {
+        nd = get(arena, cur);
+        if nd is AstNode::OptTermination && (nd as AstNode::OptTermination).value is AstOptTermination::SomeTermination {
+            cur = ((nd as AstNode::OptTermination).value as AstOptTermination::SomeTermination).t;
+        };
+    };
+    if cur >= 0 && cur < size(arena) {
+        nd = get(arena, cur);
+        if nd is AstNode::Termination {
+            tv = (nd as AstNode::Termination).value;
+            if tv is AstTermination::Shrinks { return (tv as AstTermination::Shrinks).e; };
+            if tv is AstTermination::Counting { return (tv as AstTermination::Counting).e; };
+            if tv is AstTermination::Parts { return (tv as AstTermination::Parts).e; };
+            if tv is AstTermination::Recursing { return (tv as AstTermination::Recursing).t; };
+        };
+    };
+    return cur;
+};
+fn resolveFnEffectiveRefTargets(
+    prog: &FullProgram,
+    info: &FnInfo,
+    paramNames: &HashMap<String, Int>
+) -> HashMap<String, String> ~ {
+    let bound: HashSet<String> = HashSet::new();
+    let pks = paramNames.keys();
+    for pn in &pks { bound.insert(clone(pn)); };
+    let refSet: HashSet<String> = HashSet::new();
+    let refNames: List<String> = [];
+    let emptyExtra: List<AstNode> = [];
+    reqCl = contractClauses(&prog.arena, &emptyExtra, info.requiresNode);
+    if reqCl.ok {
+        dR = collectAxiomClauseRefs(&prog.arena, &reqCl.items, &mut bound, &mut refSet, &mut refNames);
+    };
+    ensCl = contractClauses(&prog.arena, &emptyExtra, info.ensuresNode);
+    if ensCl.ok {
+        dE = collectAxiomClauseRefs(&prog.arena, &ensCl.items, &mut bound, &mut refSet, &mut refNames);
+    };
+    if info.hasTerm && info.termNode >= 0 {
+        termExpr = unwrapTerminationExprId(&prog.arena, info.termNode);
+        trs = exprRefs(&prog.arena, termExpr);
+        for tr in &trs {
+            if !paramNames.contains(tr) && !isAxiomKeywordName(tr) && refSet.insert(clone(tr)) { refNames.push(clone(tr)); };
+        };
+    };
+    let out: HashMap<String, String> = HashMap::new();
+    if size(&refNames) = 0 { return out; };
+
+    let exact: HashMap<String, String> = HashMap::new();
+    let ambig: HashSet<String> = HashSet::new();
+    let ownShadow: HashSet<String> = HashSet::new();
+    for e in &info.env.own {
+        ownShadow.insert(clone(e.name));
+        if isFnConstTokens(&e.value) && size(&e.value) > 2 {
+            tgt = textAt(&e.value, 2);
+            ei = exact.lookupIndex(&e.name);
+            if ei >= 0 {
+                if *exact.valueRefAt(ei) != tgt { ambig.insert(clone(e.name)); };
+            } else {
+                exact.insert(clone(e.name), tgt);
+            };
+        };
+    };
+    if info.env.sharedIdx >= 0 && info.env.sharedIdx < size(&prog.shared) {
+        for e in envEntries(&get(prog.shared, info.env.sharedIdx), 0) {
+            if !ownShadow.contains(&e.name) && isFnConstTokens(&e.value) && size(&e.value) > 2 {
+                tgt = textAt(&e.value, 2);
+                ei = exact.lookupIndex(&e.name);
+                if ei >= 0 {
+                    if *exact.valueRefAt(ei) != tgt { ambig.insert(clone(e.name)); };
+                } else {
+                    exact.insert(clone(e.name), tgt);
+                };
+            };
+        };
+    };
+    let sufMap: HashMap<String, String> = HashMap::new();
+    let sufAmbig: HashSet<String> = HashSet::new();
+    let eks = exact.keys();
+    for k in &eks {
+        isAngle = size(&k.bytes) > 0 && get(&k.bytes, 0) = toByte(60);
+        if !ambig.contains(k) && !isAngle {
+            ei = exact.lookupIndex(k);
+            if ei >= 0 && ei < exact.size() {
+                tgt = clone(*exact.valueRefAt(ei));
+                suf = sourceSuffix(k);
+                if size(&suf.bytes) > 0 {
+                    si = sufMap.lookupIndex(&suf);
+                    if si >= 0 {
+                        if *sufMap.valueRefAt(si) != tgt { sufAmbig.insert(suf); };
+                    } else {
+                        sufMap.insert(suf, tgt);
+                    };
+                };
+            };
+        };
+    };
+    for sp in &refNames {
+        if ambig.contains(sp) {
+            out.insert(clone(sp), String::fromStr("<ambiguous>"));
+        } else {
+            ei = exact.lookupIndex(sp);
+            if ei >= 0 && ei < exact.size() {
+                out.insert(clone(sp), clone(*exact.valueRefAt(ei)));
+            } else if !isAxiomBuiltinName(sp) && !sp.contains("$") && !sp.contains("::") {
+                if sufAmbig.contains(sp) {
+                    out.insert(clone(sp), String::fromStr("<ambiguous>"));
+                } else {
+                    si = sufMap.lookupIndex(sp);
+                    if si >= 0 && si < sufMap.size() {
+                        out.insert(clone(sp), clone(*sufMap.valueRefAt(si)));
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
+fn sameStringMaps(a: &HashMap<String, String>, b: &HashMap<String, String>) -> Bool ~ {
+    if a.size() != b.size() { return false; };
+    let ks = a.keys();
+    for k in &ks {
+        ia = a.lookupIndex(k);
+        ib = b.lookupIndex(k);
+        if ia < 0 || ib < 0 || *a.valueRefAt(ia) != *b.valueRefAt(ib) { return false; };
+    };
+    return true;
+};
+fn sameFnInfoSpec(prog: &FullProgram, a: &FnInfo, b: &FnInfo) -> Bool ~ {
+    if size(&a.params) != size(&b.params) || a.hasReturn != b.hasReturn || a.hasTerm != b.hasTerm { return false; };
+    if size(&a.mutBorrowed) != size(&b.mutBorrowed) || size(&a.borrowed) != size(&b.borrowed) || size(&a.fromLocals) != size(&b.fromLocals) { return false; };
+    if !sameTokenSliceEnc(&a.retType, &b.retType) { return false; };
+    if a.specWrites != b.specWrites || a.specMutParams != b.specMutParams || a.specFrom != b.specFrom { return false; };
+    for i in 0..size(&a.params) {
+        if i < size(&a.params) && i < size(&b.params) {
+            la = get(&a.params, i);
+            lb = get(&b.params, i);
+            if intListHas(&a.borrowed, la) != intListHas(&b.borrowed, lb) { return false; };
+            if intListHas(&a.mutBorrowed, la) != intListHas(&b.mutBorrowed, lb) { return false; };
+            if intListHas(&a.fromLocals, la) != intListHas(&b.fromLocals, lb) { return false; };
+            ia = a.locals.lookupIndex(&la);
+            ib = b.locals.lookupIndex(&lb);
+            if ia < 0 || ia >= a.locals.size() || ib < 0 || ib >= b.locals.size() { return false; };
+            if !sameTokenSliceEnc(&(*a.locals.valueRefAt(ia)).ty, &(*b.locals.valueRefAt(ib)).ty) { return false; };
+        };
+    };
+    pBindA = fnParamBindingPairs(a);
+    pBindB = fnParamBindingPairs(b);
+    if !sameParamBindingMaps(&pBindA, &pBindB) { return false; };
+    if !sameAst(&prog.arena, a.requiresNode, &prog.arena, b.requiresNode) { return false; };
+    if !sameAst(&prog.arena, a.ensuresNode, &prog.arena, b.ensuresNode) { return false; };
+    if a.hasTerm && !sameAst(&prog.arena, a.termNode, &prog.arena, b.termNode) { return false; };
+    effA = resolveFnEffectiveRefTargets(prog, a, &pBindA);
+    effB = resolveFnEffectiveRefTargets(prog, b, &pBindB);
+    if !sameStringMaps(&effA, &effB) { return false; };
+    return true;
+};
+
 fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> CoreProgramEncoding
     [{}]
     [{
@@ -2680,15 +2910,80 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
     mainInfo = parseFnInfo(&prog.entry);
     ownedFns = buildFnTable(&prog.functions);
     let selectedNames: HashSet<String> = HashSet::new();
+    let seenHelperSel: HashMap<String, Int> = HashMap::new();
+    let seenHelperIdx: HashMap<String, Int> = HashMap::new();
+    let seenInvSel: HashMap<String, Int> = HashMap::new();
+    let seenInvIdx: HashMap<String, Int> = HashMap::new();
+    let selectedInvEnvs: HashMap<String, List<EnvEntry>> = HashMap::new();
+    let selectedInvClauses: HashMap<String, List<Int>> = HashMap::new();
+    let emptyExtraSel: List<AstNode> = [];
     arenaLen = size(&prog.arena);
-    for sel in &prog.selected {
+    let selectedByDecl: HashMap<String, Int> = HashMap::new();
+    for si in 0..size(&prog.selected) {
+        sel = &get(prog.selected, si);
         if !validSelectedBinding(sel, arenaLen) {
-            return coreError("a malformed selected import: ".concatString(&sel.declaration));
+            return coreError("a malformed selected import: ".concatString(&(*sel).declaration));
         };
-        if selectedNames.contains(&sel.declaration) || fnTableContains(&ownedFns, &sel.declaration) {
-            return coreError("a conflicting selected import: ".concatString(&sel.declaration));
+        if selectedNames.contains(&(*sel).declaration) || fnTableContains(&ownedFns, &(*sel).declaration) {
+            return coreError("a conflicting selected import: ".concatString(&(*sel).declaration));
         };
-        selectedNames.insertBorrowed(&sel.declaration);
+        selectedNames.insertBorrowed(&(*sel).declaration);
+        selectedByDecl.insert(clone((*sel).declaration), si);
+    };
+    for si in 0..size(&prog.selected) {
+        sel = &get(prog.selected, si);
+        for hi in 0..size(&(*sel).closure.helpers) {
+            h = &get((*sel).closure.helpers, hi);
+            hInfo = proofHelperToFnInfo(h);
+            if fnTableContains(&ownedFns, &(*h).declaration) {
+                oIdx = fnTableIndex(&ownedFns, &(*h).declaration);
+                if oIdx < 0 || oIdx >= size(&ownedFns.items) || !sameFnInfoSpec(prog, &get(ownedFns.items, oIdx), &hInfo) {
+                    return coreError("a conflicting proof closure helper: ".concatString(&(*h).declaration));
+                };
+            };
+            sIdx = selectedByDecl.lookup(&(*h).declaration, 0 - 1);
+            if sIdx >= 0 && sIdx < size(&prog.selected) {
+                sInfo = selectedBindingToFnInfo(&get(prog.selected, sIdx));
+                if !sameFnInfoSpec(prog, &sInfo, &hInfo) {
+                    return coreError("a conflicting proof closure helper: ".concatString(&(*h).declaration));
+                };
+            };
+            prevSel = seenHelperSel.lookup(&(*h).declaration, 0 - 1);
+            prevHi = seenHelperIdx.lookup(&(*h).declaration, 0 - 1);
+            if prevSel >= 0 && prevSel < size(&prog.selected) {
+                prevS = &get(prog.selected, prevSel);
+                if prevHi >= 0 && prevHi < size(&(*prevS).closure.helpers) {
+                    if !sameProofClosureHelper(&get((*prevS).closure.helpers, prevHi), &prog.arena, h, &prog.arena) {
+                        return coreError("a conflicting proof closure helper: ".concatString(&(*h).declaration));
+                    };
+                };
+            } else {
+                seenHelperSel.insert(clone((*h).declaration), si);
+                seenHelperIdx.insert(clone((*h).declaration), hi);
+            };
+        };
+        for ii in 0..size(&(*sel).closure.invariants) {
+            inv = &get((*sel).closure.invariants, ii);
+            prevSel = seenInvSel.lookup(&(*inv).structName, 0 - 1);
+            prevIi = seenInvIdx.lookup(&(*inv).structName, 0 - 1);
+            if prevSel >= 0 && prevSel < size(&prog.selected) {
+                prevS = &get(prog.selected, prevSel);
+                if prevIi >= 0 && prevIi < size(&(*prevS).closure.invariants) {
+                    if !sameProofClosureInvariant(&get((*prevS).closure.invariants, prevIi), &prog.arena, inv, &prog.arena) {
+                        return coreError("a conflicting proof closure invariant: ".concatString(&(*inv).structName));
+                    };
+                };
+            } else {
+                cls = contractClauses(&prog.arena, &emptyExtraSel, (*inv).invariantNode);
+                if !cls.ok {
+                    return coreError("a malformed proof closure invariant: ".concatString(&(*inv).structName));
+                };
+                seenInvSel.insert(clone((*inv).structName), si);
+                seenInvIdx.insert(clone((*inv).structName), ii);
+                selectedInvClauses.insert(clone((*inv).structName), cls.items);
+                selectedInvEnvs.insert(clone((*inv).structName), proofEnvBindingsToEntries(&(*inv).env));
+            };
+        };
     };
     checkToImpl = defImplNameForCheckNameMap(&prog.defs);
     mcheck = validateProgramModels(prog, &storage, &checkToImpl, &ownedFns);
@@ -2900,10 +3195,33 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
 
     penvArena = baseArena;
     penvInvs = invs.clauses;
+    for row in selectedInvClauses.entries() {
+        prevIdx = penvInvs.lookupIndex(&row.key);
+        if prevIdx >= 0 {
+            prevCls = penvInvs.valueRefAt(prevIdx);
+            if size(prevCls) != size(&row.value) {
+                return coreError("a conflicting proof closure invariant: ".concatString(&row.key));
+            };
+            for ci in 0..size(&row.value) {
+                if !sameAst(&prog.arena, get(*prevCls, ci), &prog.arena, get(&row.value, ci)) {
+                    return coreError("a conflicting proof closure invariant: ".concatString(&row.key));
+                };
+            };
+        };
+        penvInvs.insert(clone(row.key), clone(row.value));
+    };
     if physical {
         canonInvs0 = addCanonicalModelInvariants(&penvArena, [], &storage, penvInvs);
         for node in &canonInvs0.extra { penvArena.push(clone(node)); };
         penvInvs = canonInvs0.invariants;
+    };
+
+    let ownRuleNames: List<String> = [];
+    for rn in &ruleDeps.names {
+        rIdx = registry.rules.lookupIndex(rn);
+        if rIdx >= 0 && !(*registry.rules.valueRefAt(rIdx)).fromSelected {
+            ownRuleNames.push(clone(rn));
+        };
     };
 
     instTargets = buildInstanceTargets(prog);
@@ -2922,6 +3240,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         storage: storage,
         table: table,
         invariants: penvInvs,
+        invariantEnvs: selectedInvEnvs,
         checkToImpl: checkToImpl,
         stubBlankets: stubBlankets,
         genericStructParams: genStructParams,
@@ -2929,7 +3248,7 @@ fn encodeProgramCore(prog: &FullProgram, physical: Bool, keepNotes: Bool) -> Cor
         ghostFns: ghostFnSet
     };
 
-    return encodeProgramEntries(prog, penv, &modelClosure, physical, keepNotes, &mainInfo, &witnesses, &ruleDeps.names);
+    return encodeProgramEntries(prog, penv, &modelClosure, physical, keepNotes, &mainInfo, &witnesses, &ownRuleNames);
 };
 fn finalizeProgramEncoding(res: CoreProgramEncoding) -> ProgramEncoding
     [{

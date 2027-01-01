@@ -7,16 +7,16 @@ import data::arena::arena { remapNode };
 import data::ast::ast { AstNode, AstProgram, AstValidation };
 import data::defs::defs { DefEntry };
 import mir::abi::nativecalls { NativeMode };
-import mir::abi::selected { SelectedBinding, SelectedParam };
+import mir::abi::selected { SelectedBinding, SelectedParam, emptyProofClosure };
 import mir::encode::nativeabi {
     checkNativeCallerContractEncoding,
     checkNativeContractEncodingWithExpected,
-    checkNativeProviderContractEncoding
+    checkNativeProviderContractEncoding,
+    checkSelectedContractEncodingWithExpected
 };
 import mir::encode::nativecontract {
     CheckedContractData,
     checkedContractDataSelected,
-    preflightAndSerializeClauses,
     projectNativeShapeAndSupportSelected,
     verifySelectedExportAndEncode
 };
@@ -132,10 +132,11 @@ fn checkedDigest(c: &CheckedInterface) -> Result<String, String> ~ {
     dataRes = checkedContractDataSelected(&c.arena, &sb);
     if dataRes is Result::Err { return Result::Err { error: (dataRes as Result::Err).error }; };
     data = (dataRes as Result::Ok).value;
-    encRes = checkNativeContractEncodingWithExpected(&c.arena, &sb.params, sb.requiresNode, sb.ensuresNode, &data.reqDefs, &data.ensDefs);
+    encRes = checkSelectedContractEncodingWithExpected(&c.arena, &sb, &data.reqDefs, &data.ensDefs);
     if encRes is Result::Err { return Result::Err { error: (encRes as Result::Err).error }; };
     full = data.headerBytes;
-    d = full.pushStr(&data.contractBytes);
+    d1 = full.pushStr(&data.contractBytes);
+    d2 = full.pushStr(&data.closureBytes);
     digest = sha256String(&full);
     if size(&digest.bytes) != 64 { return verifyErr("could not hash checked interface"); };
     return Result::Ok { value: digest };
@@ -149,7 +150,7 @@ fn checkedFingerprint(c: &CheckedInterface) -> Option<String> ~ {
 
 fn verifySourceEntryCorrespondence(source: &AstProgram, d: &DefEntry, checked: &CheckedInterface) -> Result<(), String> ~ {
     st = ContractErr { ok: true, error: String::new() };
-    vsh = VerifiedSourceHeaderOut { srcParams: [], srcInsNode: -1, srcOutsNode: -1 };
+    vsh = VerifiedSourceHeaderOut { srcParams: [], srcInsNode: -1, srcOutsNode: -1, srcTermNode: -1 };
     dv = verifySourceHeaderSt(&mut st, source, d, checked, &mut vsh);
     if !st.ok { return Result::Err { error: st.error }; };
     sb = toSelectedBinding(checked);
@@ -171,9 +172,10 @@ fn verifySourceEntryCorrespondence(source: &AstProgram, d: &DefEntry, checked: &
         bindings: [],
         requiresNode: base +| vsh.srcInsNode,
         ensuresNode: base +| vsh.srcOutsNode,
-        terminationNode: 0 - 1,
+        terminationNode: if vsh.srcTermNode >= 0 { base +| vsh.srcTermNode } else { 0 - 1 },
         readsWorld: false,
-        readsInput: false
+        readsInput: false,
+        closure: emptyProofClosure()
     };
     sym = String::fromStr("check");
     rt = String::fromStr("0000000000000000000000000000000000000000000000000000000000000000");
@@ -182,21 +184,20 @@ fn verifySourceEntryCorrespondence(source: &AstProgram, d: &DefEntry, checked: &
     return Result::Ok { value: () };
 };
 
-fn projectNativeInterface(
-    input: &NativeProjectionUnit,
+fn finishProjectNativeInterface(
+    hdrOut: ProjectedHeaderOut,
     declaration: &String,
     symbol: &String,
     runtime: &String
 ) -> Result<ProjectedInterface, String> ~ {
-    hdrRes = projectNativeInterfaceHeaderBoxed(input, declaration, symbol, runtime);
-    if hdrRes is Result::Err { return Result::Err { error: (hdrRes as Result::Err).error }; };
     ProjectedHeaderOut {
         checked: checked,
         srcArena: srcArena,
         srcParams: srcParams,
         srcInsNode: srcInsNode,
-        srcOutsNode: srcOutsNode
-    } = Box::unbox((hdrRes as Result::Ok).value);
+        srcOutsNode: srcOutsNode,
+        srcTermNode: srcTermNode
+    } = hdrOut;
     sb = toSelectedBinding(&checked);
     arena = clone(checked.arena);
     base = size(&arena);
@@ -216,9 +217,10 @@ fn projectNativeInterface(
         bindings: [],
         requiresNode: base +| srcInsNode,
         ensuresNode: base +| srcOutsNode,
-        terminationNode: 0 - 1,
+        terminationNode: if srcTermNode >= 0 { base +| srcTermNode } else { 0 - 1 },
         readsWorld: false,
-        readsInput: false
+        readsInput: false,
+        closure: emptyProofClosure()
     };
     vRes = verifySelectedExportAndEncode(&arena, &sb, true, &srcSb, symbol, runtime);
     if vRes is Result::Err { return Result::Err { error: (vRes as Result::Err).error }; };
@@ -238,6 +240,17 @@ fn projectNativeInterface(
     };
     exp = ImportExpectation { declaration: clone(*declaration), contractFingerprint: cFp, nativeFingerprint: nFp };
     return Result::Ok { value: ProjectedInterface { checked: checked, native: native, expectation: exp } };
+};
+
+fn projectNativeInterface(
+    input: &NativeProjectionUnit,
+    declaration: &String,
+    symbol: &String,
+    runtime: &String
+) -> Result<ProjectedInterface, String> ~ {
+    hdrRes = projectNativeInterfaceHeaderBoxed(input, declaration, symbol, runtime);
+    if hdrRes is Result::Err { return Result::Err { error: (hdrRes as Result::Err).error }; };
+    return finishProjectNativeInterface(Box::unbox((hdrRes as Result::Ok).value), declaration, symbol, runtime);
 };
 
 fn parseAndVerifyCheckedExport(data: &String, expectedRuntimeSha: &String) -> Result<Box<LoadedNativeExport>, String> ~ {

@@ -25,6 +25,7 @@ import mir::analysis::fninfo {
     bindSplitLocal,
     isFnConstTokens,
     ownSeenBefore,
+    proofEnvBindingsToEntries,
     sourceSuffix
 };
 import mir::encode::lifetimes { parseLifetimeProofOp };
@@ -41,10 +42,20 @@ import mir::encode::wire {
     proofAssertId, scalarRelAssertInBase, scalarRelInBase, scalarRelOfAssertClause, scalarRelOfProof,
     splitAddName, splitAddPayload, splitNameValue, splitStatementAt, splitTermItems, splitTermView
 };
+import mir::full::equality { sameAst };
 import mir::full::full { FullFunction, FullProgram };
-import mir::full::records { splitNodeRef, EnvEntry, entryAt, envEnd, nodeRef, statementRef };
-import mir::full::tokens { integerAt, intToken, word, wordIs };
+import mir::full::records {
+    splitNodeRef,
+    EnvEntry,
+    entryAt,
+    envEnd,
+    envEntries,
+    nodeRef,
+    statementRef
+};
+import mir::full::tokens { integerAt, intToken, name, textAt, word, wordIs };
 import mir::pack::proofs { PackTerm };
+import mir::reachability::prune { exprRefs, validationRefs };
 
 struct RuleRegistry {
     pub ok: Bool,
@@ -234,7 +245,149 @@ fn contractClauses(base: &List<AstNode>, extra: &List<AstNode>, root: Int) -> Va
     };
     return ValidationsList { ok: false, items: [] };
 };
-fn collectRuleRow(arena: &List<AstNode>, row: &List<Token>, acc: RuleCollectAcc) -> RuleCollectAcc ~ {
+fn isAxiomBuiltinName(s: &String) -> Bool ~ {
+    return s.eqStr("size") || s.eqStr("get") || s.eqStr("toInt") || s.eqStr("toByte")
+        || s.eqStr("first") || s.eqStr("last") || s.eqStr("pop") || s.eqStr("push")
+        || s.eqStr("newArray") || s.eqStr("set");
+};
+fn isAxiomKeywordName(s: &String) -> Bool ~ {
+    return s.eqStr("true") || s.eqStr("false") || s.eqStr("return");
+};
+fn collectAxiomClauseRefs(
+    arena: &List<AstNode>,
+    clauses: &List<Int>,
+    bound: &mut HashSet<String>,
+    refSet: &mut HashSet<String>,
+    refNames: &mut List<String>
+) -> Int writes(bound, refSet, refNames) ~ {
+    for cid in clauses {
+        if cid >= 0 && cid < size(arena) {
+            nd = &get(*arena, cid);
+            if (*nd) is AstNode::Validation {
+                v = ((*nd) as AstNode::Validation).value;
+                if v is AstValidation::AssignProofVar {
+                    av = v as AstValidation::AssignProofVar;
+                    ers = exprRefs(arena, av.e);
+                    for r in &ers {
+                        if !bound.contains(r) && !isAxiomKeywordName(r) && refSet.insert(clone(r)) { refNames.push(clone(r)); };
+                    };
+                    bound.insert(nameValue(arena, av.n));
+                } else {
+                    vrs = validationRefs(arena, cid, true);
+                    for r in &vrs {
+                        if !bound.contains(r) && !isAxiomKeywordName(r) && refSet.insert(clone(r)) { refNames.push(clone(r)); };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+fn extractAxiomEffectiveEnv(
+    prog: &FullProgram,
+    row: &List<Token>,
+    ins: &List<Int>,
+    outs: &List<Int>,
+    params: &List<String>
+) -> List<EnvEntry> ~ {
+    let bound: HashSet<String> = HashSet::new();
+    for pn in params { bound.insert(clone(pn)); };
+    let refSet: HashSet<String> = HashSet::new();
+    let refNames: List<String> = [];
+    dIn = collectAxiomClauseRefs(&prog.arena, ins, &mut bound, &mut refSet, &mut refNames);
+    dOut = collectAxiomClauseRefs(&prog.arena, outs, &mut bound, &mut refSet, &mut refNames);
+    if size(&refNames) = 0 { return []; };
+
+    let exact: HashMap<String, String> = HashMap::new();
+    let ambig: HashSet<String> = HashSet::new();
+    let ownShadow: HashSet<String> = HashSet::new();
+    if size(row) >= 2 {
+        for e in envEntries(row, 2) {
+            ownShadow.insert(clone(e.name));
+            if isFnConstTokens(&e.value) && size(&e.value) > 2 {
+                tgt = textAt(&e.value, 2);
+                eIdx = exact.lookupIndex(&e.name);
+                if eIdx >= 0 && *exact.valueRefAt(eIdx) != tgt { ambig.insert(clone(e.name)); }
+                else { exact.insert(clone(e.name), tgt); };
+            };
+        };
+    };
+    if !wordIs(row, 2, "none") {
+        sidOpt = integerAt(row, 2);
+        if sidOpt is Option::Some {
+            sid = (sidOpt as Option::Some).value;
+            if sid >= 0 && sid < size(&prog.shared) {
+                for e in envEntries(&get(prog.shared, sid), 0) {
+                    if !ownShadow.contains(&e.name) && isFnConstTokens(&e.value) && size(&e.value) > 2 {
+                        tgt = textAt(&e.value, 2);
+                        eIdx = exact.lookupIndex(&e.name);
+                        if eIdx >= 0 && *exact.valueRefAt(eIdx) != tgt { ambig.insert(clone(e.name)); }
+                        else { exact.insert(clone(e.name), tgt); };
+                    };
+                };
+            };
+        };
+    };
+    let sufMap: HashMap<String, String> = HashMap::new();
+    let sufAmbig: HashSet<String> = HashSet::new();
+    let eKeys = exact.keys();
+    for k in &eKeys {
+        isAngle = size(&k.bytes) > 0 && get(&k.bytes, 0) = toByte(60);
+        if !ambig.contains(k) && !isAngle {
+            idx = exact.lookupIndex(k);
+            if idx >= 0 && idx < exact.size() {
+                tgt = clone(*exact.valueRefAt(idx));
+                suf = sourceSuffix(k);
+                if size(&suf.bytes) > 0 {
+                    sIdx = sufMap.lookupIndex(&suf);
+                    if sIdx >= 0 && sIdx < sufMap.size() {
+                        if *sufMap.valueRefAt(sIdx) != tgt { sufAmbig.insert(suf); };
+                    } else {
+                        sufMap.insert(suf, tgt);
+                    };
+                };
+            };
+        };
+    };
+    for fi in 0..size(&prog.functions) {
+        f = &get(prog.functions, fi);
+        if size(&(*f).header) > 1 {
+            fnm = textAt(&(*f).header, 1);
+            if !ownShadow.contains(&fnm) && !exact.contains(&fnm) {
+                exact.insert(clone(fnm), fnm);
+            };
+        };
+    };
+
+    dSort = sortStringsInPlace(&mut refNames);
+    let out: List<EnvEntry> = [];
+    for sp in &refNames {
+        resolved = String::new();
+        found = false;
+        if !ambig.contains(sp) {
+            idx = exact.lookupIndex(sp);
+            if idx >= 0 && idx < exact.size() {
+                resolved = clone(*exact.valueRefAt(idx));
+                found = true;
+            } else if !isAxiomBuiltinName(sp) && !sp.contains("$") && !sp.contains("::") && !sufAmbig.contains(sp) {
+                sIdx = sufMap.lookupIndex(sp);
+                if sIdx >= 0 && sIdx < sufMap.size() {
+                    resolved = clone(*sufMap.valueRefAt(sIdx));
+                    found = true;
+                };
+            };
+        };
+        if found {
+            out.push(EnvEntry {
+                name: clone(sp),
+                value: [word(String::fromStr("const")), word(String::fromStr("fn")), name(resolved)]
+            });
+        };
+    };
+    return out;
+};
+fn collectRuleRow(prog: &FullProgram, row: &List<Token>, selectedAxioms: &HashSet<String>, acc: RuleCollectAcc) -> RuleCollectAcc ~ {
+    arena = &prog.arena;
     if !wordIs(row, 0, "ghost") { return acc; };
     isProof = wordIs(row, 1, "proof");
     isAxiom = wordIs(row, 1, "axiom");
@@ -251,17 +404,26 @@ fn collectRuleRow(arena: &List<AstNode>, row: &List<Token>, acc: RuleCollectAcc)
             if isProof {
                 match decl {
                     AstStatement::ProofDef { n, ps, ins: insId, outs: outsId, body: bodyId } => {
-                        name = nameValue(arena, n);
-                        if HashSet::contains(&acc.seen, &name) { acc.ok = false; return acc; };
+                        rname = nameValue(arena, n);
+                        if HashSet::contains(&acc.seen, &rname) { acc.ok = false; return acc; };
                         params = transportNames(arena, ps);
                         if !hasDistinctNames(&params) { acc.ok = false; return acc; };
                         ins = validationItems(arena, insId);
                         outs = validationItems(arena, outsId);
                         body = validationItems(arena, bodyId);
                         if !ins.ok || !outs.ok || !body.ok { acc.ok = false; return acc; };
-                        rule = ProofRule { params: params, ins: ins.items, outs: outs.items, hasBody: true, body: body.items };
-                        acc.seen.insert(clone(name));
-                        acc.rules.insert(name, rule);
+                        rule = ProofRule {
+                            params: params,
+                            ins: ins.items,
+                            outs: outs.items,
+                            hasBody: true,
+                            body: body.items,
+                            hasCustomEnv: false,
+                            envOwn: [],
+                            fromSelected: false
+                        };
+                        acc.seen.insert(clone(rname));
+                        acc.rules.insert(rname, rule);
                         acc.ok = true;
                         return acc;
                     },
@@ -270,16 +432,30 @@ fn collectRuleRow(arena: &List<AstNode>, row: &List<Token>, acc: RuleCollectAcc)
             };
             match decl {
                 AstStatement::AxiomDef { n, ps, ins: insId, outs: outsId } => {
-                    name = nameValue(arena, n);
-                    if HashSet::contains(&acc.seen, &name) { acc.ok = false; return acc; };
+                    rname = nameValue(arena, n);
+                    if HashSet::contains(&acc.seen, &rname) { acc.ok = false; return acc; };
                     params = transportNames(arena, ps);
                     if !hasDistinctNames(&params) { acc.ok = false; return acc; };
                     ins = validationItems(arena, insId);
                     outs = validationItems(arena, outsId);
                     if !ins.ok || !outs.ok { acc.ok = false; return acc; };
-                    rule = ProofRule { params: params, ins: ins.items, outs: outs.items, hasBody: false, body: [] };
-                    acc.seen.insert(clone(name));
-                    acc.rules.insert(name, rule);
+                    effEnv = if HashSet::contains(selectedAxioms, &rname) {
+                        extractAxiomEffectiveEnv(prog, row, &ins.items, &outs.items, &params)
+                    } else {
+                        []
+                    };
+                    rule = ProofRule {
+                        params: params,
+                        ins: ins.items,
+                        outs: outs.items,
+                        hasBody: false,
+                        body: [],
+                        hasCustomEnv: false,
+                        envOwn: effEnv,
+                        fromSelected: false
+                    };
+                    acc.seen.insert(clone(rname));
+                    acc.rules.insert(rname, rule);
                     acc.ok = true;
                     return acc;
                 },
@@ -288,24 +464,89 @@ fn collectRuleRow(arena: &List<AstNode>, row: &List<Token>, acc: RuleCollectAcc)
         },
     };
 };
-fn collectRulesInFunction(arena: &List<AstNode>, fnValue: &FullFunction, acc: RuleCollectAcc) -> RuleCollectAcc ~ {
+fn collectRulesInFunction(prog: &FullProgram, fnValue: &FullFunction, selectedAxioms: &HashSet<String>, acc: RuleCollectAcc) -> RuleCollectAcc ~ {
     for block in &fnValue.blocks {
         for row in &block.lines {
-            acc = collectRuleRow(arena, row, acc);
+            acc = collectRuleRow(prog, row, selectedAxioms, acc);
             if !acc.ok { return acc; };
         };
     };
     return acc;
 };
+fn sameRuleAstList(arena: &List<AstNode>, a: &List<Int>, b: &List<Int>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if !sameAst(arena, get(*a, i), arena, get(*b, i)) { return false; };
+    };
+    return true;
+};
+fn sameRuleEnvEntries(a: &List<EnvEntry>, b: &List<EnvEntry>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        ea = get(*a, i);
+        eb = get(*b, i);
+        if ea.name != eb.name || size(&ea.value) != size(&eb.value) { return false; };
+        for j in 0..size(&ea.value) {
+            if get(&ea.value, j).text != get(&eb.value, j).text || get(&ea.value, j).quoted != get(&eb.value, j).quoted { return false; };
+        };
+    };
+    return true;
+};
+fn sameSelectedProofRule(arena: &List<AstNode>, a: &ProofRule, b: &ProofRule) -> Bool ~ {
+    if a.params != b.params || a.hasBody != b.hasBody || !sameRuleEnvEntries(&a.envOwn, &b.envOwn) { return false; };
+    if !sameRuleAstList(arena, &a.ins, &b.ins) { return false; };
+    if !sameRuleAstList(arena, &a.outs, &b.outs) { return false; };
+    if !sameRuleAstList(arena, &a.body, &b.body) { return false; };
+    return true;
+};
 fn collectRules(prog: &FullProgram) -> RuleRegistry ~ {
+    let selectedAxioms: HashSet<String> = HashSet::new();
+    for sel in &prog.selected {
+        for r in &sel.closure.rules {
+            if !r.hasBody { selectedAxioms.insert(clone(r.name)); };
+        };
+    };
     let initRules: HashMap<String, ProofRule> = HashMap::new();
     let initSeen: HashSet<String> = HashSet::new();
     acc = RuleCollectAcc { ok: true, rules: initRules, seen: initSeen };
-    acc = collectRulesInFunction(&prog.arena, &prog.entry, acc);
+    acc = collectRulesInFunction(prog, &prog.entry, &selectedAxioms, acc);
     if acc.ok {
         for fnValue in &prog.functions {
             if acc.ok {
-                acc = collectRulesInFunction(&prog.arena, fnValue, acc);
+                acc = collectRulesInFunction(prog, fnValue, &selectedAxioms, acc);
+            };
+        };
+    };
+    if !acc.ok { return RuleRegistry { ok: false, extra: [], rules: acc.rules }; };
+    for sel in &prog.selected {
+        for r in &sel.closure.rules {
+            if !hasDistinctNames(&r.params) {
+                return RuleRegistry { ok: false, extra: [], rules: acc.rules };
+            };
+            rule = ProofRule {
+                params: clone(r.params),
+                ins: clone(r.insNodes),
+                outs: clone(r.outsNodes),
+                hasBody: r.hasBody,
+                body: clone(r.bodyNodes),
+                hasCustomEnv: true,
+                envOwn: proofEnvBindingsToEntries(&r.env),
+                fromSelected: true
+            };
+            prevIdx = acc.rules.lookupIndex(&r.name);
+            if prevIdx >= 0 {
+                prev = acc.rules.valueRefAt(prevIdx);
+                if !sameSelectedProofRule(&prog.arena, prev, &rule) {
+                    return RuleRegistry { ok: false, extra: [], rules: acc.rules };
+                };
+                if !(*prev).hasCustomEnv && size(&(*prev).envOwn) > 0 {
+                    upgraded = clone(*prev);
+                    upgraded.hasCustomEnv = true;
+                    acc.rules.insert(clone(r.name), upgraded);
+                };
+            } else {
+                acc.seen.insert(clone(r.name));
+                acc.rules.insert(clone(r.name), rule);
             };
         };
     };
@@ -1499,9 +1740,19 @@ fn appendDefAssignStep(inSteps: List<EncStep>, more: &List<EncStep>, assumeMode:
     };
     return AssumedSteps { ok: true, steps: appendStepsPush(inSteps, more, assignStep(local, val)) };
 };
-fn isolatedRuleEnv(forAxiom: Bool, callerEnv: &SplitEnv, paramOwn: List<EnvEntry>, paramNames: &HashSet<String>) -> SplitEnv ~ {
+fn isolatedRuleEnv(forAxiom: Bool, rule: &ProofRule, callerEnv: &SplitEnv, paramOwn: List<EnvEntry>, paramNames: &HashSet<String>) -> SplitEnv ~ {
     if !forAxiom {
         return SplitEnv { own: paramOwn, oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false };
+    };
+    if rule.hasCustomEnv {
+        own = paramOwn;
+        for ei in 0..size(&rule.envOwn) {
+            e = &get(rule.envOwn, ei);
+            if isFnConstTokens(&(*e).value) && !HashSet::contains(paramNames, &(*e).name) {
+                own.push(clone(*e));
+            };
+        };
+        return SplitEnv { own: own, oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false };
     };
     own = paramOwn;
     nOwn = size(&callerEnv.own);
@@ -1952,6 +2203,7 @@ fn emptyRuleSectionFail(extra: List<AstNode>, steps: List<EncStep>, state: Build
 fn bindRuleCallArgs(
     penv: &ProgramEnv,
     forAxiom: Bool,
+    rule: &ProofRule,
     params: &List<String>,
     args: &List<Int>,
     assumeInputs: Bool,
@@ -2022,7 +2274,7 @@ fn bindRuleCallArgs(
         };
         i = i + 1;
     };
-    ruleEnv = if ok { isolatedRuleEnv(forAxiom, inEnv, paramOwn, &boundNames) } else { SplitEnv { own: [], oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false } };
+    ruleEnv = if ok { isolatedRuleEnv(forAxiom, rule, inEnv, paramOwn, &boundNames) } else { SplitEnv { own: [], oldOwn: [], sharedIdx: 0 - 1, onlyFnShared: false } };
     return RuleSectionResult {
         ruleState: RuleState { ok: ok, extra: curExtra, steps: curSteps, state: curState, env: ruleEnv, nextLocal: inNextLocal },
         boundNames: boundNames,
@@ -2206,7 +2458,7 @@ fn applyUserRewriteInsChecked(
     }] ~ {
     ghost startLen = ghostStepLen(&inSteps);
     forAxiom = !rule.hasBody;
-    argAcc = bindRuleCallArgs(penv, forAxiom, &rule.params, args, assumeInputs, noteSubst, inExtra, inSteps, inState, &inEnv, inNextLocal);
+    argAcc = bindRuleCallArgs(penv, forAxiom, rule, &rule.params, args, assumeInputs, noteSubst, inExtra, inSteps, inState, &inEnv, inNextLocal);
     if !argAcc.ruleState.ok { return makeRuleInsWithEnv(argAcc, inEnv); };
     ghost startLenG = GhostInt { v: startLen };
     return finishRuleInsWithEnv(penv, forAxiom, assumeInputs, &rule.ins, startLenG, argAcc, inEnv);

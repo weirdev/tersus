@@ -18,6 +18,7 @@ import data::ast::ast {
     AstProof,
     AstProofs,
     AstRel,
+    AstRule,
     AstStatement,
     AstStatements,
     AstTermination,
@@ -76,8 +77,26 @@ import mir::abi::nativecalls {
     validBoundaryBorrowOrigins,
     validBoundaryTypeInstantiations
 };
-import mir::abi::selected { SelectedBinding, SelectedParam, structHasField };
-import mir::encode::nativeabi { checkNativeContractEncodingWithExpected };
+import mir::abi::selected {
+    ProofClosure,
+    ProofClosureHelper,
+    ProofClosureInvariant,
+    ProofClosureRule,
+    ProofEnvBinding,
+    SelectedBinding,
+    SelectedParam,
+    maxClosureContractBytes,
+    maxClosureDepth,
+    maxClosureHelperDefs,
+    maxClosureInvariantDefs,
+    maxClosureRuleDefs,
+    maxClosureTotalNodes,
+    structHasField,
+    typeMentionsMutRefWithStructs,
+    validProofClosureNodes,
+    validProofClosureShape
+};
+import mir::encode::nativeabi { checkSelectedContractEncodingWithExpected };
 
 fn ncMaxClauses() -> Int ~ { return 256; };
 fn ncMaxDepth() -> Int ~ { return 128; };
@@ -279,7 +298,7 @@ fn ncStrictValidations(st: &mut NcErr, arena: &List<AstNode>, root: Int) -> List
     return out;
 };
 
-fn ncStrictArgs(st: &mut NcErr, arena: &List<AstNode>, root: Int, expectProof: Bool) -> List<Int> writes(st) ~ {
+fn ncStrictArgsMax(st: &mut NcErr, arena: &List<AstNode>, root: Int, expectProof: Bool, maxArgs: Int) -> List<Int> writes(st) ~ {
     out = [];
     if !(*st).ok { return out; };
     id = root;
@@ -312,7 +331,7 @@ fn ncStrictArgs(st: &mut NcErr, arena: &List<AstNode>, root: Int, expectProof: B
                 return out;
             };
         };
-        if size(&out) >= 4 { d = ncFail(st, "unsupported contract builtin arity"); return out; };
+        if size(&out) >= maxArgs { d = ncFail(st, "unsupported contract builtin arity"); return out; };
         out.push(head);
         id = tail;
     };
@@ -320,59 +339,74 @@ fn ncStrictArgs(st: &mut NcErr, arena: &List<AstNode>, root: Int, expectProof: B
     return out;
 };
 
-fn ncStrictSourceTerm(st: &mut NcErr, arena: &List<AstNode>, optTermNode: Int) -> Bool writes(st) ~ {
-    if !(*st).ok { return false; };
-    if optTermNode < 0 || optTermNode >= size(arena) { d = ncFail(st, "source termination index out of range"); return false; };
-    optNode = get(arena, optTermNode);
-    if !(optNode is AstNode::OptTermination) { d = ncFail(st, "expected AstOptTermination node"); return false; };
-    opt = (optNode as AstNode::OptTermination).value;
-    if opt is AstOptTermination::NoTermination { return false; };
-    tid = (opt as AstOptTermination::SomeTermination).t;
-    if tid < 0 || tid >= size(arena) { d = ncFail(st, "termination target out of range"); return false; };
-    tNode = get(arena, tid);
-    if !(tNode is AstNode::Termination) { d = ncFail(st, "expected AstTermination node"); return false; };
-    if !((tNode as AstNode::Termination).value is AstTermination::MayDiverge) {
-        d = ncFail(st, "unsupported termination mode");
-        return false;
-    };
-    return true;
+fn ncStrictArgs(st: &mut NcErr, arena: &List<AstNode>, root: Int, expectProof: Bool) -> List<Int> writes(st) ~ {
+    return ncStrictArgsMax(st, arena, root, expectProof, 4);
 };
 
-fn ncStrictTermPayload(st: &mut NcErr, arena: &List<AstNode>, termNode: Int) -> Bool writes(st) ~ {
-    if !(*st).ok { return false; };
-    if termNode = (0 - 1) { return false; };
-    if termNode < 0 || termNode >= size(arena) { d = ncFail(st, "termination payload root out of range"); return false; };
+enum NcTermKind {
+    None,
+    MayDiverge,
+    Counting { exprId: Int },
+    Parts { exprId: Int },
+    Shrinks { exprId: Int }
+};
+impl Clone for NcTermKind { };
+
+fn ncStrictSourceTermKind(st: &mut NcErr, arena: &List<AstNode>, optTermNode: Int) -> NcTermKind writes(st) ~ {
+    if !(*st).ok { return NcTermKind::None; };
+    if optTermNode < 0 || optTermNode >= size(arena) { d = ncFail(st, "source termination index out of range"); return NcTermKind::None; };
+    optNode = get(arena, optTermNode);
+    if !(optNode is AstNode::OptTermination) { d = ncFail(st, "expected AstOptTermination node"); return NcTermKind::None; };
+    opt = (optNode as AstNode::OptTermination).value;
+    if opt is AstOptTermination::NoTermination { return NcTermKind::None; };
+    tid = (opt as AstOptTermination::SomeTermination).t;
+    if tid < 0 || tid >= size(arena) { d = ncFail(st, "termination target out of range"); return NcTermKind::None; };
+    tNode = get(arena, tid);
+    if !(tNode is AstNode::Termination) { d = ncFail(st, "expected AstTermination node"); return NcTermKind::None; };
+    tv = (tNode as AstNode::Termination).value;
+    if tv is AstTermination::MayDiverge { return NcTermKind::MayDiverge; };
+    if tv is AstTermination::Counting { return NcTermKind::Counting { exprId: (tv as AstTermination::Counting).e }; };
+    if tv is AstTermination::Parts { return NcTermKind::Parts { exprId: (tv as AstTermination::Parts).e }; };
+    if tv is AstTermination::Shrinks { return NcTermKind::Shrinks { exprId: (tv as AstTermination::Shrinks).e }; };
+    d = ncFail(st, "unsupported termination mode");
+    return NcTermKind::None;
+};
+
+fn ncStrictTermPayloadKind(st: &mut NcErr, arena: &List<AstNode>, termNode: Int) -> NcTermKind writes(st) ~ {
+    if !(*st).ok { return NcTermKind::None; };
+    if termNode = (0 - 1) { return NcTermKind::None; };
+    if termNode < 0 || termNode >= size(arena) { d = ncFail(st, "termination payload root out of range"); return NcTermKind::None; };
     node = get(arena, termNode);
     if !(node is AstNode::Statement) || !((node as AstNode::Statement).value is AstStatement::While) {
         d = ncFail(st, "expected While wrapper for termination payload");
-        return false;
+        return NcTermKind::None;
     };
     w = (node as AstNode::Statement).value as AstStatement::While;
-    if w.e < 0 || w.e >= size(arena) { d = ncFail(st, "invalid termination wrapper condition"); return false; };
+    if w.e < 0 || w.e >= size(arena) { d = ncFail(st, "invalid termination wrapper condition"); return NcTermKind::None; };
     eNode = get(arena, w.e);
     if !(eNode is AstNode::Expression) || !((eNode as AstNode::Expression).value is AstExpression::Val) {
         d = ncFail(st, "invalid termination wrapper condition");
-        return false;
+        return NcTermKind::None;
     };
     vid = ((eNode as AstNode::Expression).value as AstExpression::Val).v;
-    if vid < 0 || vid >= size(arena) { d = ncFail(st, "invalid termination wrapper value"); return false; };
+    if vid < 0 || vid >= size(arena) { d = ncFail(st, "invalid termination wrapper value"); return NcTermKind::None; };
     vNode = get(arena, vid);
     if !(vNode is AstNode::Value) || !((vNode as AstNode::Value).value is AstValue::VBool) || !(((vNode as AstNode::Value).value as AstValue::VBool).b) {
         d = ncFail(st, "invalid termination wrapper value");
-        return false;
+        return NcTermKind::None;
     };
     if w.vs < 0 || w.vs >= size(arena) || !(get(arena, w.vs) is AstNode::Validations) || !((get(arena, w.vs) as AstNode::Validations).value is AstValidations::End) {
         d = ncFail(st, "invalid termination wrapper validations");
-        return false;
+        return NcTermKind::None;
     };
     if w.xs < 0 || w.xs >= size(arena) || !(get(arena, w.xs) is AstNode::Statements) || !((get(arena, w.xs) as AstNode::Statements).value is AstStatements::End) {
         d = ncFail(st, "invalid termination wrapper body");
-        return false;
+        return NcTermKind::None;
     };
-    res = ncStrictSourceTerm(st, arena, w.t);
-    if !(*st).ok { return false; };
-    if !res { d = ncFail(st, "termination payload missing MayDiverge"); return false; };
-    return true;
+    res = ncStrictSourceTermKind(st, arena, w.t);
+    if !(*st).ok { return NcTermKind::None; };
+    if res is NcTermKind::None { d = ncFail(st, "termination payload missing termination mode"); return NcTermKind::None; };
+    return res;
 };
 
 enum ContractOp {
@@ -557,7 +591,8 @@ fn ncStrictBuiltinHead(st: &mut NcErr, arena: &List<AstNode>, valueId: Int, out:
 enum ContractTy {
     Val { ty: Type },
     BlockBoolSeq,
-    BlockElemSeq { elem: Type }
+    BlockElemSeq { elem: Type },
+    RuleParam
 };
 impl Clone for ContractTy { };
 
@@ -584,10 +619,42 @@ struct ContractSlotSpec {
 };
 impl Clone for ContractSlotSpec { };
 
+struct ContractHelperSig {
+    pub declaration: String,
+    pub params: List<ContractSlotSpec>,
+    pub result: Type,
+    pub expandedWork: Int
+};
+impl Clone for ContractHelperSig { };
+
+struct ContractRuleSig {
+    pub name: String,
+    pub arity: Int,
+    pub isAxiom: Bool,
+    pub expandedWork: Int
+};
+impl Clone for ContractRuleSig { };
+
+struct ContractSigTable {
+    pub helpers: List<ContractHelperSig>,
+    pub helperIdx: HashMap<String, Int>,
+    pub rules: List<ContractRuleSig>,
+    pub ruleIdx: HashMap<String, Int>
+};
+impl Clone for ContractSigTable { };
+
+struct ContractClosureCtx {
+    pub env: HashMap<String, String>,
+    pub allowHelpers: Bool,
+    pub sigs: ContractSigTable
+};
+
 struct ContractSummary {
     pub bytes: String,
     pub reqDefs: List<String>,
-    pub ensDefs: List<String>
+    pub ensDefs: List<String>,
+    pub totalRawWork: Int,
+    pub totalExpandedWork: Int
 };
 
 fn ncEmptyTermInfo() -> TermCheckInfo ~ {
@@ -620,11 +687,13 @@ fn ncUnwrapRefRef(t: &Type) -> &Type from t ~ {
 };
 
 fn ncIsIntContractTy(ct: &ContractTy) -> Bool ~ {
+    if (*ct) is ContractTy::RuleParam { return true; };
     if !((*ct) is ContractTy::Val) { return false; };
     return ncIsIntValType(&((*ct) as ContractTy::Val).ty);
 };
 
 fn ncIsBoolContractTy(ct: &ContractTy) -> Bool ~ {
+    if (*ct) is ContractTy::RuleParam { return true; };
     if !((*ct) is ContractTy::Val) { return false; };
     return ((*ct) as ContractTy::Val).ty is Type::TBool;
 };
@@ -640,6 +709,7 @@ fn ncFloatKindOfContractTy(ct: &ContractTy) -> Option<FloatKind> ~ {
 };
 
 fn ncSameContractEqSort(a: &ContractTy, b: &ContractTy) -> Bool ~ {
+    if (*a) is ContractTy::RuleParam || (*b) is ContractTy::RuleParam { return true; };
     if (*a) is ContractTy::BlockBoolSeq && (*b) is ContractTy::BlockBoolSeq { return true; };
     if (*a) is ContractTy::BlockElemSeq && (*b) is ContractTy::BlockElemSeq {
         return sameCheckedBoundaryType(&((*a) as ContractTy::BlockElemSeq).elem, &((*b) as ContractTy::BlockElemSeq).elem, false);
@@ -661,6 +731,62 @@ fn ncSameContractEqSort(a: &ContractTy, b: &ContractTy) -> Bool ~ {
     if ((*ua) is Type::TTuple) && ((*ub) is Type::TTuple) { return sameCheckedBoundaryType(ua, ub, false); };
     if ((*ua) is Type::TArray) && ((*ub) is Type::TArray) { return sameCheckedBoundaryType(ua, ub, false); };
     return false;
+};
+
+fn ncSameHelperArgType(argTy: &ContractTy, paramTy: &Type, paramMode: &NativeMode) -> Bool ~ {
+    if (*paramMode) is NativeMode::Update { return false; };
+    if (*argTy) is ContractTy::RuleParam { return true; };
+    if !((*argTy) is ContractTy::Val) { return false; };
+    rawArg = &((*argTy) as ContractTy::Val).ty;
+    if (*rawArg) is Type::TMutRef { return false; };
+    if (*rawArg) is Type::TRef {
+        if !((*paramMode) is NativeMode::Shared) { return false; };
+        inner = (((*rawArg) as Type::TRef).inner).deref();
+        if ncIsIntValType(inner) && ncIsIntValType(paramTy) { return true; };
+        return sameCheckedBoundaryType(inner, paramTy, false);
+    };
+    if ncIsIntValType(rawArg) && ncIsIntValType(paramTy) { return true; };
+    return sameCheckedBoundaryType(rawArg, paramTy, false);
+};
+
+fn ncIsBuiltinSurfaceProofFn(nm: &String) -> Bool ~ {
+    return nm.eqStr("size") || nm.eqStr("toInt") || nm.eqStr("toByte");
+};
+
+fn ncBuildSigTable(closure: &ProofClosure) -> ContractSigTable ~ {
+    let helpers: List<ContractHelperSig> = List::withCapacity(size(&closure.helpers));
+    let helperIdx: HashMap<String, Int> = HashMap::new();
+    for h in &closure.helpers {
+        let ps: List<ContractSlotSpec> = List::withCapacity(size(&h.params));
+        for p in &h.params {
+            ps.push(ContractSlotSpec { name: clone(p.name), ty: clone(p.ty), mode: ncCloneMode(&p.mode) });
+        };
+        helperIdx.insert(clone(h.declaration), size(&helpers));
+        helpers.push(ContractHelperSig {
+            declaration: clone(h.declaration),
+            params: ps,
+            result: clone(h.result),
+            expandedWork: 1
+        });
+    };
+    let rules: List<ContractRuleSig> = List::withCapacity(size(&closure.rules));
+    let ruleIdx: HashMap<String, Int> = HashMap::new();
+    for r in &closure.rules {
+        ruleIdx.insert(clone(r.name), size(&rules));
+        rules.push(ContractRuleSig {
+            name: clone(r.name),
+            arity: size(&r.params),
+            isAxiom: !r.hasBody,
+            expandedWork: 1
+        });
+    };
+    return ContractSigTable { helpers: helpers, helperIdx: helperIdx, rules: rules, ruleIdx: ruleIdx };
+};
+
+fn ncBuildClosureCtx(env: &List<ProofEnvBinding>, sigs: &ContractSigTable) -> ContractClosureCtx ~ {
+    let em: HashMap<String, String> = HashMap::new();
+    for b in env { em.insert(clone(b.name), clone(b.target)); };
+    return ContractClosureCtx { env: em, allowHelpers: true, sigs: clone(*sigs) };
 };
 
 fn ncPreflightLiteral(st: &mut NcErr, arena: &List<AstNode>, valueId: Int, out: &mut TermCheckInfo) -> Int writes(st, out) ~ {
@@ -706,6 +832,9 @@ fn ncPreflightLiteral(st: &mut NcErr, arena: &List<AstNode>, valueId: Int, out: 
 
 fn ncPreflightUnaryPrim(st: &mut NcErr, op: AstPrim, a0: &TermCheckInfo, raw: Int, exp: Int, out: &mut TermCheckInfo) -> Int writes(st, out) ~ {
     if op is AstPrim::DerefOf {
+        if a0.ty is ContractTy::RuleParam {
+            return ncSetTermTy(out, ContractTy::RuleParam, raw, exp);
+        };
         if !(a0.ty is ContractTy::Val) { return ncFail(st, "cannot dereference non-value term"); };
         vty = &(a0.ty as ContractTy::Val).ty;
         if (*vty) is Type::TRef {
@@ -717,6 +846,9 @@ fn ncPreflightUnaryPrim(st: &mut NcErr, op: AstPrim, a0: &TermCheckInfo, raw: In
         return ncFail(st, "cannot dereference an owned scalar");
     };
     if op is AstPrim::Size {
+        if a0.ty is ContractTy::RuleParam {
+            return ncSetTermVal(out, Type::TInt, raw, exp);
+        };
         if !(a0.ty is ContractTy::Val) { return ncFail(st, "size() requires a list or array"); };
         u = ncUnwrapRefRef(&(a0.ty as ContractTy::Val).ty);
         if !isSystemListIntType(u) && !((*u) is Type::TArray) {
@@ -785,6 +917,79 @@ fn ncPreflightBinaryPrim(st: &mut NcErr, op: AstPrim, expectProof: Bool, a0: &Te
     return ncSetTermVal(out, Type::TInt, raw2, exp2);
 };
 
+fn ncPreflightNamedCall(
+    st: &mut NcErr,
+    arena: &List<AstNode>,
+    structs: &List<BoundaryStruct>,
+    callName: &String,
+    argsId: Int,
+    expectProof: Bool,
+    allowOld: Bool,
+    bindings: &HashMap<String, BindingInfo>,
+    ctx: &ContractClosureCtx,
+    visiting: &mut HashSet<Int>,
+    memo: &mut HashMap<Int, TermCheckInfo>,
+    depth: Int,
+    out: &mut TermCheckInfo
+) -> Int writes(st, visiting, memo, out) ~ {
+    if bindings.contains(callName) {
+        return ncFail(st, "first-class callable invocation in contract is out of Phase 1 scope");
+    };
+    args = ncStrictArgsMax(st, arena, argsId, expectProof, 32);
+    if !(*st).ok { return 0; };
+    if callName.eqStr("get") {
+        return ncFail(st, "partial list/array indexing in contracts is deferred");
+    };
+    eIdx = ctx.env.lookupIndex(callName);
+    if ctx.allowHelpers && eIdx >= 0 {
+        target = ctx.env.valueRefAt(eIdx);
+        hIdx = ctx.sigs.helperIdx.lookup(target, 0 - 1);
+        if hIdx < 0 || hIdx >= size(&ctx.sigs.helpers) {
+            return ncFailStr(st, "native interface: missing private proof helper: ".concatString(target));
+        };
+        hSig = &get(ctx.sigs.helpers, hIdx);
+        n = size(&args);
+        if n != size(&(*hSig).params) {
+            return ncFail(st, "private proof helper arity mismatch");
+        };
+        rawAcc = 1;
+        expAcc = if (*hSig).expandedWork > 1 { (*hSig).expandedWork } else { 1 };
+        for i in 0..n {
+            if i < size(&args) && i < size(&(*hSig).params) {
+                ai = ncEmptyTermInfo();
+                dA = ncPreflightTerm(st, arena, structs, get(&args, i), expectProof, allowOld, bindings, ctx, visiting, memo, depth +| 1, &mut ai);
+                if !(*st).ok { return 0; };
+                hp = &get((*hSig).params, i);
+                if !ncSameHelperArgType(&ai.ty, &(*hp).ty, &(*hp).mode) {
+                    return ncFail(st, "private proof helper argument type or mode mismatch");
+                };
+                rawAcc = ncAddWork(st, rawAcc, ai.rawCost);
+                expAcc = ncAddWork(st, expAcc, ai.expandedCost);
+                if !(*st).ok { return 0; };
+            };
+        };
+        return ncSetTermVal(out, clone((*hSig).result), rawAcc, expAcc);
+    };
+    if ncIsBuiltinSurfaceProofFn(callName) {
+        if size(&args) != 1 { return ncFail(st, "contract builtin arity mismatch"); };
+        a0 = ncEmptyTermInfo();
+        d0 = ncPreflightTerm(st, arena, structs, get(&args, 0), expectProof, allowOld, bindings, ctx, visiting, memo, depth +| 1, &mut a0);
+        if !(*st).ok { return 0; };
+        raw = ncAddWork(st, 1, a0.rawCost);
+        exp = ncAddWork(st, 1, a0.expandedCost);
+        if !(*st).ok { return 0; };
+        if callName.eqStr("size") {
+            return ncPreflightUnaryPrim(st, AstPrim::Size, &a0, raw, exp, out);
+        };
+        if !ncIsIntContractTy(&a0.ty) {
+            return ncFail(st, "integer conversion requires integer operand");
+        };
+        resTy = if callName.eqStr("toByte") { Type::TByte } else { Type::TInt };
+        return ncSetTermVal(out, resTy, raw, exp);
+    };
+    return ncFailStr(st, "native interface: missing private proof helper: ".concatString(callName));
+};
+
 fn ncPreflightCall(
     st: &mut NcErr,
     arena: &List<AstNode>,
@@ -794,6 +999,7 @@ fn ncPreflightCall(
     expectProof: Bool,
     allowOld: Bool,
     bindings: &HashMap<String, BindingInfo>,
+    ctx: &ContractClosureCtx,
     visiting: &mut HashSet<Int>,
     memo: &mut HashMap<Int, TermCheckInfo>,
     depth: Int,
@@ -804,16 +1010,26 @@ fn ncPreflightCall(
     headValId = -1;
     if expectProof {
         hNode = get(arena, headId);
-        if !(hNode is AstNode::Proof) || !((hNode as AstNode::Proof).value is AstProof::CTerm) {
-            return ncFail(st, "unsupported proof call head");
+        if !(hNode is AstNode::Proof) { return ncFail(st, "unsupported proof call head"); };
+        hpv = (hNode as AstNode::Proof).value;
+        if hpv is AstProof::ATerm {
+            nm = ncStrictName(st, arena, (hpv as AstProof::ATerm).n);
+            if !(*st).ok { return 0; };
+            return ncPreflightNamedCall(st, arena, structs, &nm, argsId, true, allowOld, bindings, ctx, visiting, memo, depth, out);
         };
-        headValId = ((hNode as AstNode::Proof).value as AstProof::CTerm).v;
+        if !(hpv is AstProof::CTerm) { return ncFail(st, "unsupported proof call head"); };
+        headValId = (hpv as AstProof::CTerm).v;
     } else {
         hNode = get(arena, headId);
-        if !(hNode is AstNode::Expression) || !((hNode as AstNode::Expression).value is AstExpression::Val) {
-            return ncFail(st, "unsupported expression call head");
+        if !(hNode is AstNode::Expression) { return ncFail(st, "unsupported expression call head"); };
+        hev = (hNode as AstNode::Expression).value;
+        if hev is AstExpression::Var {
+            nm = ncStrictName(st, arena, (hev as AstExpression::Var).n);
+            if !(*st).ok { return 0; };
+            return ncPreflightNamedCall(st, arena, structs, &nm, argsId, false, allowOld, bindings, ctx, visiting, memo, depth, out);
         };
-        headValId = ((hNode as AstNode::Expression).value as AstExpression::Val).v;
+        if !(hev is AstExpression::Val) { return ncFail(st, "unsupported expression call head"); };
+        headValId = (hev as AstExpression::Val).v;
     };
     op = ContractOp::Prim { op: AstPrim::Plus };
     dH = ncStrictBuiltinHead(st, arena, headValId, &mut op);
@@ -822,7 +1038,7 @@ fn ncPreflightCall(
     if size(&args) != contractOpArity(&op) || size(&args) < 1 { return ncFail(st, "contract builtin arity mismatch"); };
 
     a0 = ncEmptyTermInfo();
-    d0 = ncPreflightTerm(st, arena, structs, get(&args, 0), expectProof, allowOld, bindings, visiting, memo, depth +| 1, &mut a0);
+    d0 = ncPreflightTerm(st, arena, structs, get(&args, 0), expectProof, allowOld, bindings, ctx, visiting, memo, depth +| 1, &mut a0);
     if !(*st).ok { return 0; };
     raw = ncAddWork(st, 1, a0.rawCost);
     exp = ncAddWork(st, 1, a0.expandedCost);
@@ -854,7 +1070,7 @@ fn ncPreflightCall(
 
     if size(&args) < 2 { return ncFail(st, "contract builtin arity mismatch"); };
     a1 = ncEmptyTermInfo();
-    d1 = ncPreflightTerm(st, arena, structs, get(&args, 1), expectProof, allowOld, bindings, visiting, memo, depth +| 1, &mut a1);
+    d1 = ncPreflightTerm(st, arena, structs, get(&args, 1), expectProof, allowOld, bindings, ctx, visiting, memo, depth +| 1, &mut a1);
     if !(*st).ok { return 0; };
     raw2 = ncAddWork(st, raw, a1.rawCost);
     exp2 = ncAddWork(st, exp, a1.expandedCost);
@@ -887,13 +1103,14 @@ fn ncPreflightTupleIndex(
     expectProof: Bool,
     allowOld: Bool,
     bindings: &HashMap<String, BindingInfo>,
+    ctx: &ContractClosureCtx,
     visiting: &mut HashSet<Int>,
     memo: &mut HashMap<Int, TermCheckInfo>,
     depth: Int,
     out: &mut TermCheckInfo
 ) -> Int writes(st, visiting, memo, out) ~ {
     ti = ncEmptyTermInfo();
-    dT = ncPreflightTerm(st, arena, structs, target, expectProof, allowOld, bindings, visiting, memo, depth +| 1, &mut ti);
+    dT = ncPreflightTerm(st, arena, structs, target, expectProof, allowOld, bindings, ctx, visiting, memo, depth +| 1, &mut ti);
     if !(*st).ok { return 0; };
     if !(ti.ty is ContractTy::Val) { return ncFail(st, "tuple projection requires a tuple value"); };
     u = ncUnwrapRefRef(&(ti.ty as ContractTy::Val).ty);
@@ -914,6 +1131,7 @@ fn ncPreflightTerm(
     expectProof: Bool,
     allowOld: Bool,
     bindings: &HashMap<String, BindingInfo>,
+    ctx: &ContractClosureCtx,
     visiting: &mut HashSet<Int>,
     memo: &mut HashMap<Int, TermCheckInfo>,
     depth: Int,
@@ -963,10 +1181,10 @@ fn ncPreflightTerm(
                 },
                 AstProof::CTerm { v: v } => { d = ncPreflightLiteral(st, arena, v, out); },
                 AstProof::FApp { f: f, xs: xs } => {
-                    d = ncPreflightCall(st, arena, structs, f, xs, true, allowOld, bindings, visiting, memo, depth, out);
+                    d = ncPreflightCall(st, arena, structs, f, xs, true, allowOld, bindings, ctx, visiting, memo, depth, out);
                 },
                 AstProof::TupleIndex { target: target, index: index } => {
-                    d = ncPreflightTupleIndex(st, arena, structs, target, index, true, allowOld, bindings, visiting, memo, depth, out);
+                    d = ncPreflightTupleIndex(st, arena, structs, target, index, true, allowOld, bindings, ctx, visiting, memo, depth, out);
                 },
                 AstProof::Implies { lhs: lhs, rhs: rhs } => { d = ncFail(st, "implication is deferred in closed contracts"); },
                 AstProof::Forall { n: n, gs: gs, b: b } => { d = ncFail(st, "quantifier is deferred in closed contracts"); },
@@ -992,10 +1210,10 @@ fn ncPreflightTerm(
                 },
                 AstExpression::Val { v: v } => { d = ncPreflightLiteral(st, arena, v, out); },
                 AstExpression::F { f: f, xs: xs } => {
-                    d = ncPreflightCall(st, arena, structs, f, xs, false, false, bindings, visiting, memo, depth, out);
+                    d = ncPreflightCall(st, arena, structs, f, xs, false, false, bindings, ctx, visiting, memo, depth, out);
                 },
                 AstExpression::TupleIndex { target: t, index: i } => {
-                    d = ncPreflightTupleIndex(st, arena, structs, t, i, false, false, bindings, visiting, memo, depth, out);
+                    d = ncPreflightTupleIndex(st, arena, structs, t, i, false, false, bindings, ctx, visiting, memo, depth, out);
                 },
                 AstExpression::MethodCall { target: t, method: m, args: a } => { d = ncFail(st, "method call is deferred in contracts"); },
                 AstExpression::TupleLit { xs: xs } => { d = ncFail(st, "tuple literal is deferred in contracts"); },
@@ -1061,23 +1279,68 @@ fn ncSerializeCall(
     xs: Int,
     expectProof: Bool,
     slots: &HashMap<String, Int>,
-    oldSlots: &HashMap<String, Int>
+    oldSlots: &HashMap<String, Int>,
+    ctx: &ContractClosureCtx
 ) -> Int writes(st, out) ~ {
     if !(*st).ok { return 0; };
     if f < 0 || f >= size(arena) { return ncFail(st, "call head index out of range"); };
     hv = -1;
+    namedHead = false;
+    callName = String::new();
     if expectProof {
         hNode = get(arena, f);
-        if !(hNode is AstNode::Proof) || !((hNode as AstNode::Proof).value is AstProof::CTerm) {
+        if !(hNode is AstNode::Proof) { return ncFail(st, "unsupported proof call head"); };
+        hpv = (hNode as AstNode::Proof).value;
+        if hpv is AstProof::ATerm {
+            callName = ncStrictName(st, arena, (hpv as AstProof::ATerm).n);
+            if !(*st).ok { return 0; };
+            namedHead = true;
+        } else if hpv is AstProof::CTerm {
+            hv = (hpv as AstProof::CTerm).v;
+        } else {
             return ncFail(st, "unsupported proof call head");
         };
-        hv = ((hNode as AstNode::Proof).value as AstProof::CTerm).v;
     } else {
         hNode = get(arena, f);
-        if !(hNode is AstNode::Expression) || !((hNode as AstNode::Expression).value is AstExpression::Val) {
+        if !(hNode is AstNode::Expression) { return ncFail(st, "unsupported expression call head"); };
+        hev = (hNode as AstNode::Expression).value;
+        if hev is AstExpression::Var {
+            callName = ncStrictName(st, arena, (hev as AstExpression::Var).n);
+            if !(*st).ok { return 0; };
+            namedHead = true;
+        } else if hev is AstExpression::Val {
+            hv = (hev as AstExpression::Val).v;
+        } else {
             return ncFail(st, "unsupported expression call head");
         };
-        hv = ((hNode as AstNode::Expression).value as AstExpression::Val).v;
+    };
+    if namedHead {
+        argIds = ncStrictArgsMax(st, arena, xs, expectProof, 32);
+        if !(*st).ok { return 0; };
+        eIdx = ctx.env.lookupIndex(&callName);
+        if ctx.allowHelpers && eIdx >= 0 {
+            target = ctx.env.valueRefAt(eIdx);
+            if !ctx.sigs.helperIdx.contains(target) {
+                return ncFailStr(st, "native interface: missing private proof helper: ".concatString(target));
+            };
+            ncAtom(out, "apply");
+            ncAtom(out, "helper");
+            ncAtom(out, (*target).asStr());
+        } else if ncIsBuiltinSurfaceProofFn(&callName) {
+            ncAtom(out, "apply");
+            ncAtom(out, "surface-builtin");
+            ncAtom(out, callName.asStr());
+        } else {
+            return ncFailStr(st, "native interface: missing private proof helper: ".concatString(&callName));
+        };
+        ncInt(out, size(&argIds));
+        for argId in &argIds {
+            ncAtom(out, "argument");
+            dA = ncSerializeTerm(st, out, arena, argId, expectProof, slots, oldSlots, ctx);
+            if !(*st).ok { return 0; };
+        };
+        ncAtom(out, "end");
+        return 0;
     };
     op = ContractOp::Prim { op: AstPrim::Plus };
     dOp = ncStrictBuiltinHead(st, arena, hv, &mut op);
@@ -1098,7 +1361,7 @@ fn ncSerializeCall(
     };
     for argId in &argIds {
         ncAtom(out, "argument");
-        dA = ncSerializeTerm(st, out, arena, argId, expectProof, slots, oldSlots);
+        dA = ncSerializeTerm(st, out, arena, argId, expectProof, slots, oldSlots, ctx);
         if !(*st).ok { return 0; };
     };
     ncAtom(out, "end");
@@ -1112,7 +1375,8 @@ fn ncSerializeTerm(
     id: Int,
     expectProof: Bool,
     slots: &HashMap<String, Int>,
-    oldSlots: &HashMap<String, Int>
+    oldSlots: &HashMap<String, Int>,
+    ctx: &ContractClosureCtx
 ) -> Int writes(st, out) ~ {
     if !(*st).ok { return 0; };
     if id < 0 || id >= size(arena) { return ncFail(st, "term index out of range"); };
@@ -1136,10 +1400,10 @@ fn ncSerializeTerm(
                 ncAtom(out, "old"); ncInt(out, slot);
             },
             AstProof::CTerm { v: v } => { return ncSerializeLiteral(st, out, arena, v); },
-            AstProof::FApp { f: f, xs: xs } => { return ncSerializeCall(st, out, arena, f, xs, true, slots, oldSlots); },
+            AstProof::FApp { f: f, xs: xs } => { return ncSerializeCall(st, out, arena, f, xs, true, slots, oldSlots, ctx); },
             AstProof::TupleIndex { target: target, index: index } => {
                 ncAtom(out, "tuple-index"); ncInt(out, index);
-                return ncSerializeTerm(st, out, arena, target, true, slots, oldSlots);
+                return ncSerializeTerm(st, out, arena, target, true, slots, oldSlots, ctx);
             },
             AstProof::Implies { lhs: lhs, rhs: rhs } => { return ncFail(st, "unsupported proof term"); },
             AstProof::Forall { n: n, gs: gs, b: b } => { return ncFail(st, "unsupported proof term"); },
@@ -1159,10 +1423,10 @@ fn ncSerializeTerm(
             ncAtom(out, "slot"); ncInt(out, slot);
         },
         AstExpression::Val { v: v } => { return ncSerializeLiteral(st, out, arena, v); },
-        AstExpression::F { f: f, xs: xs } => { return ncSerializeCall(st, out, arena, f, xs, false, slots, oldSlots); },
+        AstExpression::F { f: f, xs: xs } => { return ncSerializeCall(st, out, arena, f, xs, false, slots, oldSlots, ctx); },
         AstExpression::TupleIndex { target: t, index: i } => {
             ncAtom(out, "tuple-index"); ncInt(out, i);
-            return ncSerializeTerm(st, out, arena, t, false, slots, oldSlots);
+            return ncSerializeTerm(st, out, arena, t, false, slots, oldSlots, ctx);
         },
         AstExpression::MethodCall { target: t, method: m, args: a } => { return ncFail(st, "unsupported expression term"); },
         AstExpression::TupleLit { xs: xs } => { return ncFail(st, "unsupported expression term"); },
@@ -1180,13 +1444,161 @@ fn ncSerializeTerm(
     return 0;
 };
 
+fn ncPreflightRewriteRule(
+    st: &mut NcErr,
+    arena: &List<AstNode>,
+    structs: &List<BoundaryStruct>,
+    ruleId: Int,
+    allowOld: Bool,
+    bindings: &HashMap<String, BindingInfo>,
+    ctx: &ContractClosureCtx,
+    visiting: &mut HashSet<Int>,
+    memo: &mut HashMap<Int, TermCheckInfo>,
+    totalRaw: &mut Int,
+    totalExpanded: &mut Int
+) -> Int writes(st, visiting, memo, totalRaw, totalExpanded) ~ {
+    if !(*st).ok { return 0; };
+    if ruleId < 0 || ruleId >= size(arena) || !(get(arena, ruleId) is AstNode::Rule) {
+        return ncFail(st, "invalid rewrite rule node");
+    };
+    r = (get(arena, ruleId) as AstNode::Rule).value;
+    if r is AstRule::EvalAll {
+        *totalRaw = ncAddWork(st, *totalRaw, 1);
+        *totalExpanded = ncAddWork(st, *totalExpanded, 1);
+        return 0;
+    };
+    if r is AstRule::Eval {
+        nm = ncStrictName(st, arena, (r as AstRule::Eval).n);
+        if !(*st).ok { return 0; };
+        if !bindings.contains(&nm) { return ncFail(st, "unresolved eval rewrite atom"); };
+        *totalRaw = ncAddWork(st, *totalRaw, 1);
+        *totalExpanded = ncAddWork(st, *totalExpanded, 1);
+        return 0;
+    };
+    if r is AstRule::Refl {
+        info = ncEmptyTermInfo();
+        dI = ncPreflightTerm(st, arena, structs, (r as AstRule::Refl).p, true, allowOld, bindings, ctx, visiting, memo, 0, &mut info);
+        if !(*st).ok { return 0; };
+        r2 = ncAddWork(st, info.rawCost, info.rawCost);
+        e2 = ncAddWork(st, info.expandedCost, info.expandedCost);
+        *totalRaw = ncAddWork(st, *totalRaw, r2);
+        *totalExpanded = ncAddWork(st, *totalExpanded, e2);
+        return 0;
+    };
+    if r is AstRule::CheckGtZero {
+        info = ncEmptyTermInfo();
+        dI = ncPreflightTerm(st, arena, structs, (r as AstRule::CheckGtZero).p, true, allowOld, bindings, ctx, visiting, memo, 0, &mut info);
+        if !(*st).ok { return 0; };
+        if !ncIsIntContractTy(&info.ty) { return ncFail(st, "checkGtZero requires integer operand"); };
+        *totalRaw = ncAddWork(st, *totalRaw, info.rawCost);
+        *totalExpanded = ncAddWork(st, *totalExpanded, info.expandedCost);
+        return 0;
+    };
+    if r is AstRule::CheckRel {
+        info = ncEmptyTermInfo();
+        dI = ncPreflightTerm(st, arena, structs, (r as AstRule::CheckRel).p, true, allowOld, bindings, ctx, visiting, memo, 0, &mut info);
+        if !(*st).ok { return 0; };
+        if !ncIsBoolContractTy(&info.ty) { return ncFail(st, "checkRel requires Bool operand"); };
+        *totalRaw = ncAddWork(st, *totalRaw, info.rawCost);
+        *totalExpanded = ncAddWork(st, *totalExpanded, info.expandedCost);
+        return 0;
+    };
+    if !(r is AstRule::UserRewrite) { return ncFail(st, "unsupported rewrite rule"); };
+    ur = r as AstRule::UserRewrite;
+    rName = ncStrictName(st, arena, ur.n);
+    if !(*st).ok { return 0; };
+    rIdx = ctx.sigs.ruleIdx.lookup(&rName, 0 - 1);
+    if rIdx < 0 || rIdx >= size(&ctx.sigs.rules) {
+        return ncFailStr(st, "native interface: missing private proof rule: ".concatString(&rName));
+    };
+    rSig = &get(ctx.sigs.rules, rIdx);
+    args = ncStrictArgsMax(st, arena, ur.xs, true, 32);
+    if !(*st).ok { return 0; };
+    if size(&args) != (*rSig).arity { return ncFail(st, "private proof rule arity mismatch"); };
+    ruleExp = if (*rSig).expandedWork > 1 { (*rSig).expandedWork } else { 1 };
+    *totalRaw = ncAddWork(st, *totalRaw, 1);
+    *totalExpanded = ncAddWork(st, *totalExpanded, ruleExp);
+    if !(*st).ok { return 0; };
+    for argId in &args {
+        info = ncEmptyTermInfo();
+        dI = ncPreflightTerm(st, arena, structs, argId, true, allowOld, bindings, ctx, visiting, memo, 0, &mut info);
+        if !(*st).ok { return 0; };
+        *totalRaw = ncAddWork(st, *totalRaw, info.rawCost);
+        *totalExpanded = ncAddWork(st, *totalExpanded, info.expandedCost);
+        if !(*st).ok { return 0; };
+    };
+    return 0;
+};
+
+fn ncSerializeRewriteRule(
+    st: &mut NcErr,
+    out: &mut String,
+    arena: &List<AstNode>,
+    ruleId: Int,
+    slots: &HashMap<String, Int>,
+    oldSlots: &HashMap<String, Int>,
+    ctx: &ContractClosureCtx
+) -> Int writes(st, out) ~ {
+    if !(*st).ok { return 0; };
+    if ruleId < 0 || ruleId >= size(arena) || !(get(arena, ruleId) is AstNode::Rule) {
+        return ncFail(st, "invalid rewrite rule node");
+    };
+    r = (get(arena, ruleId) as AstNode::Rule).value;
+    if r is AstRule::EvalAll {
+        ncAtom(out, "rewrite-eval-all");
+        return 0;
+    };
+    if r is AstRule::Eval {
+        nm = ncStrictName(st, arena, (r as AstRule::Eval).n);
+        if !(*st).ok { return 0; };
+        slot = slots.lookup(&nm, -1);
+        if slot < 0 { return ncFail(st, "unresolved eval rewrite atom"); };
+        ncAtom(out, "rewrite-eval"); ncInt(out, slot);
+        return 0;
+    };
+    if r is AstRule::Refl {
+        ncAtom(out, "rewrite-refl");
+        return ncSerializeTerm(st, out, arena, (r as AstRule::Refl).p, true, slots, oldSlots, ctx);
+    };
+    if r is AstRule::CheckGtZero {
+        ncAtom(out, "rewrite-check-gt-zero");
+        return ncSerializeTerm(st, out, arena, (r as AstRule::CheckGtZero).p, true, slots, oldSlots, ctx);
+    };
+    if r is AstRule::CheckRel {
+        ncAtom(out, "rewrite-check-rel");
+        return ncSerializeTerm(st, out, arena, (r as AstRule::CheckRel).p, true, slots, oldSlots, ctx);
+    };
+    if !(r is AstRule::UserRewrite) { return ncFail(st, "unsupported rewrite rule"); };
+    ur = r as AstRule::UserRewrite;
+    rName = ncStrictName(st, arena, ur.n);
+    if !(*st).ok { return 0; };
+    if !ctx.sigs.ruleIdx.contains(&rName) {
+        return ncFailStr(st, "native interface: missing private proof rule: ".concatString(&rName));
+    };
+    args = ncStrictArgsMax(st, arena, ur.xs, true, 32);
+    if !(*st).ok { return 0; };
+    ncAtom(out, "rewrite-user");
+    ncAtom(out, rName.asStr());
+    ncInt(out, size(&args));
+    for argId in &args {
+        ncAtom(out, "argument");
+        dS = ncSerializeTerm(st, out, arena, argId, true, slots, oldSlots, ctx);
+        if !(*st).ok { return 0; };
+    };
+    ncAtom(out, "end");
+    return 0;
+};
+
 fn ncPreflightClauseList(
     st: &mut NcErr,
     arena: &List<AstNode>,
     structs: &List<BoundaryStruct>,
     clauses: &List<Int>,
     allowOld: Bool,
+    allowAssume: Bool,
+    allowRuleParamDef: Bool,
     bindings: &mut HashMap<String, BindingInfo>,
+    ctx: &ContractClosureCtx,
     visiting: &mut HashSet<Int>,
     memo: &mut HashMap<Int, TermCheckInfo>,
     defsOut: &mut List<String>,
@@ -1207,9 +1619,11 @@ fn ncPreflightClauseList(
                 return ncFail(st, "invalid or shadowing proof definition name");
             };
             info = ncEmptyTermInfo();
-            dI = ncPreflightTerm(st, arena, structs, def.e, false, false, bindings, visiting, memo, 0, &mut info);
+            dI = ncPreflightTerm(st, arena, structs, def.e, false, false, bindings, ctx, visiting, memo, 0, &mut info);
             if !(*st).ok { return 0; };
-            if !(info.ty is ContractTy::Val) { return ncFail(st, "proof definition must have a concrete value sort"); };
+            if !(info.ty is ContractTy::Val) && !(allowRuleParamDef && (info.ty is ContractTy::RuleParam)) {
+                return ncFail(st, "proof definition must have a concrete value sort");
+            };
             *totalRaw = ncAddWork(st, *totalRaw, info.rawCost);
             *totalExpanded = ncAddWork(st, *totalExpanded, info.expandedCost);
             if !(*st).ok { return 0; };
@@ -1224,9 +1638,20 @@ fn ncPreflightClauseList(
             *nextSlot = *nextSlot +| 1;
         } else if v is AstValidation::ProofAssert {
             info = ncEmptyTermInfo();
-            dI = ncPreflightTerm(st, arena, structs, (v as AstValidation::ProofAssert).p, true, allowOld, bindings, visiting, memo, 0, &mut info);
+            dI = ncPreflightTerm(st, arena, structs, (v as AstValidation::ProofAssert).p, true, allowOld, bindings, ctx, visiting, memo, 0, &mut info);
             if !(*st).ok { return 0; };
             if !ncIsBoolContractTy(&info.ty) { return ncFail(st, "contract assertion must have Bool sort"); };
+            *totalRaw = ncAddWork(st, *totalRaw, info.rawCost);
+            *totalExpanded = ncAddWork(st, *totalExpanded, info.expandedCost);
+            if !(*st).ok { return 0; };
+        } else if v is AstValidation::Rewrite {
+            dRw = ncPreflightRewriteRule(st, arena, structs, (v as AstValidation::Rewrite).r, allowOld, bindings, ctx, visiting, memo, totalRaw, totalExpanded);
+            if !(*st).ok { return 0; };
+        } else if allowAssume && (v is AstValidation::Assume) {
+            info = ncEmptyTermInfo();
+            dI = ncPreflightTerm(st, arena, structs, (v as AstValidation::Assume).p, true, allowOld, bindings, ctx, visiting, memo, 0, &mut info);
+            if !(*st).ok { return 0; };
+            if !ncIsBoolContractTy(&info.ty) { return ncFail(st, "axiom assumption must have Bool sort"); };
             *totalRaw = ncAddWork(st, *totalRaw, info.rawCost);
             *totalExpanded = ncAddWork(st, *totalExpanded, info.expandedCost);
             if !(*st).ok { return 0; };
@@ -1242,11 +1667,14 @@ fn ncSerializeClauseList(
     bytes: &mut String,
     arena: &List<AstNode>,
     clauses: &List<Int>,
+    allowAssume: Bool,
     slots: &mut HashMap<String, Int>,
     oldSlots: &HashMap<String, Int>,
+    ctx: &ContractClosureCtx,
     serNext: &mut Int
 ) -> Int writes(st, bytes, slots, serNext) ~ {
     ncInt(bytes, size(clauses));
+    let emptyOld: HashMap<String, Int> = HashMap::new();
     for cid in clauses {
         if cid < 0 || cid >= size(arena) || !(get(arena, cid) is AstNode::Validation) {
             return ncFail(st, "invalid contract clause node");
@@ -1257,14 +1685,20 @@ fn ncSerializeClauseList(
             name = ncStrictName(st, arena, def.n);
             if !(*st).ok { return 0; };
             ncAtom(bytes, "define"); ncAtom(bytes, name.asStr());
-            let emptyOld: HashMap<String, Int> = HashMap::new();
-            dS = ncSerializeTerm(st, bytes, arena, def.e, false, slots, &emptyOld);
+            dS = ncSerializeTerm(st, bytes, arena, def.e, false, slots, &emptyOld, ctx);
             if !(*st).ok { return 0; };
             slots.insert(name, *serNext);
             *serNext = *serNext +| 1;
         } else if v is AstValidation::ProofAssert {
             ncAtom(bytes, "affirm");
-            dS = ncSerializeTerm(st, bytes, arena, (v as AstValidation::ProofAssert).p, true, slots, oldSlots);
+            dS = ncSerializeTerm(st, bytes, arena, (v as AstValidation::ProofAssert).p, true, slots, oldSlots, ctx);
+            if !(*st).ok { return 0; };
+        } else if v is AstValidation::Rewrite {
+            dS = ncSerializeRewriteRule(st, bytes, arena, (v as AstValidation::Rewrite).r, slots, oldSlots, ctx);
+            if !(*st).ok { return 0; };
+        } else if allowAssume && (v is AstValidation::Assume) {
+            ncAtom(bytes, "assume");
+            dS = ncSerializeTerm(st, bytes, arena, (v as AstValidation::Assume).p, true, slots, oldSlots, ctx);
             if !(*st).ok { return 0; };
         } else {
             return ncFail(st, "unsupported contract clause kind");
@@ -1273,11 +1707,12 @@ fn ncSerializeClauseList(
     return 0;
 };
 
-fn preflightAndSerializeClauses(
+fn preflightAndSerializeClausesWithCtx(
     arena: &List<AstNode>,
     structs: &List<BoundaryStruct>,
     params: &List<ContractSlotSpec>,
     result: &Type,
+    ctx: &ContractClosureCtx,
     reqClauses: &List<Int>,
     ensClauses: &List<Int>
 ) -> Result<ContractSummary, String> ~ {
@@ -1318,11 +1753,11 @@ fn preflightAndSerializeClauses(
     let memo: HashMap<Int, TermCheckInfo> = HashMap::new();
     let reqDefs: List<String> = [];
     let ensDefs: List<String> = [];
-    nextSlot = n;
+    nextSlot = n +| 1;
     totalRaw = 0;
     totalExpanded = 0;
 
-    dR = ncPreflightClauseList(&mut st, arena, structs, reqClauses, false, &mut bindings, &mut visiting, &mut memo, &mut reqDefs, &mut nextSlot, &mut totalRaw, &mut totalExpanded);
+    dR = ncPreflightClauseList(&mut st, arena, structs, reqClauses, false, false, false, &mut bindings, ctx, &mut visiting, &mut memo, &mut reqDefs, &mut nextSlot, &mut totalRaw, &mut totalExpanded);
     if !st.ok { return Result::Err { error: st.error }; };
 
     bindings.insert(String::fromStr("return"), BindingInfo {
@@ -1333,19 +1768,213 @@ fn preflightAndSerializeClauses(
         referentTy: clone(*result)
     });
 
-    dE = ncPreflightClauseList(&mut st, arena, structs, ensClauses, true, &mut bindings, &mut visiting, &mut memo, &mut ensDefs, &mut nextSlot, &mut totalRaw, &mut totalExpanded);
+    dE = ncPreflightClauseList(&mut st, arena, structs, ensClauses, true, false, false, &mut bindings, ctx, &mut visiting, &mut memo, &mut ensDefs, &mut nextSlot, &mut totalRaw, &mut totalExpanded);
     if !st.ok { return Result::Err { error: st.error }; };
 
     bytes = String::new();
-    serNext = n;
+    serNext = n +| 1;
     let emptyOld: HashMap<String, Int> = HashMap::new();
     ncAtom(&mut bytes, "requires");
-    dSR = ncSerializeClauseList(&mut st, &mut bytes, arena, reqClauses, &mut slots, &emptyOld, &mut serNext);
+    dSR = ncSerializeClauseList(&mut st, &mut bytes, arena, reqClauses, false, &mut slots, &emptyOld, ctx, &mut serNext);
     if !st.ok { return Result::Err { error: st.error }; };
+    slots.insert(String::fromStr("return"), n);
     ncAtom(&mut bytes, "ensures");
-    dSE = ncSerializeClauseList(&mut st, &mut bytes, arena, ensClauses, &mut slots, &oldSlots, &mut serNext);
+    dSE = ncSerializeClauseList(&mut st, &mut bytes, arena, ensClauses, false, &mut slots, &oldSlots, ctx, &mut serNext);
     if !st.ok { return Result::Err { error: st.error }; };
-    return Result::Ok { value: ContractSummary { bytes: bytes, reqDefs: reqDefs, ensDefs: ensDefs } };
+    return Result::Ok { value: ContractSummary { bytes: bytes, reqDefs: reqDefs, ensDefs: ensDefs, totalRawWork: totalRaw, totalExpandedWork: totalExpanded } };
+};
+
+fn ncPreflightAndSerializeTermination(
+    st: &mut NcErr,
+    out: &mut String,
+    arena: &List<AstNode>,
+    structs: &List<BoundaryStruct>,
+    params: &List<ContractSlotSpec>,
+    ctx: &ContractClosureCtx,
+    termKind: &NcTermKind
+) -> Int writes(st, out) ~ {
+    if !(*st).ok { return 0; };
+    if (*termKind) is NcTermKind::None {
+        ncAtom(out, "terminates");
+        return 0;
+    };
+    if (*termKind) is NcTermKind::MayDiverge {
+        ncAtom(out, "may-diverge");
+        return 0;
+    };
+    let bindings: HashMap<String, BindingInfo> = HashMap::new();
+    let slots: HashMap<String, Int> = HashMap::new();
+    let emptyOld: HashMap<String, Int> = HashMap::new();
+    for i in 0..size(params) {
+        p = get(params, i);
+        if size(&p.name.bytes) = 0 || p.name.eqStr("return") || bindings.contains(&p.name) {
+            return ncFail(st, "invalid or duplicate parameter binding");
+        };
+        slotTy = if p.mode is NativeMode::Shared {
+            Type::TRef { inner: Box::new(clone(p.ty)), lt: Lifetime::LScoped }
+        } else if p.mode is NativeMode::Update {
+            Type::TMutRef { inner: Box::new(clone(p.ty)), lt: Lifetime::LScoped }
+        } else {
+            clone(p.ty)
+        };
+        bindings.insert(clone(p.name), BindingInfo {
+            slot: i,
+            ty: ContractTy::Val { ty: slotTy },
+            expandedCost: 1,
+            isUpdateParam: p.mode is NativeMode::Update,
+            referentTy: clone(p.ty)
+        });
+        slots.insert(clone(p.name), i);
+    };
+    exprId = 0 - 1;
+    requireInt = false;
+    if (*termKind) is NcTermKind::Counting {
+        ncAtom(out, "counting");
+        exprId = ((*termKind) as NcTermKind::Counting).exprId;
+        requireInt = true;
+    } else if (*termKind) is NcTermKind::Parts {
+        ncAtom(out, "parts");
+        exprId = ((*termKind) as NcTermKind::Parts).exprId;
+    } else if (*termKind) is NcTermKind::Shrinks {
+        ncAtom(out, "shrinks");
+        exprId = ((*termKind) as NcTermKind::Shrinks).exprId;
+    } else {
+        return ncFail(st, "unsupported termination mode");
+    };
+    let visiting: HashSet<Int> = HashSet::new();
+    let memo: HashMap<Int, TermCheckInfo> = HashMap::new();
+    info = ncEmptyTermInfo();
+    dI = ncPreflightTerm(st, arena, structs, exprId, false, false, &bindings, ctx, &mut visiting, &mut memo, 0, &mut info);
+    if !(*st).ok { return 0; };
+    if requireInt && !ncIsIntContractTy(&info.ty) {
+        return ncFail(st, "counting termination measure must have integer sort");
+    };
+    return ncSerializeTerm(st, out, arena, exprId, false, &slots, &emptyOld, ctx);
+};
+
+fn ncPreflightAndSerializeInvariant(
+    st: &mut NcErr,
+    out: &mut String,
+    arena: &List<AstNode>,
+    structs: &List<BoundaryStruct>,
+    fields: &List<BoundaryField>,
+    ctx: &ContractClosureCtx,
+    invClauses: &List<Int>
+) -> Int writes(st, out) ~ {
+    if !(*st).ok { return 0; };
+    let bindings: HashMap<String, BindingInfo> = HashMap::new();
+    let slots: HashMap<String, Int> = HashMap::new();
+    let emptyOld: HashMap<String, Int> = HashMap::new();
+    n = size(fields);
+    for i in 0..n {
+        f = get(fields, i);
+        if size(&f.name.bytes) = 0 || f.name.eqStr("return") || bindings.contains(&f.name) {
+            return ncFail(st, "invalid or duplicate struct field in invariant");
+        };
+        bindings.insert(clone(f.name), BindingInfo {
+            slot: i,
+            ty: ContractTy::Val { ty: clone(f.ty) },
+            expandedCost: 1,
+            isUpdateParam: false,
+            referentTy: clone(f.ty)
+        });
+        slots.insert(clone(f.name), i);
+    };
+    let visiting: HashSet<Int> = HashSet::new();
+    let memo: HashMap<Int, TermCheckInfo> = HashMap::new();
+    let defsOut: List<String> = [];
+    nextSlot = n;
+    totalRaw = 0;
+    totalExpanded = 0;
+    dP = ncPreflightClauseList(st, arena, structs, invClauses, false, false, false, &mut bindings, ctx, &mut visiting, &mut memo, &mut defsOut, &mut nextSlot, &mut totalRaw, &mut totalExpanded);
+    if !(*st).ok { return 0; };
+    ncAtom(out, "invariant-v1");
+    serNext = n;
+    return ncSerializeClauseList(st, out, arena, invClauses, false, &mut slots, &emptyOld, ctx, &mut serNext);
+};
+
+fn ncPreflightAndSerializeRule(
+    st: &mut NcErr,
+    out: &mut String,
+    arena: &List<AstNode>,
+    structs: &List<BoundaryStruct>,
+    ruleParams: &List<String>,
+    isAxiom: Bool,
+    ctx: &ContractClosureCtx,
+    insClauses: &List<Int>,
+    outsClauses: &List<Int>,
+    bodyClauses: &List<Int>
+) -> Int writes(st, out) ~ {
+    if !(*st).ok { return 0; };
+    let bindings: HashMap<String, BindingInfo> = HashMap::new();
+    let slots: HashMap<String, Int> = HashMap::new();
+    let emptyOld: HashMap<String, Int> = HashMap::new();
+    n = size(ruleParams);
+    if n > 64 || size(insClauses) > 256 || size(outsClauses) > 256 || size(bodyClauses) > 256 {
+        return ncFail(st, "proof closure rule exceeds reader bound");
+    };
+    for i in 0..n {
+        pn = get(ruleParams, i);
+        if size(&pn.bytes) = 0 || size(&pn.bytes) > 256 || pn.eqStr("return") || bindings.contains(&pn) {
+            return ncFail(st, "invalid or duplicate proof rule parameter");
+        };
+        bindings.insert(clone(pn), BindingInfo {
+            slot: i,
+            ty: ContractTy::RuleParam,
+            expandedCost: 1,
+            isUpdateParam: false,
+            referentTy: Type::TInt
+        });
+        slots.insert(clone(pn), i);
+    };
+    effCtx = ContractClosureCtx {
+        env: if isAxiom { clone(ctx.env) } else { HashMap::new() },
+        allowHelpers: isAxiom,
+        sigs: clone(ctx.sigs)
+    };
+    let visiting: HashSet<Int> = HashSet::new();
+    let memo: HashMap<Int, TermCheckInfo> = HashMap::new();
+    let insDefs: List<String> = [];
+    nextSlot = n;
+    totalRaw = 0;
+    totalExpanded = 0;
+    d1 = ncPreflightClauseList(st, arena, structs, insClauses, false, isAxiom, true, &mut bindings, &effCtx, &mut visiting, &mut memo, &mut insDefs, &mut nextSlot, &mut totalRaw, &mut totalExpanded);
+    if !(*st).ok { return 0; };
+    let outsBindings = clone(bindings);
+    let outsDefs: List<String> = [];
+    outsNext = nextSlot;
+    outsRaw = totalRaw;
+    outsExp = totalExpanded;
+    d2 = ncPreflightClauseList(st, arena, structs, outsClauses, false, isAxiom, true, &mut outsBindings, &effCtx, &mut visiting, &mut memo, &mut outsDefs, &mut outsNext, &mut outsRaw, &mut outsExp);
+    if !(*st).ok { return 0; };
+    if !isAxiom {
+        let bodyBindings = clone(bindings);
+        let bodyDefs: List<String> = [];
+        bNext = nextSlot;
+        bRaw = outsRaw;
+        bExp = outsExp;
+        d3 = ncPreflightClauseList(st, arena, structs, bodyClauses, false, false, true, &mut bodyBindings, &effCtx, &mut visiting, &mut memo, &mut bodyDefs, &mut bNext, &mut bRaw, &mut bExp);
+        if !(*st).ok { return 0; };
+    } else if size(bodyClauses) != 0 {
+        return ncFail(st, "axiom rule cannot carry a proof body");
+    };
+    ncAtom(out, "rule-v1");
+    ncInt(out, n);
+    ncInt(out, if isAxiom { 0 } else { 1 });
+    serNext = n;
+    dS1 = ncSerializeClauseList(st, out, arena, insClauses, isAxiom, &mut slots, &emptyOld, &effCtx, &mut serNext);
+    if !(*st).ok { return 0; };
+    let outsSlots = clone(slots);
+    s2Next = serNext;
+    dS2 = ncSerializeClauseList(st, out, arena, outsClauses, isAxiom, &mut outsSlots, &emptyOld, &effCtx, &mut s2Next);
+    if !(*st).ok { return 0; };
+    if !isAxiom {
+        let bodySlots = clone(slots);
+        s3Next = serNext;
+        dS3 = ncSerializeClauseList(st, out, arena, bodyClauses, false, &mut bodySlots, &emptyOld, &effCtx, &mut s3Next);
+        if !(*st).ok { return 0; };
+    };
+    return ncAddWork(st, 1, outsExp);
 };
 
 fn ncCanonicalLifetime(out: &mut String, lt: &Lifetime, declared: &HashSet<String>) -> Bool writes(out) ~ {
@@ -1508,8 +2137,515 @@ fn ncValidWrites(params: &List<SelectedParam>, writes: &List<WriteTarget>, struc
 struct CheckedContractData {
     pub headerBytes: String,
     pub contractBytes: String,
+    pub termBytes: String,
+    pub closureBytes: String,
     pub reqDefs: List<String>,
     pub ensDefs: List<String>
+};
+
+fn ncStrLessThan(a: &String, b: &String) -> Bool ~ {
+    na = size(&a.bytes);
+    nb = size(&b.bytes);
+    m = if na < nb { na } else { nb };
+    for i in 0..m {
+        if i < size(&a.bytes) && i < size(&b.bytes) {
+            ca = toInt(get(&a.bytes, i));
+            cb = toInt(get(&b.bytes, i));
+            if ca != cb { return ca < cb; };
+        };
+    };
+    return na < nb;
+};
+
+fn ncCanonicalProofEnvBindings(out: &mut String, env: &List<ProofEnvBinding>) -> Bool writes(out) ~ {
+    if size(env) > 256 { return false; };
+    ncInt(out, size(env));
+    prev = String::new();
+    hasPrev = false;
+    for b in env {
+        if size(&b.name.bytes) = 0 || size(&b.name.bytes) > 1024 || size(&b.target.bytes) = 0 || size(&b.target.bytes) > 1024 {
+            return false;
+        };
+        if hasPrev && !ncStrLessThan(&prev, &b.name) { return false; };
+        hasPrev = true;
+        prev = clone(b.name);
+        ncAtom(out, b.name.asStr());
+        ncAtom(out, b.target.asStr());
+    };
+    return true;
+};
+
+fn ncCollectClauseUserRewrites(st: &mut NcErr, arena: &List<AstNode>, clauseIds: &List<Int>) -> List<String> writes(st) ~ {
+    let out: List<String> = [];
+    if !(*st).ok { return out; };
+    for cid in clauseIds {
+        if cid >= 0 && cid < size(arena) && get(arena, cid) is AstNode::Validation {
+            v = (get(arena, cid) as AstNode::Validation).value;
+            if v is AstValidation::Rewrite {
+                rid = (v as AstValidation::Rewrite).r;
+                if rid >= 0 && rid < size(arena) && get(arena, rid) is AstNode::Rule {
+                    rv = (get(arena, rid) as AstNode::Rule).value;
+                    if rv is AstRule::UserRewrite {
+                        rn = ncStrictName(st, arena, (rv as AstRule::UserRewrite).n);
+                        if !(*st).ok { return out; };
+                        out.push(rn);
+                    };
+                };
+            };
+        };
+    };
+    return out;
+};
+
+fn ncCollectTypeStructNames(ty: &Type, structs: &List<BoundaryStruct>, out: &mut HashSet<String>, depth: Int) -> Int writes(out) ~ {
+    if depth > 64 { return 0; };
+    if (*ty) is Type::TRef { return ncCollectTypeStructNames(Box::unbox(((*ty) as Type::TRef).inner), structs, out, depth +| 1); };
+    if (*ty) is Type::TMutRef { return ncCollectTypeStructNames(Box::unbox(((*ty) as Type::TMutRef).inner), structs, out, depth +| 1); };
+    if (*ty) is Type::TAddr { return ncCollectTypeStructNames(Box::unbox(((*ty) as Type::TAddr).inner), structs, out, depth +| 1); };
+    if (*ty) is Type::TBlock { return ncCollectTypeStructNames(Box::unbox(((*ty) as Type::TBlock).inner), structs, out, depth +| 1); };
+    if (*ty) is Type::TArray { return ncCollectTypeStructNames(Box::unbox(((*ty) as Type::TArray).elem), structs, out, depth +| 1); };
+    if (*ty) is Type::TTuple {
+        for e in &((*ty) as Type::TTuple).elems { d = ncCollectTypeStructNames(e, structs, out, depth +| 1); };
+        return 0;
+    };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        si = findBoundaryStruct(structs, &nt.base);
+        if si >= 0 && si < size(structs) && out.insert(clone(nt.base)) {
+            bs = &get(*structs, si);
+            for f in &(*bs).fields { dF = ncCollectTypeStructNames(&f.ty, structs, out, depth +| 1); };
+        };
+        for a in &nt.args {
+            if a is GenericArg::TypeArg {
+                dA = ncCollectTypeStructNames(&(a as GenericArg::TypeArg).ty, structs, out, depth +| 1);
+            };
+        };
+    };
+    return 0;
+};
+
+fn ncTopoVisit(
+    st: &mut NcErr,
+    idx: Int,
+    arena: &List<AstNode>,
+    c: &SelectedBinding,
+    nh: Int,
+    nr: Int,
+    helperIdxByDecl: &HashMap<String, Int>,
+    ruleIdxByName: &HashMap<String, Int>,
+    invIdxByName: &HashMap<String, Int>,
+    state: &mut List<Int>,
+    heights: &mut List<Int>,
+    order: &mut List<Int>,
+    depth: Int
+) -> Int writes(st, state, heights, order) ~ {
+    if !(*st).ok { return 0; };
+    if nh < 0 || nr < 0 { return ncFail(st, "invalid proof closure graph size"); };
+    if depth > maxClosureDepth() { return ncFail(st, "private proof closure depth exceeds limit"); };
+    if idx < 0 || idx >= size(state) || idx >= size(heights) { return ncFail(st, "invalid proof closure graph index"); };
+    sv = get(*state, idx);
+    if sv = 2 { return get(*heights, idx); };
+    if sv = 1 { return ncFail(st, "cyclic private proof closure graph"); };
+    d1 = state.set(idx, 1);
+    maxH = 0;
+    if idx < nh && idx < size(&c.closure.helpers) {
+        h = &get(c.closure.helpers, idx);
+        for b in &(*h).env {
+            hi = helperIdxByDecl.lookup(&b.target, 0 - 1);
+            if hi >= 0 {
+                ch = ncTopoVisit(st, hi, arena, c, nh, nr, helperIdxByDecl, ruleIdxByName, invIdxByName, state, heights, order, depth +| 1);
+                if !(*st).ok { return 0; };
+                if ch +| 1 > maxH { maxH = ch +| 1; };
+            };
+        };
+        let stNames: HashSet<String> = HashSet::new();
+        for hp in &(*h).params { dP = ncCollectTypeStructNames(&hp.ty, &c.structs, &mut stNames, 0); };
+        dRet = ncCollectTypeStructNames(&(*h).result, &c.structs, &mut stNames, 0);
+        for si in 0..stNames.size() {
+            sn = stNames.elementRef(si);
+            ii = invIdxByName.lookup(sn, 0 - 1);
+            if ii >= 0 {
+                ch = ncTopoVisit(st, nh +| nr +| ii, arena, c, nh, nr, helperIdxByDecl, ruleIdxByName, invIdxByName, state, heights, order, depth +| 1);
+                if !(*st).ok { return 0; };
+                if ch +| 1 > maxH { maxH = ch +| 1; };
+            };
+        };
+        reqC = ncStrictBlockClauses(st, arena, (*h).requiresNode);
+        ensC = ncStrictBlockClauses(st, arena, (*h).ensuresNode);
+        if !(*st).ok { return 0; };
+        rws1 = ncCollectClauseUserRewrites(st, arena, &reqC);
+        rws2 = ncCollectClauseUserRewrites(st, arena, &ensC);
+        if !(*st).ok { return 0; };
+        for rn in &rws1 {
+            ri = ruleIdxByName.lookup(rn, 0 - 1);
+            if ri >= 0 {
+                ch = ncTopoVisit(st, nh +| ri, arena, c, nh, nr, helperIdxByDecl, ruleIdxByName, invIdxByName, state, heights, order, depth +| 1);
+                if !(*st).ok { return 0; };
+                if ch +| 1 > maxH { maxH = ch +| 1; };
+            };
+        };
+        for rn in &rws2 {
+            ri = ruleIdxByName.lookup(rn, 0 - 1);
+            if ri >= 0 {
+                ch = ncTopoVisit(st, nh +| ri, arena, c, nh, nr, helperIdxByDecl, ruleIdxByName, invIdxByName, state, heights, order, depth +| 1);
+                if !(*st).ok { return 0; };
+                if ch +| 1 > maxH { maxH = ch +| 1; };
+            };
+        };
+    } else if idx >= nh && idx - nh < nr && idx - nh < size(&c.closure.rules) {
+        ri = idx - nh;
+        r = &get(c.closure.rules, ri);
+        for b in &(*r).env {
+            hi = helperIdxByDecl.lookup(&b.target, 0 - 1);
+            if hi >= 0 {
+                ch = ncTopoVisit(st, hi, arena, c, nh, nr, helperIdxByDecl, ruleIdxByName, invIdxByName, state, heights, order, depth +| 1);
+                if !(*st).ok { return 0; };
+                if ch +| 1 > maxH { maxH = ch +| 1; };
+            };
+        };
+        rws1 = ncCollectClauseUserRewrites(st, arena, &(*r).insNodes);
+        rws2 = ncCollectClauseUserRewrites(st, arena, &(*r).outsNodes);
+        rws3 = ncCollectClauseUserRewrites(st, arena, &(*r).bodyNodes);
+        if !(*st).ok { return 0; };
+        for rn in &rws1 {
+            ri2 = ruleIdxByName.lookup(rn, 0 - 1);
+            if ri2 >= 0 {
+                ch = ncTopoVisit(st, nh +| ri2, arena, c, nh, nr, helperIdxByDecl, ruleIdxByName, invIdxByName, state, heights, order, depth +| 1);
+                if !(*st).ok { return 0; };
+                if ch +| 1 > maxH { maxH = ch +| 1; };
+            };
+        };
+        for rn in &rws2 {
+            ri2 = ruleIdxByName.lookup(rn, 0 - 1);
+            if ri2 >= 0 {
+                ch = ncTopoVisit(st, nh +| ri2, arena, c, nh, nr, helperIdxByDecl, ruleIdxByName, invIdxByName, state, heights, order, depth +| 1);
+                if !(*st).ok { return 0; };
+                if ch +| 1 > maxH { maxH = ch +| 1; };
+            };
+        };
+        for rn in &rws3 {
+            ri2 = ruleIdxByName.lookup(rn, 0 - 1);
+            if ri2 >= 0 {
+                ch = ncTopoVisit(st, nh +| ri2, arena, c, nh, nr, helperIdxByDecl, ruleIdxByName, invIdxByName, state, heights, order, depth +| 1);
+                if !(*st).ok { return 0; };
+                if ch +| 1 > maxH { maxH = ch +| 1; };
+            };
+        };
+    } else if idx >= nh && idx - nh >= nr && (idx - nh) - nr < size(&c.closure.invariants) {
+        ii = (idx - nh) - nr;
+        inv = &get(c.closure.invariants, ii);
+        for b in &(*inv).env {
+            hi = helperIdxByDecl.lookup(&b.target, 0 - 1);
+            if hi >= 0 {
+                ch = ncTopoVisit(st, hi, arena, c, nh, nr, helperIdxByDecl, ruleIdxByName, invIdxByName, state, heights, order, depth +| 1);
+                if !(*st).ok { return 0; };
+                if ch +| 1 > maxH { maxH = ch +| 1; };
+            };
+        };
+        invC = ncStrictBlockClauses(st, arena, (*inv).invariantNode);
+        if !(*st).ok { return 0; };
+        rwsI = ncCollectClauseUserRewrites(st, arena, &invC);
+        if !(*st).ok { return 0; };
+        for rn in &rwsI {
+            ri2 = ruleIdxByName.lookup(rn, 0 - 1);
+            if ri2 >= 0 {
+                ch = ncTopoVisit(st, nh +| ri2, arena, c, nh, nr, helperIdxByDecl, ruleIdxByName, invIdxByName, state, heights, order, depth +| 1);
+                if !(*st).ok { return 0; };
+                if ch +| 1 > maxH { maxH = ch +| 1; };
+            };
+        };
+    };
+    if maxH > maxClosureDepth() { return ncFail(st, "private proof closure depth exceeds limit"); };
+    if idx >= 0 && idx < size(heights) { dH0 = heights.set(idx, maxH); };
+    if idx >= 0 && idx < size(state) { d2 = state.set(idx, 2); };
+    if idx < nh || (idx >= nh && idx - nh < nr) { order.push(idx); };
+    return maxH;
+};
+
+fn ncBuildClosureTopoOrder(st: &mut NcErr, arena: &List<AstNode>, c: &SelectedBinding) -> List<Int> writes(st) ~ {
+    let order: List<Int> = [];
+    if !(*st).ok { return order; };
+    for b in &c.closure.exportEnv {
+        if b.target = c.declaration {
+            d0 = ncFail(st, "unsupported self-cycle in private proof closure");
+            return order;
+        };
+    };
+    nh = size(&c.closure.helpers);
+    nr = size(&c.closure.rules);
+    ni = size(&c.closure.invariants);
+    let helperIdxByDecl: HashMap<String, Int> = HashMap::new();
+    let ruleIdxByName: HashMap<String, Int> = HashMap::new();
+    let invIdxByName: HashMap<String, Int> = HashMap::new();
+    let state: List<Int> = [];
+    let heights: List<Int> = [];
+    prevHelper = String::new();
+    hasPrevHelper = false;
+    for i in 0..nh {
+        h = &get(c.closure.helpers, i);
+        if hasPrevHelper && !ncStrLessThan(&prevHelper, &(*h).declaration) {
+            d = ncFail(st, "proof closure helpers must be strictly sorted by declaration");
+            return order;
+        };
+        hasPrevHelper = true;
+        prevHelper = clone((*h).declaration);
+        helperIdxByDecl.insert(clone((*h).declaration), i);
+        state.push(0);
+        heights.push(0);
+    };
+    prevRule = String::new();
+    hasPrevRule = false;
+    for i in 0..nr {
+        r = &get(c.closure.rules, i);
+        if hasPrevRule && !ncStrLessThan(&prevRule, &(*r).name) {
+            d = ncFail(st, "proof closure rules must be strictly sorted by name");
+            return order;
+        };
+        hasPrevRule = true;
+        prevRule = clone((*r).name);
+        ruleIdxByName.insert(clone((*r).name), i);
+        state.push(0);
+        heights.push(0);
+    };
+    prevInv = String::new();
+    hasPrevInv = false;
+    for i in 0..ni {
+        inv = &get(c.closure.invariants, i);
+        if hasPrevInv && !ncStrLessThan(&prevInv, &(*inv).structName) {
+            d = ncFail(st, "proof closure invariants must be strictly sorted by structName");
+            return order;
+        };
+        hasPrevInv = true;
+        prevInv = clone((*inv).structName);
+        invIdxByName.insert(clone((*inv).structName), i);
+        state.push(0);
+        heights.push(0);
+    };
+    total = size(&state);
+    for i in 0..total {
+        if i < size(&state) && get(&state, i) = 0 {
+            dV = ncTopoVisit(st, i, arena, c, nh, nr, &helperIdxByDecl, &ruleIdxByName, &invIdxByName, &mut state, &mut heights, &mut order, 0);
+            if !(*st).ok { return order; };
+        };
+    };
+    // Enforce maxClosureDepth() from the export's own direct closure roots (export -> dep adds +1).
+    for b in &c.closure.exportEnv {
+        hi = helperIdxByDecl.lookup(&b.target, 0 - 1);
+        if hi >= 0 && hi < size(&heights) && get(&heights, hi) +| 1 > maxClosureDepth() {
+            dEd = ncFail(st, "private proof closure depth exceeds limit");
+            return order;
+        };
+    };
+    expReq = ncStrictBlockClauses(st, arena, c.requiresNode);
+    expEns = ncStrictBlockClauses(st, arena, c.ensuresNode);
+    if !(*st).ok { return order; };
+    expRws1 = ncCollectClauseUserRewrites(st, arena, &expReq);
+    expRws2 = ncCollectClauseUserRewrites(st, arena, &expEns);
+    if !(*st).ok { return order; };
+    for rn in &expRws1 {
+        ri = ruleIdxByName.lookup(rn, 0 - 1);
+        rIdx = nh +| ri;
+        if ri >= 0 && rIdx >= 0 && rIdx < size(&heights) && get(&heights, rIdx) +| 1 > maxClosureDepth() {
+            dEd = ncFail(st, "private proof closure depth exceeds limit");
+            return order;
+        };
+    };
+    for rn in &expRws2 {
+        ri = ruleIdxByName.lookup(rn, 0 - 1);
+        rIdx = nh +| ri;
+        if ri >= 0 && rIdx >= 0 && rIdx < size(&heights) && get(&heights, rIdx) +| 1 > maxClosureDepth() {
+            dEd = ncFail(st, "private proof closure depth exceeds limit");
+            return order;
+        };
+    };
+    let expStNames: HashSet<String> = HashSet::new();
+    for ep in &c.params { dEp = ncCollectTypeStructNames(&ep.ty, &c.structs, &mut expStNames, 0); };
+    dEr = ncCollectTypeStructNames(&c.result, &c.structs, &mut expStNames, 0);
+    for si in 0..expStNames.size() {
+        ii = invIdxByName.lookup(expStNames.elementRef(si), 0 - 1);
+        iIdx = nh +| nr +| ii;
+        if ii >= 0 && iIdx >= 0 && iIdx < size(&heights) && get(&heights, iIdx) +| 1 > maxClosureDepth() {
+            dEd = ncFail(st, "private proof closure depth exceeds limit");
+            return order;
+        };
+    };
+    return order;
+};
+
+fn ncSerializeOneHelperForDigest(
+    st: &mut NcErr,
+    out: &mut String,
+    arena: &List<AstNode>,
+    c: &SelectedBinding,
+    h: &ProofClosureHelper,
+    sigs: &ContractSigTable
+) -> Int writes(st, out) ~ {
+    if !(*st).ok { return 0; };
+    if size(&h.declaration.bytes) > 1024 || size(&h.declaringUnit.bytes) > 512 {
+        return ncFail(st, "proof closure helper identity exceeds reader bound");
+    };
+    if size(&h.lifetimeParams) > 64 || size(&h.outlives) > 256 || size(&h.params) > 256 || size(&h.from) > 64 || size(&h.bindings) > 256 {
+        return ncFail(st, "proof closure helper exceeds reader bound");
+    };
+    ncAtom(out, h.declaration.asStr());
+    ncAtom(out, h.declaringUnit.asStr());
+    ncAtom(out, if h.isGhost { "ghost-helper" } else { "pure-helper" });
+    ncAtom(out, h.bodyDigest.asStr());
+
+    let hDeclLts: HashSet<String> = HashSet::new();
+    ncInt(out, size(&h.lifetimeParams));
+    for lp in &h.lifetimeParams {
+        if size(&lp.bytes) > 128 || !isLifetimeParamName(lp) || !hDeclLts.insert(clone(lp)) {
+            return ncFail(st, "invalid lifetime parameter on proof closure helper");
+        };
+        ncAtom(out, lp.asStr());
+    };
+    ncInt(out, size(&h.outlives));
+    for ol in &h.outlives {
+        if !ncCanonicalLifetime(out, &ol.lhs, &hDeclLts) || !ncCanonicalLifetime(out, &ol.rhs, &hDeclLts) {
+            return ncFail(st, "invalid outlives constraint on proof closure helper");
+        };
+    };
+    let hSlots: List<ContractSlotSpec> = List::withCapacity(size(&h.params));
+    ncInt(out, size(&h.params));
+    for p in &h.params {
+        if p.mode is NativeMode::Update || typeMentionsMutRefWithStructs(&p.ty, &c.structs, 0) {
+            return ncFail(st, "update-capable private proof helper is unsupported");
+        };
+        ncAtom(out, ncModeWord(&p.mode));
+        if !ncCanonicalLifetime(out, &p.lt, &hDeclLts) { return ncFail(st, "undeclared helper parameter lifetime"); };
+        if !ncCanonicalBoundaryType(out, &p.ty, &c.structs, &hDeclLts, 0) {
+            return ncFail(st, "unsupported private proof helper parameter type");
+        };
+        hSlots.push(ContractSlotSpec { name: clone(p.name), ty: clone(p.ty), mode: ncCloneMode(&p.mode) });
+    };
+    if typeMentionsMutRefWithStructs(&h.result, &c.structs, 0) {
+        return ncFail(st, "mutable reference return on private proof helper is unsupported");
+    };
+    ncAtom(out, "result");
+    if !ncCanonicalBoundaryType(out, &h.result, &c.structs, &hDeclLts, 0) {
+        return ncFail(st, "unsupported private proof helper result type");
+    };
+    ncInt(out, size(&h.from));
+    for fSlot in &h.from { ncInt(out, fSlot); };
+
+    hTermKind = ncStrictTermPayloadKind(st, arena, h.terminationNode);
+    if !(*st).ok { return 0; };
+    if !(hTermKind is NcTermKind::None) {
+        return ncFail(st, "measured recursive or diverging private proof helper is unsupported");
+    };
+    if h.readsInput {
+        return ncFail(st, "input-reading private proof helper is unsupported");
+    };
+    ncAtom(out, if h.readsWorld { "reads-world" } else { "no-world-read" });
+    ncAtom(out, "no-input-read");
+    if !ncCanonicalProofEnvBindings(out, &h.env) {
+        return ncFail(st, "invalid declaring environment on proof closure helper");
+    };
+    hCtx = ncBuildClosureCtx(&h.env, sigs);
+    dHt = ncPreflightAndSerializeTermination(st, out, arena, &c.structs, &hSlots, &hCtx, &hTermKind);
+    if !(*st).ok { return 0; };
+    hReqIds = ncStrictBlockClauses(st, arena, h.requiresNode);
+    hEnsIds = ncStrictBlockClauses(st, arena, h.ensuresNode);
+    if !(*st).ok { return 0; };
+    hSumRes = preflightAndSerializeClausesWithCtx(arena, &c.structs, &hSlots, &h.result, &hCtx, &hReqIds, &hEnsIds);
+    if hSumRes is Result::Err { return ncFailStr(st, (hSumRes as Result::Err).error); };
+    hSum = (hSumRes as Result::Ok).value;
+    dHs = out.pushStr(&hSum.bytes);
+    return ncAddWork(st, 1, hSum.totalExpandedWork);
+};
+
+fn ncSerializeProofClosureForDigest(
+    st: &mut NcErr,
+    out: &mut String,
+    arena: &List<AstNode>,
+    c: &SelectedBinding,
+    sigs: &mut ContractSigTable
+) -> Int writes(st, out, sigs) ~ {
+    order = ncBuildClosureTopoOrder(st, arena, c);
+    if !(*st).ok { return 0; };
+    nh = size(&c.closure.helpers);
+    nr = size(&c.closure.rules);
+    let helperChunks: List<String> = [];
+    let ruleChunks: List<String> = [];
+    for i in 0..nh { helperChunks.push(String::new()); };
+    for i in 0..nr { ruleChunks.push(String::new()); };
+
+    for idx in &order {
+        if idx >= 0 && idx < nh && idx < size(&c.closure.helpers) {
+            h = &get(c.closure.helpers, idx);
+            chunk = String::new();
+            hw = ncSerializeOneHelperForDigest(st, &mut chunk, arena, c, h, sigs);
+            if !(*st).ok { return 0; };
+            if idx < size(&helperChunks) { dSet = helperChunks.set(idx, chunk); };
+            si = (*sigs).helperIdx.lookup(&(*h).declaration, 0 - 1);
+            if si >= 0 && si < size(&(*sigs).helpers) {
+                sig = clone(get(&(*sigs).helpers, si));
+                sig.expandedWork = hw;
+                dSh = (*sigs).helpers.set(si, sig);
+            };
+        } else if idx >= nh && idx - nh < size(&c.closure.rules) {
+            ri = idx - nh;
+            r = &get(c.closure.rules, ri);
+            rChunk = String::new();
+            if size(&(*r).name.bytes) > 1024 || size(&(*r).declaringUnit.bytes) > 512 {
+                return ncFail(st, "proof closure rule identity exceeds reader bound");
+            };
+            ncAtom(&mut rChunk, (*r).name.asStr());
+            ncAtom(&mut rChunk, (*r).declaringUnit.asStr());
+            if !ncCanonicalProofEnvBindings(&mut rChunk, &(*r).env) {
+                return ncFail(st, "invalid declaring environment on proof closure rule");
+            };
+            rCtx = ncBuildClosureCtx(&(*r).env, sigs);
+            rw = ncPreflightAndSerializeRule(st, &mut rChunk, arena, &c.structs, &(*r).params, !(*r).hasBody, &rCtx, &(*r).insNodes, &(*r).outsNodes, &(*r).bodyNodes);
+            if !(*st).ok { return 0; };
+            if ri < size(&ruleChunks) { dSetR = ruleChunks.set(ri, rChunk); };
+            rsi = (*sigs).ruleIdx.lookup(&(*r).name, 0 - 1);
+            if rsi >= 0 && rsi < size(&(*sigs).rules) {
+                rsig = clone(get(&(*sigs).rules, rsi));
+                rsig.expandedWork = rw;
+                dSr = (*sigs).rules.set(rsi, rsig);
+            };
+        };
+    };
+
+    ncAtom(out, "proof-closure-v1");
+    ncInt(out, nh);
+    for hc in &helperChunks { dHc = out.pushStr(&hc); };
+    ncInt(out, nr);
+    for rc in &ruleChunks { dRc = out.pushStr(&rc); };
+    ncInt(out, size(&c.closure.invariants));
+    prevInv = String::new();
+    hasPrevInv = false;
+    for inv in &c.closure.invariants {
+        if hasPrevInv && !ncStrLessThan(&prevInv, &inv.structName) {
+            return ncFail(st, "proof closure invariants must be strictly sorted by struct name");
+        };
+        hasPrevInv = true;
+        prevInv = clone(inv.structName);
+        if size(&inv.structName.bytes) > 512 || size(&inv.declaringUnit.bytes) > 512 {
+            return ncFail(st, "proof closure invariant identity exceeds reader bound");
+        };
+        si = findBoundaryStruct(&c.structs, &inv.structName);
+        if si < 0 || si >= size(&c.structs) {
+            return ncFail(st, "proof closure invariant names unknown boundary struct");
+        };
+        bs = &get(c.structs, si);
+        ncAtom(out, inv.structName.asStr());
+        ncAtom(out, inv.declaringUnit.asStr());
+        if !ncCanonicalProofEnvBindings(out, &inv.env) {
+            return ncFail(st, "invalid declaring environment on proof closure invariant");
+        };
+        invCls = ncStrictBlockClauses(st, arena, inv.invariantNode);
+        if !(*st).ok { return 0; };
+        invCtx = ncBuildClosureCtx(&inv.env, sigs);
+        dInv = ncPreflightAndSerializeInvariant(st, out, arena, &c.structs, &(*bs).fields, &invCtx, &invCls);
+        if !(*st).ok { return 0; };
+    };
+    if size(&(*out).bytes) > maxClosureContractBytes() {
+        return ncFail(st, "private proof closure contract bytes exceed limit");
+    };
+    return 0;
 };
 
 fn ncCheckedContractDataSt(st: &mut NcErr, arena: &List<AstNode>, c: &SelectedBinding, out: &mut CheckedContractData) -> Int writes(st, out) ~ {
@@ -1521,7 +2657,10 @@ fn ncCheckedContractDataSt(st: &mut NcErr, arena: &List<AstNode>, c: &SelectedBi
     if size(&c.from) > 64 { return ncFail(st, "too many result borrow origins"); };
     if size(&c.writes) > 256 { return ncFail(st, "too many writes targets"); };
     if size(&c.bindings) > 256 { return ncFail(st, "too many parameter bindings"); };
-    if size(arena) > 16384 { return ncFail(st, "contract AST arena exceeds reader bound"); };
+    if size(&c.closure.helpers) > maxClosureHelperDefs() { return ncFail(st, "private proof closure helper count exceeds limit"); };
+    if size(&c.closure.rules) > maxClosureRuleDefs() { return ncFail(st, "private proof closure rule count exceeds limit"); };
+    if size(&c.closure.invariants) > maxClosureInvariantDefs() { return ncFail(st, "private proof closure invariant count exceeds limit"); };
+    if size(arena) > maxClosureTotalNodes() { return ncFail(st, "contract AST arena exceeds closure node limit"); };
     if !boundaryStructsAcyclic(&c.structs) { return ncFail(st, "cyclic boundary struct definition"); };
     if !ncValidBorrowOrigins(&c.params, &c.result, &c.from, &c.outlives, &c.structs) {
         return ncFail(st, "invalid result borrow origin or referent type");
@@ -1529,8 +2668,14 @@ fn ncCheckedContractDataSt(st: &mut NcErr, arena: &List<AstNode>, c: &SelectedBi
     if !ncValidWrites(&c.params, &c.writes, &c.structs) {
         return ncFail(st, "writes must name distinct update parameters or valid fields");
     };
+    if !validProofClosureShape(&c.closure, &c.declaration, &c.structs) {
+        return ncFail(st, "malformed private proof closure shape");
+    };
+    if !validProofClosureNodes(&c.closure, size(arena)) {
+        return ncFail(st, "private proof closure AST root out of range");
+    };
     bytes = String::new();
-    ncAtom(&mut bytes, "tersus-checked-contract-v2"); ncAtom(&mut bytes, c.declaration.asStr());
+    ncAtom(&mut bytes, "tersus-checked-contract-v3"); ncAtom(&mut bytes, c.declaration.asStr());
 
     let declLts: HashSet<String> = HashSet::new();
     ncInt(&mut bytes, size(&c.lifetimeParams));
@@ -1599,12 +2744,25 @@ fn ncCheckedContractDataSt(st: &mut NcErr, arena: &List<AstNode>, c: &SelectedBi
         ncAtom(&mut bytes, w.field.asStr());
     };
 
-    mayDiverge = ncStrictTermPayload(st, arena, c.terminationNode);
+    sigs = ncBuildSigTable(&c.closure);
+    closureBytes = String::new();
+    dCl = ncSerializeProofClosureForDigest(st, &mut closureBytes, arena, c, &mut sigs);
     if !(*st).ok { return 0; };
-    if mayDiverge { ncAtom(&mut bytes, "may-diverge"); } else { ncAtom(&mut bytes, "terminates"); };
+    exportCtx = ncBuildClosureCtx(&c.closure.exportEnv, &sigs);
+
+    termKind = ncStrictTermPayloadKind(st, arena, c.terminationNode);
+    if !(*st).ok { return 0; };
+    termBytes = String::new();
+    dTb = ncPreflightAndSerializeTermination(st, &mut termBytes, arena, &c.structs, &slotSpecs, &exportCtx, &termKind);
+    if !(*st).ok { return 0; };
+    dPushTb = bytes.pushStr(&termBytes);
+
     if c.readsInput && !c.readsWorld { return ncFail(st, "input reader must also be a world reader"); };
     ncAtom(&mut bytes, if c.readsWorld { "reads-world" } else { "no-world-read" });
     ncAtom(&mut bytes, if c.readsInput { "reads-input" } else { "no-input-read" });
+    if !ncCanonicalProofEnvBindings(&mut bytes, &c.closure.exportEnv) {
+        return ncFail(st, "invalid export declaring environment");
+    };
 
     if size(&c.bindings) != n { return ncFail(st, "parameter binding count mismatch"); };
     let seenSlots: HashSet<Int> = HashSet::new();
@@ -1624,12 +2782,18 @@ fn ncCheckedContractDataSt(st: &mut NcErr, arena: &List<AstNode>, c: &SelectedBi
     ensIds = ncStrictBlockClauses(st, arena, c.ensuresNode);
     if !(*st).ok { return 0; };
 
-    summaryRes = preflightAndSerializeClauses(arena, &c.structs, &slotSpecs, &c.result, &reqIds, &ensIds);
+    summaryRes = preflightAndSerializeClausesWithCtx(arena, &c.structs, &slotSpecs, &c.result, &exportCtx, &reqIds, &ensIds);
     if summaryRes is Result::Err { return ncFailStr(st, (summaryRes as Result::Err).error); };
     summary = (summaryRes as Result::Ok).value;
+    totalBytes = size(&bytes.bytes) +| size(&summary.bytes.bytes) +| size(&closureBytes.bytes);
+    if totalBytes > maxClosureContractBytes() {
+        return ncFail(st, "checked contract bytes exceed closure limit");
+    };
     *out = CheckedContractData {
         headerBytes: bytes,
         contractBytes: summary.bytes,
+        termBytes: termBytes,
+        closureBytes: closureBytes,
         reqDefs: summary.reqDefs,
         ensDefs: summary.ensDefs
     };
@@ -1638,7 +2802,7 @@ fn ncCheckedContractDataSt(st: &mut NcErr, arena: &List<AstNode>, c: &SelectedBi
 
 fn checkedContractDataSelected(arena: &List<AstNode>, c: &SelectedBinding) -> Result<CheckedContractData, String> ~ {
     st = NcErr { ok: true, error: String::new() };
-    out = CheckedContractData { headerBytes: String::new(), contractBytes: String::new(), reqDefs: [], ensDefs: [] };
+    out = CheckedContractData { headerBytes: String::new(), contractBytes: String::new(), termBytes: String::new(), closureBytes: String::new(), reqDefs: [], ensDefs: [] };
     d = ncCheckedContractDataSt(&mut st, arena, c, &mut out);
     if !st.ok { return Result::Err { error: st.error }; };
     return Result::Ok { value: out };
@@ -1770,14 +2934,25 @@ fn verifySelectedExportAndEncode(
         for sp in &srcSel.params {
             srcSlots.push(ContractSlotSpec { name: clone(sp.name), ty: clone(sp.ty), mode: ncCloneMode(&sp.mode) });
         };
-        srcSumRes = preflightAndSerializeClauses(arena, &sel.structs, &srcSlots, &sel.result, &srcReqIds, &srcEnsIds);
+        sigs = ncBuildSigTable(&sel.closure);
+        expCtx = ncBuildClosureCtx(&sel.closure.exportEnv, &sigs);
+        if srcSel.terminationNode >= 0 {
+            srcTk = ncStrictSourceTermKind(&mut st, arena, srcSel.terminationNode);
+            srcTb = String::new();
+            dStb = ncPreflightAndSerializeTermination(&mut st, &mut srcTb, arena, &sel.structs, &srcSlots, &expCtx, &srcTk);
+            if !st.ok { return Result::Err { error: st.error }; };
+            if srcTb != data.termBytes {
+                return Result::Err { error: String::fromStr("native interface: source and lowered termination differ") };
+            };
+        };
+        srcSumRes = preflightAndSerializeClausesWithCtx(arena, &sel.structs, &srcSlots, &sel.result, &expCtx, &srcReqIds, &srcEnsIds);
         if srcSumRes is Result::Err { return Result::Err { error: (srcSumRes as Result::Err).error }; };
         if (srcSumRes as Result::Ok).value.bytes != data.contractBytes {
             return Result::Err { error: String::fromStr("native interface: source and lowered contract clauses differ") };
         };
     };
 
-    encRes = checkNativeContractEncodingWithExpected(arena, &sel.params, sel.requiresNode, sel.ensuresNode, &data.reqDefs, &data.ensDefs);
+    encRes = checkSelectedContractEncodingWithExpected(arena, sel, &data.reqDefs, &data.ensDefs);
     if encRes is Result::Err { return Result::Err { error: (encRes as Result::Err).error }; };
 
     nsRes = projectNativeShapeAndSupportSelected(&sel.structs, &sel.params, &sel.result);
@@ -1786,6 +2961,7 @@ fn verifySelectedExportAndEncode(
 
     checkedFull = data.headerBytes;
     dC = checkedFull.pushStr(&data.contractBytes);
+    dCl = checkedFull.pushStr(&data.closureBytes);
     nativeBytes = serializeNativeFingerprintBytes(&sel.declaration, symbol, runtime, &ns.shape, &ns.support);
     shapeSupportWire = serializeShapeSupportWire(&ns.shape, &ns.support);
     return Result::Ok {

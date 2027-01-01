@@ -15,11 +15,80 @@ import mir::abi::nativecalls {
     sameStringSet,
     typeHoldsRef
 };
-import mir::abi::selected { SelectedBinding, SelectedImport, sameNativeMode, validSelectedBinding };
+import mir::abi::selected {
+    ProofClosure, ProofClosureHelper, ProofClosureInvariant, ProofClosureRule, SelectedBinding,
+    SelectedImport, sameNativeMode, shiftProofClosure, validProofClosureNodes, validSelectedBinding
+};
 import mir::full::equality { sameAst };
 import mir::full::full { FullFunction, FullProgram };
 import mir::full::tokens { integerAt, textAt, wordIs };
 import mir::reader::reader { headerAt, localDeclAt };
+
+fn sameAstIdList(a: &List<Int>, an: &List<AstNode>, b: &List<Int>, bn: &List<AstNode>) -> Bool ~ {
+    if size(a) != size(b) { return false; };
+    for i in 0..size(a) {
+        if !sameAst(an, get(*a, i), bn, get(*b, i)) { return false; };
+    };
+    return true;
+};
+
+fn sameProofClosureHelper(a: &ProofClosureHelper, an: &List<AstNode>, b: &ProofClosureHelper, bn: &List<AstNode>) -> Bool ~ {
+    if a.declaration != b.declaration || a.declaringUnit != b.declaringUnit || a.isGhost != b.isGhost || a.bodyDigest != b.bodyDigest
+        || a.lifetimeParams != b.lifetimeParams || a.outlives != b.outlives || !sameBoundaryType(&a.result, &b.result)
+        || a.from != b.from || a.env != b.env || a.readsWorld != b.readsWorld || a.readsInput != b.readsInput {
+        return false;
+    };
+    if size(&a.params) != size(&b.params) || size(&a.bindings) != size(&b.bindings) { return false; };
+    for i in 0..size(&a.params) {
+        pa = get(&a.params, i);
+        pb = get(&b.params, i);
+        if pa.local != pb.local || pa.name != pb.name || !sameBoundaryType(&pa.ty, &pb.ty) || !sameNativeMode(&pa.mode, &pb.mode) || pa.lt != pb.lt {
+            return false;
+        };
+    };
+    for i in 0..size(&a.bindings) {
+        ba = get(&a.bindings, i);
+        bb = get(&b.bindings, i);
+        if ba.name != bb.name || ba.param != bb.param { return false; };
+    };
+    if !sameAst(an, a.requiresNode, bn, b.requiresNode) { return false; };
+    if !sameAst(an, a.ensuresNode, bn, b.ensuresNode) { return false; };
+    if (a.terminationNode >= 0) != (b.terminationNode >= 0) { return false; };
+    if a.terminationNode >= 0 && !sameAst(an, a.terminationNode, bn, b.terminationNode) { return false; };
+    return true;
+};
+
+fn sameProofClosureRule(a: &ProofClosureRule, an: &List<AstNode>, b: &ProofClosureRule, bn: &List<AstNode>) -> Bool ~ {
+    if a.name != b.name || a.declaringUnit != b.declaringUnit || a.params != b.params || a.hasBody != b.hasBody || a.env != b.env {
+        return false;
+    };
+    if !sameAstIdList(&a.insNodes, an, &b.insNodes, bn) { return false; };
+    if !sameAstIdList(&a.outsNodes, an, &b.outsNodes, bn) { return false; };
+    if !sameAstIdList(&a.bodyNodes, an, &b.bodyNodes, bn) { return false; };
+    return true;
+};
+
+fn sameProofClosureInvariant(a: &ProofClosureInvariant, an: &List<AstNode>, b: &ProofClosureInvariant, bn: &List<AstNode>) -> Bool ~ {
+    if a.structName != b.structName || a.declaringUnit != b.declaringUnit || a.env != b.env { return false; };
+    return sameAst(an, a.invariantNode, bn, b.invariantNode);
+};
+
+fn sameProofClosure(a: &ProofClosure, an: &List<AstNode>, b: &ProofClosure, bn: &List<AstNode>) -> Bool ~ {
+    if a.exportEnv != b.exportEnv { return false; };
+    if size(&a.helpers) != size(&b.helpers) || size(&a.rules) != size(&b.rules) || size(&a.invariants) != size(&b.invariants) {
+        return false;
+    };
+    for i in 0..size(&a.helpers) {
+        if !sameProofClosureHelper(&get(a.helpers, i), an, &get(b.helpers, i), bn) { return false; };
+    };
+    for i in 0..size(&a.rules) {
+        if !sameProofClosureRule(&get(a.rules, i), an, &get(b.rules, i), bn) { return false; };
+    };
+    for i in 0..size(&a.invariants) {
+        if !sameProofClosureInvariant(&get(a.invariants, i), an, &get(b.invariants, i), bn) { return false; };
+    };
+    return true;
+};
 
 fn sameSelectedBinding(a: &SelectedBinding, an: &List<AstNode>, b: &SelectedBinding, bn: &List<AstNode>) -> Bool ~ {
     if a.declaration != b.declaration || a.lifetimeParams != b.lifetimeParams || a.outlives != b.outlives || !sameBoundaryStructList(&a.structs, &b.structs) || !sameBoundaryType(&a.result, &b.result) || a.from != b.from || a.writes != b.writes || a.readsWorld != b.readsWorld || a.readsInput != b.readsInput {
@@ -42,6 +111,7 @@ fn sameSelectedBinding(a: &SelectedBinding, an: &List<AstNode>, b: &SelectedBind
     if !sameAst(an, a.ensuresNode, bn, b.ensuresNode) { return false; };
     if (a.terminationNode >= 0) != (b.terminationNode >= 0) { return false; };
     if a.terminationNode >= 0 && !sameAst(an, a.terminationNode, bn, b.terminationNode) { return false; };
+    if !sameProofClosure(&a.closure, an, &b.closure, bn) { return false; };
     return true;
 };
 
@@ -228,16 +298,19 @@ fn bindSelectedImports(progIn: FullProgram, imports: &List<SelectedImport>) -> R
         if imp.terminationNode < (0 - 1) || imp.terminationNode >= nImp {
             return Result::Err { error: "selected import: termination node out of bounds for ".concatString(&imp.declaration) };
         };
+        if !validProofClosureNodes(&imp.closure, nImp) {
+            return Result::Err { error: "selected import: proof closure node out of bounds for ".concatString(&imp.declaration) };
+        };
         seenDecl.insert(clone(imp.declaration));
         base = size(&prog.arena);
         let shift: List<Int> = List::withCapacity(nImp);
-        for k in 0..nImp { shift.push(base + k); };
+        for k in 0..nImp { shift.push(base +| k); };
         for k in 0..nImp {
             prog.arena.push(remapNode(clone(*(&get(imp.arena, k))), &shift));
         };
         reqId = base +| imp.requiresNode;
         ensId = base +| imp.ensuresNode;
-        termId = if imp.terminationNode >= 0 { base + imp.terminationNode } else { 0 - 1 };
+        termId = if imp.terminationNode >= 0 { base +| imp.terminationNode } else { 0 - 1 };
         bound = SelectedBinding {
             declaration: clone(imp.declaration),
             lifetimeParams: clone(imp.lifetimeParams),
@@ -252,7 +325,8 @@ fn bindSelectedImports(progIn: FullProgram, imports: &List<SelectedImport>) -> R
             ensuresNode: ensId,
             terminationNode: termId,
             readsWorld: imp.readsWorld,
-            readsInput: imp.readsInput
+            readsInput: imp.readsInput,
+            closure: shiftProofClosure(&imp.closure, base)
         };
         if !validSelectedBinding(&bound, size(&prog.arena)) {
             return Result::Err { error: "selected import: malformed binding for ".concatString(&imp.declaration) };

@@ -2,21 +2,26 @@ import std::core::types { Option, Result };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 
-import data::arena::arena { compactArenaRoots, intAtOr };
+import data::arena::arena { compactArenaRoots, intAtOr, remapNode };
 import data::ast::ast {
     AstAttrs,
     AstBounds,
     AstEntries,
     AstEntry,
+    AstExpression,
     AstField,
     AstFields,
     AstInterface,
     AstNode,
     AstOptName,
     AstProgram,
+    AstProof,
     AstProofs,
+    AstRule,
     AstSignature,
+    AstStatement,
     AstValidation,
+    AstValue,
     AstWherePred,
     AstWherePreds
 };
@@ -68,10 +73,26 @@ import mir::abi::nativecalls {
     typeMentionsGhostWithStructs,
     typeMentionsSystemListInt
 };
-import mir::abi::selected { SelectedBinding, SelectedImport, SelectedParam, SelectedParamBinding };
+import mir::abi::selected {
+    ProofClosure,
+    ProofClosureHelper,
+    ProofClosureInvariant,
+    ProofClosureRule,
+    ProofEnvBinding,
+    SelectedBinding,
+    SelectedImport,
+    SelectedParam,
+    SelectedParamBinding,
+    emptyProofClosure,
+    maxClosureHelperDefs,
+    maxClosureInvariantDefs,
+    maxClosureRuleDefs,
+    maxClosureTotalNodes,
+    typeMentionsMutRefWithStructs
+};
 import mir::analysis::rows { parseCallTerm, rvalueOperands };
-import mir::full::full { FullBlock, FullFunction, FullProgram, fnIndex };
-import mir::full::records { EnvEntry, envEntries, envStart };
+import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fnIndex };
+import mir::full::records { EnvEntry, envEnd, envEntries, envStart };
 import mir::full::tokens {
     constantEnd,
     integerAt,
@@ -86,27 +107,73 @@ import mir::full::tokens {
 import mir::reader::reader { headerAt, localDeclAt };
 
 import compiler::handoff { ElaboratedUnit, parsePackageReplyTextWithIface };
+import compiler::nativeabi::closure {
+    DeclaringEnv,
+    extractFnDeclaringEnv,
+    extractUnitDeclaringEnv,
+    findLoweredInvariantBlockSt,
+    findLoweredRuleInUnitSt,
+    findSourceInvariantVsSt,
+    findSourceRuleInStmtsSt,
+    helperBodyDigestSt,
+    isSurfaceProofBuiltin,
+    resolveProofNameInDeclaringEnvSt,
+    sortProofEnvBindings,
+    unitKeyOf
+};
 import compiler::nativeabi::contract {
     ContractErr,
+    DirectProofRefs,
+    TerminationKind,
     ceFail,
     ceFailStr,
     ceStrictBlockClauses,
     ceStrictName,
     ceStrictNames,
-    ceStrictSourceTerm,
-    ceStrictTermPayload,
+    ceStrictSourceTermKind,
+    ceStrictTermPayloadKind,
     ceStrictTypes,
     ceStrictValidations,
+    collectDirectProofRefs,
+    collectExprProofRefs,
     strictNameValue,
     strictNamesList
 };
+import compiler::nativeabi::obligations { appendArenaDigest, collectPayloadIdsFromRow };
 import compiler::nativeabi::records { atom, integer };
 import compiler::os { Worker, callF0Worker, sha256String };
 
+struct ParsedUnitIface {
+    pub ok: Bool,
+    pub ast: AstProgram,
+    pub iface: AstInterface
+};
+
+fn emptyAstProgramIface() -> AstProgram ~ {
+    return AstProgram { stage: String::new(), nodes: [], root: 0 - 1 };
+};
+
+fn emptyAstInterfaceIface() -> AstInterface ~ {
+    return AstInterface {
+        pkg: 0 - 1, modu: 0 - 1, types: 0 - 1, ctors: 0 - 1, generics: 0 - 1, invariants: 0 - 1, traits: 0 - 1,
+        traitParams: 0 - 1, functions: 0 - 1, impls: 0 - 1, assoc: 0 - 1, implArgs: 0 - 1, implBounds: 0 - 1,
+        copies: 0 - 1, linearTypes: 0 - 1, drops: 0 - 1, axioms: 0 - 1, proofs: 0 - 1, externs: 0 - 1,
+        templates: 0 - 1, companions: 0 - 1, ghostTypes: 0 - 1, ghostFns: 0 - 1, attrs: 0 - 1, spans: 0 - 1,
+        defs: 0 - 1, implAssocTypes: 0 - 1, genericBounds: 0 - 1, consts: 0 - 1, implHeaders: 0 - 1
+    };
+};
+
+struct NativeProjectionContext {
+    pub allUnits: List<ElaboratedUnit>,
+    pub unitIfaces: List<ParsedUnitIface>,
+    pub worldReaders: HashSet<String>,
+    pub inputReaders: HashSet<String>
+};
+
 struct NativeProjectionUnit {
-    unit: ElaboratedUnit,
-    worldReaders: HashSet<String>,
-    inputReaders: HashSet<String>
+    pub unit: ElaboratedUnit,
+    pub worldReaders: HashSet<String>,
+    pub inputReaders: HashSet<String>
 };
 
 fn makeNativeProjectionUnit(
@@ -457,13 +524,14 @@ struct CheckedInterface {
     pub terminationNode: Int,
     pub readsWorld: Bool,
     pub readsInput: Bool,
+    pub closure: ProofClosure
 };
 struct NativeInterface {
     pub declaration: String,
     pub symbol: String,
     pub runtime: String,
     pub shape: NativeCallShape,
-    pub support: List<NativeSupportEdge>,
+    pub support: List<NativeSupportEdge>
 };
 struct ImportExpectation { pub declaration: String, pub contractFingerprint: String, pub nativeFingerprint: String };
 struct ProjectedInterface { pub checked: CheckedInterface, pub native: NativeInterface, pub expectation: ImportExpectation };
@@ -477,7 +545,7 @@ struct SourceFunctionEntry {
     pub term: Int,
     pub exports: Int,
     pub isTemplate: Bool,
-    pub wh: Int,
+    pub wh: Int
 };
 impl Clone for SourceFunctionEntry { };
 impl Copy for SourceFunctionEntry { };
@@ -487,7 +555,8 @@ struct ProjectedHeaderOut {
     pub srcArena: List<AstNode>,
     pub srcParams: List<SelectedParam>,
     pub srcInsNode: Int,
-    pub srcOutsNode: Int
+    pub srcOutsNode: Int,
+    pub srcTermNode: Int
 };
 
 fn ifaceErr<T>(msg: &Str<'static>) -> Result<T, String> ~ {
@@ -686,18 +755,15 @@ fn sourceInterfaceOf(ast: &AstProgram) -> Result<AstInterface, String> ~ {
 };
 
 fn collectNamedTypesFromType(ty: &Type, out: &mut List<String>, depth: Int) -> Int writes(out) ~ {
-    if depth > 32 { return 0; };
-    if isSystemListIntType(ty) { return 0; };
-    if (*ty) is Type::TAddr { return collectNamedTypesFromType(Box::unbox(((*ty) as Type::TAddr).inner), out, depth +| 1); };
-    if (*ty) is Type::TBlock { return collectNamedTypesFromType(Box::unbox(((*ty) as Type::TBlock).inner), out, depth +| 1); };
-    if (*ty) is Type::TRef { return collectNamedTypesFromType(Box::unbox(((*ty) as Type::TRef).inner), out, depth +| 1); };
-    if (*ty) is Type::TMutRef { return collectNamedTypesFromType(Box::unbox(((*ty) as Type::TMutRef).inner), out, depth +| 1); };
-    if (*ty) is Type::TArray { return collectNamedTypesFromType(Box::unbox(((*ty) as Type::TArray).elem), out, depth +| 1); };
-    if (*ty) is Type::TTuple {
+    if depth > 32 || isSystemListIntType(ty) { return 0; };
+    if (*ty) is Type::TAddr { return collectNamedTypesFromType(&*((*ty) as Type::TAddr).inner, out, depth +| 1); }
+    else if (*ty) is Type::TBlock { return collectNamedTypesFromType(&*((*ty) as Type::TBlock).inner, out, depth +| 1); }
+    else if (*ty) is Type::TRef { return collectNamedTypesFromType(&*((*ty) as Type::TRef).inner, out, depth +| 1); }
+    else if (*ty) is Type::TMutRef { return collectNamedTypesFromType(&*((*ty) as Type::TMutRef).inner, out, depth +| 1); }
+    else if (*ty) is Type::TArray { return collectNamedTypesFromType(&*((*ty) as Type::TArray).elem, out, depth +| 1); }
+    else if (*ty) is Type::TTuple {
         for e in &((*ty) as Type::TTuple).elems { d = collectNamedTypesFromType(e, out, depth +| 1); };
-        return 0;
-    };
-    if (*ty) is Type::TNamed {
+    } else if (*ty) is Type::TNamed {
         nt = (*ty) as Type::TNamed;
         out.push(clone(nt.base));
         for arg in &nt.args {
@@ -788,17 +854,13 @@ fn extractOneBoundaryStructSt(
     if visiting.contains(name) { return ceFail(st, "cyclic boundary struct definition"); };
     visiting.insert(clone(*name));
 
-    if namesListContainsSt(st, nodes, iface.drops, name) { return ceFail(st, "nominal struct with Drop is deferred"); };
-    if namesListContainsSt(st, nodes, iface.linearTypes, name) { return ceFail(st, "nominal linear struct is deferred"); };
-    if iface.ghostTypes >= 0 && namesListContainsSt(st, nodes, iface.ghostTypes, name) { return ceFail(st, "nominal ghost struct is deferred"); };
-    if entriesHasNamedSt(st, nodes, iface.invariants, name) { return ceFail(st, "nominal struct with invariant is deferred"); };
-    if !(*st).ok { return 0; };
-
+    if namesListContainsSt(st, nodes, iface.drops, name) { d0 = ceFail(st, "nominal struct with Drop is deferred"); }
+    else if namesListContainsSt(st, nodes, iface.linearTypes, name) { d1 = ceFail(st, "nominal linear struct is deferred"); }
+    else if iface.ghostTypes >= 0 && namesListContainsSt(st, nodes, iface.ghostTypes, name) { d2 = ceFail(st, "nominal ghost struct is deferred"); };
     meta = StructDefMeta { found: false, displayName: String::new(), pkg: String::new(), modu: String::new(), fileStem: String::new() };
     dM = findStructDefMetaSt(st, nodes, iface.defs, name, &mut meta);
-    if !(*st).ok { return 0; };
-    if !meta.found { return ceFail(st, "nominal parameter requires source visibility evidence"); };
-    isCopy = namesListContainsSt(st, nodes, iface.copies, name);
+    if (*st).ok && !meta.found { d3 = ceFail(st, "nominal parameter requires source visibility evidence"); };
+    isCopy = if (*st).ok { namesListContainsSt(st, nodes, iface.copies, name) } else { false };
     if !(*st).ok { return 0; };
 
     foundShape = false;
@@ -808,130 +870,115 @@ fn extractOneBoundaryStructSt(
 
     cid = iface.ctors;
     let seenC: HashSet<Int> = HashSet::new();
-    while cid >= 0 && cid < size(nodes) && !foundShape ~ {
-        if !seenC.insert(cid) { return ceFail(st, "cyclic ctors list"); };
-        cnd = get(nodes, cid);
-        if !(cnd is AstNode::Entries) { return ceFail(st, "expected AstEntries in ctors"); };
-        cv = (cnd as AstNode::Entries).value;
-        if cv is AstEntries::End { cid = 0 - 1; }
+    while (*st).ok && cid >= 0 && cid < size(nodes) && !foundShape ~ {
+        if !seenC.insert(cid) { dC0 = ceFail(st, "cyclic ctors list"); }
         else {
-            cell = cv as AstEntries::Cons;
-            if cell.head < 0 || cell.head >= size(nodes) { return ceFail(st, "ctor entry index out of range"); };
-            item = get(nodes, cell.head);
-            if item is AstNode::Entry && (item as AstNode::Entry).value is AstEntry::CtorEntry {
-                ce = (item as AstNode::Entry).value as AstEntry::CtorEntry;
-                cn = ceStrictName(st, nodes, ce.n);
-                on = ceStrictName(st, nodes, ce.owner);
-                if !(*st).ok { return 0; };
-                if cn = *name && on = *name {
-                    fields = strictAstFieldsSt(st, nodes, ce.fs);
-                    if !(*st).ok { return 0; };
-                    foundShape = true;
-                };
-            };
-            cid = cell.tail;
-        };
-    };
-
-    if !foundShape {
-        gid = iface.generics;
-        let seenG: HashSet<Int> = HashSet::new();
-        while gid >= 0 && gid < size(nodes) && !foundShape ~ {
-            if !seenG.insert(gid) { return ceFail(st, "cyclic generics list"); };
-            gnd = get(nodes, gid);
-            if !(gnd is AstNode::Entries) { return ceFail(st, "expected AstEntries in generics"); };
-            gv = (gnd as AstNode::Entries).value;
-            if gv is AstEntries::End { gid = 0 - 1; }
+            cnd = get(nodes, cid);
+            if !(cnd is AstNode::Entries) { dC1 = ceFail(st, "expected AstEntries in ctors"); }
             else {
-                cell = gv as AstEntries::Cons;
-                if cell.head < 0 || cell.head >= size(nodes) { return ceFail(st, "generic entry index out of range"); };
-                item = get(nodes, cell.head);
-                if item is AstNode::Entry && (item as AstNode::Entry).value is AstEntry::GenericEntry {
-                    ge = (item as AstNode::Entry).value as AstEntry::GenericEntry;
-                    gn = ceStrictName(st, nodes, ge.n);
-                    if !(*st).ok { return 0; };
-                    if gn = *name {
-                        psList = ceStrictNames(st, nodes, ge.ps);
-                        if !(*st).ok { return 0; };
-                        let declSet: HashSet<String> = HashSet::new();
-                        for gp in &psList {
-                            if isRegionParamName(gp) { return ceFail(st, "non-System region parameter on struct is deferred"); };
-                            if !isLifetimeParamName(gp) || !declSet.insert(clone(gp)) { return ceFail(st, "generic non-lifetime struct is deferred"); };
+                cv = (cnd as AstNode::Entries).value;
+                if cv is AstEntries::End { cid = 0 - 1; }
+                else {
+                    cell = cv as AstEntries::Cons;
+                    if cell.head < 0 || cell.head >= size(nodes) { dC2 = ceFail(st, "ctor entry index out of range"); }
+                    else {
+                        item = get(nodes, cell.head);
+                        if item is AstNode::Entry && (item as AstNode::Entry).value is AstEntry::CtorEntry {
+                            ce = (item as AstNode::Entry).value as AstEntry::CtorEntry;
+                            cn = ceStrictName(st, nodes, ce.n);
+                            on = ceStrictName(st, nodes, ce.owner);
+                            if (*st).ok && cn = *name && on = *name {
+                                fields = strictAstFieldsSt(st, nodes, ce.fs);
+                                foundShape = true;
+                            };
                         };
-                        ltParams = psList;
-                        fields = strictAstFieldsSt(st, nodes, ge.fs);
-                        whId = findStructWhereNodeSt(st, nodes, iface.genericBounds, name);
-                        if !(*st).ok { return 0; };
-                        if whId >= 0 {
-                            outlives = strictLifetimeOutlivesSt(st, nodes, whId, &declSet);
-                            if !(*st).ok { return 0; };
-                        };
-                        foundShape = true;
+                        cid = cell.tail;
                     };
                 };
-                gid = cell.tail;
             };
         };
     };
 
-    if !foundShape { return ceFail(st, "nominal parameter requires source visibility evidence"); };
-
-    let emptySt: List<BoundaryStruct> = [];
-    for f in &fields {
-        if hasNonSystemRegionType(&f.ty) { return ceFail(st, "non-System region field on boundary struct is deferred"); };
-        if typeMentionsGhostWithStructs(&f.ty, &emptySt, 0) { return ceFail(st, "ghost field on boundary struct is deferred"); };
-        if typeMentionsSystemListInt(&f.ty) { return ceFail(st, "owned Drop field on boundary struct is deferred"); };
-        let nested: List<String> = [];
-        dN = collectNamedTypesFromType(&f.ty, &mut nested, 0);
-        for nn in &nested {
-            dSub = extractOneBoundaryStructSt(st, nodes, iface, nn, visiting, done);
-            if !(*st).ok { return 0; };
+    if (*st).ok && !foundShape {
+        gid = iface.generics;
+        let seenG: HashSet<Int> = HashSet::new();
+        while (*st).ok && gid >= 0 && gid < size(nodes) && !foundShape ~ {
+            if !seenG.insert(gid) { dG0 = ceFail(st, "cyclic generics list"); }
+            else {
+                gnd = get(nodes, gid);
+                if !(gnd is AstNode::Entries) { dG1 = ceFail(st, "expected AstEntries in generics"); }
+                else {
+                    gv = (gnd as AstNode::Entries).value;
+                    if gv is AstEntries::End { gid = 0 - 1; }
+                    else {
+                        cell = gv as AstEntries::Cons;
+                        if cell.head < 0 || cell.head >= size(nodes) { dG2 = ceFail(st, "generic entry index out of range"); }
+                        else {
+                            item = get(nodes, cell.head);
+                            if item is AstNode::Entry && (item as AstNode::Entry).value is AstEntry::GenericEntry {
+                                ge = (item as AstNode::Entry).value as AstEntry::GenericEntry;
+                                gn = ceStrictName(st, nodes, ge.n);
+                                if (*st).ok && gn = *name {
+                                    psList = ceStrictNames(st, nodes, ge.ps);
+                                    let declSet: HashSet<String> = HashSet::new();
+                                    for gp in &psList {
+                                        if (*st).ok {
+                                            if isRegionParamName(gp) { dG3 = ceFail(st, "non-System region parameter on struct is deferred"); }
+                                            else if !isLifetimeParamName(gp) || !declSet.insert(clone(gp)) { dG4 = ceFail(st, "generic non-lifetime struct is deferred"); };
+                                        };
+                                    };
+                                    ltParams = psList;
+                                    fields = strictAstFieldsSt(st, nodes, ge.fs);
+                                    whId = findStructWhereNodeSt(st, nodes, iface.genericBounds, name);
+                                    if (*st).ok && whId >= 0 { outlives = strictLifetimeOutlivesSt(st, nodes, whId, &declSet); };
+                                    foundShape = true;
+                                };
+                            };
+                            gid = cell.tail;
+                        };
+                    };
+                };
+            };
         };
     };
 
-    visiting.remove(name);
-    done.insert(clone(*name), BoundaryStruct {
-        name: clone(*name),
-        displayName: meta.displayName,
-        pkg: meta.pkg,
-        modu: meta.modu,
-        fileStem: meta.fileStem,
-        lifetimeParams: ltParams,
-        outlives: outlives,
-        fields: fields,
-        isCopy: isCopy
-    });
+    if (*st).ok && !foundShape { dNF = ceFail(st, "nominal parameter requires source visibility evidence"); };
+    if (*st).ok {
+        let emptySt: List<BoundaryStruct> = [];
+        for f in &fields {
+            if (*st).ok {
+                if hasNonSystemRegionType(&f.ty) { dF0 = ceFail(st, "non-System region field on boundary struct is deferred"); }
+                else if typeMentionsGhostWithStructs(&f.ty, &emptySt, 0) { dF1 = ceFail(st, "ghost field on boundary struct is deferred"); }
+                else if typeMentionsSystemListInt(&f.ty) { dF2 = ceFail(st, "owned Drop field on boundary struct is deferred"); }
+                else {
+                    let nested: List<String> = [];
+                    dN = collectNamedTypesFromType(&f.ty, &mut nested, 0);
+                    for nn in &nested {
+                        if (*st).ok { dSub = extractOneBoundaryStructSt(st, nodes, iface, nn, visiting, done); };
+                    };
+                };
+            };
+        };
+    };
+
+    if (*st).ok {
+        visiting.remove(name);
+        done.insert(clone(*name), BoundaryStruct {
+            name: clone(*name),
+            displayName: meta.displayName,
+            pkg: meta.pkg,
+            modu: meta.modu,
+            fileStem: meta.fileStem,
+            lifetimeParams: ltParams,
+            outlives: outlives,
+            fields: fields,
+            isCopy: isCopy
+        });
+    };
     return 0;
 };
 
-fn collectBoundaryStructsSt(
-    st: &mut ContractErr,
-    nodes: &List<AstNode>,
-    iface: &AstInterface,
-    paramTypes: &List<Type>,
-    retType: &Type
-) -> List<BoundaryStruct> writes(st) ~ {
-    let out: List<BoundaryStruct> = [];
-    if !(*st).ok { return out; };
-    let names: List<String> = [];
-    for pt in paramTypes { dP = collectNamedTypesFromType(pt, &mut names, 0); };
-    dR = collectNamedTypesFromType(retType, &mut names, 0);
-    let visiting: HashSet<String> = HashSet::new();
-    let done: HashMap<String, BoundaryStruct> = HashMap::new();
-    for nm in &names {
-        dE = extractOneBoundaryStructSt(st, nodes, iface, nm, &mut visiting, &mut done);
-        if !(*st).ok { return out; };
-    };
-    let keys: List<String> = done.keys();
-    dSort = sortStringsInPlace(&mut keys);
-    for k in &keys {
-        idx = done.lookupIndex(k);
-        if idx >= 0 { out.push(clone(*done.valueRefAt(idx))); };
-    };
-    return out;
-};
-
-fn sourceFunctionEntrySt(st: &mut ContractErr, ast: &AstProgram, d: &DefEntry, out: &mut SourceFunctionEntry) -> Int writes(st, out) ~ {
+fn sourceFunctionEntryWithGhostSt(st: &mut ContractErr, ast: &AstProgram, d: &DefEntry, allowGhost: Bool, out: &mut SourceFunctionEntry) -> Int writes(st, out) ~ {
     ifaceRes = sourceInterfaceOf(ast);
     if ifaceRes is Result::Err { return ceFailStr(st, (ifaceRes as Result::Err).error); };
     iface = (ifaceRes as Result::Ok).value;
@@ -953,78 +1000,96 @@ fn sourceFunctionEntrySt(st: &mut ContractErr, ast: &AstProgram, d: &DefEntry, o
     };
 
     if namesListContainsSt(st, &ast.nodes, iface.externs, &d.canonicalName) { return ceFail(st, "source function is extern"); };
-    if iface.ghostFns >= 0 && namesListContainsSt(st, &ast.nodes, iface.ghostFns, &d.canonicalName) { return ceFail(st, "source function is ghost"); };
+    if !allowGhost && iface.ghostFns >= 0 && namesListContainsSt(st, &ast.nodes, iface.ghostFns, &d.canonicalName) { return ceFail(st, "source function is ghost"); };
     if entriesHasAttrsSt(st, &ast.nodes, iface.attrs, &d.canonicalName) { return ceFail(st, "source function carries unsupported attributes"); };
     if !(*st).ok { return 0; };
 
     found = false;
     tid = iface.templates;
     let seenT: HashSet<Int> = HashSet::new();
-    while tid >= 0 && tid < size(&ast.nodes) ~ {
-        if !seenT.insert(tid) { return ceFail(st, "cyclic templates entries list"); };
-        tn = get(&ast.nodes, tid);
-        if !(tn is AstNode::Entries) { return ceFail(st, "expected AstEntries in templates"); };
-        tv = (tn as AstNode::Entries).value;
-        if tv is AstEntries::End { tid = 0 - 1; }
+    while (*st).ok && tid >= 0 && tid < size(&ast.nodes) ~ {
+        if !seenT.insert(tid) { dT0 = ceFail(st, "cyclic templates entries list"); }
         else {
-            cell = tv as AstEntries::Cons;
-            if cell.head < 0 || cell.head >= size(&ast.nodes) { return ceFail(st, "template entry index out of range"); };
-            item = get(&ast.nodes, cell.head);
-            if item is AstNode::Entry && (item as AstNode::Entry).value is AstEntry::TemplateEntry {
-                te = (item as AstNode::Entry).value as AstEntry::TemplateEntry;
-                nm = ceStrictName(st, &ast.nodes, te.n);
-                if !(*st).ok { return 0; };
-                if nm = d.canonicalName {
-                    if te.bs < 0 || te.bs >= size(&ast.nodes) || !(get(&ast.nodes, te.bs) is AstNode::Bounds) || !((get(&ast.nodes, te.bs) as AstNode::Bounds).value is AstBounds::End) {
-                        return ceFail(st, "source function is a template");
+            tn = get(&ast.nodes, tid);
+            if !(tn is AstNode::Entries) { dT1 = ceFail(st, "expected AstEntries in templates"); }
+            else {
+                tv = (tn as AstNode::Entries).value;
+                if tv is AstEntries::End { tid = 0 - 1; }
+                else {
+                    cell = tv as AstEntries::Cons;
+                    if cell.head < 0 || cell.head >= size(&ast.nodes) { dT2 = ceFail(st, "template entry index out of range"); }
+                    else {
+                        item = get(&ast.nodes, cell.head);
+                        if item is AstNode::Entry && (item as AstNode::Entry).value is AstEntry::TemplateEntry {
+                            te = (item as AstNode::Entry).value as AstEntry::TemplateEntry;
+                            nm = ceStrictName(st, &ast.nodes, te.n);
+                            if (*st).ok && nm = d.canonicalName {
+                                if te.bs < 0 || te.bs >= size(&ast.nodes) || !(get(&ast.nodes, te.bs) is AstNode::Bounds) || !((get(&ast.nodes, te.bs) as AstNode::Bounds).value is AstBounds::End) {
+                                    dT3 = ceFail(st, "source function is a template");
+                                } else if te.sig < 0 || te.sig >= size(&ast.nodes) || !(get(&ast.nodes, te.sig) is AstNode::Signature) {
+                                    dT4 = ceFail(st, "invalid source signature node");
+                                } else {
+                                    tsig = (get(&ast.nodes, te.sig) as AstNode::Signature).value;
+                                    tpsList = ceStrictNames(st, &ast.nodes, tsig.ps);
+                                    tssList = ceStrictNames(st, &ast.nodes, tsig.ss);
+                                    if (*st).ok && size(&tpsList) != 0 { dT5 = ceFail(st, "source function is a template"); };
+                                    for sp in &tssList { if (*st).ok && !isLifetimeParamName(sp) { dT6 = ceFail(st, "source function is a template"); }; };
+                                    if (*st).ok && found { dT7 = ceFail(st, "duplicate source TemplateEntry for declaration"); };
+                                    if (*st).ok {
+                                        found = true;
+                                        *out = SourceFunctionEntry { n: te.n, ps: te.ps, sig: te.sig, ins: te.ins, outs: te.outs, term: te.term, exports: 0 - 1, isTemplate: true, wh: te.wh };
+                                    };
+                                };
+                            };
+                        };
+                        tid = cell.tail;
                     };
-                    if te.sig < 0 || te.sig >= size(&ast.nodes) || !(get(&ast.nodes, te.sig) is AstNode::Signature) {
-                        return ceFail(st, "invalid source signature node");
-                    };
-                    tsig = (get(&ast.nodes, te.sig) as AstNode::Signature).value;
-                    tpsList = ceStrictNames(st, &ast.nodes, tsig.ps);
-                    tssList = ceStrictNames(st, &ast.nodes, tsig.ss);
-                    if !(*st).ok { return 0; };
-                    if size(&tpsList) != 0 { return ceFail(st, "source function is a template"); };
-                    for sp in &tssList {
-                        if !isLifetimeParamName(sp) { return ceFail(st, "source function is a template"); };
-                    };
-                    if found { return ceFail(st, "duplicate source TemplateEntry for declaration"); };
-                    found = true;
-                    *out = SourceFunctionEntry { n: te.n, ps: te.ps, sig: te.sig, ins: te.ins, outs: te.outs, term: te.term, exports: 0 - 1, isTemplate: true, wh: te.wh };
                 };
             };
-            tid = cell.tail;
         };
     };
 
     at = iface.functions;
+    doneFn = false;
     let seen: HashSet<Int> = HashSet::new();
-    while at >= 0 && at < size(&ast.nodes) ~ {
-        if !seen.insert(at) { return ceFail(st, "cyclic source functions entries list"); };
-        n = get(&ast.nodes, at);
-        if !(n is AstNode::Entries) { return ceFail(st, "expected AstEntries in source functions"); };
-        ev = (n as AstNode::Entries).value;
-        if ev is AstEntries::End {
-            if found { return 0; };
-            return ceFail(st, "missing resolved source function entry");
-        };
-        cell = ev as AstEntries::Cons;
-        if cell.head < 0 || cell.head >= size(&ast.nodes) { return ceFail(st, "source function entry index out of range"); };
-        item = get(&ast.nodes, cell.head);
-        if item is AstNode::Entry && (item as AstNode::Entry).value is AstEntry::FunctionEntry {
-            f = (item as AstNode::Entry).value as AstEntry::FunctionEntry;
-            nmVal = ceStrictName(st, &ast.nodes, f.n);
-            if !(*st).ok { return 0; };
-            if nmVal = d.canonicalName {
-                if found { return ceFail(st, "duplicate source FunctionEntry for declaration"); };
-                found = true;
-                *out = SourceFunctionEntry { n: f.n, ps: f.ps, sig: f.sig, ins: f.ins, outs: f.outs, term: f.term, exports: f.exports, isTemplate: false, wh: 0 - 1 };
+    while (*st).ok && !doneFn && at >= 0 && at < size(&ast.nodes) ~ {
+        if !seen.insert(at) { dF0 = ceFail(st, "cyclic source functions entries list"); }
+        else {
+            n = get(&ast.nodes, at);
+            if !(n is AstNode::Entries) { dF1 = ceFail(st, "expected AstEntries in source functions"); }
+            else {
+                ev = (n as AstNode::Entries).value;
+                if ev is AstEntries::End {
+                    doneFn = true;
+                    if !found { dF2 = ceFail(st, "missing resolved source function entry"); };
+                } else {
+                    cell = ev as AstEntries::Cons;
+                    if cell.head < 0 || cell.head >= size(&ast.nodes) { dF3 = ceFail(st, "source function entry index out of range"); }
+                    else {
+                        item = get(&ast.nodes, cell.head);
+                        if item is AstNode::Entry && (item as AstNode::Entry).value is AstEntry::FunctionEntry {
+                            f = (item as AstNode::Entry).value as AstEntry::FunctionEntry;
+                            nmVal = ceStrictName(st, &ast.nodes, f.n);
+                            if (*st).ok && nmVal = d.canonicalName {
+                                if found { dF4 = ceFail(st, "duplicate source FunctionEntry for declaration"); }
+                                else {
+                                    found = true;
+                                    *out = SourceFunctionEntry { n: f.n, ps: f.ps, sig: f.sig, ins: f.ins, outs: f.outs, term: f.term, exports: f.exports, isTemplate: false, wh: 0 - 1 };
+                                };
+                            };
+                        };
+                        at = cell.tail;
+                    };
+                };
             };
         };
-        at = cell.tail;
     };
-    return ceFail(st, "unterminated source functions entries list");
+    if (*st).ok && !doneFn { dF5 = ceFail(st, "unterminated source functions entries list"); };
+    return 0;
+};
+
+fn sourceFunctionEntrySt(st: &mut ContractErr, ast: &AstProgram, d: &DefEntry, out: &mut SourceFunctionEntry) -> Int writes(st, out) ~ {
+    return sourceFunctionEntryWithGhostSt(st, ast, d, false, out);
 };
 
 fn mapNamesToSlotsSt(st: &mut ContractErr, names: &List<String>, nameToSlot: &HashMap<String, Int>) -> List<Int> writes(st) ~ {
@@ -1078,7 +1143,8 @@ fn exactParamWithLifetime(source: &Type, lowered: &Type, mode: &NativeMode, lt: 
 struct VerifiedSourceHeaderOut {
     pub srcParams: List<SelectedParam>,
     pub srcInsNode: Int,
-    pub srcOutsNode: Int
+    pub srcOutsNode: Int,
+    pub srcTermNode: Int
 };
 
 fn verifySourceHeaderSt(
@@ -1101,73 +1167,83 @@ fn verifySourceHeaderSt(
     };
     sig = (get(&source.nodes, fe.sig) as AstNode::Signature).value;
     ssList = ceStrictNames(st, &source.nodes, sig.ss);
-    if !(*st).ok { return 0; };
     let srcDeclLts: HashSet<String> = HashSet::new();
     for sp in &ssList {
-        if isRegionParamName(sp) { return ceFail(st, "non-System region parameter is deferred"); };
-        if !isLifetimeParamName(sp) { return ceFail(st, "unsupported source size parameters"); };
-        if !srcDeclLts.insert(clone(sp)) { return ceFail(st, "duplicate source lifetime parameter"); };
+        if (*st).ok {
+            if isRegionParamName(sp) { d0 = ceFail(st, "non-System region parameter is deferred"); }
+            else if !isLifetimeParamName(sp) { d1 = ceFail(st, "unsupported source size parameters"); }
+            else if !srcDeclLts.insert(clone(sp)) { d2 = ceFail(st, "duplicate source lifetime parameter"); };
+        };
     };
-    if ssList != checked.lifetimeParams { return ceFail(st, "source and lowered lifetime parameters differ"); };
+    if (*st).ok && ssList != checked.lifetimeParams { d3 = ceFail(st, "source and lowered lifetime parameters differ"); };
     spList = ceStrictNames(st, &source.nodes, sig.ps);
-    if !(*st).ok { return 0; };
-    if size(&spList) != 0 { return ceFail(st, "unsupported source generic parameters"); };
-    if fe.wh >= 0 {
-        olList = strictLifetimeOutlivesSt(st, &source.nodes, fe.wh, &srcDeclLts);
-        if !(*st).ok { return 0; };
-        if olList != checked.outlives { return ceFail(st, "source and checked lifetime outlives differ"); };
-    } else if size(&checked.outlives) != 0 {
-        return ceFail(st, "source and checked lifetime outlives differ");
+    if (*st).ok && size(&spList) != 0 { d4 = ceFail(st, "unsupported source generic parameters"); };
+    if (*st).ok {
+        if fe.wh >= 0 {
+            olList = strictLifetimeOutlivesSt(st, &source.nodes, fe.wh, &srcDeclLts);
+            if (*st).ok && olList != checked.outlives { d5 = ceFail(st, "source and checked lifetime outlives differ"); };
+        } else if size(&checked.outlives) != 0 {
+            d6 = ceFail(st, "source and checked lifetime outlives differ");
+        };
     };
-
     srcNames = ceStrictNames(st, &source.nodes, fe.ps);
     srcTypes = ceStrictTypes(st, &source.nodes, sig.ts);
-    if !(*st).ok { return 0; };
     n = size(&checked.params);
-    if size(&srcNames) != n || size(&srcTypes) != n { return ceFail(st, "source and lowered parameter counts differ"); };
-    if sig.ret < 0 || sig.ret >= size(&source.nodes) || !(get(&source.nodes, sig.ret) is AstNode::Type) {
-        return ceFail(st, "invalid source return type node");
+    if (*st).ok {
+        if size(&srcNames) != n || size(&srcTypes) != n { d7 = ceFail(st, "source and lowered parameter counts differ"); }
+        else if sig.ret < 0 || sig.ret >= size(&source.nodes) || !(get(&source.nodes, sig.ret) is AstNode::Type) {
+            d8 = ceFail(st, "invalid source return type node");
+        } else {
+            rawSrcRet = (get(&source.nodes, sig.ret) as AstNode::Type).value;
+            srcRetTy = normalizeBoundaryType(&rawSrcRet);
+            if !sameBoundaryType(&srcRetTy, &checked.result) { d9 = ceFail(st, "source result does not match lowering"); };
+        };
     };
-    rawSrcRet = (get(&source.nodes, sig.ret) as AstNode::Type).value;
-    srcRetTy = normalizeBoundaryType(&rawSrcRet);
-    if !sameBoundaryType(&srcRetTy, &checked.result) { return ceFail(st, "source result does not match lowering"); };
     let srcNameToSlot: HashMap<String, Int> = HashMap::new();
     let srcParams: List<SelectedParam> = [];
-    for j in 0..n {
-        sname = get(&srcNames, j);
-        if size(&sname.bytes) = 0 || sname.eqStr("return") || srcNameToSlot.contains(&sname) {
-            return ceFail(st, "invalid or duplicate source parameter name");
+    if (*st).ok {
+        for j in 0..n {
+            if (*st).ok && j < size(&srcNames) && j < size(&srcTypes) {
+                sname = get(&srcNames, j);
+                if size(&sname.bytes) = 0 || sname.eqStr("return") || srcNameToSlot.contains(&sname) {
+                    d10 = ceFail(st, "invalid or duplicate source parameter name");
+                } else {
+                    lp = get(&checked.params, j);
+                    normSrcTy = normalizeBoundaryType(get(&srcTypes, j));
+                    if !exactParamWithLifetime(&normSrcTy, &lp.ty, &lp.mode, &lp.lt) {
+                        d11 = ceFail(st, "unsupported lifetime or parameter mismatch");
+                    } else {
+                        srcNameToSlot.insert(clone(sname), j);
+                        srcParams.push(SelectedParam { local: lp.local, name: clone(sname), ty: clone(lp.ty), mode: cloneMode(&lp.mode), lt: clone(lp.lt) });
+                    };
+                };
+            };
         };
-        lp = get(&checked.params, j);
-        normSrcTy = normalizeBoundaryType(get(&srcTypes, j));
-        if !exactParamWithLifetime(&normSrcTy, &lp.ty, &lp.mode, &lp.lt) {
-            return ceFail(st, "unsupported lifetime or parameter mismatch");
-        };
-        srcNameToSlot.insert(clone(sname), j);
-        srcParams.push(SelectedParam { local: lp.local, name: clone(sname), ty: clone(lp.ty), mode: cloneMode(&lp.mode), lt: clone(lp.lt) });
     };
-
     srcFromNames = ceStrictNames(st, &source.nodes, sig.fs);
     srcFromSlots = mapNamesToSlotsSt(st, &srcFromNames, &srcNameToSlot);
-    if !(*st).ok { return 0; };
-    if !sameIntSet(&srcFromSlots, &checked.from) { return ceFail(st, "source and lowered borrow origins differ"); };
-
+    if (*st).ok && !sameIntSet(&srcFromSlots, &checked.from) { d12 = ceFail(st, "source and lowered borrow origins differ"); };
     srcWriteNames = ceStrictNames(st, &source.nodes, sig.ws);
     srcWriteTargets = parseWriteTargetsSt(st, &srcWriteNames, &srcNameToSlot);
-    if !(*st).ok { return 0; };
-    if srcWriteTargets != checked.writes { return ceFail(st, "source and lowered writes differ"); };
-
-    srcTerm = ceStrictSourceTerm(st, &source.nodes, fe.term);
-    lowTerm = ceStrictTermPayload(st, &checked.arena, checked.terminationNode);
-    if !(*st).ok { return 0; };
-    if srcTerm != lowTerm { return ceFail(st, "source and lowered termination differ"); };
-
+    if (*st).ok && srcWriteTargets != checked.writes { d13 = ceFail(st, "source and lowered writes differ"); };
+    srcTk = ceStrictSourceTermKind(st, &source.nodes, fe.term);
+    lowTk = ceStrictTermPayloadKind(st, &checked.arena, checked.terminationNode);
+    if (*st).ok {
+        sameTermKind = ((srcTk is TerminationKind::None) && (lowTk is TerminationKind::None))
+            || ((srcTk is TerminationKind::MayDiverge) && (lowTk is TerminationKind::MayDiverge))
+            || ((srcTk is TerminationKind::Counting) && (lowTk is TerminationKind::Counting))
+            || ((srcTk is TerminationKind::Parts) && (lowTk is TerminationKind::Parts))
+            || ((srcTk is TerminationKind::Shrinks) && (lowTk is TerminationKind::Shrinks));
+        if !sameTermKind { d14 = ceFail(st, "source and lowered termination differ"); };
+    };
     dSReq = ceStrictValidations(st, &source.nodes, fe.ins);
     dSEns = ceStrictValidations(st, &source.nodes, fe.outs);
-    if !(*st).ok { return 0; };
-    (*out).srcParams = srcParams;
-    (*out).srcInsNode = fe.ins;
-    (*out).srcOutsNode = fe.outs;
+    if (*st).ok {
+        (*out).srcParams = srcParams;
+        (*out).srcInsNode = fe.ins;
+        (*out).srcOutsNode = fe.outs;
+        (*out).srcTermNode = fe.term;
+    };
     return 0;
 };
 
@@ -1342,97 +1418,1480 @@ fn projectNativeParamsSt(
     srcTypes: &List<Type>,
     srcRetTy: &Type,
     structs: &List<BoundaryStruct>,
+    isHelper: Bool,
     out: &mut ProjectedParamsOut
 ) -> Int writes(st, out) ~ {
+    if !(*st).ok { return 0; };
     header = headerAt(&(*f).header);
     if header.out is Option::None { return ceFail(st, "invalid lowered signature"); };
     h = (header.out as Option::Some).value;
     if size(srcTypes) != size(&h.params) { return ceFail(st, "source and lowered parameter counts differ"); };
+    if isHelper && (size(&h.mutBorrowed) != 0 || size(&spec.specWrites) != 0 || size(&spec.specMutParams) != 0) {
+        return ceFail(st, "update-capable private proof helper is unsupported");
+    };
     params = [];
     let slots: HashMap<Int, Int> = HashMap::new();
     let names: HashMap<String, Int> = HashMap::new();
     let updates: List<String> = [];
     localRowById = indexLocalRows(f);
     for j in 0..size(&h.params) {
-        local = get(&h.params, j);
-        rowIdx = localRowById.lookup(local, 0 - 1);
-        if rowIdx = 0 - 1 { return ceFail(st, "missing parameter local"); };
-        if rowIdx < 0 || rowIdx >= size(&(*f).locals) { return ceFail(st, "unsupported parameter local"); };
-        row = &get((*f).locals, rowIdx);
-        parsed = localDeclAt(&(*row).tokens);
-        if parsed.out is Option::None { return ceFail(st, "invalid parameter local"); };
-        param = (parsed.out as Option::Some).value;
-        if !param.named || param.kind != LocalKind::User || slots.contains(&local) || param.name.eqStr("return") || names.contains(&param.name) {
-            return ceFail(st, "unsupported parameter local");
+        if (*st).ok {
+            local = get(&h.params, j);
+            rowIdx = localRowById.lookup(local, 0 - 1);
+            if rowIdx = 0 - 1 { d = ceFail(st, "missing parameter local"); }
+            else if rowIdx < 0 || rowIdx >= size(&(*f).locals) { d = ceFail(st, "unsupported parameter local"); }
+            else {
+                row = &get((*f).locals, rowIdx);
+                parsed = localDeclAt(&(*row).tokens);
+                if parsed.out is Option::None { d = ceFail(st, "invalid parameter local"); }
+                else {
+                    param = (parsed.out as Option::Some).value;
+                    if !param.named || param.kind != LocalKind::User || slots.contains(&local) || param.name.eqStr("return") || names.contains(&param.name) {
+                        d = ceFail(st, "unsupported parameter local");
+                    } else {
+                        mode = if unitIntListHas(&h.mutBorrowed, local) { NativeMode::Update } else if unitIntListHas(&h.borrowed, local) { NativeMode::Shared } else { NativeMode::Owned };
+                        rawSrcTy = normalizeBoundaryType(get(srcTypes, j));
+                        paramLt = Lifetime::LScoped;
+                        paramValTy = Type::TInt;
+                        if mode is NativeMode::Shared {
+                            if !(rawSrcTy is Type::TRef) { d = ceFail(st, "unsupported lifetime or parameter mismatch"); }
+                            else {
+                                sr = rawSrcTy as Type::TRef;
+                                paramLt = clone(sr.lt);
+                                paramValTy = clone(Box::unbox(sr.inner));
+                            };
+                        } else if mode is NativeMode::Update {
+                            if !(rawSrcTy is Type::TMutRef) { d = ceFail(st, "unsupported lifetime or parameter mismatch"); }
+                            else {
+                                sm = rawSrcTy as Type::TMutRef;
+                                if sm.lt is Lifetime::LStatic { d = ceFail(st, "static mutable reference parameter is unsupported"); }
+                                else { paramLt = clone(sm.lt); paramValTy = clone(Box::unbox(sm.inner)); };
+                            };
+                        } else {
+                            if rawSrcTy is Type::TRef || rawSrcTy is Type::TMutRef { d = ceFail(st, "unsupported lifetime or parameter mismatch"); }
+                            else { paramValTy = rawSrcTy; };
+                        };
+                        if (*st).ok {
+                            if hasNonSystemRegionType(&paramValTy) || hasNonSystemRegionType(&param.ty) { d = ceFail(st, "non-System region type is deferred"); }
+                            else if isHelper && typeMentionsMutRefWithStructs(&paramValTy, structs, 0) { d = ceFail(st, "mutable reference inside private proof helper parameter is unsupported"); }
+                            else if !sameCheckedBoundaryType(&paramValTy, &param.ty, false) { d = ceFail(st, "source and lowered parameter types differ"); }
+                            else if !isSupportedNativeBoundaryValueTypeWithStructs(&paramValTy, structs, 0) { d = ceFail(st, "unsupported boundary parameter type"); }
+                            else {
+                                if mode is NativeMode::Update { updates.push(clone(param.name)); };
+                                slots.insert(local, j); names.insert(clone(param.name), j);
+                                params.push(CheckedParam { local: local, name: param.name, ty: paramValTy, mode: mode, lt: paramLt });
+                            };
+                        };
+                    };
+                };
+            };
         };
-        mode = if unitIntListHas(&h.mutBorrowed, local) { NativeMode::Update } else if unitIntListHas(&h.borrowed, local) { NativeMode::Shared } else { NativeMode::Owned };
-        rawSrcTy = normalizeBoundaryType(get(srcTypes, j));
-        paramLt = Lifetime::LScoped;
-        paramValTy = Type::TInt;
-        if mode is NativeMode::Shared {
-            if !(rawSrcTy is Type::TRef) { return ceFail(st, "unsupported lifetime or parameter mismatch"); };
-            sr = rawSrcTy as Type::TRef;
-            paramLt = clone(sr.lt);
-            paramValTy = clone(Box::unbox(sr.inner));
-        } else if mode is NativeMode::Update {
-            if !(rawSrcTy is Type::TMutRef) { return ceFail(st, "unsupported lifetime or parameter mismatch"); };
-            sm = rawSrcTy as Type::TMutRef;
-            if sm.lt is Lifetime::LStatic { return ceFail(st, "static mutable reference parameter is unsupported"); };
-            paramLt = clone(sm.lt);
-            paramValTy = clone(Box::unbox(sm.inner));
-        } else {
-            if rawSrcTy is Type::TRef || rawSrcTy is Type::TMutRef { return ceFail(st, "unsupported lifetime or parameter mismatch"); };
-            paramValTy = rawSrcTy;
-        };
-        if hasNonSystemRegionType(&paramValTy) || hasNonSystemRegionType(&param.ty) {
-            return ceFail(st, "non-System region type is deferred");
-        };
-        if !sameCheckedBoundaryType(&paramValTy, &param.ty, false) {
-            return ceFail(st, "source and lowered parameter types differ");
-        };
-        if !isSupportedNativeBoundaryValueTypeWithStructs(&paramValTy, structs, 0) {
-            return ceFail(st, "unsupported boundary parameter type");
-        };
-        if mode is NativeMode::Update { updates.push(clone(param.name)); };
-        slots.insert(local, j); names.insert(clone(param.name), j);
-        params.push(CheckedParam { local: local, name: param.name, ty: paramValTy, mode: mode, lt: paramLt });
     };
-    if hasNonSystemRegionType(srcRetTy) || hasNonSystemRegionType(&h.returns) {
-        return ceFail(st, "non-System region type is deferred");
+    if (*st).ok {
+        if hasNonSystemRegionType(srcRetTy) || hasNonSystemRegionType(&h.returns) { d = ceFail(st, "non-System region type is deferred"); }
+        else if isHelper && typeMentionsMutRefWithStructs(srcRetTy, structs, 0) { d = ceFail(st, "mutable reference inside private proof helper return is unsupported"); }
+        else if !sameCheckedBoundaryType(srcRetTy, &h.returns, false) { d = ceFail(st, "source result does not match lowering"); }
+        else if !isSupportedNativeBoundaryValueTypeWithStructs(srcRetTy, structs, 0) { d = ceFail(st, "unsupported boundary result type"); }
+        else if updates != spec.specMutParams { d = ceFail(st, "lowered update parameters differ from spec"); }
+        else if size(&h.from) != size(&spec.specFrom) { d = ceFail(st, "result borrow origins differ"); };
     };
-    if !sameCheckedBoundaryType(srcRetTy, &h.returns, false) {
-        return ceFail(st, "source result does not match lowering");
-    };
-    if !isSupportedNativeBoundaryValueTypeWithStructs(srcRetTy, structs, 0) {
-        return ceFail(st, "unsupported boundary result type");
-    };
-    if updates != spec.specMutParams { return ceFail(st, "lowered update parameters differ from spec"); };
     let from: List<Int> = [];
     let headerFrom: List<Int> = [];
-    if size(&h.from) != size(&spec.specFrom) { return ceFail(st, "result borrow origins differ"); };
-    for fi in 0..size(&spec.specFrom) {
-        sSlot = names.lookup(get(&spec.specFrom, fi), -1);
-        hSlot = slots.lookup(get(&h.from, fi), -1);
-        if sSlot < 0 || hSlot < 0 { return ceFail(st, "result borrow origins differ"); };
-        from.push(sSlot);
-        headerFrom.push(hSlot);
+    if (*st).ok {
+        for fi in 0..size(&spec.specFrom) {
+            if (*st).ok && fi < size(&h.from) {
+                sSlot = names.lookup(get(&spec.specFrom, fi), -1);
+                hSlot = slots.lookup(get(&h.from, fi), -1);
+                if sSlot < 0 || hSlot < 0 { d = ceFail(st, "result borrow origins differ"); }
+                else { from.push(sSlot); headerFrom.push(hSlot); };
+            };
+        };
+        if (*st).ok && !sameIntSet(&from, &headerFrom) { d = ceFail(st, "result borrow origins differ"); };
     };
-    if !sameIntSet(&from, &headerFrom) { return ceFail(st, "result borrow origins differ"); };
     writes = parseWriteTargetsSt(st, &spec.specWrites, &names);
-    if !(*st).ok { return 0; };
-    bindings = [];
-    for e in &spec.ownEnv {
-        if wordIs(&e.value, 0, "copy") {
-            slot = slots.lookup(integerAt(&e.value, 1).unwrapOr(-1), -1);
-            if slot >= 0 { bindings.push(CheckedParamBinding { name: clone(e.name), param: slot }); };
+    if (*st).ok {
+        bindings = [];
+        for e in &spec.ownEnv {
+            if wordIs(&e.value, 0, "copy") {
+                slot = slots.lookup(integerAt(&e.value, 1).unwrapOr(-1), -1);
+                if slot >= 0 { bindings.push(CheckedParamBinding { name: clone(e.name), param: slot }); };
+            };
+        };
+        (*out).params = params;
+        (*out).normRet = clone(*srcRetTy);
+        (*out).from = from;
+        (*out).writes = writes;
+        (*out).bindings = bindings;
+    };
+    return 0;
+};
+
+fn parseAllUnitIfaces(allUnits: &List<ElaboratedUnit>) -> List<ParsedUnitIface> ~ {
+    let out: List<ParsedUnitIface> = List::withCapacity(size(allUnits));
+    for ui in 0..size(allUnits) {
+        u = &get(*allUnits, ui);
+        p = parseAstLines(&(*u).ifaceLines);
+        if p.out is Option::Some {
+            ast = (p.out as Option::Some).value;
+            iRes = sourceInterfaceOf(&ast);
+            if iRes is Result::Ok {
+                out.push(ParsedUnitIface { ok: true, ast: ast, iface: (iRes as Result::Ok).value });
+            } else {
+                out.push(ParsedUnitIface { ok: false, ast: emptyAstProgramIface(), iface: emptyAstInterfaceIface() });
+            };
+        } else {
+            out.push(ParsedUnitIface { ok: false, ast: emptyAstProgramIface(), iface: emptyAstInterfaceIface() });
         };
     };
-    (*out).params = params;
-    (*out).normRet = clone(*srcRetTy);
-    (*out).from = from;
-    (*out).writes = writes;
-    (*out).bindings = bindings;
+    return out;
+};
+
+fn makeNativeProjectionContext(
+    allUnits: List<ElaboratedUnit>,
+    worldReaders: HashSet<String>,
+    inputReaders: HashSet<String>
+) -> NativeProjectionContext ~ {
+    unitIfaces = parseAllUnitIfaces(&allUnits);
+    return NativeProjectionContext {
+        allUnits: allUnits,
+        unitIfaces: unitIfaces,
+        worldReaders: worldReaders,
+        inputReaders: inputReaders
+    };
+};
+
+fn extractOneBoundaryStructInUnitsSt(
+    st: &mut ContractErr,
+    unitIfaces: &List<ParsedUnitIface>,
+    preferUnitIdx: Int,
+    targetPkg: &String,
+    name: &String,
+    visiting: &mut HashSet<String>,
+    done: &mut HashMap<String, BoundaryStruct>,
+    declUnit: &mut HashMap<String, Int>
+) -> Int writes(st, visiting, done, declUnit) ~ {
+    if !(*st).ok { return 0; };
+    if visiting.contains(name) { return ceFail(st, "cyclic boundary struct definition"); };
+    if done.contains(name) && declUnit.contains(name) { return 0; };
+
+    foundIdx = 0 - 1;
+    if preferUnitIdx >= 0 && preferUnitIdx < size(unitIfaces) {
+        pu0 = &get(*unitIfaces, preferUnitIdx);
+        if (*pu0).ok {
+            m0 = StructDefMeta { found: false, displayName: String::new(), pkg: String::new(), modu: String::new(), fileStem: String::new() };
+            dM0 = findStructDefMetaSt(st, &(*pu0).ast.nodes, (*pu0).iface.defs, name, &mut m0);
+            if !(*st).ok { return 0; };
+            if m0.found { foundIdx = preferUnitIdx; };
+        };
+    };
+    for ui in 0..size(unitIfaces) {
+        if ui != preferUnitIdx {
+            pu = &get(*unitIfaces, ui);
+            if (*pu).ok {
+                mRes = StructDefMeta { found: false, displayName: String::new(), pkg: String::new(), modu: String::new(), fileStem: String::new() };
+                dMR = findStructDefMetaSt(st, &(*pu).ast.nodes, (*pu).iface.defs, name, &mut mRes);
+                if !(*st).ok { return 0; };
+                if mRes.found {
+                    if foundIdx >= 0 { return ceFail(st, "ambiguous boundary struct declaration across units"); };
+                    foundIdx = ui;
+                };
+            };
+        };
+    };
+    if foundIdx < 0 || foundIdx >= size(unitIfaces) {
+        return ceFail(st, "nominal parameter requires source visibility evidence");
+    };
+    pu = &get(*unitIfaces, foundIdx);
+    dEx = extractOneBoundaryStructSt(st, &(*pu).ast.nodes, &(*pu).iface, name, visiting, done);
+    if !(*st).ok { return 0; };
+    sIdx = done.lookupIndex(name);
+    if sIdx < 0 || sIdx >= done.size() { return ceFail(st, "missing extracted boundary struct"); };
+    bs = clone(*done.valueRefAt(sIdx));
+    if bs.pkg != *targetPkg {
+        return ceFail(st, "cross-package boundary struct is unsupported in Phase 1");
+    };
+    declUnit.insert(clone(*name), foundIdx);
+    for f in &bs.fields {
+        let nested: List<String> = [];
+        dN = collectNamedTypesFromType(&f.ty, &mut nested, 0);
+        for nn in &nested {
+            dSub = extractOneBoundaryStructInUnitsSt(st, unitIfaces, foundIdx, targetPkg, nn, visiting, done, declUnit);
+            if !(*st).ok { return 0; };
+        };
+    };
+    visiting.remove(name);
     return 0;
+};
+
+fn collectBoundaryStructsInUnitsSt(
+    st: &mut ContractErr,
+    unitIfaces: &List<ParsedUnitIface>,
+    preferUnitIdx: Int,
+    targetPkg: &String,
+    paramTypes: &List<Type>,
+    retType: &Type,
+    done: &mut HashMap<String, BoundaryStruct>,
+    declUnit: &mut HashMap<String, Int>
+) -> Int writes(st, done, declUnit) ~ {
+    let names: List<String> = [];
+    for pt in paramTypes { dP = collectNamedTypesFromType(pt, &mut names, 0); };
+    dR = collectNamedTypesFromType(retType, &mut names, 0);
+    let visiting: HashSet<String> = HashSet::new();
+    for nm in &names {
+        dE = extractOneBoundaryStructInUnitsSt(st, unitIfaces, preferUnitIdx, targetPkg, nm, &mut visiting, done, declUnit);
+        if !(*st).ok { return 0; };
+    };
+    return 0;
+};
+
+fn sortedBoundaryStructsFromMap(done: &HashMap<String, BoundaryStruct>) -> List<BoundaryStruct> ~ {
+    let keys: List<String> = done.keys();
+    dSort = sortStringsInPlace(&mut keys);
+    let out: List<BoundaryStruct> = List::withCapacity(size(&keys));
+    for k in &keys {
+        idx = done.lookupIndex(k);
+        if idx >= 0 { out.push(clone(*done.valueRefAt(idx))); };
+    };
+    return out;
+};
+
+fn spliceUnitArenaOnce(
+    allUnits: &List<ElaboratedUnit>,
+    ui: Int,
+    unitArenaBase: &mut HashMap<Int, Int>,
+    mergedArena: &mut List<AstNode>
+) -> Int writes(unitArenaBase, mergedArena) ~ {
+    bIdx = unitArenaBase.lookupIndex(&ui);
+    if bIdx >= 0 { return *unitArenaBase.valueRefAt(bIdx); };
+    base = size(mergedArena);
+    if ui >= 0 && ui < size(allUnits) {
+        src = &get(*allUnits, ui).program.arena;
+        nSrc = size(src);
+        let shift: List<Int> = List::withCapacity(nSrc);
+        for k in 0..nSrc { shift.push(base +| k); };
+        for k in 0..nSrc { mergedArena.push(remapNode(clone(*(&get(*src, k))), &shift)); };
+    };
+    unitArenaBase.insert(ui, base);
+    return base;
+};
+
+fn collectClauseDefNamesSt(st: &mut ContractErr, arena: &List<AstNode>, clauseIds: &List<Int>) -> List<String> writes(st) ~ {
+    let out: List<String> = [];
+    if !(*st).ok { return out; };
+    for cid in clauseIds {
+        if cid >= 0 && cid < size(arena) && get(arena, cid) is AstNode::Validation {
+            v = (get(arena, cid) as AstNode::Validation).value;
+            if v is AstValidation::AssignProofVar {
+                nm = ceStrictName(st, arena, (v as AstValidation::AssignProofVar).n);
+                if !(*st).ok { return out; };
+                out.push(nm);
+            };
+        };
+    };
+    return out;
+};
+
+fn serializeAstRoots(arena: &List<AstNode>, roots: &List<Int>) -> String ~ {
+    comp = compactArenaRoots(arena, roots);
+    out = String { bytes: List::withCapacity(256) };
+    dAn = appendArenaDigest(&mut out, &comp.program.nodes);
+    integer(&mut out, size(roots));
+    for rid in roots { integer(&mut out, intAtOr(&comp.map, rid, 0 - 1)); };
+    return out;
+};
+
+fn sameAstClauseLists(aArena: &List<AstNode>, aIds: &List<Int>, bArena: &List<AstNode>, bIds: &List<Int>) -> Bool ~ {
+    if size(aIds) != size(bIds) { return false; };
+    return serializeAstRoots(aArena, aIds) = serializeAstRoots(bArena, bIds);
+};
+
+fn isPrivateNonStdGenericTemplate(unitIfaces: &List<ParsedUnitIface>, decl: &String) -> Bool ~ {
+    for ui in 0..size(unitIfaces) {
+        pu = &get(*unitIfaces, ui);
+        if (*pu).ok {
+            st = ContractErr { ok: true, error: String::new() };
+            pkgNm = ceStrictName(&mut st, &(*pu).ast.nodes, (*pu).iface.pkg);
+            if st.ok && !pkgNm.eqStr("std") {
+                tid = (*pu).iface.templates;
+                let seenT: HashSet<Int> = HashSet::new();
+                while tid >= 0 && tid < size(&(*pu).ast.nodes) ~ {
+                    if !seenT.insert(tid) { break; };
+                    tn = get(&(*pu).ast.nodes, tid);
+                    if !(tn is AstNode::Entries) { break; };
+                    tv = (tn as AstNode::Entries).value;
+                    if tv is AstEntries::End { break; };
+                    cell = tv as AstEntries::Cons;
+                    if cell.head >= 0 && cell.head < size(&(*pu).ast.nodes) {
+                        item = get(&(*pu).ast.nodes, cell.head);
+                        if item is AstNode::Entry && (item as AstNode::Entry).value is AstEntry::TemplateEntry {
+                            te = (item as AstNode::Entry).value as AstEntry::TemplateEntry;
+                            st2 = ContractErr { ok: true, error: String::new() };
+                            nm = ceStrictName(&mut st2, &(*pu).ast.nodes, te.n);
+                            if st2.ok && nm = *decl {
+                                if te.sig >= 0 && te.sig < size(&(*pu).ast.nodes) && get(&(*pu).ast.nodes, te.sig) is AstNode::Signature {
+                                    tsig = (get(&(*pu).ast.nodes, te.sig) as AstNode::Signature).value;
+                                    tps = ceStrictNames(&mut st2, &(*pu).ast.nodes, tsig.ps);
+                                    tss = ceStrictNames(&mut st2, &(*pu).ast.nodes, tsig.ss);
+                                    if size(&tps) > 0 { return true; };
+                                    for sp in &tss { if !isLifetimeParamName(sp) { return true; }; };
+                                };
+                            };
+                        };
+                    };
+                    tid = cell.tail;
+                };
+            };
+        };
+    };
+    return false;
+};
+
+fn findUniqueDeclaringFnUnitSt(
+    st: &mut ContractErr,
+    allUnits: &List<ElaboratedUnit>,
+    unitIfaces: &List<ParsedUnitIface>,
+    decl: &String
+) -> Int writes(st) ~ {
+    if !(*st).ok { return 0 - 1; };
+    found = 0 - 1;
+    for ui in 0..size(allUnits) {
+        u = &get(*allUnits, ui);
+        if !trailerHas(&(*u).program, "stubs", decl) && trailerHas(&(*u).program, "declared", decl) && fnIndex(&(*u).program.functions, decl) >= 0 {
+            if found >= 0 { d = ceFail(st, "ambiguous private proof helper declaration across units"); return 0 - 1; };
+            found = ui;
+        };
+    };
+    if found < 0 {
+        if isPrivateNonStdGenericTemplate(unitIfaces, decl) {
+            d1 = ceFailStr(st, "native interface: private generic template in exported proof closure is out of Phase 1 scope: ".concatString(decl));
+            return 0 - 1;
+        };
+        d2 = ceFailStr(st, "native interface: missing private proof helper: ".concatString(decl));
+        return 0 - 1;
+    };
+    return found;
+};
+
+fn findUniqueDeclaringRuleUnitSt(
+    st: &mut ContractErr,
+    allUnits: &List<ElaboratedUnit>,
+    ruleName: &String,
+    hasBodyOut: &mut Bool,
+    stmtIdOut: &mut Int,
+    rowOut: &mut List<Token>
+) -> Int writes(st, hasBodyOut, stmtIdOut, rowOut) ~ {
+    if !(*st).ok { return 0 - 1; };
+    foundUi = 0 - 1;
+    for ui in 0..size(allUnits) {
+        fHere = false;
+        hbHere = false;
+        sidHere = 0 - 1;
+        let rowHere: List<Token> = [];
+        dF = findLoweredRuleInUnitSt(st, &get(*allUnits, ui), ruleName, &mut fHere, &mut hbHere, &mut sidHere, &mut rowHere);
+        if !(*st).ok { return 0 - 1; };
+        if fHere {
+            if foundUi >= 0 { d = ceFail(st, "ambiguous private proof rule declaration across units"); return 0 - 1; };
+            foundUi = ui;
+            *hasBodyOut = hbHere;
+            *stmtIdOut = sidHere;
+            *rowOut = rowHere;
+        };
+    };
+    if foundUi < 0 {
+        d2 = ceFailStr(st, "native interface: missing private proof rule: ".concatString(ruleName));
+        return 0 - 1;
+    };
+    return foundUi;
+};
+
+fn enqueueStructInvariantsForDoneSt(
+    st: &mut ContractErr,
+    allUnits: &List<ElaboratedUnit>,
+    structDeclUnit: &HashMap<String, Int>,
+    doneStructs: &HashMap<String, BoundaryStruct>,
+    enqueuedInvs: &mut HashSet<String>,
+    pendingInvs: &mut List<String>
+) -> Int writes(st, enqueuedInvs, pendingInvs) ~ {
+    if !(*st).ok { return 0; };
+    keys = doneStructs.keys();
+    for sn in &keys {
+        if !enqueuedInvs.contains(sn) {
+            uIdx = structDeclUnit.lookup(sn, 0 - 1);
+            if uIdx < 0 || uIdx >= size(allUnits) { return ceFail(st, "missing declaring unit for extracted boundary struct"); };
+            blkId = findLoweredInvariantBlockSt(st, &get(*allUnits, uIdx), sn);
+            if !(*st).ok { return 0; };
+            if blkId >= 0 {
+                enqueuedInvs.insert(clone(sn));
+                pendingInvs.push(clone(sn));
+            };
+        };
+    };
+    return 0;
+};
+
+fn resolveRefsIntoEnvAndQueuesSt(
+    st: &mut ContractErr,
+    refs: &DirectProofRefs,
+    declEnv: &DeclaringEnv,
+    enqueuedHelpers: &mut HashSet<String>,
+    pendingHelpers: &mut List<String>,
+    enqueuedRules: &mut HashSet<String>,
+    pendingRules: &mut List<String>
+) -> List<ProofEnvBinding> writes(st, enqueuedHelpers, pendingHelpers, enqueuedRules, pendingRules) ~ {
+    let envOut: List<ProofEnvBinding> = [];
+    if !(*st).ok { return envOut; };
+    for sp in &refs.helperCalls {
+        hasTgt = false;
+        tgt = String::new();
+        dR = resolveProofNameInDeclaringEnvSt(st, declEnv, sp, &mut hasTgt, &mut tgt);
+        if !(*st).ok { return envOut; };
+        if hasTgt {
+            envOut.push(ProofEnvBinding { name: clone(sp), target: clone(tgt) });
+            if enqueuedHelpers.insert(clone(tgt)) { pendingHelpers.push(tgt); };
+        };
+    };
+    for rn in &refs.ruleCalls {
+        if enqueuedRules.insert(clone(rn)) { pendingRules.push(clone(rn)); };
+    };
+    return sortProofEnvBindings(envOut);
+};
+
+struct ExtractedRuleDef {
+    pub params: List<String>,
+    pub ins: List<Int>,
+    pub outs: List<Int>,
+    pub body: List<Int>
+};
+
+fn extractRuleDefClausesSt(st: &mut ContractErr, nodes: &List<AstNode>, stmtId: Int, hasBody: Bool) -> ExtractedRuleDef writes(st) ~ {
+    empty = ExtractedRuleDef { params: [], ins: [], outs: [], body: [] };
+    if !(*st).ok { return empty; };
+    if stmtId < 0 || stmtId >= size(nodes) || !(get(nodes, stmtId) is AstNode::Statement) {
+        d = ceFail(st, "invalid rule statement node");
+        return empty;
+    };
+    sv = (get(nodes, stmtId) as AstNode::Statement).value;
+    if hasBody {
+        if !(sv is AstStatement::ProofDef) { d = ceFail(st, "expected ProofDef in rule"); return empty; };
+        pd = sv as AstStatement::ProofDef;
+        ps = ceStrictNames(st, nodes, pd.ps);
+        ins = ceStrictValidations(st, nodes, pd.ins);
+        outs = ceStrictValidations(st, nodes, pd.outs);
+        body = ceStrictValidations(st, nodes, pd.body);
+        return ExtractedRuleDef { params: ps, ins: ins, outs: outs, body: body };
+    };
+    if !(sv is AstStatement::AxiomDef) { d = ceFail(st, "expected AxiomDef in rule"); return empty; };
+    ad = sv as AstStatement::AxiomDef;
+    ps = ceStrictNames(st, nodes, ad.ps);
+    ins = ceStrictValidations(st, nodes, ad.ins);
+    outs = ceStrictValidations(st, nodes, ad.outs);
+    return ExtractedRuleDef { params: ps, ins: ins, outs: outs, body: [] };
+};
+
+struct ClosureWorkState {
+    pub doneStructs: HashMap<String, BoundaryStruct>,
+    pub structDeclUnit: HashMap<String, Int>,
+    pub enqueuedHelpers: HashSet<String>,
+    pub pendingHelpers: List<String>,
+    pub enqueuedRules: HashSet<String>,
+    pub pendingRules: List<String>,
+    pub enqueuedInvs: HashSet<String>,
+    pub pendingInvs: List<String>,
+    pub helperIdx: HashMap<String, Int>,
+    pub helpers: List<ProofClosureHelper>,
+    pub ruleIdx: HashMap<String, Int>,
+    pub rules: List<ProofClosureRule>,
+    pub invIdx: HashMap<String, Int>,
+    pub invs: List<ProofClosureInvariant>,
+    pub unitArenaBase: HashMap<Int, Int>,
+    pub mergedArena: List<AstNode>
+};
+
+fn appendUniqueProofRefs(
+    src: &DirectProofRefs,
+    seenH: &mut HashSet<String>,
+    allH: &mut List<String>,
+    seenR: &mut HashSet<String>,
+    allR: &mut List<String>
+) -> Int writes(seenH, allH, seenR, allR) ~ {
+    for x in &src.helperCalls { if seenH.insert(clone(x)) { allH.push(clone(x)); }; };
+    for x in &src.ruleCalls { if seenR.insert(clone(x)) { allR.push(clone(x)); }; };
+    return 0;
+};
+
+fn collectFnContractRefsSt(
+    st: &mut ContractErr,
+    arena: &List<AstNode>,
+    reqIds: &List<Int>,
+    ensIds: &List<Int>,
+    termKind: &TerminationKind,
+    boundSet: &HashSet<String>
+) -> DirectProofRefs writes(st) ~ {
+    let allH: List<String> = [];
+    let seenH: HashSet<String> = HashSet::new();
+    let allR: List<String> = [];
+    let seenR: HashSet<String> = HashSet::new();
+    if !(*st).ok { return DirectProofRefs { helperCalls: allH, ruleCalls: allR }; };
+    rReq = collectDirectProofRefs(arena, reqIds, boundSet, false);
+    if rReq is Result::Err { d = ceFailStr(st, (rReq as Result::Err).error); return DirectProofRefs { helperCalls: allH, ruleCalls: allR }; };
+    dA1 = appendUniqueProofRefs(&(rReq as Result::Ok).value, &mut seenH, &mut allH, &mut seenR, &mut allR);
+    let boundEns = clone(*boundSet);
+    boundEns.insert(String::fromStr("return"));
+    reqDefs = collectClauseDefNamesSt(st, arena, reqIds);
+    if !(*st).ok { return DirectProofRefs { helperCalls: allH, ruleCalls: allR }; };
+    for dn in &reqDefs { boundEns.insert(clone(dn)); };
+    rEns = collectDirectProofRefs(arena, ensIds, &boundEns, false);
+    if rEns is Result::Err { d = ceFailStr(st, (rEns as Result::Err).error); return DirectProofRefs { helperCalls: allH, ruleCalls: allR }; };
+    dA2 = appendUniqueProofRefs(&(rEns as Result::Ok).value, &mut seenH, &mut allH, &mut seenR, &mut allR);
+    termExpr = 0 - 1;
+    if (*termKind) is TerminationKind::Counting { termExpr = ((*termKind) as TerminationKind::Counting).exprId; }
+    else if (*termKind) is TerminationKind::Parts { termExpr = ((*termKind) as TerminationKind::Parts).exprId; }
+    else if (*termKind) is TerminationKind::Shrinks { termExpr = ((*termKind) as TerminationKind::Shrinks).exprId; };
+    if termExpr >= 0 {
+        rTerm = collectExprProofRefs(arena, termExpr, boundSet);
+        if rTerm is Result::Err { d = ceFailStr(st, (rTerm as Result::Err).error); return DirectProofRefs { helperCalls: allH, ruleCalls: allR }; };
+        dA3 = appendUniqueProofRefs(&(rTerm as Result::Ok).value, &mut seenH, &mut allH, &mut seenR, &mut allR);
+    };
+    return DirectProofRefs { helperCalls: allH, ruleCalls: allR };
+};
+
+fn checkedParamsToSelected(ps: &List<CheckedParam>) -> List<SelectedParam> ~ {
+    let out: List<SelectedParam> = List::withCapacity(size(ps));
+    for p in ps {
+        out.push(SelectedParam { local: p.local, name: clone(p.name), ty: clone(p.ty), mode: cloneMode(&p.mode), lt: clone(p.lt) });
+    };
+    return out;
+};
+
+fn checkedBindingsToSelected(bs: &List<CheckedParamBinding>) -> List<SelectedParamBinding> ~ {
+    let out: List<SelectedParamBinding> = List::withCapacity(size(bs));
+    for b in bs { out.push(SelectedParamBinding { name: clone(b.name), param: b.param }); };
+    return out;
+};
+
+fn validateClosureHelperSigSt(
+    st: &mut ContractErr,
+    hf: &FullFunction,
+    hd: &DefEntry,
+    hName: &String,
+    inputReaders: &HashSet<String>,
+    hLtsOut: &mut List<String>,
+    hDeclLtSetOut: &mut HashSet<String>
+) -> Int writes(st, hLtsOut, hDeclLtSetOut) ~ {
+    if !(*st).ok { return 0; };
+    hHdrOpt = headerAt(&(*hf).header);
+    if hHdrOpt.out is Option::None { return ceFail(st, "invalid private proof helper signature"); };
+    hh = (hHdrOpt.out as Option::Some).value;
+    if ((*hd).originDef >= 0 || size(&hh.typeParams) != 0) && !(*hd).pkg.eqStr("std") {
+        return ceFailStr(st, "native interface: private generic template in exported proof closure is out of Phase 1 scope: ".concatString(hName));
+    };
+    if (*hd).id != (*hf).defId || (*hd).canonicalName != *hName || (*hd).kind != DefKind::Fn
+        || size(&(*hd).attrs) != 0 || (*hf).meta.kind != FnKind::Fn || (*hf).meta.hasExtern
+        || (*hf).meta.hasDispatch || size(&(*hf).meta.attrs) != 0 || size(&(*hf).blocks) = 0
+        || size(&hh.typeParams) != 0 || !hh.hasReturn || HashSet::contains(inputReaders, hName) {
+        return ceFail(st, "unsupported private proof helper signature or attributes");
+    };
+    for sp in &hh.sizeParams {
+        if (*st).ok {
+            if isRegionParamName(sp) || !isLifetimeParamName(sp) || !hDeclLtSetOut.insert(clone(sp)) {
+                d0 = ceFail(st, "private generic template in exported proof closure is out of Phase 1 scope");
+            } else {
+                hLtsOut.push(clone(sp));
+            };
+        };
+    };
+    return 0;
+};
+
+fn checkHelperTermCorrespondenceSt(
+    st: &mut ContractErr,
+    sTermKind: &TerminationKind,
+    hTermKind: &TerminationKind
+) -> Int writes(st) ~ {
+    if !(*st).ok { return 0; };
+    if !((*hTermKind) is TerminationKind::None) || !((*sTermKind) is TerminationKind::None) {
+        return ceFail(st, "measured recursive or diverging private proof helper is unsupported");
+    };
+    return 0;
+};
+
+fn resolveOneClosureHelperSt(
+    st: &mut ContractErr,
+    allUnits: &List<ElaboratedUnit>,
+    unitIfaces: &List<ParsedUnitIface>,
+    targetPkg: &String,
+    exportDecl: &String,
+    hName: &String,
+    worldReaders: &HashSet<String>,
+    inputReaders: &HashSet<String>,
+    ws: &mut ClosureWorkState
+) -> Int writes(st, ws) ~ {
+    if !(*st).ok { return 0; };
+    if *hName = *exportDecl { return ceFail(st, "unsupported self-cycle in private proof closure"); };
+    huIdx = findUniqueDeclaringFnUnitSt(st, allUnits, unitIfaces, hName);
+    if !(*st).ok || huIdx < 0 || huIdx >= size(allUnits) || huIdx >= size(unitIfaces) { return ceFail(st, "missing private proof helper unit"); };
+    hu = &get(*allUnits, huIdx);
+    hp = &(*hu).program;
+    hfi = fnIndex(&(*hp).functions, hName);
+    if hfi < 0 || hfi >= size(&(*hp).functions) { return ceFail(st, "missing private proof helper"); };
+    hf = &get((*hp).functions, hfi);
+    hdId = (*hf).defId;
+    if hdId < 0 || hdId >= size(&(*hp).defs) { return ceFail(st, "private proof helper has no resolved identity"); };
+    hd = &get((*hp).defs, hdId);
+    hPu = &get(*unitIfaces, huIdx);
+    if !(*hPu).ok { return ceFail(st, "missing source interface for private proof helper"); };
+
+    let hLts: List<String> = [];
+    let hDeclLtSet: HashSet<String> = HashSet::new();
+    dVal = validateClosureHelperSigSt(st, hf, hd, hName, inputReaders, &mut hLts, &mut hDeclLtSet);
+    hSrcFe = SourceFunctionEntry { n: -1, ps: -1, sig: -1, ins: -1, outs: -1, term: -1, exports: -1, isTemplate: false, wh: -1 };
+    dFe = sourceFunctionEntryWithGhostSt(st, &(*hPu).ast, hd, true, &mut hSrcFe);
+    if !(*st).ok || hSrcFe.sig < 0 || hSrcFe.sig >= size(&(*hPu).ast.nodes) || !(get(&(*hPu).ast.nodes, hSrcFe.sig) is AstNode::Signature) {
+        return ceFail(st, "invalid source signature node for helper");
+    };
+    hSrcSig = (get(&(*hPu).ast.nodes, hSrcFe.sig) as AstNode::Signature).value;
+    hSrcTys = ceStrictTypes(st, &(*hPu).ast.nodes, hSrcSig.ts);
+    if !(*st).ok || hSrcSig.ret < 0 || hSrcSig.ret >= size(&(*hPu).ast.nodes) || !(get(&(*hPu).ast.nodes, hSrcSig.ret) is AstNode::Type) {
+        return ceFail(st, "invalid helper source return type node");
+    };
+    rawHRet = (get(&(*hPu).ast.nodes, hSrcSig.ret) as AstNode::Type).value;
+    hSrcRetTy = normalizeBoundaryType(&rawHRet);
+    let hOutlives: List<LifetimeOutlives> = [];
+    if hSrcFe.wh >= 0 { hOutlives = strictLifetimeOutlivesSt(st, &(*hPu).ast.nodes, hSrcFe.wh, &hDeclLtSet); };
+    dSt = collectBoundaryStructsInUnitsSt(st, unitIfaces, huIdx, targetPkg, &hSrcTys, &hSrcRetTy, &mut ws.doneStructs, &mut ws.structDeclUnit);
+    dEq = enqueueStructInvariantsForDoneSt(st, allUnits, &ws.structDeclUnit, &ws.doneStructs, &mut ws.enqueuedInvs, &mut ws.pendingInvs);
+    if !(*st).ok { return 0; };
+
+    curStructs = sortedBoundaryStructsFromMap(&ws.doneStructs);
+    hSpec = parseLocalFnSpec(hf);
+    hPr = emptyProjectedParamsOut();
+    dPr = projectNativeParamsSt(st, hf, &hSpec, &hSrcTys, &hSrcRetTy, &curStructs, true, &mut hPr);
+    hRawTermId = if hSpec.hasTerm { hSpec.termNode } else { 0 - 1 };
+    hTermKind = ceStrictTermPayloadKind(st, &(*hp).arena, hRawTermId);
+    hReqIds = ceStrictBlockClauses(st, &(*hp).arena, hSpec.requiresNode);
+    hEnsIds = ceStrictBlockClauses(st, &(*hp).arena, hSpec.ensuresNode);
+    sReqIds = ceStrictValidations(st, &(*hPu).ast.nodes, hSrcFe.ins);
+    sEnsIds = ceStrictValidations(st, &(*hPu).ast.nodes, hSrcFe.outs);
+    sTermKind = ceStrictSourceTermKind(st, &(*hPu).ast.nodes, hSrcFe.term);
+    dTm = checkHelperTermCorrespondenceSt(st, &sTermKind, &hTermKind);
+    if (*st).ok && (!sameAstClauseLists(&(*hPu).ast.nodes, &sReqIds, &(*hp).arena, &hReqIds) || !sameAstClauseLists(&(*hPu).ast.nodes, &sEnsIds, &(*hp).arena, &hEnsIds)) {
+        dDiff = ceFail(st, "private proof helper source and lowered contracts differ");
+    };
+    if (*st).ok {
+        let hBoundSet: HashSet<String> = HashSet::new();
+        for p in &hPr.params { hBoundSet.insert(clone(p.name)); };
+        hRefs = collectFnContractRefsSt(st, &(*hp).arena, &hReqIds, &hEnsIds, &hTermKind, &hBoundSet);
+        hDeclEnv = extractFnDeclaringEnv(hu, &(*hf).env);
+        hEnv = resolveRefsIntoEnvAndQueuesSt(st, &hRefs, &hDeclEnv, &mut ws.enqueuedHelpers, &mut ws.pendingHelpers, &mut ws.enqueuedRules, &mut ws.pendingRules);
+        hBodyDig = helperBodyDigestSt(st, hf, &(*hp).arena, &(*hp).shared);
+        if (*st).ok {
+            hBase = spliceUnitArenaOnce(allUnits, huIdx, &mut ws.unitArenaBase, &mut ws.mergedArena);
+            ws.helperIdx.insert(clone(*hName), size(&ws.helpers));
+            ws.helpers.push(ProofClosureHelper {
+                declaration: clone(*hName),
+                declaringUnit: unitKeyOf(hu),
+                isGhost: (*hd).isGhost,
+                bodyDigest: hBodyDig,
+                lifetimeParams: hLts,
+                outlives: hOutlives,
+                params: checkedParamsToSelected(&hPr.params),
+                result: hPr.normRet,
+                from: hPr.from,
+                bindings: checkedBindingsToSelected(&hPr.bindings),
+                env: hEnv,
+                requiresNode: hBase +| hSpec.requiresNode,
+                ensuresNode: hBase +| hSpec.ensuresNode,
+                terminationNode: if hRawTermId >= 0 { hBase +| hRawTermId } else { 0 - 1 },
+                readsWorld: HashSet::contains(worldReaders, hName),
+                readsInput: false
+            });
+        };
+    };
+    return 0;
+};
+
+fn shiftNodeListWithBase(base: Int, ids: &List<Int>) -> List<Int> ~ {
+    let out: List<Int> = List::withCapacity(size(ids));
+    for id in ids { out.push(base +| id); };
+    return out;
+};
+
+fn resolveOneClosureRuleSt(
+    st: &mut ContractErr,
+    allUnits: &List<ElaboratedUnit>,
+    unitIfaces: &List<ParsedUnitIface>,
+    rName: &String,
+    ws: &mut ClosureWorkState
+) -> Int writes(st, ws) ~ {
+    if !(*st).ok { return 0; };
+    rHasBody = false;
+    rStmtId = 0 - 1;
+    let rGhostRow: List<Token> = [];
+    ruIdx = findUniqueDeclaringRuleUnitSt(st, allUnits, rName, &mut rHasBody, &mut rStmtId, &mut rGhostRow);
+    if !(*st).ok || ruIdx < 0 || ruIdx >= size(allUnits) || ruIdx >= size(unitIfaces) { return ceFail(st, "missing private proof rule unit"); };
+    rPu = &get(*unitIfaces, ruIdx);
+    if !(*rPu).ok { return ceFail(st, "missing source interface for private proof rule"); };
+    ru = &get(*allUnits, ruIdx);
+    rp = &(*ru).program;
+    rSrcStmts = if rHasBody { (*rPu).iface.proofs } else { (*rPu).iface.axioms };
+    rSrcId = findSourceRuleInStmtsSt(st, &(*rPu).ast.nodes, rSrcStmts, rName, rHasBody);
+    if !(*st).ok || rSrcId < 0 { return ceFail(st, "missing source declaration for private proof rule"); };
+    exR = extractRuleDefClausesSt(st, &(*rp).arena, rStmtId, rHasBody);
+    srcR = extractRuleDefClausesSt(st, &(*rPu).ast.nodes, rSrcId, rHasBody);
+    if !(*st).ok { return 0; };
+    if srcR.params != exR.params
+        || !sameAstClauseLists(&(*rPu).ast.nodes, &srcR.ins, &(*rp).arena, &exR.ins)
+        || !sameAstClauseLists(&(*rPu).ast.nodes, &srcR.outs, &(*rp).arena, &exR.outs)
+        || !sameAstClauseLists(&(*rPu).ast.nodes, &srcR.body, &(*rp).arena, &exR.body) {
+        return ceFail(st, "private proof rule source and lowered definitions differ");
+    };
+
+    if (*st).ok {
+        let rBound: HashSet<String> = HashSet::new();
+        for pn in &exR.params { rBound.insert(clone(pn)); };
+        let rAllH: List<String> = [];
+        let rSeenH: HashSet<String> = HashSet::new();
+        let rAllR: List<String> = [];
+        let rSeenR: HashSet<String> = HashSet::new();
+        rr1 = collectDirectProofRefs(&(*rp).arena, &exR.ins, &rBound, !rHasBody);
+        if rr1 is Result::Err { dE1 = ceFailStr(st, (rr1 as Result::Err).error); }
+        else { dA1 = appendUniqueProofRefs(&(rr1 as Result::Ok).value, &mut rSeenH, &mut rAllH, &mut rSeenR, &mut rAllR); };
+        rInsDefs = collectClauseDefNamesSt(st, &(*rp).arena, &exR.ins);
+        for dn in &rInsDefs { rBound.insert(clone(dn)); };
+        if (*st).ok {
+            rr2 = collectDirectProofRefs(&(*rp).arena, &exR.outs, &rBound, !rHasBody);
+            if rr2 is Result::Err { dE2 = ceFailStr(st, (rr2 as Result::Err).error); }
+            else { dA2 = appendUniqueProofRefs(&(rr2 as Result::Ok).value, &mut rSeenH, &mut rAllH, &mut rSeenR, &mut rAllR); };
+        };
+        rDeclEnv = extractFnDeclaringEnv(ru, &rGhostRow);
+        if (*st).ok && rHasBody {
+            rr3 = collectDirectProofRefs(&(*rp).arena, &exR.body, &rBound, false);
+            if rr3 is Result::Err { dE3 = ceFailStr(st, (rr3 as Result::Err).error); }
+            else {
+                dA3 = appendUniqueProofRefs(&(rr3 as Result::Ok).value, &mut rSeenH, &mut rAllH, &mut rSeenR, &mut rAllR);
+                for sp in &rAllH {
+                    if (*st).ok {
+                        chkSt = ContractErr { ok: true, error: String::new() };
+                        hasTgt = false;
+                        tgt = String::new();
+                        dChk = resolveProofNameInDeclaringEnvSt(&mut chkSt, &rDeclEnv, sp, &mut hasTgt, &mut tgt);
+                        if !chkSt.ok || hasTgt { dE4 = ceFail(st, "non-axiom proof rule cannot call user helper functions"); };
+                    };
+                };
+            };
+        };
+        let rEnv: List<ProofEnvBinding> = [];
+        if (*st).ok {
+            if !rHasBody {
+                rRefs = DirectProofRefs { helperCalls: rAllH, ruleCalls: rAllR };
+                rEnv = resolveRefsIntoEnvAndQueuesSt(st, &rRefs, &rDeclEnv, &mut ws.enqueuedHelpers, &mut ws.pendingHelpers, &mut ws.enqueuedRules, &mut ws.pendingRules);
+            } else {
+                for rn in &rAllR { if ws.enqueuedRules.insert(clone(rn)) { ws.pendingRules.push(clone(rn)); }; };
+            };
+        };
+        if (*st).ok {
+            rBase = spliceUnitArenaOnce(allUnits, ruIdx, &mut ws.unitArenaBase, &mut ws.mergedArena);
+            ws.ruleIdx.insert(clone(*rName), size(&ws.rules));
+            ws.rules.push(ProofClosureRule {
+                name: clone(*rName),
+                declaringUnit: unitKeyOf(ru),
+                params: exR.params,
+                hasBody: rHasBody,
+                env: rEnv,
+                insNodes: shiftNodeListWithBase(rBase, &exR.ins),
+                outsNodes: shiftNodeListWithBase(rBase, &exR.outs),
+                bodyNodes: shiftNodeListWithBase(rBase, &exR.body)
+            });
+        };
+    };
+    return 0;
+};
+
+fn resolveOneClosureInvariantSt(
+    st: &mut ContractErr,
+    allUnits: &List<ElaboratedUnit>,
+    unitIfaces: &List<ParsedUnitIface>,
+    sName: &String,
+    ws: &mut ClosureWorkState
+) -> Int writes(st, ws) ~ {
+    if !(*st).ok { return 0; };
+    suIdx = ws.structDeclUnit.lookup(sName, 0 - 1);
+    if suIdx < 0 || suIdx >= size(allUnits) || suIdx >= size(unitIfaces) { return ceFail(st, "missing declaring unit for boundary struct invariant"); };
+    sPu = &get(*unitIfaces, suIdx);
+    if !(*sPu).ok { return ceFail(st, "missing declaring unit for boundary struct invariant"); };
+    su = &get(*allUnits, suIdx);
+    sp = &(*su).program;
+    lowBlkId = findLoweredInvariantBlockSt(st, su, sName);
+    srcVsId = findSourceInvariantVsSt(st, &(*sPu).ast.nodes, (*sPu).iface.invariants, sName);
+    if !(*st).ok || lowBlkId < 0 || srcVsId < 0 { return ceFail(st, "missing boundary struct invariant"); };
+    invIds = ceStrictBlockClauses(st, &(*sp).arena, lowBlkId);
+    sInvIds = ceStrictValidations(st, &(*sPu).ast.nodes, srcVsId);
+    if !(*st).ok { return 0; };
+    if !sameAstClauseLists(&(*sPu).ast.nodes, &sInvIds, &(*sp).arena, &invIds) {
+        return ceFail(st, "boundary struct source and lowered invariants differ");
+    };
+    stIdx = ws.doneStructs.lookupIndex(sName);
+    if stIdx < 0 || stIdx >= ws.doneStructs.size() { return ceFail(st, "missing boundary struct for invariant"); };
+    stCopy = clone(*ws.doneStructs.valueRefAt(stIdx));
+    let fBound: HashSet<String> = HashSet::new();
+    for fld in &stCopy.fields { fBound.insert(clone(fld.name)); };
+    invRefsRes = collectDirectProofRefs(&(*sp).arena, &invIds, &fBound, false);
+    if invRefsRes is Result::Err { return ceFailStr(st, (invRefsRes as Result::Err).error); };
+    sDeclEnv = extractUnitDeclaringEnv(su);
+    invEnv = resolveRefsIntoEnvAndQueuesSt(st, &(invRefsRes as Result::Ok).value, &sDeclEnv, &mut ws.enqueuedHelpers, &mut ws.pendingHelpers, &mut ws.enqueuedRules, &mut ws.pendingRules);
+    if !(*st).ok { return 0; };
+    sBase = spliceUnitArenaOnce(allUnits, suIdx, &mut ws.unitArenaBase, &mut ws.mergedArena);
+    ws.invIdx.insert(clone(*sName), size(&ws.invs));
+    ws.invs.push(ProofClosureInvariant {
+        structName: clone(*sName),
+        declaringUnit: unitKeyOf(su),
+        env: invEnv,
+        invariantNode: sBase +| lowBlkId
+    });
+    return 0;
+};
+
+struct CompactClosureOut {
+    pub structs: List<BoundaryStruct>,
+    pub arena: List<AstNode>,
+    pub reqNode: Int,
+    pub ensNode: Int,
+    pub termNode: Int,
+    pub closure: ProofClosure
+};
+
+fn remapNodeListSt(st: &mut ContractErr, map: &List<Int>, ids: &List<Int>) -> List<Int> writes(st) ~ {
+    let out: List<Int> = List::withCapacity(size(ids));
+    if !(*st).ok { return out; };
+    for nid in ids {
+        m = intAtOr(map, nid, -1);
+        if m < 0 { d = ceFail(st, "missing compacted closure root"); return out; };
+        out.push(m);
+    };
+    return out;
+};
+
+fn compactClosureArenaSt(
+    st: &mut ContractErr,
+    mergedArena: &List<AstNode>,
+    shiftedReq: Int,
+    shiftedEns: Int,
+    shiftedTerm: Int,
+    rawClosure: ProofClosure,
+    allStructs: List<BoundaryStruct>,
+    out: &mut CompactClosureOut
+) -> Int writes(st, out) ~ {
+    if !(*st).ok { return 0; };
+    let allRoots: List<Int> = [shiftedReq, shiftedEns];
+    if shiftedTerm >= 0 { allRoots.push(shiftedTerm); };
+    for h in &rawClosure.helpers {
+        allRoots.push(h.requiresNode);
+        allRoots.push(h.ensuresNode);
+        if h.terminationNode >= 0 { allRoots.push(h.terminationNode); };
+    };
+    for r in &rawClosure.rules {
+        for nid in &r.insNodes { allRoots.push(nid); };
+        for nid in &r.outsNodes { allRoots.push(nid); };
+        for nid in &r.bodyNodes { allRoots.push(nid); };
+    };
+    for inv in &rawClosure.invariants { allRoots.push(inv.invariantNode); };
+    compact = compactArenaRoots(mergedArena, &allRoots);
+    cArena = compact.program.nodes;
+    cReq = intAtOr(&compact.map, shiftedReq, -1);
+    cEns = intAtOr(&compact.map, shiftedEns, -1);
+    cTerm = if shiftedTerm >= 0 { intAtOr(&compact.map, shiftedTerm, -1) } else { -1 };
+    if size(&cArena) > maxClosureTotalNodes() { d0 = ceFail(st, "private proof closure AST arena exceeds node limit"); }
+    else if cReq < 0 || cEns < 0 || (shiftedTerm >= 0 && cTerm < 0) { d1 = ceFail(st, "missing compacted roots"); };
+    let cHelpers: List<ProofClosureHelper> = List::withCapacity(size(&rawClosure.helpers));
+    for h in &rawClosure.helpers {
+        if (*st).ok {
+            h2 = clone(h);
+            h2.requiresNode = intAtOr(&compact.map, h.requiresNode, -1);
+            h2.ensuresNode = intAtOr(&compact.map, h.ensuresNode, -1);
+            h2.terminationNode = if h.terminationNode >= 0 { intAtOr(&compact.map, h.terminationNode, -1) } else { -1 };
+            if h2.requiresNode < 0 || h2.ensuresNode < 0 || (h.terminationNode >= 0 && h2.terminationNode < 0) { dE = ceFail(st, "missing compacted helper roots"); };
+            cHelpers.push(h2);
+        };
+    };
+    let cRules: List<ProofClosureRule> = List::withCapacity(size(&rawClosure.rules));
+    for r in &rawClosure.rules {
+        if (*st).ok {
+            r2 = clone(r);
+            r2.insNodes = remapNodeListSt(st, &compact.map, &r.insNodes);
+            r2.outsNodes = remapNodeListSt(st, &compact.map, &r.outsNodes);
+            r2.bodyNodes = remapNodeListSt(st, &compact.map, &r.bodyNodes);
+            cRules.push(r2);
+        };
+    };
+    let cInvs: List<ProofClosureInvariant> = List::withCapacity(size(&rawClosure.invariants));
+    for inv in &rawClosure.invariants {
+        if (*st).ok {
+            inv2 = clone(inv);
+            inv2.invariantNode = intAtOr(&compact.map, inv.invariantNode, -1);
+            if inv2.invariantNode < 0 { dE2 = ceFail(st, "missing compacted invariant root"); };
+            cInvs.push(inv2);
+        };
+    };
+    if (*st).ok {
+        (*out).structs = allStructs;
+        (*out).arena = cArena;
+        (*out).reqNode = cReq;
+        (*out).ensNode = cEns;
+        (*out).termNode = cTerm;
+        (*out).closure = ProofClosure {
+            exportEnv: rawClosure.exportEnv,
+            helpers: cHelpers,
+            rules: cRules,
+            invariants: cInvs
+        };
+    };
+    return 0;
+};
+
+struct McGraph {
+    pub ids: HashMap<String, Int>,
+    pub head: List<Int>,
+    pub eTo: List<Int>,
+    pub eNext: List<Int>
+};
+
+fn mcIntern(g: &mut McGraph, key: &String) -> Int writes(g) ~ {
+    cur = (*g).ids.lookup(key, 0 - 1);
+    if cur >= 0 { return cur; };
+    nid = size(&(*g).head);
+    (*g).ids.insert(clone(*key), nid);
+    (*g).head.push(0 - 1);
+    return nid;
+};
+
+fn mcEdge(g: &mut McGraph, u: Int, toKey: &String) -> Int writes(g) ~ {
+    v = mcIntern(g, toKey);
+    if u >= 0 && u < size(&(*g).head) {
+        eid = size(&(*g).eTo);
+        (*g).eTo.push(v);
+        (*g).eNext.push(get(&(*g).head, u));
+        d = (*g).head.set(u, eid);
+    };
+    return 0;
+};
+
+fn mcInternPref<'a>(g: &mut McGraph, pfx: Str<'a>, name: &String) -> Int writes(g) ~ {
+    k = pfx.concatString(name);
+    return mcIntern(g, &k);
+};
+
+fn mcEdgePref<'a>(g: &mut McGraph, u: Int, pfx: Str<'a>, name: &String) -> Int writes(g) ~ {
+    k = pfx.concatString(name);
+    return mcEdge(g, u, &k);
+};
+
+fn mcRecordNames(recs: &List<FullRecord>, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    for rec in recs { out.insert(clone(rec.name)); };
+    return 0;
+};
+
+fn mcResolveCallName(nodes: &List<AstNode>, nameId: Int, declEnv: &DeclaringEnv, u: Int, g: &mut McGraph) -> Int writes(g) ~ {
+    if nameId < 0 || nameId >= size(nodes) { return 0; };
+    nSt = ContractErr { ok: true, error: String::new() };
+    nm = ceStrictName(&mut nSt, nodes, nameId);
+    if nSt.ok && size(&nm.bytes) > 0 && !isSurfaceProofBuiltin(&nm) {
+        eIdx = declEnv.exact.lookupIndex(&nm);
+        if eIdx >= 0 { dE = mcEdge(g, u, declEnv.exact.valueRefAt(eIdx)); }
+        else {
+            sIdx = declEnv.suffix.lookupIndex(&nm);
+            if sIdx >= 0 { dS = mcEdge(g, u, declEnv.suffix.valueRefAt(sIdx)); };
+        };
+        if (*g).ids.contains(&nm) { dF = mcEdge(g, u, &nm); };
+    };
+    return 0;
+};
+
+fn mcAddArenaRefs(
+    arena: &List<AstNode>,
+    roots: &List<Int>,
+    declEnv: &DeclaringEnv,
+    u: Int,
+    g: &mut McGraph
+) -> Int writes(g) ~ {
+    if size(roots) = 0 { return 0; };
+    comp = compactArenaRoots(arena, roots);
+    nodes = &comp.program.nodes;
+    nNodes = size(nodes);
+    for ni in 0..nNodes {
+        nd = &get(*nodes, ni);
+        if (*nd) is AstNode::Rule && ((*nd) as AstNode::Rule).value is AstRule::UserRewrite {
+            ur = ((*nd) as AstNode::Rule).value as AstRule::UserRewrite;
+            rSt = ContractErr { ok: true, error: String::new() };
+            rn = ceStrictName(&mut rSt, nodes, ur.n);
+            if rSt.ok && size(&rn.bytes) > 0 { dR = mcEdgePref(g, u, "r:", &rn); };
+        } else if (*nd) is AstNode::Proof && ((*nd) as AstNode::Proof).value is AstProof::FApp {
+            fid = (((*nd) as AstNode::Proof).value as AstProof::FApp).f;
+            if fid >= 0 && fid < nNodes && get(*nodes, fid) is AstNode::Proof {
+                fpv = (get(*nodes, fid) as AstNode::Proof).value;
+                if fpv is AstProof::ATerm { dC = mcResolveCallName(nodes, (fpv as AstProof::ATerm).n, declEnv, u, g); };
+            };
+        } else if (*nd) is AstNode::Expression {
+            ev = ((*nd) as AstNode::Expression).value;
+            if ev is AstExpression::F {
+                fid = (ev as AstExpression::F).f;
+                if fid >= 0 && fid < nNodes && get(*nodes, fid) is AstNode::Expression {
+                    fev = (get(*nodes, fid) as AstNode::Expression).value;
+                    if fev is AstExpression::Var { dC = mcResolveCallName(nodes, (fev as AstExpression::Var).n, declEnv, u, g); };
+                };
+            } else if ev is AstExpression::MethodCall {
+                dM = mcResolveCallName(nodes, (ev as AstExpression::MethodCall).method, declEnv, u, g);
+            };
+        } else if (*nd) is AstNode::Value && ((*nd) as AstNode::Value).value is AstValue::VFnRef {
+            dV = mcResolveCallName(nodes, (((*nd) as AstNode::Value).value as AstValue::VFnRef).n, declEnv, u, g);
+        };
+    };
+    return 0;
+};
+
+fn mcAddRowArenaRefs(u: &ElaboratedUnit, row: &List<Token>, envRow: &List<Token>, uid: Int, g: &mut McGraph) -> Int writes(g) ~ {
+    let roots: List<Int> = [];
+    dP = collectPayloadIdsFromRow(row, &mut roots);
+    if size(&roots) = 0 { return 0; };
+    rEnv = extractFnDeclaringEnv(u, envRow);
+    return mcAddArenaRefs(&(*u).program.arena, &roots, &rEnv, uid, g);
+};
+
+fn mcAddRowTypeEdges(row: &List<Token>, startIdx: Int, knownTypes: &HashSet<String>, skipTy: &String, u: Int, g: &mut McGraph) -> Int writes(g) ~ {
+    n = size(row);
+    if startIdx < 0 || startIdx >= n { return 0; };
+    for i in startIdx..n {
+        txt = &get(*row, i).text;
+        if knownTypes.contains(txt) && *txt != *skipTy { dT = mcEdgePref(g, u, "t:", txt); };
+    };
+    return 0;
+};
+
+fn mcBfsHitsTarget(g: &McGraph, startId: Int, expId: Int) -> Bool ~ {
+    if startId < 0 || startId >= size(&g.head) { return false; };
+    let vis: HashSet<Int> = HashSet::new();
+    let q: List<Int> = [startId];
+    qi = 0;
+    while qi < size(&q) && qi < 1000000 [{ affirm qi >= 0; }] ~ {
+        cur = get(&q, qi);
+        qi = qi + 1;
+        if cur >= 0 && cur < size(&g.head) {
+            e = get(&g.head, cur);
+            while e >= 0 && e < size(&g.eTo) && e < size(&g.eNext) ~ {
+                nxt = get(&g.eTo, e);
+                if nxt = startId || (expId >= 0 && nxt = expId) { return true; };
+                if vis.insert(nxt) { q.push(nxt); };
+                e = get(&g.eNext, e);
+            };
+        };
+    };
+    if qi < size(&q) { return true; };
+    return false;
+};
+
+fn mcIndexUnitTypesAndRules(
+    allUnits: &List<ElaboratedUnit>,
+    knownTypes: &mut HashSet<String>,
+    g: &mut McGraph
+) -> Int writes(knownTypes, g) ~ {
+    for u in allUnits {
+        p = &u.program;
+        for rec in &(*p).instances {
+            if wordIs(&rec.tokens, 0, "instance") && size(&rec.tokens) >= 3 {
+                iid = mcIntern(g, &rec.name);
+                tName = textAt(&rec.tokens, 2);
+                dI = mcEdge(g, iid, &tName);
+            };
+        };
+        for f in &(*p).functions {
+            if size(&f.header) > 1 {
+                fname = textAt(&f.header, 1);
+                if !trailerHas(p, "stubs", &fname) { dI = mcIntern(g, &fname); };
+            };
+        };
+        dT1 = mcRecordNames(&(*p).types, knownTypes);
+        dT2 = mcRecordNames(&(*p).ownership, knownTypes);
+        dT3 = mcRecordNames(&(*p).invariants, knownTypes);
+    };
+    for u in allUnits {
+        p = &u.program;
+        for rec in &(*p).ownership {
+            tid = mcInternPref(g, "t:", &rec.name);
+            if size(&rec.tokens) >= 5 { df = textAt(&rec.tokens, 4); if size(&df.bytes) > 0 { dD = mcEdge(g, tid, &df); }; };
+            if size(&rec.tokens) >= 7 { cf = textAt(&rec.tokens, 6); if size(&cf.bytes) > 0 { dC = mcEdge(g, tid, &cf); }; };
+        };
+        for rec in &(*p).types {
+            tid = mcInternPref(g, "t:", &rec.name);
+            dTf = mcAddRowTypeEdges(&rec.tokens, 2, knownTypes, &rec.name, tid, g);
+        };
+        if size(&(*p).invariants) > 0 {
+            uEnv = extractUnitDeclaringEnv(u);
+            for rec in &(*p).invariants {
+                tid = mcInternPref(g, "t:", &rec.name);
+                iid = mcInternPref(g, "i:", &rec.name);
+                dTi = mcEdgePref(g, tid, "i:", &rec.name);
+                blkId = integerAt(&rec.tokens, 2).unwrapOr(0 - 1);
+                if blkId >= 0 { invRoots = [blkId]; dIr = mcAddArenaRefs(&(*p).arena, &invRoots, &uEnv, iid, g); };
+            };
+        };
+        for blk in &(*p).entry.blocks {
+            for row in &blk.lines {
+                if wordIs(row, 0, "ghost") && (wordIs(row, 1, "proof") || wordIs(row, 1, "axiom")) {
+                    ep = envEnd(row, 2);
+                    sid = if ep >= 0 { integerAt(row, ep).unwrapOr(0 - 1) } else { 0 - 1 };
+                    if sid >= 0 && sid < size(&(*p).arena) && get(&(*p).arena, sid) is AstNode::Statement {
+                        sv = (get(&(*p).arena, sid) as AstNode::Statement).value;
+                        nId = if sv is AstStatement::ProofDef { (sv as AstStatement::ProofDef).n }
+                            else if sv is AstStatement::AxiomDef { (sv as AstStatement::AxiomDef).n }
+                            else { 0 - 1 };
+                        if nId >= 0 {
+                            rSt = ContractErr { ok: true, error: String::new() };
+                            rnm = ceStrictName(&mut rSt, &(*p).arena, nId);
+                            if rSt.ok && size(&rnm.bytes) > 0 {
+                                rid = mcInternPref(g, "r:", &rnm);
+                                rEnv = extractFnDeclaringEnv(u, row);
+                                ruleRoots = [sid];
+                                dRr = mcAddArenaRefs(&(*p).arena, &ruleRoots, &rEnv, rid, g);
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+
+fn verifyClosureNoMixedCyclesSt(
+    st: &mut ContractErr,
+    allUnits: &List<ElaboratedUnit>,
+    exportDecl: &String,
+    cl: &ProofClosure
+) -> Int writes(st) ~ {
+    if !(*st).ok || size(&cl.helpers) = 0 { return 0; };
+    g = McGraph { ids: HashMap::new(), head: [], eTo: [], eNext: [] };
+    let knownTypes: HashSet<String> = HashSet::new();
+    dIx = mcIndexUnitTypesAndRules(allUnits, &mut knownTypes, &mut g);
+    emptyStr = String::new();
+    for u in allUnits {
+        p = &u.program;
+        for f in &(*p).functions {
+            if size(&f.header) > 1 {
+                fname = textAt(&f.header, 1);
+                if !trailerHas(p, "stubs", &fname) {
+                    uid = mcIntern(&mut g, &fname);
+                    fDeps = unitFunctionsNamed(&f.blocks);
+                    for dep in &fDeps { dE = mcEdge(&mut g, uid, dep); };
+                    if f.meta.hasDispatch {
+                        for dt in &f.meta.dispatchTargets { dD = mcEdge(&mut g, uid, dt); };
+                    };
+                    dHt = mcAddRowTypeEdges(&f.header, 2, &knownTypes, &emptyStr, uid, &mut g);
+                    for loc in &f.locals { dLt = mcAddRowTypeEdges(&loc.tokens, 2, &knownTypes, &emptyStr, uid, &mut g); };
+                    dSp = mcAddRowArenaRefs(u, &f.spec, &f.env, uid, &mut g);
+                    for lp in &f.loops { dLp = mcAddRowArenaRefs(u, &lp.tokens, &lp.tokens, uid, &mut g); };
+                    for blk in &f.blocks {
+                        for ln in &blk.lines {
+                            if wordIs(ln, 0, "ghost") {
+                                dGh = mcAddRowArenaRefs(u, ln, ln, uid, &mut g);
+                            } else {
+                                rvPos = unitStmtRvPos(ln);
+                                if rvPos >= 0 && wordIs(ln, rvPos, "packclosure") {
+                                    at = operandEnd(ln, rvPos +| 1);
+                                    if at >= 0 && wordIs(ln, at, "const") && wordIs(ln, at +| 1, "fn") && at +| 2 < size(ln) {
+                                        th = textAt(ln, at +| 2);
+                                        dPc = mcEdge(&mut g, uid, &th);
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    expId = g.ids.lookup(exportDecl, 0 - 1);
+    for h in &cl.helpers {
+        if (*st).ok && mcBfsHitsTarget(&g, g.ids.lookup(&h.declaration, 0 - 1), expId) {
+            dCyc = ceFail(st, "cyclic private proof closure (runtime/contract cycle)");
+        };
+    };
+    return 0;
+};
+
+fn sortedIntMapKeys(m: &HashMap<String, Int>) -> List<String> ~ {
+    let ks = m.keys();
+    d = sortStringsInPlace(&mut ks);
+    return ks;
+};
+
+fn resolveExportProofClosureSt(
+    st: &mut ContractErr,
+    allUnits: &List<ElaboratedUnit>,
+    unitIfaces: &List<ParsedUnitIface>,
+    targetUnitIdx: Int,
+    exportDecl: &String,
+    exportFn: &FullFunction,
+    exportParams: &List<CheckedParam>,
+    exportReqNode: Int,
+    exportEnsNode: Int,
+    exportTermNode: Int,
+    exportReqIds: &List<Int>,
+    exportEnsIds: &List<Int>,
+    exportTermKind: &TerminationKind,
+    worldReaders: &HashSet<String>,
+    inputReaders: &HashSet<String>,
+    doneStructsIn: HashMap<String, BoundaryStruct>,
+    structDeclUnitIn: HashMap<String, Int>,
+    out: &mut CompactClosureOut
+) -> Int writes(st, out) ~ {
+    if !(*st).ok { return 0; };
+    if targetUnitIdx < 0 || targetUnitIdx >= size(allUnits) { return ceFail(st, "target unit out of range"); };
+    ws = ClosureWorkState {
+        doneStructs: doneStructsIn,
+        structDeclUnit: structDeclUnitIn,
+        enqueuedHelpers: HashSet::new(),
+        pendingHelpers: [],
+        enqueuedRules: HashSet::new(),
+        pendingRules: [],
+        enqueuedInvs: HashSet::new(),
+        pendingInvs: [],
+        helperIdx: HashMap::new(),
+        helpers: [],
+        ruleIdx: HashMap::new(),
+        rules: [],
+        invIdx: HashMap::new(),
+        invs: [],
+        unitArenaBase: HashMap::new(),
+        mergedArena: []
+    };
+    expUnit = &get(*allUnits, targetUnitIdx);
+    let expBound: HashSet<String> = HashSet::new();
+    for p in exportParams { expBound.insert(clone(p.name)); };
+    expDeclEnv = extractFnDeclaringEnv(expUnit, &exportFn.env);
+    expRefs = collectFnContractRefsSt(st, &(*expUnit).program.arena, exportReqIds, exportEnsIds, exportTermKind, &expBound);
+    exportEnv = resolveRefsIntoEnvAndQueuesSt(st, &expRefs, &expDeclEnv, &mut ws.enqueuedHelpers, &mut ws.pendingHelpers, &mut ws.enqueuedRules, &mut ws.pendingRules);
+    dEq0 = enqueueStructInvariantsForDoneSt(st, allUnits, &ws.structDeclUnit, &ws.doneStructs, &mut ws.enqueuedInvs, &mut ws.pendingInvs);
+    expBase = spliceUnitArenaOnce(allUnits, targetUnitIdx, &mut ws.unitArenaBase, &mut ws.mergedArena);
+    hi = 0;
+    ri = 0;
+    ii = 0;
+    more = (*st).ok && (hi < size(&ws.pendingHelpers) || ri < size(&ws.pendingRules) || ii < size(&ws.pendingInvs));
+    while more && (*st).ok [{ affirm hi >= 0; affirm ri >= 0; affirm ii >= 0; }] ~ {
+        if size(&ws.pendingHelpers) > maxClosureHelperDefs() { d = ceFail(st, "private proof closure helper count exceeds limit"); }
+        else if size(&ws.pendingRules) > maxClosureRuleDefs() { d = ceFail(st, "private proof closure rule count exceeds limit"); }
+        else if size(&ws.pendingInvs) > maxClosureInvariantDefs() { d = ceFail(st, "private proof closure invariant count exceeds limit"); }
+        else if hi < size(&ws.pendingHelpers) {
+            hName = clone(get(&ws.pendingHelpers, hi));
+            hi = hi + 1;
+            dH = resolveOneClosureHelperSt(st, allUnits, unitIfaces, &(*expUnit).pkg, exportDecl, &hName, worldReaders, inputReaders, &mut ws);
+        } else if ri < size(&ws.pendingRules) {
+            rName = clone(get(&ws.pendingRules, ri));
+            ri = ri + 1;
+            dR = resolveOneClosureRuleSt(st, allUnits, unitIfaces, &rName, &mut ws);
+        } else if ii < size(&ws.pendingInvs) {
+            sName = clone(get(&ws.pendingInvs, ii));
+            ii = ii + 1;
+            dI = resolveOneClosureInvariantSt(st, allUnits, unitIfaces, &sName, &mut ws);
+        };
+        more = hi < size(&ws.pendingHelpers) || ri < size(&ws.pendingRules) || ii < size(&ws.pendingInvs);
+    };
+    if (*st).ok {
+        allStructs = sortedBoundaryStructsFromMap(&ws.doneStructs);
+        helperKeys = sortedIntMapKeys(&ws.helperIdx);
+        let sortedHelpers: List<ProofClosureHelper> = List::withCapacity(size(&helperKeys));
+        for hk in &helperKeys {
+            idx = ws.helperIdx.lookup(hk, 0 - 1);
+            if idx >= 0 && idx < size(&ws.helpers) { sortedHelpers.push(clone(get(&ws.helpers, idx))); };
+        };
+        ruleKeys = sortedIntMapKeys(&ws.ruleIdx);
+        let sortedRules: List<ProofClosureRule> = List::withCapacity(size(&ruleKeys));
+        for rk in &ruleKeys {
+            idx = ws.ruleIdx.lookup(rk, 0 - 1);
+            if idx >= 0 && idx < size(&ws.rules) { sortedRules.push(clone(get(&ws.rules, idx))); };
+        };
+        invKeys = sortedIntMapKeys(&ws.invIdx);
+        let sortedInvs: List<ProofClosureInvariant> = List::withCapacity(size(&invKeys));
+        for ik in &invKeys {
+            idx = ws.invIdx.lookup(ik, 0 - 1);
+            if idx >= 0 && idx < size(&ws.invs) { sortedInvs.push(clone(get(&ws.invs, idx))); };
+        };
+        rawClosure = ProofClosure {
+            exportEnv: exportEnv,
+            helpers: sortedHelpers,
+            rules: sortedRules,
+            invariants: sortedInvs
+        };
+        dMix = verifyClosureNoMixedCyclesSt(st, allUnits, exportDecl, &rawClosure);
+        if (*st).ok {
+            shiftedReq = expBase +| exportReqNode;
+            shiftedEns = expBase +| exportEnsNode;
+            shiftedTerm = if exportTermNode >= 0 { expBase +| exportTermNode } else { 0 - 1 };
+            dComp = compactClosureArenaSt(st, &ws.mergedArena, shiftedReq, shiftedEns, shiftedTerm, rawClosure, allStructs, out);
+        };
+    };
+    return 0;
+};
+
+fn validateExportDefHeaderSt(
+    st: &mut ContractErr,
+    p: &FullProgram,
+    declaration: &String,
+    symbol: &String,
+    runtime: &String,
+    ltOut: &mut List<String>,
+    declLtSetOut: &mut HashSet<String>,
+    paramCountOut: &mut Int
+) -> Int writes(st, ltOut, declLtSetOut, paramCountOut) ~ {
+    if trailerHas(p, "stubs", declaration) { return ceFail(st, "selected declaration is a source stub"); };
+    i = fnIndex(&(*p).functions, declaration);
+    if i < 0 || i >= size(&(*p).functions) || !trailerHas(p, "declared", declaration) { return ceFail(st, "selected definition is missing"); };
+    f = &get((*p).functions, i);
+    id = (*f).defId;
+    if id < 0 || id >= size(&(*p).defs) { return ceFail(st, "definition has no resolved identity"); };
+    d = &get((*p).defs, id);
+    header0 = headerAt(&(*f).header);
+    if header0.out is Option::None { return ceFail(st, "invalid lowered signature"); };
+    h0 = (header0.out as Option::Some).value;
+    if (*d).id != id || (*d).canonicalName != declaration || (*d).pkg.eqStr("") || (*d).fileStem.eqStr("") || (*d).kind != DefKind::Fn || (*d).isGhost || size(&(*d).attrs) != 0 || (*f).meta.kind != FnKind::Fn || (*f).meta.hasExtern || (*f).meta.hasDispatch || size(&(*f).meta.attrs) != 0 || size(&(*f).blocks) = 0 || symbol.eqStr("") || runtime.eqStr("") {
+        return ceFail(st, "expected an ordinary, qualified definition");
+    };
+    if size(&h0.typeParams) != 0 || !h0.hasReturn { return ceFail(st, "unsupported signature"); };
+    *paramCountOut = size(&h0.params);
+    for sp in &h0.sizeParams {
+        if (*st).ok {
+            if isRegionParamName(sp) { d0 = ceFail(st, "non-System region parameter is deferred"); }
+            else if !isLifetimeParamName(sp) { d1 = ceFail(st, "unsupported source size parameters"); }
+            else if !declLtSetOut.insert(clone(sp)) { d2 = ceFail(st, "duplicate lifetime parameter"); }
+            else { ltOut.push(clone(sp)); };
+        };
+    };
+    return i;
+};
+
+fn projectNativeInterfaceHeaderCore(
+    allUnits: &List<ElaboratedUnit>,
+    unitIfaces: &List<ParsedUnitIface>,
+    targetUnitIdx: Int,
+    worldReaders: &HashSet<String>,
+    inputReaders: &HashSet<String>,
+    declaration: &String,
+    symbol: &String,
+    runtime: &String
+) -> Result<Box<ProjectedHeaderOut>, String> ~ {
+    st = ContractErr { ok: true, error: String::new() };
+    if targetUnitIdx < 0 || targetUnitIdx >= size(allUnits) || targetUnitIdx >= size(unitIfaces) {
+        return unsupportedHeaderBoxed("selected target unit is out of range");
+    };
+    targetUnit = &get(*allUnits, targetUnitIdx);
+    p = &(*targetUnit).program;
+    let lifetimeParams: List<String> = [];
+    let declLtSet: HashSet<String> = HashSet::new();
+    hParamCount = 0;
+    i = validateExportDefHeaderSt(&mut st, p, declaration, symbol, runtime, &mut lifetimeParams, &mut declLtSet, &mut hParamCount);
+    targetPu = &get(*unitIfaces, targetUnitIdx);
+    if st.ok && !(*targetPu).ok { d3 = ceFail(&mut st, "missing resolved source interface"); };
+    if !st.ok || i < 0 || i >= size(&(*p).functions) { return Result::Err { error: st.error }; };
+    f = &get((*p).functions, i);
+    id = (*f).defId;
+    if id < 0 || id >= size(&(*p).defs) { return unsupportedHeaderBoxed("definition has no resolved identity"); };
+    d = &get((*p).defs, id);
+
+    source = &(*targetPu).ast;
+    srcFe = SourceFunctionEntry { n: -1, ps: -1, sig: -1, ins: -1, outs: -1, term: -1, exports: -1, isTemplate: false, wh: -1 };
+    dSFe = sourceFunctionEntrySt(&mut st, source, d, &mut srcFe);
+    if !st.ok { return Result::Err { error: st.error }; };
+    if srcFe.sig < 0 || srcFe.sig >= size(&(*source).nodes) || !(get(&(*source).nodes, srcFe.sig) is AstNode::Signature) {
+        return unsupportedHeaderBoxed("invalid source signature node");
+    };
+    srcSig = (get(&(*source).nodes, srcFe.sig) as AstNode::Signature).value;
+    srcTypes = ceStrictTypes(&mut st, &(*source).nodes, srcSig.ts);
+    srcRetTy = Type::TInt;
+    if st.ok {
+        if size(&srcTypes) != hParamCount { d5 = ceFail(&mut st, "source and lowered parameter counts differ"); }
+        else if srcSig.ret < 0 || srcSig.ret >= size(&(*source).nodes) || !(get(&(*source).nodes, srcSig.ret) is AstNode::Type) {
+            d6 = ceFail(&mut st, "invalid source return type node");
+        } else {
+            rawSrcRet = (get(&(*source).nodes, srcSig.ret) as AstNode::Type).value;
+            srcRetTy = normalizeBoundaryType(&rawSrcRet);
+        };
+    };
+    let outlives: List<LifetimeOutlives> = [];
+    if st.ok && srcFe.wh >= 0 { outlives = strictLifetimeOutlivesSt(&mut st, &(*source).nodes, srcFe.wh, &declLtSet); };
+    let doneStructs: HashMap<String, BoundaryStruct> = HashMap::new();
+    let structDeclUnit: HashMap<String, Int> = HashMap::new();
+    dInitSt = collectBoundaryStructsInUnitsSt(&mut st, unitIfaces, targetUnitIdx, &(*targetUnit).pkg, &srcTypes, &srcRetTy, &mut doneStructs, &mut structDeclUnit);
+    structs = sortedBoundaryStructsFromMap(&doneStructs);
+    spec = parseLocalFnSpec(f);
+    prOut = emptyProjectedParamsOut();
+    dPr = projectNativeParamsSt(&mut st, f, &spec, &srcTypes, &srcRetTy, &structs, false, &mut prOut);
+    ProjectedParamsOut { params: params, normRet: normRet, from: from, writes: writes, bindings: bindings } = prOut;
+
+    rawTermId = if spec.hasTerm { spec.termNode } else { 0 - 1 };
+    rawTermKind = ceStrictTermPayloadKind(&mut st, &(*p).arena, rawTermId);
+    rawReqIds = ceStrictBlockClauses(&mut st, &(*p).arena, spec.requiresNode);
+    rawEnsIds = ceStrictBlockClauses(&mut st, &(*p).arena, spec.ensuresNode);
+    comp = CompactClosureOut { structs: [], arena: [], reqNode: -1, ensNode: -1, termNode: -1, closure: emptyProofClosure() };
+    dCl = resolveExportProofClosureSt(
+        &mut st, allUnits, unitIfaces, targetUnitIdx, declaration, f, &params,
+        spec.requiresNode, spec.ensuresNode, rawTermId, &rawReqIds, &rawEnsIds, &rawTermKind,
+        worldReaders, inputReaders, doneStructs, structDeclUnit, &mut comp
+    );
+    if !st.ok { return Result::Err { error: st.error }; };
+
+    isInput = HashSet::contains(inputReaders, declaration);
+    checked = CheckedInterface {
+        declaration: clone(*declaration),
+        lifetimeParams: lifetimeParams,
+        outlives: outlives,
+        structs: comp.structs,
+        params: params,
+        result: normRet,
+        from: from,
+        writes: writes,
+        bindings: bindings,
+        arena: comp.arena,
+        requiresNode: comp.reqNode,
+        ensuresNode: comp.ensNode,
+        terminationNode: comp.termNode,
+        readsWorld: isInput || HashSet::contains(worldReaders, declaration),
+        readsInput: isInput,
+        closure: comp.closure
+    };
+
+    vsh = VerifiedSourceHeaderOut { srcParams: [], srcInsNode: -1, srcOutsNode: -1, srcTermNode: -1 };
+    dvSrc = verifySourceHeaderSt(&mut st, source, d, &checked, &mut vsh);
+    if !st.ok { return Result::Err { error: st.error }; };
+
+    let srcRoots: List<Int> = [vsh.srcInsNode, vsh.srcOutsNode];
+    if vsh.srcTermNode >= 0 { srcRoots.push(vsh.srcTermNode); };
+    srcCompact = compactArenaRoots(&(*source).nodes, &srcRoots);
+    cSrcIns = intAtOr(&srcCompact.map, vsh.srcInsNode, -1);
+    cSrcOuts = intAtOr(&srcCompact.map, vsh.srcOutsNode, -1);
+    cSrcTerm = if vsh.srcTermNode >= 0 { intAtOr(&srcCompact.map, vsh.srcTermNode, -1) } else { 0 - 1 };
+    if cSrcIns < 0 || cSrcOuts < 0 || (vsh.srcTermNode >= 0 && cSrcTerm < 0) {
+        return unsupportedHeaderBoxed("missing compacted source roots");
+    };
+    return Result::Ok {
+        value: Box::new(ProjectedHeaderOut {
+            checked: checked,
+            srcArena: srcCompact.program.nodes,
+            srcParams: vsh.srcParams,
+            srcInsNode: cSrcIns,
+            srcOutsNode: cSrcOuts,
+            srcTermNode: cSrcTerm
+        })
+    };
+};
+
+fn projectNativeInterfaceHeaderInContext(
+    ctx: &NativeProjectionContext,
+    targetUnitIdx: Int,
+    declaration: &String,
+    symbol: &String,
+    runtime: &String
+) -> Result<Box<ProjectedHeaderOut>, String> ~ {
+    return projectNativeInterfaceHeaderCore(
+        &ctx.allUnits, &ctx.unitIfaces, targetUnitIdx, &ctx.worldReaders, &ctx.inputReaders, declaration, symbol, runtime
+    );
 };
 
 fn projectNativeInterfaceHeaderBoxed(
@@ -1441,121 +2900,11 @@ fn projectNativeInterfaceHeaderBoxed(
     symbol: &String,
     runtime: &String
 ) -> Result<Box<ProjectedHeaderOut>, String> ~ {
-    st = ContractErr { ok: true, error: String::new() };
-    p = &input.unit.program;
-    if trailerHas(p, "stubs", declaration) { return unsupportedHeaderBoxed("selected declaration is a source stub"); };
-    i = fnIndex(&(*p).functions, declaration);
-    if i < 0 || i >= size(&(*p).functions) || !trailerHas(p, "declared", declaration) { return unsupportedHeaderBoxed("selected definition is missing"); };
-    f = &get((*p).functions, i);
-    id = (*f).defId;
-    if id < 0 || id >= size(&(*p).defs) { return unsupportedHeaderBoxed("definition has no resolved identity"); };
-    d = &get((*p).defs, id);
-    header0 = headerAt(&(*f).header);
-    if header0.out is Option::None { return unsupportedHeaderBoxed("invalid lowered signature"); };
-    h0 = (header0.out as Option::Some).value;
-    if (*d).id != id || (*d).canonicalName != declaration || (*d).pkg.eqStr("") || (*d).fileStem.eqStr("") || (*d).kind != DefKind::Fn || (*d).isGhost || size(&(*d).attrs) != 0 || (*f).meta.kind != FnKind::Fn || (*f).meta.hasExtern || (*f).meta.hasDispatch || size(&(*f).meta.attrs) != 0 || size(&(*f).blocks) = 0 || symbol.eqStr("") || runtime.eqStr("") {
-        return unsupportedHeaderBoxed("expected an ordinary, qualified definition");
-    };
-    let lifetimeParams: List<String> = [];
-    let declLtSet: HashSet<String> = HashSet::new();
-    for sp in &h0.sizeParams {
-        if isRegionParamName(sp) { return unsupportedHeaderBoxed("non-System region parameter is deferred"); };
-        if !isLifetimeParamName(sp) { return unsupportedHeaderBoxed("unsupported source size parameters"); };
-        if !declLtSet.insert(clone(sp)) { return unsupportedHeaderBoxed("duplicate lifetime parameter"); };
-        lifetimeParams.push(clone(sp));
-    };
-    if size(&h0.typeParams) != 0 || !h0.hasReturn {
-        return unsupportedHeaderBoxed("unsupported signature");
-    };
-
-    ifaceParsed = parseAstLines(&input.unit.ifaceLines);
-    if ifaceParsed.out is Option::None { return unsupportedHeaderBoxed("missing resolved source interface"); };
-    source = (ifaceParsed.out as Option::Some).value;
-    srcIfaceRes = sourceInterfaceOf(&source);
-    if srcIfaceRes is Result::Err { return Result::Err { error: (srcIfaceRes as Result::Err).error }; };
-    srcIface = (srcIfaceRes as Result::Ok).value;
-    srcFe = SourceFunctionEntry { n: -1, ps: -1, sig: -1, ins: -1, outs: -1, term: -1, exports: -1, isTemplate: false, wh: -1 };
-    dSFe = sourceFunctionEntrySt(&mut st, &source, d, &mut srcFe);
-    if !st.ok { return Result::Err { error: st.error }; };
-    if srcFe.sig < 0 || srcFe.sig >= size(&source.nodes) || !(get(&source.nodes, srcFe.sig) is AstNode::Signature) {
-        return unsupportedHeaderBoxed("invalid source signature node");
-    };
-    srcSig = (get(&source.nodes, srcFe.sig) as AstNode::Signature).value;
-    srcTypes = ceStrictTypes(&mut st, &source.nodes, srcSig.ts);
-    if !st.ok { return Result::Err { error: st.error }; };
-    if size(&srcTypes) != size(&h0.params) { return unsupportedHeaderBoxed("source and lowered parameter counts differ"); };
-    if srcSig.ret < 0 || srcSig.ret >= size(&source.nodes) || !(get(&source.nodes, srcSig.ret) is AstNode::Type) {
-        return unsupportedHeaderBoxed("invalid source return type node");
-    };
-    rawSrcRet = (get(&source.nodes, srcSig.ret) as AstNode::Type).value;
-    srcRetTy = normalizeBoundaryType(&rawSrcRet);
-    let outlives: List<LifetimeOutlives> = [];
-    if srcFe.wh >= 0 {
-        outlives = strictLifetimeOutlivesSt(&mut st, &source.nodes, srcFe.wh, &declLtSet);
-        if !st.ok { return Result::Err { error: st.error }; };
-    };
-    structs = collectBoundaryStructsSt(&mut st, &source.nodes, &srcIface, &srcTypes, &srcRetTy);
-    if !st.ok { return Result::Err { error: st.error }; };
-
-    spec = parseLocalFnSpec(f);
-    prOut = emptyProjectedParamsOut();
-    dPr = projectNativeParamsSt(&mut st, f, &spec, &srcTypes, &srcRetTy, &structs, &mut prOut);
-    if !st.ok { return Result::Err { error: st.error }; };
-    ProjectedParamsOut {
-        params: params,
-        normRet: normRet,
-        from: from,
-        writes: writes,
-        bindings: bindings
-    } = prOut;
-
-    rawTermId = if spec.hasTerm { spec.termNode } else { -1 };
-    dTerm = ceStrictTermPayload(&mut st, &(*p).arena, rawTermId);
-    dReqIds = ceStrictBlockClauses(&mut st, &(*p).arena, spec.requiresNode);
-    dEnsIds = ceStrictBlockClauses(&mut st, &(*p).arena, spec.ensuresNode);
-    if !st.ok { return Result::Err { error: st.error }; };
-
-    compact = compactArenaRoots(&(*p).arena, [spec.requiresNode, spec.ensuresNode, rawTermId]);
-    req = intAtOr(&compact.map, spec.requiresNode, -1);
-    ens = intAtOr(&compact.map, spec.ensuresNode, -1);
-    term = if spec.hasTerm { intAtOr(&compact.map, spec.termNode, -1) } else { -1 };
-    if req < 0 || ens < 0 || (spec.hasTerm && term < 0) { return unsupportedHeaderBoxed("missing compacted roots"); };
-    isInput = input.inputReaders.contains(declaration);
-    checked = CheckedInterface {
-        declaration: clone(*declaration),
-        lifetimeParams: lifetimeParams,
-        outlives: outlives,
-        structs: structs,
-        params: params,
-        result: normRet,
-        from: from,
-        writes: writes,
-        bindings: bindings,
-        arena: compact.program.nodes,
-        requiresNode: req,
-        ensuresNode: ens,
-        terminationNode: term,
-        readsWorld: isInput || input.worldReaders.contains(declaration),
-        readsInput: isInput
-    };
-
-    vsh = VerifiedSourceHeaderOut { srcParams: [], srcInsNode: -1, srcOutsNode: -1 };
-    dvSrc = verifySourceHeaderSt(&mut st, &source, d, &checked, &mut vsh);
-    if !st.ok { return Result::Err { error: st.error }; };
-
-    srcCompact = compactArenaRoots(&source.nodes, [vsh.srcInsNode, vsh.srcOutsNode]);
-    cSrcIns = intAtOr(&srcCompact.map, vsh.srcInsNode, -1);
-    cSrcOuts = intAtOr(&srcCompact.map, vsh.srcOutsNode, -1);
-    if cSrcIns < 0 || cSrcOuts < 0 { return unsupportedHeaderBoxed("missing compacted source roots"); };
-    return Result::Ok {
-        value: Box::new(ProjectedHeaderOut {
-            checked: checked,
-            srcArena: srcCompact.program.nodes,
-            srcParams: vsh.srcParams,
-            srcInsNode: cSrcIns,
-            srcOutsNode: cSrcOuts
-        })
-    };
+    let singleUnits: List<ElaboratedUnit> = [clone(input.unit)];
+    ifaces = parseAllUnitIfaces(&singleUnits);
+    return projectNativeInterfaceHeaderCore(
+        &singleUnits, &ifaces, 0, &input.worldReaders, &input.inputReaders, declaration, symbol, runtime
+    );
 };
 
 fn toSelectedBinding(c: &CheckedInterface) -> SelectedBinding ~ {
@@ -1581,7 +2930,8 @@ fn toSelectedBinding(c: &CheckedInterface) -> SelectedBinding ~ {
         ensuresNode: c.ensuresNode,
         terminationNode: c.terminationNode,
         readsWorld: c.readsWorld,
-        readsInput: c.readsInput
+        readsInput: c.readsInput,
+        closure: clone(c.closure)
     };
 };
 
@@ -1609,6 +2959,7 @@ fn toSelectedImport(c: &CheckedInterface) -> SelectedImport ~ {
         ensuresNode: c.ensuresNode,
         terminationNode: c.terminationNode,
         readsWorld: c.readsWorld,
-        readsInput: c.readsInput
+        readsInput: c.readsInput,
+        closure: clone(c.closure)
     };
 };

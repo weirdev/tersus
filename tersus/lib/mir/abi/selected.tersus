@@ -45,6 +45,74 @@ struct SelectedParamBinding {
 };
 impl Clone for SelectedParamBinding { };
 
+// Explicit Phase 1 D4b.3 proof-closure work bounds (single source of truth shared by lib-build,
+// consumer manifest parsing, and E0 checked contract preflight/serialization).
+fn maxClosureHelperDefs() -> Int [{}] [{}] { return 128; };
+fn maxClosureRuleDefs() -> Int [{}] [{}] { return 128; };
+fn maxClosureInvariantDefs() -> Int [{}] [{}] { return 64; };
+fn maxClosureTotalNodes() -> Int [{}] [{}] { return 65536; };
+fn maxClosureDepth() -> Int [{}] [{}] { return 64; };
+fn maxClosureContractBytes() -> Int [{}] [{}] { return 1048576; };
+
+struct ProofEnvBinding {
+    pub name: String,
+    pub target: String
+};
+impl Clone for ProofEnvBinding { };
+impl Eq for ProofEnvBinding { };
+
+struct ProofClosureHelper {
+    pub declaration: String,
+    pub declaringUnit: String,
+    pub isGhost: Bool,
+    pub bodyDigest: String,
+    pub lifetimeParams: List<String>,
+    pub outlives: List<LifetimeOutlives>,
+    pub params: List<SelectedParam>,
+    pub result: Type,
+    pub from: List<Int>,
+    pub bindings: List<SelectedParamBinding>,
+    pub env: List<ProofEnvBinding>,
+    pub requiresNode: Int,
+    pub ensuresNode: Int,
+    pub terminationNode: Int,
+    pub readsWorld: Bool,
+    pub readsInput: Bool
+};
+impl Clone for ProofClosureHelper { };
+
+struct ProofClosureRule {
+    pub name: String,
+    pub declaringUnit: String,
+    pub params: List<String>,
+    pub hasBody: Bool,
+    pub env: List<ProofEnvBinding>,
+    pub insNodes: List<Int>,
+    pub outsNodes: List<Int>,
+    pub bodyNodes: List<Int>
+};
+impl Clone for ProofClosureRule { };
+
+struct ProofClosureInvariant {
+    pub structName: String,
+    pub declaringUnit: String,
+    pub env: List<ProofEnvBinding>,
+    pub invariantNode: Int
+};
+impl Clone for ProofClosureInvariant { };
+
+struct ProofClosure {
+    pub exportEnv: List<ProofEnvBinding>,
+    pub helpers: List<ProofClosureHelper>,
+    pub rules: List<ProofClosureRule>,
+    pub invariants: List<ProofClosureInvariant>
+};
+impl Clone for ProofClosure { };
+
+fn emptyProofClosure() -> ProofClosure ~ {
+    return ProofClosure { exportEnv: [], helpers: [], rules: [], invariants: [] };
+};
+
 // Standalone selected-import record carrying its own compacted AST arena.
 struct SelectedImport {
     pub declaration: String,
@@ -61,7 +129,8 @@ struct SelectedImport {
     pub ensuresNode: Int,
     pub terminationNode: Int,
     pub readsWorld: Bool,
-    pub readsInput: Bool
+    pub readsInput: Bool,
+    pub closure: ProofClosure
 };
 impl Clone for SelectedImport { };
 
@@ -80,7 +149,8 @@ struct SelectedBinding {
     pub ensuresNode: Int,
     pub terminationNode: Int,
     pub readsWorld: Bool,
-    pub readsInput: Bool
+    pub readsInput: Bool,
+    pub closure: ProofClosure
 };
 impl Clone for SelectedBinding { };
 
@@ -288,59 +358,237 @@ fn structHasField(structs: &List<BoundaryStruct>, ty: &Type, fieldName: &String)
     return false;
 };
 
-fn validSelectedBindingShape(s: &SelectedBinding) -> Bool ~ {
-    if size(&s.declaration.bytes) = 0 { return false; };
-    if s.readsInput && !s.readsWorld { return false; };
-    if !boundaryStructsAcyclic(&s.structs) { return false; };
-    for st in &s.structs {
-        for f in &st.fields {
-            if typeMentionsGhostWithStructs(&f.ty, &s.structs, 0) { return false; };
-            if !validBoundaryTypeInstantiations(&f.ty, &s.structs, &st.outlives) { return false; };
+fn isLowerHex64Sel(s: &String) -> Bool ~ {
+    if size(&s.bytes) != 64 { return false; };
+    for b in &s.bytes {
+        c = toInt(b);
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false; };
+    };
+    return true;
+};
+
+fn typeMentionsMutRefWithStructsMemo(
+    ty: &Type,
+    structs: &List<BoundaryStruct>,
+    depth: Int,
+    memo: &mut HashMap<Int, Bool>
+) -> Bool writes(memo) ~ {
+    if depth > 32 { return true; };
+    if (*ty) is Type::TMutRef { return true; };
+    if (*ty) is Type::TRef { return typeMentionsMutRefWithStructsMemo(Box::unbox(((*ty) as Type::TRef).inner), structs, depth +| 1, memo); };
+    if (*ty) is Type::TAddr { return typeMentionsMutRefWithStructsMemo(Box::unbox(((*ty) as Type::TAddr).inner), structs, depth +| 1, memo); };
+    if (*ty) is Type::TBlock { return typeMentionsMutRefWithStructsMemo(Box::unbox(((*ty) as Type::TBlock).inner), structs, depth +| 1, memo); };
+    if (*ty) is Type::TArray { return typeMentionsMutRefWithStructsMemo(Box::unbox(((*ty) as Type::TArray).elem), structs, depth +| 1, memo); };
+    if (*ty) is Type::TTuple {
+        for e in &((*ty) as Type::TTuple).elems {
+            if typeMentionsMutRefWithStructsMemo(e, structs, depth +| 1, memo) { return true; };
+        };
+        return false;
+    };
+    if (*ty) is Type::TNamed && !isSystemListIntType(ty) {
+        nt = (*ty) as Type::TNamed;
+        si = findBoundaryStruct(structs, &nt.base);
+        if si >= 0 && si < size(structs) {
+            mi = memo.lookupIndex(si);
+            if mi >= 0 { return *memo.valueRefAt(mi); };
+            st = &get(*structs, si);
+            res = false;
+            for f in &(*st).fields {
+                if !res && typeMentionsMutRefWithStructsMemo(&f.ty, structs, depth +| 1, memo) { res = true; };
+            };
+            memo.insert(si, res);
+            return res;
         };
     };
+    return false;
+};
+
+fn typeMentionsMutRefWithStructs(ty: &Type, structs: &List<BoundaryStruct>, depth: Int) -> Bool ~ {
+    let memo: HashMap<Int, Bool> = HashMap::new();
+    return typeMentionsMutRefWithStructsMemo(ty, structs, depth, &mut memo);
+};
+
+fn validProofEnvBindings(env: &List<ProofEnvBinding>, helperSet: &HashSet<String>) -> Bool ~ {
+    if size(env) > 256 { return false; };
+    let seenNames: HashSet<String> = HashSet::new();
+    for e in env {
+        if size(&e.name.bytes) = 0 || size(&e.name.bytes) > 1024 || size(&e.target.bytes) = 0 || size(&e.target.bytes) > 1024 { return false; };
+        if !seenNames.insert(clone(e.name)) { return false; };
+        if !HashSet::contains(helperSet, &e.target) { return false; };
+    };
+    return true;
+};
+
+fn validSelectedSigCommon(
+    lifetimeParams: &List<String>,
+    outlives: &List<LifetimeOutlives>,
+    params: &List<SelectedParam>,
+    result: &Type,
+    from: &List<Int>,
+    bindings: &List<SelectedParamBinding>,
+    structs: &List<BoundaryStruct>,
+    isHelper: Bool
+) -> Bool ~ {
+    ok = true;
     let declLts: HashSet<String> = HashSet::new();
-    for lp in &s.lifetimeParams {
-        if !isLifetimeParamName(lp) || !declLts.insert(clone(lp)) { return false; };
+    for lp in lifetimeParams {
+        if ok && (size(&lp.bytes) > 128 || !isLifetimeParamName(lp) || !declLts.insert(clone(lp))) { ok = false; };
     };
-    for ol in &s.outlives {
-        if !validSelectedLifetime(&ol.lhs, &declLts) || !validSelectedLifetime(&ol.rhs, &declLts) { return false; };
+    for ol in outlives {
+        if ok && (!validSelectedLifetime(&ol.lhs, &declLts) || !validSelectedLifetime(&ol.rhs, &declLts)) { ok = false; };
     };
-    n = size(&s.params);
+    n = size(params);
     let seenLocals: HashSet<Int> = HashSet::new();
     let seenNames: HashSet<String> = HashSet::new();
-    for p in &s.params {
-        if p.local <= 0 || seenLocals.contains(&p.local) { return false; };
-        if size(&p.name.bytes) = 0 || p.name.eqStr("return") || seenNames.contains(&p.name) { return false; };
-        if !isSupportedNativeBoundaryValueTypeWithStructs(&p.ty, &s.structs, 0) { return false; };
-        if !validBoundaryTypeInstantiations(&p.ty, &s.structs, &s.outlives) { return false; };
-        if !validSelectedLifetime(&p.lt, &declLts) { return false; };
-        if (p.mode is NativeMode::Update) && (p.lt is Lifetime::LStatic) { return false; };
-        seenLocals.insert(p.local);
-        seenNames.insert(clone(p.name));
+    for p in params {
+        if ok {
+            if p.local <= 0 || seenLocals.contains(&p.local)
+                || size(&p.name.bytes) = 0 || size(&p.name.bytes) > 256 || p.name.eqStr("return") || seenNames.contains(&p.name)
+                || (isHelper && ((p.mode is NativeMode::Update) || typeMentionsMutRefWithStructs(&p.ty, structs, 0)))
+                || (!isHelper && (p.mode is NativeMode::Update) && (p.lt is Lifetime::LStatic))
+                || !isSupportedNativeBoundaryValueTypeWithStructs(&p.ty, structs, 0)
+                || !validBoundaryTypeInstantiations(&p.ty, structs, outlives)
+                || !validSelectedLifetime(&p.lt, &declLts) {
+                ok = false;
+            } else {
+                seenLocals.insert(p.local);
+                seenNames.insert(clone(p.name));
+            };
+        };
     };
-    if !validBoundaryTypeInstantiations(&s.result, &s.structs, &s.outlives) { return false; };
-    if !validSelectedResult(&s.params, &s.result, &s.from, &s.outlives, &s.structs) { return false; };
+    if ok && ((isHelper && typeMentionsMutRefWithStructs(result, structs, 0))
+        || !validBoundaryTypeInstantiations(result, structs, outlives)
+        || !validSelectedResult(params, result, from, outlives, structs)
+        || size(bindings) != n) {
+        ok = false;
+    };
+    if ok {
+        let seenSlots: HashSet<Int> = HashSet::new();
+        let seenBNames: HashSet<String> = HashSet::new();
+        for b in bindings {
+            if ok {
+                if size(&b.name.bytes) > 256 || b.param < 0 || b.param >= n || seenSlots.contains(&b.param) || seenBNames.contains(&b.name) {
+                    ok = false;
+                } else if get(*params, b.param).name != b.name {
+                    ok = false;
+                } else {
+                    seenSlots.insert(b.param);
+                    seenBNames.insert(clone(b.name));
+                };
+            };
+        };
+    };
+    return ok;
+};
+
+fn validProofClosureHelperShape(
+    h: &ProofClosureHelper,
+    exportDecl: &String,
+    structs: &List<BoundaryStruct>,
+    helperSet: &HashSet<String>
+) -> Bool ~ {
+    if size(&h.declaration.bytes) = 0 || size(&h.declaration.bytes) > 1024 || h.declaration = *exportDecl
+        || size(&h.declaringUnit.bytes) = 0 || size(&h.declaringUnit.bytes) > 512
+        || !isLowerHex64Sel(&h.bodyDigest) || h.readsInput
+        || size(&h.lifetimeParams) > 64 || size(&h.outlives) > 256 || size(&h.params) > 256 || size(&h.from) > 64 || size(&h.bindings) > 256
+        || !validProofEnvBindings(&h.env, helperSet) {
+        return false;
+    };
+    return validSelectedSigCommon(&h.lifetimeParams, &h.outlives, &h.params, &h.result, &h.from, &h.bindings, structs, true);
+};
+
+fn validProofClosureShape(
+    c: &ProofClosure,
+    exportDecl: &String,
+    structs: &List<BoundaryStruct>
+) -> Bool ~ {
+    if size(&c.helpers) > maxClosureHelperDefs() || size(&c.rules) > maxClosureRuleDefs() || size(&c.invariants) > maxClosureInvariantDefs() { return false; };
+    ok = true;
+    let helperSet: HashSet<String> = HashSet::new();
+    for h in &c.helpers {
+        if ok && (size(&h.declaration.bytes) = 0 || size(&h.declaration.bytes) > 1024 || h.declaration = *exportDecl || !helperSet.insert(clone(h.declaration))) { ok = false; };
+    };
+    if ok && !validProofEnvBindings(&c.exportEnv, &helperSet) { ok = false; };
+    for h in &c.helpers {
+        if ok && !validProofClosureHelperShape(h, exportDecl, structs, &helperSet) { ok = false; };
+    };
+    if ok {
+        let ruleSet: HashSet<String> = HashSet::new();
+        for r in &c.rules {
+            if ok {
+                if size(&r.name.bytes) = 0 || size(&r.name.bytes) > 1024 || size(&r.declaringUnit.bytes) = 0 || size(&r.declaringUnit.bytes) > 512
+                    || size(&r.params) > 64 || size(&r.insNodes) > 256 || size(&r.outsNodes) > 256 || size(&r.bodyNodes) > 256
+                    || !ruleSet.insert(clone(r.name))
+                    || (r.hasBody && size(&r.env) != 0) || (!r.hasBody && size(&r.bodyNodes) != 0)
+                    || !validProofEnvBindings(&r.env, &helperSet) {
+                    ok = false;
+                } else {
+                    let seenP: HashSet<String> = HashSet::new();
+                    for pn in &r.params {
+                        if ok && (size(&pn.bytes) = 0 || size(&pn.bytes) > 256 || pn.eqStr("return") || !seenP.insert(clone(pn))) { ok = false; };
+                    };
+                };
+            };
+        };
+    };
+    if ok {
+        let invSet: HashSet<String> = HashSet::new();
+        for inv in &c.invariants {
+            if ok && (size(&inv.structName.bytes) = 0 || size(&inv.structName.bytes) > 512 || size(&inv.declaringUnit.bytes) = 0 || size(&inv.declaringUnit.bytes) > 512
+                || !invSet.insert(clone(inv.structName)) || findBoundaryStruct(structs, &inv.structName) < 0 || !validProofEnvBindings(&inv.env, &helperSet)) {
+                ok = false;
+            };
+        };
+    };
+    return ok;
+};
+
+fn validSelectedBindingShape(s: &SelectedBinding) -> Bool ~ {
+    if size(&s.declaration.bytes) = 0 || (s.readsInput && !s.readsWorld) || !boundaryStructsAcyclic(&s.structs) { return false; };
+    for st in &s.structs {
+        for f in &st.fields {
+            if typeMentionsGhostWithStructs(&f.ty, &s.structs, 0) || !validBoundaryTypeInstantiations(&f.ty, &s.structs, &st.outlives) { return false; };
+        };
+    };
+    if !validSelectedSigCommon(&s.lifetimeParams, &s.outlives, &s.params, &s.result, &s.from, &s.bindings, &s.structs, false) { return false; };
+    n = size(&s.params);
+    ok = true;
     let seenWrites: HashSet<String> = HashSet::new();
     for w in &s.writes {
-        if w.param < 0 || w.param >= n { return false; };
-        wp = &get(s.params, w.param);
-        if !((*wp).mode is NativeMode::Update) {
-            return false;
+        if ok {
+            if w.param < 0 || w.param >= n { ok = false; }
+            else {
+                wp = &get(s.params, w.param);
+                if !((*wp).mode is NativeMode::Update) || (size(&w.field.bytes) > 0 && !structHasField(&s.structs, &(*wp).ty, &w.field))
+                    || !seenWrites.insert(String::fromInt(w.param).concatStr(".").concat(&w.field)) {
+                    ok = false;
+                };
+            };
         };
-        if size(&w.field.bytes) > 0 && !structHasField(&s.structs, &(*wp).ty, &w.field) {
-            return false;
-        };
-        wk = String::fromInt(w.param).concatStr(".").concat(&w.field);
-        if !seenWrites.insert(wk) { return false; };
     };
-    if size(&s.bindings) != n { return false; };
-    let seenSlots: HashSet<Int> = HashSet::new();
-    let seenBNames: HashSet<String> = HashSet::new();
-    for b in &s.bindings {
-        if b.param < 0 || b.param >= n || seenSlots.contains(&b.param) || seenBNames.contains(&b.name) { return false; };
-        if get(&s.params, b.param).name != b.name { return false; };
-        seenSlots.insert(b.param);
-        seenBNames.insert(clone(b.name));
+    return ok && validProofClosureShape(&s.closure, &s.declaration, &s.structs);
+};
+
+fn validNodeIdList(ids: &List<Int>, arenaLen: Int) -> Bool ~ {
+    for id in ids {
+        if id < 0 || id >= arenaLen { return false; };
+    };
+    return true;
+};
+
+fn validProofClosureNodes(c: &ProofClosure, arenaLen: Int) -> Bool ~ {
+    for h in &c.helpers {
+        if h.requiresNode < 0 || h.requiresNode >= arenaLen { return false; };
+        if h.ensuresNode < 0 || h.ensuresNode >= arenaLen { return false; };
+        if h.terminationNode < (0 - 1) || h.terminationNode >= arenaLen { return false; };
+    };
+    for r in &c.rules {
+        if !validNodeIdList(&r.insNodes, arenaLen) { return false; };
+        if !validNodeIdList(&r.outsNodes, arenaLen) { return false; };
+        if !validNodeIdList(&r.bodyNodes, arenaLen) { return false; };
+    };
+    for inv in &c.invariants {
+        if inv.invariantNode < 0 || inv.invariantNode >= arenaLen { return false; };
     };
     return true;
 };
@@ -350,6 +598,7 @@ fn validSelectedBinding(s: &SelectedBinding, arenaLen: Int) -> Bool ~ {
     if s.requiresNode < 0 || s.requiresNode >= arenaLen { return false; };
     if s.ensuresNode < 0 || s.ensuresNode >= arenaLen { return false; };
     if s.terminationNode < (0 - 1) || s.terminationNode >= arenaLen { return false; };
+    if !validProofClosureNodes(&s.closure, arenaLen) { return false; };
     return true;
 };
 
@@ -359,10 +608,86 @@ fn remapSelectedId(id: Int, map: &List<Int>) -> Int ~ {
     return id;
 };
 
+fn remapNodeIdList(ids: &List<Int>, map: &List<Int>) -> List<Int> ~ {
+    let out: List<Int> = List::withCapacity(size(ids));
+    for id in ids { out.push(remapSelectedId(id, map)); };
+    return out;
+};
+
+fn remapProofClosure(cIn: ProofClosure, map: &List<Int>) -> ProofClosure ~ {
+    let helpers: List<ProofClosureHelper> = List::withCapacity(size(&cIn.helpers));
+    for h in &cIn.helpers {
+        h2 = clone(h);
+        h2.requiresNode = remapSelectedId(h2.requiresNode, map);
+        h2.ensuresNode = remapSelectedId(h2.ensuresNode, map);
+        h2.terminationNode = if h2.terminationNode >= 0 { remapSelectedId(h2.terminationNode, map) } else { 0 - 1 };
+        helpers.push(h2);
+    };
+    let rules: List<ProofClosureRule> = List::withCapacity(size(&cIn.rules));
+    for r in &cIn.rules {
+        r2 = clone(r);
+        r2.insNodes = remapNodeIdList(&r2.insNodes, map);
+        r2.outsNodes = remapNodeIdList(&r2.outsNodes, map);
+        r2.bodyNodes = remapNodeIdList(&r2.bodyNodes, map);
+        rules.push(r2);
+    };
+    let invariants: List<ProofClosureInvariant> = List::withCapacity(size(&cIn.invariants));
+    for inv in &cIn.invariants {
+        inv2 = clone(inv);
+        inv2.invariantNode = remapSelectedId(inv2.invariantNode, map);
+        invariants.push(inv2);
+    };
+    return ProofClosure {
+        exportEnv: cIn.exportEnv,
+        helpers: helpers,
+        rules: rules,
+        invariants: invariants
+    };
+};
+
+fn shiftNodeIdList(ids: &List<Int>, base: Int) -> List<Int> ~ {
+    let out: List<Int> = List::withCapacity(size(ids));
+    for id in ids { out.push(base +| id); };
+    return out;
+};
+
+fn shiftProofClosure(c: &ProofClosure, base: Int) -> ProofClosure ~ {
+    let helpers: List<ProofClosureHelper> = List::withCapacity(size(&c.helpers));
+    for h in &c.helpers {
+        h2 = clone(h);
+        h2.requiresNode = base +| h2.requiresNode;
+        h2.ensuresNode = base +| h2.ensuresNode;
+        h2.terminationNode = if h2.terminationNode >= 0 { base +| h2.terminationNode } else { 0 - 1 };
+        helpers.push(h2);
+    };
+    let rules: List<ProofClosureRule> = List::withCapacity(size(&c.rules));
+    for r in &c.rules {
+        r2 = clone(r);
+        r2.insNodes = shiftNodeIdList(&r2.insNodes, base);
+        r2.outsNodes = shiftNodeIdList(&r2.outsNodes, base);
+        r2.bodyNodes = shiftNodeIdList(&r2.bodyNodes, base);
+        rules.push(r2);
+    };
+    let invariants: List<ProofClosureInvariant> = List::withCapacity(size(&c.invariants));
+    for inv in &c.invariants {
+        inv2 = clone(inv);
+        inv2.invariantNode = base +| inv2.invariantNode;
+        invariants.push(inv2);
+    };
+    return ProofClosure {
+        exportEnv: clone(c.exportEnv),
+        helpers: helpers,
+        rules: rules,
+        invariants: invariants
+    };
+};
+
 fn remapSelectedBinding(sIn: SelectedBinding, map: &List<Int>) -> SelectedBinding ~ {
     s = sIn;
     s.requiresNode = remapSelectedId(s.requiresNode, map);
     s.ensuresNode = remapSelectedId(s.ensuresNode, map);
     s.terminationNode = if s.terminationNode >= 0 { remapSelectedId(s.terminationNode, map) } else { 0 - 1 };
+    origCl = mem::replace(&mut s.closure, emptyProofClosure());
+    s.closure = remapProofClosure(origCl, map);
     return s;
 };

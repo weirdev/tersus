@@ -347,6 +347,104 @@ fn checkElfSymbolName<R: ElfReader>(src: &R, win: &mut ElfWindow, strOff: Int, s
     return 4;
 };
 
+struct ElfHdrInfo {
+    pub phoff: Int,
+    pub shoff: Int,
+    pub phnum: Int,
+    pub shnum: Int
+};
+
+fn parseElfHdrInfo(ehdr: &List<Byte>, fileSize: Int, out: &mut ElfHdrInfo) -> AuditResult writes(out) ~ {
+    if fileSize < 64 { return auditErr(4, String::fromStr("elf-audit: truncated before a complete ELF64 header")); };
+    if byteAt(ehdr, 0) != 127 || byteAt(ehdr, 1) != 69 || byteAt(ehdr, 2) != 76 || byteAt(ehdr, 3) != 70 { return auditErr(3, String::fromStr("elf-audit: not an ELF file")); };
+    if byteAt(ehdr, 4) != 2 { return auditErr(3, String::fromStr("elf-audit: not ELFCLASS64")); };
+    if byteAt(ehdr, 5) != 1 { return auditErr(3, String::fromStr("elf-audit: not two's complement little endian")); };
+    if byteAt(ehdr, 6) != 1 { return auditErr(3, String::fromStr("elf-audit: unsupported ELF identification version")); };
+    if load16(ehdr, 16) != 2 { return auditErr(3, String::fromStr("elf-audit: not a static ET_EXEC executable")); };
+    if load16(ehdr, 18) != 62 { return auditErr(3, String::fromStr("elf-audit: not an x86-64 binary")); };
+    if load32(ehdr, 20) != 1 { return auditErr(3, String::fromStr("elf-audit: unsupported ELF version")); };
+    if load16(ehdr, 52) != 64 { return auditErr(4, String::fromStr("elf-audit: unsupported ELF header size")); };
+    phoff = load64(ehdr, 32);
+    shoff = load64(ehdr, 40);
+    phentsize = load16(ehdr, 54);
+    phnum = load16(ehdr, 56);
+    shentsize = load16(ehdr, 58);
+    shnum = load16(ehdr, 60);
+    if phnum <= 0 || phnum > 128 || phentsize != 56 { return auditErr(4, String::fromStr("elf-audit: unauditable program header table")); };
+    if shnum <= 0 || shnum > 256 || shentsize != 64 { return auditErr(4, String::fromStr("elf-audit: unauditable section header table")); };
+    if phoff < 64 || phnum * 56 > fileSize - phoff { return auditErr(4, String::fromStr("elf-audit: program header table runs past the end of the file")); };
+    if shoff < 64 || shnum * 64 > fileSize - shoff { return auditErr(4, String::fromStr("elf-audit: section header table runs past the end of the file")); };
+    (*out).phoff = phoff; (*out).shoff = shoff; (*out).phnum = phnum; (*out).shnum = shnum;
+    return auditOk();
+};
+
+fn checkElfPhBytes(phBuf: &List<Byte>, phnum: Int, fileSize: Int) -> AuditResult ~ {
+    if fileSize < 64 || phnum < 0 || phnum > 128 { return auditErr(4, String::fromStr("elf-audit: unauditable program header table")); };
+    for i in 0..phnum {
+        p = i * 56;
+        pType = load32(phBuf, p);
+        pFlags = load32(phBuf, p + 4);
+        pOff = load64(phBuf, p + 8);
+        pFileSz = load64(phBuf, p + 32);
+        pMemSz = load64(phBuf, p + 40);
+        if pOff < 0 || pFileSz < 0 || pMemSz < 0 { return auditErr(4, String::fromStr("elf-audit: segment field out of range")); };
+        if pType = 3 { return auditErr(5, String::fromStr("elf-audit: has a PT_INTERP dynamic interpreter")); };
+        if pType = 2 { return auditErr(5, String::fromStr("elf-audit: has a PT_DYNAMIC segment")); };
+        if pType = 1685382481 && intrinsic::bitAnd(pFlags, 1) != 0 { return auditErr(6, String::fromStr("elf-audit: has an executable PT_GNU_STACK segment")); };
+        if pOff > fileSize || pFileSz > fileSize - pOff { return auditErr(4, String::fromStr("elf-audit: segment runs past the end of the file")); };
+        if pType = 1 {
+            if pFileSz > pMemSz { return auditErr(4, String::fromStr("elf-audit: load segment holds more file than memory")); };
+            if intrinsic::bitAnd(pFlags, 2) != 0 && intrinsic::bitAnd(pFlags, 1) != 0 { return auditErr(6, String::fromStr("elf-audit: has a writable and executable load segment")); };
+        };
+    };
+    return auditOk();
+};
+
+struct ElfSymTabInfo {
+    pub symOff: Int,
+    pub symCount: Int,
+    pub strOff: Int,
+    pub strSize: Int
+};
+
+fn parseElfSymTabInfo(shBuf: &List<Byte>, shnum: Int, fileSize: Int, out: &mut ElfSymTabInfo) -> AuditResult writes(out) ~ {
+    if fileSize < 64 || shnum < 0 || shnum > 256 { return auditErr(4, String::fromStr("elf-audit: unauditable section header table")); };
+    symOff = 0;
+    symSize = 0;
+    symLink = 0 - 1;
+    for i in 0..shnum {
+        s = i * 64;
+        sType = load32(shBuf, s + 4);
+        sOff = load64(shBuf, s + 24);
+        sSize = load64(shBuf, s + 32);
+        sLink = load32(shBuf, s + 40);
+        sEnt = load64(shBuf, s + 56);
+        if sOff < 0 || sSize < 0 || sEnt < 0 { return auditErr(4, String::fromStr("elf-audit: section field out of range")); };
+        if sType = 6 { return auditErr(5, String::fromStr("elf-audit: has a .dynamic section")); };
+        if sType = 11 { return auditErr(5, String::fromStr("elf-audit: has a dynamic symbol table")); };
+        if sType = 4 || sType = 9 { return auditErr(5, String::fromStr("elf-audit: has a relocation section")); };
+        if sType = 14 || sType = 15 || sType = 16 { return auditErr(5, String::fromStr("elf-audit: has an init/fini array section")); };
+        if sType != 8 && (sOff > fileSize || sSize > fileSize - sOff) { return auditErr(4, String::fromStr("elf-audit: section runs past the end of the file")); };
+        if sType = 2 {
+            if symLink >= 0 { return auditErr(4, String::fromStr("elf-audit: has more than one symbol table")); };
+            if sEnt != 24 { return auditErr(4, String::fromStr("elf-audit: unsupported symbol entry size")); };
+            symOff = sOff; symSize = sSize; symLink = sLink;
+        };
+    };
+    if symLink < 0 || symLink >= shnum { return auditErr(4, String::fromStr("elf-audit: has no symbol table to audit")); };
+    if symOff < 0 || symSize < 0 { return auditErr(4, String::fromStr("elf-audit: symbol table field out of range")); };
+    strHdr = symLink * 64;
+    if load32(shBuf, strHdr + 4) != 3 { return auditErr(4, String::fromStr("elf-audit: the symbol table's names are not a string table")); };
+    strOff = load64(shBuf, strHdr + 24);
+    strSize = load64(shBuf, strHdr + 32);
+    if strOff < 0 || strSize <= 0 || strOff > fileSize || strSize > fileSize - strOff { return auditErr(4, String::fromStr("elf-audit: symbol name table runs past the end of the file")); };
+    symCount = symSize / 24;
+    if symSize % 24 != 0 { return auditErr(4, String::fromStr("elf-audit: symbol table is not a whole number of entries")); };
+    if symCount < 0 { return auditErr(4, String::fromStr("elf-audit: symbol table field out of range")); };
+    (*out).symOff = symOff; (*out).symCount = symCount; (*out).strOff = strOff; (*out).strSize = strSize;
+    return auditOk();
+};
+
 fn auditBufferedElf<R: ElfReader>(src: &R, winIn: ElfWindow) -> AuditResult ~ {
     win = winIn;
     let Result::Ok { value: fileSize } = src.elfLen() else {
@@ -355,124 +453,29 @@ fn auditBufferedElf<R: ElfReader>(src: &R, winIn: ElfWindow) -> AuditResult ~ {
     if fileSize < 64 { return auditErr(4, String::fromStr("elf-audit: truncated before a complete ELF64 header")); };
 
     let ehdr: List<Byte> = List::withCapacity(64);
-    if !readExactIntoSrc(src, 0, 64, &mut ehdr) {
-        return auditErr(2, String::fromStr("elf-audit: cannot read the ELF header"));
+    if !readExactIntoSrc(src, 0, 64, &mut ehdr) { return auditErr(2, String::fromStr("elf-audit: cannot read the ELF header")); };
+    hdr = ElfHdrInfo { phoff: 0, shoff: 0, phnum: 0, shnum: 0 };
+    hdrRes = parseElfHdrInfo(&ehdr, fileSize, &mut hdr);
+    if !hdrRes.ok { return hdrRes; };
+    if hdr.phoff < 64 || hdr.shoff < 64 || hdr.phnum <= 0 || hdr.phnum > 128 || hdr.shnum <= 0 || hdr.shnum > 256 {
+        return auditErr(4, String::fromStr("elf-audit: unauditable header table"));
     };
 
-    if byteAt(&ehdr, 0) != 127
-        || byteAt(&ehdr, 1) != 69
-        || byteAt(&ehdr, 2) != 76
-        || byteAt(&ehdr, 3) != 70 {
-        return auditErr(3, String::fromStr("elf-audit: not an ELF file"));
-    };
-    if byteAt(&ehdr, 4) != 2 { return auditErr(3, String::fromStr("elf-audit: not ELFCLASS64")); };
-    if byteAt(&ehdr, 5) != 1 { return auditErr(3, String::fromStr("elf-audit: not two's complement little endian")); };
-    if byteAt(&ehdr, 6) != 1 { return auditErr(3, String::fromStr("elf-audit: unsupported ELF identification version")); };
-    if load16(&ehdr, 16) != 2 { return auditErr(3, String::fromStr("elf-audit: not a static ET_EXEC executable")); };
-    if load16(&ehdr, 18) != 62 { return auditErr(3, String::fromStr("elf-audit: not an x86-64 binary")); };
-    if load32(&ehdr, 20) != 1 { return auditErr(3, String::fromStr("elf-audit: unsupported ELF version")); };
-    if load16(&ehdr, 52) != 64 { return auditErr(4, String::fromStr("elf-audit: unsupported ELF header size")); };
+    let phBuf: List<Byte> = List::withCapacity(hdr.phnum * 56);
+    if !readExactIntoSrc(src, hdr.phoff, hdr.phnum * 56, &mut phBuf) { return auditErr(2, String::fromStr("elf-audit: cannot read the program headers")); };
+    phRes = checkElfPhBytes(&phBuf, hdr.phnum, fileSize);
+    if !phRes.ok { return phRes; };
 
-    phoff = load64(&ehdr, 32);
-    shoff = load64(&ehdr, 40);
-    phentsize = load16(&ehdr, 54);
-    phnum = load16(&ehdr, 56);
-    shentsize = load16(&ehdr, 58);
-    shnum = load16(&ehdr, 60);
-    if phnum <= 0 || phnum > 128 || phentsize != 56 {
-        return auditErr(4, String::fromStr("elf-audit: unauditable program header table"));
-    };
-    if shnum <= 0 || shnum > 256 || shentsize != 64 {
-        return auditErr(4, String::fromStr("elf-audit: unauditable section header table"));
-    };
-    if phoff < 64 || phnum * 56 > fileSize - phoff {
-        return auditErr(4, String::fromStr("elf-audit: program header table runs past the end of the file"));
-    };
-    if shoff < 64 || shnum * 64 > fileSize - shoff {
-        return auditErr(4, String::fromStr("elf-audit: section header table runs past the end of the file"));
-    };
-
-    let phBuf: List<Byte> = List::withCapacity(phnum * 56);
-    if !readExactIntoSrc(src, phoff, phnum * 56, &mut phBuf) {
-        return auditErr(2, String::fromStr("elf-audit: cannot read the program headers"));
-    };
-    for i in 0..phnum {
-        p = i * 56;
-        pType = load32(&phBuf, p);
-        pFlags = load32(&phBuf, p + 4);
-        pOff = load64(&phBuf, p + 8);
-        pFileSz = load64(&phBuf, p + 32);
-        pMemSz = load64(&phBuf, p + 40);
-        if pOff < 0 || pFileSz < 0 || pMemSz < 0 {
-            return auditErr(4, String::fromStr("elf-audit: segment field out of range"));
-        };
-        if pType = 3 { return auditErr(5, String::fromStr("elf-audit: has a PT_INTERP dynamic interpreter")); };
-        if pType = 2 { return auditErr(5, String::fromStr("elf-audit: has a PT_DYNAMIC segment")); };
-        if pType = 1685382481 && intrinsic::bitAnd(pFlags, 1) != 0 {
-            return auditErr(6, String::fromStr("elf-audit: has an executable PT_GNU_STACK segment"));
-        };
-        if pOff > fileSize || pFileSz > fileSize - pOff {
-            return auditErr(4, String::fromStr("elf-audit: segment runs past the end of the file"));
-        };
-        if pType = 1 {
-            if pFileSz > pMemSz { return auditErr(4, String::fromStr("elf-audit: load segment holds more file than memory")); };
-            if intrinsic::bitAnd(pFlags, 2) != 0 && intrinsic::bitAnd(pFlags, 1) != 0 {
-                return auditErr(6, String::fromStr("elf-audit: has a writable and executable load segment"));
-            };
-        };
-    };
-
-    let shBuf: List<Byte> = List::withCapacity(shnum * 64);
-    if !readExactIntoSrc(src, shoff, shnum * 64, &mut shBuf) {
-        return auditErr(2, String::fromStr("elf-audit: cannot read the section headers"));
-    };
-    symOff = 0;
-    symSize = 0;
-    symLink = 0 - 1;
-    for i in 0..shnum {
-        s = i * 64;
-        sType = load32(&shBuf, s + 4);
-        sOff = load64(&shBuf, s + 24);
-        sSize = load64(&shBuf, s + 32);
-        sLink = load32(&shBuf, s + 40);
-        sEnt = load64(&shBuf, s + 56);
-        if sOff < 0 || sSize < 0 || sEnt < 0 {
-            return auditErr(4, String::fromStr("elf-audit: section field out of range"));
-        };
-        if sType = 6 { return auditErr(5, String::fromStr("elf-audit: has a .dynamic section")); };
-        if sType = 11 { return auditErr(5, String::fromStr("elf-audit: has a dynamic symbol table")); };
-        if sType = 4 || sType = 9 { return auditErr(5, String::fromStr("elf-audit: has a relocation section")); };
-        if sType = 14 || sType = 15 || sType = 16 { return auditErr(5, String::fromStr("elf-audit: has an init/fini array section")); };
-        if sType != 8 && (sOff > fileSize || sSize > fileSize - sOff) {
-            return auditErr(4, String::fromStr("elf-audit: section runs past the end of the file"));
-        };
-        if sType = 2 {
-            if symLink >= 0 { return auditErr(4, String::fromStr("elf-audit: has more than one symbol table")); };
-            if sEnt != 24 { return auditErr(4, String::fromStr("elf-audit: unsupported symbol entry size")); };
-            symOff = sOff;
-            symSize = sSize;
-            symLink = sLink;
-        };
-    };
-    if symLink < 0 || symLink >= shnum {
-        return auditErr(4, String::fromStr("elf-audit: has no symbol table to audit"));
-    };
-    strHdr = symLink * 64;
-    if load32(&shBuf, strHdr + 4) != 3 {
-        return auditErr(4, String::fromStr("elf-audit: the symbol table's names are not a string table"));
-    };
-    strOff = load64(&shBuf, strHdr + 24);
-    strSize = load64(&shBuf, strHdr + 32);
-    if strOff < 0 || strSize <= 0 || strOff > fileSize || strSize > fileSize - strOff {
-        return auditErr(4, String::fromStr("elf-audit: symbol name table runs past the end of the file"));
-    };
-    symCount = symSize / 24;
-    if symSize % 24 != 0 {
-        return auditErr(4, String::fromStr("elf-audit: symbol table is not a whole number of entries"));
-    };
-    if symOff < 0 || symCount < 0 {
-        return auditErr(4, String::fromStr("elf-audit: symbol table field out of range"));
-    };
+    let shBuf: List<Byte> = List::withCapacity(hdr.shnum * 64);
+    if !readExactIntoSrc(src, hdr.shoff, hdr.shnum * 64, &mut shBuf) { return auditErr(2, String::fromStr("elf-audit: cannot read the section headers")); };
+    symTab = ElfSymTabInfo { symOff: 0, symCount: 0, strOff: 0, strSize: 0 };
+    symRes = parseElfSymTabInfo(&shBuf, hdr.shnum, fileSize, &mut symTab);
+    if !symRes.ok { return symRes; };
+    symOff = symTab.symOff;
+    symCount = symTab.symCount;
+    strOff = symTab.strOff;
+    strSize = symTab.strSize;
+    if symOff < 0 || symCount < 0 || strOff < 0 || strSize <= 0 { return auditErr(4, String::fromStr("elf-audit: symbol table field out of range")); };
 
     let symBuf: List<Byte> = List::withCapacity(512 * 24);
     done = 0;
@@ -516,12 +519,48 @@ fn auditElfReader<R: ElfReader>(src: &R) -> AuditResult ~ {
     return BufferedElfReader::new(src).audit();
 };
 
+enum ElfSrc<'a> {
+    FileRef { f: &'a File },
+    MemfdRef { m: &'a SealedMemfd }
+};
+
+impl<'a> ElfReader for ElfSrc<'a> {
+    fn elfLen(self: &Self) -> Result<Int, IoError>
+        [{}]
+        [{ affirm return is Result::Ok => (return as Result::Ok).value >= 0; }] ~ {
+        if (*self) is ElfSrc::FileRef {
+            return ((*self) as ElfSrc::FileRef).f.elfLen();
+        };
+        return ((*self) as ElfSrc::MemfdRef).m.elfLen();
+    };
+
+    fn elfReadAt(self: &Self, offset: Int, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+        writes(dst)
+            [{ affirm offset >= 0; affirm maxBytes >= 0; }]
+            [{
+                affirm size(*dst) >= old(size(*dst));
+                affirm size(*dst) <= old(size(*dst)) + maxBytes;
+                affirm return is Result::Ok
+                    => (return as Result::Ok).value = size(*dst) - old(size(*dst));
+                affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+                affirm return is Result::Ok => (return as Result::Ok).value <= maxBytes;
+            }] ~
+    {
+        if (*self) is ElfSrc::FileRef {
+            return ((*self) as ElfSrc::FileRef).f.elfReadAt(offset, dst, maxBytes);
+        };
+        return ((*self) as ElfSrc::MemfdRef).m.elfReadAt(offset, dst, maxBytes);
+    };
+};
+
 fn auditElfSealedMemfd(mfd: &SealedMemfd) -> AuditResult ~ {
-    return auditElfReader(mfd);
+    src = ElfSrc::MemfdRef { m: &*mfd };
+    return auditElfReader(&src);
 };
 fn auditElfPath(path: &String) -> AuditResult ~ {
     let Result::Ok { value: f } = File::open(path.asStr()) else {
         return auditErr(2, String::fromStr("elf-audit: cannot open binary"));
     };
-    return auditElfReader(&f);
+    src = ElfSrc::FileRef { f: &f };
+    return auditElfReader(&src);
 };

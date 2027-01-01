@@ -1,0 +1,1070 @@
+// Phase 1 D4b.3 integration suite: private proof closure across the source-free native ABI boundary.
+// Covers:
+//   1. Unit & manifest work-bound enforcement (maxClosureHelperDefs, maxClosureRuleDefs,
+//      maxClosureInvariantDefs, maxClosureDepth, maxClosureTotalNodes, maxClosureContractBytes)
+//      and tamper-resistance (helper bodyDigest, helper contract, rule, invariant).
+//   2. Positive end-to-end `lib-build` + source-free `--native-package` (after deleting provider source):
+//      - pure & transparent `ghost fn` private helpers (`define`-only, proof-called, cross-module)
+//      - `proof` rule, `axiom`, and `rewrite` (with `assumptions` attributing provider `axiom`)
+//      - public & private `BoundaryStruct` invariants calling private helpers
+//      - recursive runtime body (`counting`/`shrinks`) with non-cyclic proof helper
+//      - ordinary private generic function used strictly inside runtime body (NOT in exported contract)
+//   3. Negative fail-closed rejections:
+//      - cyclic proof-closure helpers (direct self-recursion AND mutual cycle hA <-> hB)
+//      - private non-`std` generic template referenced inside exported proof closure
+//      - manifest tamper-resistance (mutating serialized helper/rule/invariant record in manifest.rec)
+import std::core::types { Option, Result };
+import std::fs::fs { removeFile };
+import std::io::io { SeekFrom, readAll };
+import std::os::linux { Memfd };
+import std::process { Command, Stdio, id };
+import std::sys::exit { rtEntryFinish };
+
+import compiler::nativeabi::interfaces {
+    CheckedInterface, CheckedParam, CheckedParamBinding, ImportExpectation, NativeInterface, ProjectedInterface,
+    nativeFingerprint
+};
+import compiler::nativeabi::store { nativeExportSymbol, serializeCheckedExport };
+import compiler::nativeabi::verify { checkedDigest, parseAndVerifyCheckedExport };
+import compiler::os {
+    ExecOut, ensureDir, execOutFromStatus, getEnvStr, joinPathStr, readFileAll, removeTree, sha256String,
+    writeFileMode
+};
+import data::ast::ast {
+    AstName,
+    AstNode,
+    AstProof,
+    AstProofs,
+    AstRule,
+    AstStatement,
+    AstStatements,
+    AstValidation,
+    AstValue
+};
+import data::codec::codec { Lifetime, Type };
+import mir::abi::nativecalls {
+    BoundaryField,
+    BoundaryStruct,
+    NativeMode,
+    NativeParam,
+    nativeCallShape
+};
+import mir::abi::selected {
+    ProofClosure,
+    ProofClosureHelper,
+    ProofClosureInvariant,
+    ProofClosureRule,
+    ProofEnvBinding,
+    SelectedParam,
+    SelectedParamBinding,
+    emptyProofClosure,
+    maxClosureContractBytes,
+    maxClosureDepth,
+    maxClosureHelperDefs,
+    maxClosureInvariantDefs,
+    maxClosureRuleDefs,
+    maxClosureTotalNodes
+};
+
+fn fail(msg: &Str<'static>) -> Int ~ {
+    d0 = "FAIL native_proof_closure: ".printError();
+    d1 = msg.printError();
+    d2 = "\n".printError();
+    return 1;
+};
+
+fn failDetail(msg: &Str<'static>, out: &ExecOut) -> Int ~ {
+    d0 = fail(msg);
+    d1 = "--- stdout ---\n".printError();
+    d2 = out.stdout.printError();
+    d3 = "--- stderr ---\n".printError();
+    d4 = out.stderr.printError();
+    return 1;
+};
+
+fn writeStr<'a>(path: &String, text: &Str<'a>) -> Bool ~ {
+    return writeFileMode(path, text.toString(), 420);
+};
+
+fn runCmd(exe: &String, args: &List<String>) -> ExecOut ~ {
+    bad = ExecOut { ok: false, exitedZero: false, signaled: false, code: 0 - 1, stdout: String::new(), stderr: String::new() };
+    outR = Memfd::create("npc-out", false);
+    if outR is Result::Err { return bad; };
+    outM = outR.unwrap();
+    errR = Memfd::create("npc-err", false);
+    if errR is Result::Err { return bad; };
+    errM = errR.unwrap();
+    cmd = Command::new(exe.asStr())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::fromRawFd(outM.asRawFd()))
+        .stderr(Stdio::fromRawFd(errM.asRawFd()));
+    sr = cmd.status();
+    if sr is Result::Err { return bad; };
+    st = (sr as Result::Ok).value;
+    if (outM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) || (errM.seek(SeekFrom::Start { pos: 0 }) is Result::Err) {
+        return bad;
+    };
+    outRead = readAll(&mut outM, 67108864);
+    errRead = readAll(&mut errM, 16777216);
+    if (outRead is Result::Err) || (errRead is Result::Err) { return bad; };
+    return execOutFromStatus(st, String::fromBytes((outRead as Result::Ok).value), String::fromBytes((errRead as Result::Ok).value));
+};
+
+fn lineValue<'a>(text: &String, prefix: &Str<'a>) -> String ~ {
+    n = size(&text.bytes);
+    pos = 0;
+    while pos < n [{ affirm pos >= 0; affirm pos <= n; }] ~ {
+        nl = text.find(toByte(10), pos);
+        line = text.sub(pos, nl);
+        rest = line.stripPrefix(prefix);
+        if rest is Option::Some { return (rest as Option::Some).value.toString(); };
+        pos = if nl < n { nl + 1 } else { n };
+    };
+    return String::new();
+};
+
+fn libBuildArgs(
+    repoRoot: &String,
+    cacheDir: &String,
+    pkgDir: &String,
+    pkgName: String,
+    exports: List<String>
+) -> List<String> ~ {
+    let args: List<String> = [
+        String::fromStr("--repo-root"), clone(*repoRoot),
+        String::fromStr("--cache-dir"), clone(*cacheDir),
+        String::fromStr("lib-build"), clone(*pkgDir),
+        String::fromStr("--package"), pkgName
+    ];
+    for ex in &exports {
+        args.push(String::fromStr("--export"));
+        args.push(clone(ex));
+    };
+    return args;
+};
+
+fn nativePkgArgs(
+    repoRoot: &String,
+    cacheDir: &String,
+    pkgSpec: &String,
+    subcmd: &Str<'static>,
+    entryFile: &String
+) -> List<String> ~ {
+    return [
+        String::fromStr("--repo-root"),
+        clone(*repoRoot),
+        String::fromStr("--cache-dir"),
+        clone(*cacheDir),
+        String::fromStr("--native-package"),
+        clone(*pkgSpec),
+        subcmd.toString(),
+        clone(*entryFile),
+    ];
+};
+
+fn makeEmptyCheckedBase(blk: Int, arena: List<AstNode>) -> CheckedInterface ~ {
+    return CheckedInterface {
+        declaration: String::fromStr("p$m$f$entry"),
+        lifetimeParams: [],
+        outlives: [],
+        structs: [],
+        params: [CheckedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned, lt: Lifetime::LScoped }],
+        result: Type::TInt,
+        from: [],
+        writes: [],
+        bindings: [CheckedParamBinding { name: String::fromStr("x"), param: 0 }],
+        arena: arena,
+        requiresNode: blk,
+        ensuresNode: blk,
+        terminationNode: 0 - 1,
+        readsWorld: false,
+        readsInput: false,
+        closure: emptyProofClosure()
+    };
+};
+
+fn pad3(i: Int) -> String ~ {
+    s = String::fromInt(i);
+    if i < 10 { return String::fromStr("00").concat(&s); };
+    if i < 100 { return String::fromStr("0").concat(&s); };
+    return s;
+};
+
+fn makeDummyHelper(idx: Int, blk: Int, env: List<ProofEnvBinding>) -> ProofClosureHelper ~ {
+    p = pad3(idx);
+    return ProofClosureHelper {
+        declaration: String::fromStr("p$m$f$h").concat(&p),
+        declaringUnit: String::fromStr("p::m"),
+        isGhost: true,
+        bodyDigest: String::fromStr("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        lifetimeParams: [],
+        outlives: [],
+        params: [SelectedParam { local: 1, name: String::fromStr("x"), ty: Type::TInt, mode: NativeMode::Owned, lt: Lifetime::LScoped }],
+        result: Type::TInt,
+        from: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("x"), param: 0 }],
+        env: env,
+        requiresNode: blk,
+        ensuresNode: blk,
+        terminationNode: 0 - 1,
+        readsWorld: false,
+        readsInput: false
+    };
+};
+
+fn pushNodeRet(arena: &mut List<AstNode>, nd: AstNode) -> Int writes(arena) ~ {
+    id = size(arena);
+    arena.push(nd);
+    return id;
+};
+
+fn emitBoolAssertBlock(arena: &mut List<AstNode>, b: Bool) -> Int writes(arena) ~ {
+    vId = pushNodeRet(arena, AstNode::Value { value: AstValue::VBool { b: b } });
+    pId = pushNodeRet(arena, AstNode::Proof { value: AstProof::CTerm { v: vId } });
+    valId = pushNodeRet(arena, AstNode::Validation { value: AstValidation::ProofAssert { p: pId } });
+    stId = pushNodeRet(arena, AstNode::Statement { value: AstStatement::ValidationStatement { v: valId } });
+    endId = pushNodeRet(arena, AstNode::Statements { value: AstStatements::End });
+    consId = pushNodeRet(arena, AstNode::Statements { value: AstStatements::Cons { head: stId, tail: endId } });
+    return pushNodeRet(arena, AstNode::Statement { value: AstStatement::Block { xs: consId } });
+};
+
+fn emitUserRewriteClause(arena: &mut List<AstNode>, ruleName: Str<'static>) -> Int writes(arena) ~ {
+    nEnd = pushNodeRet(arena, AstNode::Name { value: AstName::End });
+    nId = pushNodeRet(arena, AstNode::Name { value: AstName::Part { text: ruleName.toString(), tail: nEnd } });
+    xsEnd = pushNodeRet(arena, AstNode::Proofs { value: AstProofs::End });
+    rId = pushNodeRet(arena, AstNode::Rule { value: AstRule::UserRewrite { n: nId, xs: xsEnd } });
+    return pushNodeRet(arena, AstNode::Validation { value: AstValidation::Rewrite { r: rId } });
+};
+
+fn emitClauseBlock(arena: &mut List<AstNode>, valId: Int) -> Int writes(arena) ~ {
+    stId = pushNodeRet(arena, AstNode::Statement { value: AstStatement::ValidationStatement { v: valId } });
+    endId = pushNodeRet(arena, AstNode::Statements { value: AstStatements::End });
+    consId = pushNodeRet(arena, AstNode::Statements { value: AstStatements::Cons { head: stId, tail: endId } });
+    return pushNodeRet(arena, AstNode::Statement { value: AstStatement::Block { xs: consId } });
+};
+
+fn makeProjectedWire(chk: CheckedInterface, cfp: String, rtSha: &String) -> String ~ {
+    shRes = nativeCallShape([], [NativeParam { ty: Type::TInt, mode: NativeMode::Owned }], Option::Some { value: Type::TInt });
+    if shRes is Result::Err { return String::new(); };
+    nat = NativeInterface {
+        declaration: clone(chk.declaration),
+        symbol: nativeExportSymbol(&chk.declaration),
+        runtime: clone(*rtSha),
+        shape: (shRes as Result::Ok).value,
+        support: []
+    };
+    nfp = nativeFingerprint(&nat);
+    proj = ProjectedInterface {
+        checked: chk,
+        native: nat,
+        expectation: ImportExpectation {
+            declaration: String::fromStr("p$m$f$entry"),
+            contractFingerprint: cfp,
+            nativeFingerprint: nfp
+        }
+    };
+    return serializeCheckedExport(&proj);
+};
+
+fn assertTamperRejected(
+    baseCfp: &String,
+    tamp: CheckedInterface,
+    rtSha: &String,
+    label: &Str<'static>
+) -> Int ~ {
+    dT = checkedDigest(&tamp);
+    if dT is Result::Err || (dT as Result::Ok).value = *baseCfp {
+        return fail(label);
+    };
+    wire = makeProjectedWire(tamp, clone(*baseCfp), rtSha);
+    r = parseAndVerifyCheckedExport(&wire, rtSha);
+    if r is Result::Ok || !(r as Result::Err).error.contains("checked contract fingerprint mismatch") {
+        return fail(label);
+    };
+    return 0;
+};
+
+fn makeBaseOk(blk: Int, blkTrue: Int, stS: &BoundaryStruct, arena: &List<AstNode>) -> CheckedInterface ~ {
+    hBase = makeDummyHelper(0, blk, []);
+    hBase.ensuresNode = blkTrue;
+    c = makeEmptyCheckedBase(blk, clone(*arena));
+    c.structs = [clone(*stS)];
+    c.closure = ProofClosure {
+        exportEnv: [ProofEnvBinding { name: String::fromStr("h000"), target: String::fromStr("p$m$f$h000") }],
+        helpers: [hBase],
+        rules: [ProofClosureRule {
+            name: String::fromStr("r000"),
+            declaringUnit: String::fromStr("p::m"),
+            params: [String::fromStr("a")],
+            hasBody: true,
+            env: [],
+            insNodes: [],
+            outsNodes: [],
+            bodyNodes: []
+        }],
+        invariants: [ProofClosureInvariant {
+            structName: String::fromStr("p$m$f$Pos"),
+            declaringUnit: String::fromStr("p::m"),
+            env: [],
+            invariantNode: blkTrue
+        }]
+    };
+    return c;
+};
+
+fn testWorkBoundsAndTamperUnit() -> Int ~ {
+    let arena: List<AstNode> = [
+        AstNode::Statements { value: AstStatements::End },
+        AstNode::Statement { value: AstStatement::Block { xs: 0 } }
+    ];
+    blk = 1;
+    blkTrue = emitBoolAssertBlock(&mut arena, true);
+    blkFalse = emitBoolAssertBlock(&mut arena, false);
+    rtSha = String::fromStr("0000000000000000000000000000000000000000000000000000000000000002");
+    dummyCfp = String::fromStr("0000000000000000000000000000000000000000000000000000000000000001");
+
+    // 1. Positive baseline with 1 helper + 1 rule + 1 invariant.
+    stS = BoundaryStruct {
+        name: String::fromStr("p$m$f$Pos"),
+        displayName: String::fromStr("Pos"),
+        pkg: String::fromStr("p"),
+        modu: String::fromStr("m"),
+        fileStem: String::fromStr("f"),
+        lifetimeParams: [],
+        outlives: [],
+        fields: [BoundaryField { name: String::fromStr("v"), ty: Type::TInt, isPub: true }],
+        isCopy: true
+    };
+    hBase = makeDummyHelper(0, blk, []);
+    hBase.ensuresNode = blkTrue;
+    baseOk = makeBaseOk(blk, blkTrue, &stS, &arena);
+    dOk = checkedDigest(&baseOk);
+    if dOk is Result::Err {
+        dErr = (dOk as Result::Err).error.printError();
+        dNl = "\n".printError();
+        return fail("unit: baseline closure checkedDigest unexpectedly failed");
+    };
+    baseCfp = (dOk as Result::Ok).value;
+    // Positive round-trip through parseAndVerifyCheckedExport!
+    wireOk = makeProjectedWire(baseOk, clone(baseCfp), &rtSha);
+    if parseAndVerifyCheckedExport(&wireOk, &rtSha) is Result::Err {
+        return fail("unit: baseline closure parseAndVerifyCheckedExport failed");
+    };
+
+    // 2. Tamper-resistance across ALL 5 closure fields (checkedDigest + parseAndVerifyCheckedExport):
+    // 2a. helper bodyDigest
+    tBody = makeBaseOk(blk, blkTrue, &stS, &arena);
+    hT0 = clone(hBase);
+    hT0.bodyDigest = String::fromStr("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+    tBody.closure.helpers = [hT0];
+    if assertTamperRejected(&baseCfp, tBody, &rtSha, "unit: helper bodyDigest tamper") != 0 { return 1; };
+    // 2b. exportEnv
+    tEnv = makeBaseOk(blk, blkTrue, &stS, &arena);
+    tEnv.closure.exportEnv = [ProofEnvBinding { name: String::fromStr("h000_tamp"), target: String::fromStr("p$m$f$h000") }];
+    if assertTamperRejected(&baseCfp, tEnv, &rtSha, "unit: exportEnv tamper") != 0 { return 1; };
+    // 2c. helper contract AST
+    tAst = makeBaseOk(blk, blkTrue, &stS, &arena);
+    hT1 = clone(hBase);
+    hT1.ensuresNode = blkFalse;
+    tAst.closure.helpers = [hT1];
+    if assertTamperRejected(&baseCfp, tAst, &rtSha, "unit: helper contract AST tamper") != 0 { return 1; };
+    // 2d. rule definition (proof -> axiom tamper + outs clause tamper)
+    tRule = makeBaseOk(blk, blkTrue, &stS, &arena);
+    tRule.closure.rules = [ProofClosureRule {
+        name: String::fromStr("r000"),
+        declaringUnit: String::fromStr("p::m"),
+        params: [String::fromStr("a")],
+        hasBody: false,
+        env: [],
+        insNodes: [],
+        outsNodes: [],
+        bodyNodes: []
+    }];
+    if assertTamperRejected(&baseCfp, tRule, &rtSha, "unit: rule def tamper") != 0 { return 1; };
+    // 2e. invariant definition
+    tInv = makeBaseOk(blk, blkTrue, &stS, &arena);
+    tInv.closure.invariants = [ProofClosureInvariant {
+        structName: String::fromStr("p$m$f$Pos"),
+        declaringUnit: String::fromStr("p::m"),
+        env: [],
+        invariantNode: blkFalse
+    }];
+    if assertTamperRejected(&baseCfp, tInv, &rtSha, "unit: invariant def tamper") != 0 { return 1; };
+
+    // 3. Explicit work-bound: helpers > maxClosureHelperDefs() (129 > 128) rejected by BOTH checkedDigest & reader!
+    let tooManyH: List<ProofClosureHelper> = [];
+    nTooH = maxClosureHelperDefs() +| 1;
+    if nTooH < 0 { return fail("unit: overflow"); };
+    for hi in 0..nTooH { tooManyH.push(makeDummyHelper(hi, blk, [])); };
+    chkH = makeEmptyCheckedBase(blk, clone(arena));
+    chkH.closure = ProofClosure { exportEnv: [], helpers: tooManyH, rules: [], invariants: [] };
+    if checkedDigest(&chkH) is Result::Ok {
+        return fail("unit: checkedDigest must reject > maxClosureHelperDefs() helpers");
+    };
+    wireH = makeProjectedWire(chkH, clone(dummyCfp), &rtSha);
+    rH = parseAndVerifyCheckedExport(&wireH, &rtSha);
+    if rH is Result::Ok || !(rH as Result::Err).error.contains("count out of bounds") {
+        return fail("unit: parseAndVerifyCheckedExport must reject > maxClosureHelperDefs() helpers");
+    };
+
+    // 4. Explicit work-bound: rules > maxClosureRuleDefs() (129 > 128) rejected by BOTH checkedDigest & reader!
+    let tooManyR: List<ProofClosureRule> = [];
+    nTooR = maxClosureRuleDefs() +| 1;
+    if nTooR < 0 { return fail("unit: overflow"); };
+    for ri in 0..nTooR {
+        rp = pad3(ri);
+        tooManyR.push(ProofClosureRule {
+            name: String::fromStr("r").concat(&rp),
+            declaringUnit: String::fromStr("p::m"),
+            params: [],
+            hasBody: true,
+            env: [],
+            insNodes: [],
+            outsNodes: [],
+            bodyNodes: []
+        });
+    };
+    chkR = makeEmptyCheckedBase(blk, clone(arena));
+    chkR.closure = ProofClosure { exportEnv: [], helpers: [], rules: tooManyR, invariants: [] };
+    if checkedDigest(&chkR) is Result::Ok {
+        return fail("unit: checkedDigest must reject > maxClosureRuleDefs() rules");
+    };
+    wireR = makeProjectedWire(chkR, clone(dummyCfp), &rtSha);
+    rR = parseAndVerifyCheckedExport(&wireR, &rtSha);
+    if rR is Result::Ok || !(rR as Result::Err).error.contains("count out of bounds") {
+        return fail("unit: parseAndVerifyCheckedExport must reject > maxClosureRuleDefs() rules");
+    };
+
+    // 5. Explicit work-bound: invariants > maxClosureInvariantDefs() (65 > 64) rejected by BOTH checkedDigest & reader!
+    let invStructs: List<BoundaryStruct> = [];
+    let tooManyI: List<ProofClosureInvariant> = [];
+    nTooI = maxClosureInvariantDefs() +| 1;
+    if nTooI < 0 { return fail("unit: overflow"); };
+    for ii in 0..nTooI {
+        ip = pad3(ii);
+        sn = String::fromStr("p$m$f$S").concat(&ip);
+        invStructs.push(BoundaryStruct {
+            name: clone(sn),
+            displayName: String::fromStr("S").concat(&ip),
+            pkg: String::fromStr("p"),
+            modu: String::fromStr("m"),
+            fileStem: String::fromStr("f"),
+            lifetimeParams: [],
+            outlives: [],
+            fields: [BoundaryField { name: String::fromStr("v"), ty: Type::TInt, isPub: true }],
+            isCopy: true
+        });
+        tooManyI.push(ProofClosureInvariant {
+            structName: sn,
+            declaringUnit: String::fromStr("p::m"),
+            env: [],
+            invariantNode: blk
+        });
+    };
+    chkI = makeEmptyCheckedBase(blk, clone(arena));
+    chkI.structs = invStructs;
+    chkI.closure = ProofClosure { exportEnv: [], helpers: [], rules: [], invariants: tooManyI };
+    if checkedDigest(&chkI) is Result::Ok {
+        return fail("unit: checkedDigest must reject > maxClosureInvariantDefs() invariants");
+    };
+    wireI = makeProjectedWire(chkI, clone(dummyCfp), &rtSha);
+    rI = parseAndVerifyCheckedExport(&wireI, &rtSha);
+    if rI is Result::Ok || !(rI as Result::Err).error.contains("count out of bounds") {
+        return fail("unit: parseAndVerifyCheckedExport must reject > maxClosureInvariantDefs() invariants");
+    };
+
+    // 5b. Explicit work-bound: arena nodes > maxClosureTotalNodes() (65537 > 65536) rejected by BOTH checkedDigest & reader!
+    nTooN = maxClosureTotalNodes() +| 1;
+    if nTooN < 2 { return fail("unit: overflow"); };
+    let bigArena: List<AstNode> = List::withCapacity(nTooN);
+    bigArena.push(AstNode::Statements { value: AstStatements::End });
+    bigArena.push(AstNode::Statement { value: AstStatement::Block { xs: 0 } });
+    for ni in 2..nTooN { bigArena.push(AstNode::Statements { value: AstStatements::End }); };
+    chkN = makeEmptyCheckedBase(1, bigArena);
+    if checkedDigest(&chkN) is Result::Ok {
+        return fail("unit: checkedDigest must reject > maxClosureTotalNodes() arena nodes");
+    };
+    wireN = makeProjectedWire(chkN, clone(dummyCfp), &rtSha);
+    rN = parseAndVerifyCheckedExport(&wireN, &rtSha);
+    if rN is Result::Ok || !(rN as Result::Err).error.contains("count out of bounds") {
+        return fail("unit: parseAndVerifyCheckedExport must reject > maxClosureTotalNodes() arena nodes");
+    };
+
+    // 5c. Explicit work-bound: serialized closure bytes > maxClosureContractBytes() (1 MiB) rejected by BOTH!
+    pad500 = String { bytes: List::withCapacity(500) };
+    for pi in 0..500 { dP0 = pad500.pushByte(toByte(97)); };
+    let bigEnv: List<ProofEnvBinding> = List::withCapacity(250);
+    for bi in 0..250 {
+        bp = pad3(bi);
+        bigEnv.push(ProofEnvBinding {
+            name: String::fromStr("k").concat(&bp).concat(&pad500),
+            target: String::fromStr("p$m$f$h000")
+        });
+    };
+    let bigHelpers: List<ProofClosureHelper> = List::withCapacity(11);
+    bigHelpers.push(makeDummyHelper(0, blk, []));
+    for bhi in 1..11 { bigHelpers.push(makeDummyHelper(bhi, blk, clone(bigEnv))); };
+    chkB = makeEmptyCheckedBase(blk, clone(arena));
+    chkB.closure = ProofClosure { exportEnv: [], helpers: bigHelpers, rules: [], invariants: [] };
+    dBigB = checkedDigest(&chkB);
+    if dBigB is Result::Ok || !(dBigB as Result::Err).error.contains("contract bytes exceed") {
+        return fail("unit: checkedDigest must reject > maxClosureContractBytes()");
+    };
+    wireB = makeProjectedWire(chkB, clone(dummyCfp), &rtSha);
+    rBigB = parseAndVerifyCheckedExport(&wireB, &rtSha);
+    if rBigB is Result::Ok || !(rBigB as Result::Err).error.contains("contract bytes exceed") {
+        return fail("unit: parseAndVerifyCheckedExport must reject > maxClosureContractBytes()");
+    };
+
+    // 6a. Exact-at-limit positive control: exportEnv -> h000 -> ... -> h063 (64 helpers, height from export = 64 == maxClosureDepth())!
+    nExact = maxClosureDepth();
+    if nExact < 1 { return fail("unit: invalid maxClosureDepth"); };
+    let exactH: List<ProofClosureHelper> = [];
+    for di in 0..nExact {
+        let env: List<ProofEnvBinding> = [];
+        nxt = di +| 1;
+        if nxt < nExact {
+            np = pad3(nxt);
+            env.push(ProofEnvBinding { name: String::fromStr("next"), target: String::fromStr("p$m$f$h").concat(&np) });
+        };
+        exactH.push(makeDummyHelper(di, blk, env));
+    };
+    chkEx = makeEmptyCheckedBase(blk, clone(arena));
+    chkEx.closure = ProofClosure {
+        exportEnv: [ProofEnvBinding { name: String::fromStr("root"), target: String::fromStr("p$m$f$h000") }],
+        helpers: exactH,
+        rules: [],
+        invariants: []
+    };
+    if checkedDigest(&chkEx) is Result::Err {
+        return fail("unit: exact-at-limit depth 64 closure must succeed");
+    };
+
+    // 6b. Export-root depth exceeded: exportEnv -> h000 -> ... -> h064 (65 helpers, height from export = 65 > 64) rejected!
+    nExpOver = maxClosureDepth() +| 1;
+    if nExpOver < 1 { return fail("unit: overflow"); };
+    let expOverH: List<ProofClosureHelper> = [];
+    for di in 0..nExpOver {
+        let env: List<ProofEnvBinding> = [];
+        nxt = di +| 1;
+        if nxt < nExpOver {
+            np = pad3(nxt);
+            env.push(ProofEnvBinding { name: String::fromStr("next"), target: String::fromStr("p$m$f$h").concat(&np) });
+        };
+        expOverH.push(makeDummyHelper(di, blk, env));
+    };
+    chkExpD = makeEmptyCheckedBase(blk, clone(arena));
+    chkExpD.closure = ProofClosure {
+        exportEnv: [ProofEnvBinding { name: String::fromStr("root"), target: String::fromStr("p$m$f$h000") }],
+        helpers: expOverH,
+        rules: [],
+        invariants: []
+    };
+    dExpD = checkedDigest(&chkExpD);
+    if dExpD is Result::Ok || !(dExpD as Result::Err).error.contains("depth exceeds limit") {
+        return fail("unit: export-root depth 65 must be rejected");
+    };
+
+    // 6c. Descending-name chain (h065 -> h064 -> ... -> h000, height 65 > 64) rejected regardless of DFS visit order!
+    let descH: List<ProofClosureHelper> = [];
+    nChain = maxClosureDepth() +| 2;
+    if nChain < 2 { return fail("unit: overflow"); };
+    for di in 0..nChain {
+        let env: List<ProofEnvBinding> = [];
+        if di > 0 {
+            pp = pad3(di - 1);
+            env.push(ProofEnvBinding { name: String::fromStr("prev"), target: String::fromStr("p$m$f$h").concat(&pp) });
+        };
+        descH.push(makeDummyHelper(di, blk, env));
+    };
+    chkDesc = makeEmptyCheckedBase(blk, clone(arena));
+    chkDesc.closure = ProofClosure { exportEnv: [], helpers: descH, rules: [], invariants: [] };
+    dDesc = checkedDigest(&chkDesc);
+    if dDesc is Result::Ok || !(dDesc as Result::Err).error.contains("depth exceeds limit") {
+        return fail("unit: descending-name closure depth > maxClosureDepth() must be rejected");
+    };
+
+    // 6d. Cross-kind depth exceeded: export(param: Pos) -> inv(Pos) -> rule(r000) -> h000 -> ... -> h062 (1+1+1+62 = 65 > 64)!
+    let xkArena = clone(arena);
+    rwR0 = emitUserRewriteClause(&mut xkArena, "r000");
+    invBlkR0 = emitClauseBlock(&mut xkArena, rwR0);
+    nXkH = maxClosureDepth() -| 1;
+    if nXkH < 1 { return fail("unit: overflow"); };
+    let xkH: List<ProofClosureHelper> = [];
+    for di in 0..nXkH {
+        let env: List<ProofEnvBinding> = [];
+        nxt = di +| 1;
+        if nxt < nXkH {
+            np = pad3(nxt);
+            env.push(ProofEnvBinding { name: String::fromStr("next"), target: String::fromStr("p$m$f$h").concat(&np) });
+        };
+        xkH.push(makeDummyHelper(di, blk, env));
+    };
+    chkXk = makeEmptyCheckedBase(blk, xkArena);
+    chkXk.structs = [clone(stS)];
+    chkXk.params = [CheckedParam {
+        local: 1,
+        name: String::fromStr("p"),
+        ty: Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$Pos"), args: [] },
+        mode: NativeMode::Owned,
+        lt: Lifetime::LStatic
+    }];
+    chkXk.bindings = [CheckedParamBinding { name: String::fromStr("p"), param: 0 }];
+    chkXk.closure = ProofClosure {
+        exportEnv: [],
+        helpers: xkH,
+        rules: [ProofClosureRule {
+            name: String::fromStr("r000"),
+            declaringUnit: String::fromStr("p::m"),
+            params: [],
+            hasBody: false,
+            env: [ProofEnvBinding { name: String::fromStr("h0"), target: String::fromStr("p$m$f$h000") }],
+            insNodes: [],
+            outsNodes: [],
+            bodyNodes: []
+        }],
+        invariants: [ProofClosureInvariant {
+            structName: String::fromStr("p$m$f$Pos"),
+            declaringUnit: String::fromStr("p::m"),
+            env: [],
+            invariantNode: invBlkR0
+        }]
+    };
+    dXk = checkedDigest(&chkXk);
+    if dXk is Result::Ok || !(dXk as Result::Err).error.contains("depth exceeds limit") {
+        return fail("unit: cross-kind export->inv->rule->helper depth 65 must be rejected");
+    };
+
+    // 7a. Helper-helper cycle rejection (h000 <-> h001).
+    cH0 = makeDummyHelper(0, blk, [ProofEnvBinding { name: String::fromStr("h1"), target: String::fromStr("p$m$f$h001") }]);
+    cH1 = makeDummyHelper(1, blk, [ProofEnvBinding { name: String::fromStr("h0"), target: String::fromStr("p$m$f$h000") }]);
+    chkCyc = makeEmptyCheckedBase(blk, clone(arena));
+    chkCyc.closure = ProofClosure { exportEnv: [], helpers: [cH0, cH1], rules: [], invariants: [] };
+    dCyc = checkedDigest(&chkCyc);
+    if dCyc is Result::Ok || !(dCyc as Result::Err).error.contains("cyclic private proof closure") {
+        return fail("unit: checkedDigest must reject cyclic proof closure helpers");
+    };
+
+    // 7b. Rule-rule cycle rejection (r000 <-> r001 via UserRewrite).
+    let rrArena = clone(arena);
+    cRw1 = emitUserRewriteClause(&mut rrArena, "r001");
+    cRw0 = emitUserRewriteClause(&mut rrArena, "r000");
+    chkRr = makeEmptyCheckedBase(blk, rrArena);
+    chkRr.closure = ProofClosure {
+        exportEnv: [],
+        helpers: [],
+        rules: [
+            ProofClosureRule { name: String::fromStr("r000"), declaringUnit: String::fromStr("p::m"), params: [], hasBody: true, env: [], insNodes: [], outsNodes: [], bodyNodes: [cRw1] },
+            ProofClosureRule { name: String::fromStr("r001"), declaringUnit: String::fromStr("p::m"), params: [], hasBody: true, env: [], insNodes: [], outsNodes: [], bodyNodes: [cRw0] }
+        ],
+        invariants: []
+    };
+    dRr = checkedDigest(&chkRr);
+    if dRr is Result::Ok || !(dRr as Result::Err).error.contains("cyclic private proof closure") {
+        return fail("unit: checkedDigest must reject cyclic proof closure rules");
+    };
+
+    // 7c. Helper-invariant cycle rejection (h000(s: Pos) <-> inv(Pos) referencing h000).
+    hInvCyc = makeDummyHelper(0, blk, []);
+    hInvCyc.params = [SelectedParam {
+        local: 1,
+        name: String::fromStr("s"),
+        ty: Type::TNamed { defId: 0 - 1, base: String::fromStr("p$m$f$Pos"), args: [] },
+        mode: NativeMode::Owned,
+        lt: Lifetime::LStatic
+    }];
+    hInvCyc.bindings = [SelectedParamBinding { name: String::fromStr("s"), param: 0 }];
+    chkHi = makeEmptyCheckedBase(blk, clone(arena));
+    chkHi.structs = [clone(stS)];
+    chkHi.closure = ProofClosure {
+        exportEnv: [],
+        helpers: [hInvCyc],
+        rules: [],
+        invariants: [ProofClosureInvariant {
+            structName: String::fromStr("p$m$f$Pos"),
+            declaringUnit: String::fromStr("p::m"),
+            env: [ProofEnvBinding { name: String::fromStr("h0"), target: String::fromStr("p$m$f$h000") }],
+            invariantNode: blk
+        }]
+    };
+    dHi = checkedDigest(&chkHi);
+    if dHi is Result::Ok || !(dHi as Result::Err).error.contains("cyclic private proof closure") {
+        return fail("unit: checkedDigest must reject helper-invariant cycle");
+    };
+
+    return 0;
+};
+
+fn assertRejectedWith(out: &ExecOut, needle: &Str<'static>, label: &Str<'static>) -> Int ~ {
+    if !out.ok || out.exitedZero {
+        return failDetail(label, out);
+    };
+    if !out.stderr.contains(needle) && !out.stdout.contains(needle) {
+        return failDetail(label, out);
+    };
+    return 0;
+};
+
+fn replaceFirstSub<'a>(hay: &String, needle: Str<'a>, repl: Str<'a>) -> String ~ {
+    hn = size(&hay.bytes);
+    nn = needle.bytes.len;
+    if nn <= 0 || nn > hn { return clone(*hay); };
+    lim = hn - nn +| 1;
+    if lim < 0 { return clone(*hay); };
+    for i in 0..lim {
+        endI = i +| nn;
+        if endI >= i && endI <= hn && hay.sub(i, endI).same(needle) {
+            cap = hn +| repl.bytes.len;
+            out = String { bytes: List::withCapacity(if cap >= 0 { cap } else { 0 }) };
+            d0 = out.pushStrView(hay.sub(0, i));
+            d1 = out.pushStrView(repl);
+            d2 = out.pushStrView(hay.sub(endI, hn));
+            return out;
+        };
+    };
+    return clone(*hay);
+};
+
+fn testEndToEnd() -> Int ~ {
+    binEnv = getEnvStr("TERSUS_BIN");
+    rootEnv = getEnvStr("TERSUS_ROOT");
+    if !binEnv.ok || !rootEnv.ok { return fail("TERSUS_ROOT and TERSUS_BIN must be set"); };
+    tersusBin = binEnv.value;
+    repoRoot = rootEnv.value;
+
+    pidStr = String::fromInt(id());
+    work = String::fromStr("/tmp/tersus-native-proof-closure-").concat(&pidStr);
+    dRm0 = removeTree(&work, 8);
+    cacheDir = joinPathStr(&work, "cache");
+    if !ensureDir(&cacheDir) { return fail("create work/cache dir"); };
+
+    // =========================================================================
+    // Phase A: Positive end-to-end provider with:
+    //   - private pure helper (`doubleVal`) + transparent `ghost fn` (`tripleSpec`)
+    //   - `proof` rule (`addComm`) + `axiom` (`magicAx`) + `rewrite`
+    //   - public struct `Counter` with invariant calling private helper `isPositive`
+    //   - recursive runtime body `sumDown` (`counting`/`shrinks`) whose contract uses non-cyclic helper `nonNeg`
+    //   - private generic helper `idGen<T>` used strictly inside runtime body (NOT exported contract)
+    // =========================================================================
+    posSrc = joinPathStr(&work, "pos_src");
+    posPkg = joinPathStr(&posSrc, "pclib");
+    posApi = joinPathStr(&posPkg, "api");
+    if !ensureDir(&posApi) { return fail("create pos_src/pclib/api"); };
+    if !writeStr(joinPathStr(&posPkg, "package.tersus"), "\n") { return fail("write pclib package.tersus"); };
+
+    apiSrc = String::fromStr("fn doubleVal(x: Int) -> Int [{ affirm x >= 0; affirm x < 1000; }] [{ affirm return = x + x; }] { return x + x; };\n")
+        .concatStr("ghost fn tripleSpec(x: Int) -> Int [{ affirm x >= 0; affirm x < 1000; }] [{ affirm return = doubleVal(x) + x; }] { return doubleVal(x) + x; };\n")
+        .concatStr("fn isPositive(x: Int) -> Bool [{ }] [{ affirm return === (x > 0); }] { return x > 0; };\n")
+        .concatStr("fn nonNeg(x: Int) -> Bool [{ }] [{ affirm return === (x >= 0); }] { return x >= 0; };\n")
+        .concatStr("proof addComm(a, b) [{ }] [{ affirm a + b = b + a; }] { };\n")
+        .concatStr("axiom magicAx(a) [{ affirm a >= 0; affirm a < 1000; }] [{ affirm doubleVal(a) >= a; }];\n")
+        .concatStr("struct Counter { pub n: Int } invariant [{ affirm isPositive(n); affirm n < 1000000; }];\n")
+        .concatStr("fn idGen<T>(v: T) -> T [{ }] [{ affirm return === v; }] { return v; };\n")
+        .concatStr("fn sumDownRec(n: Int) -> Int [{ affirm n >= 0; affirm n < 100; }] [{ affirm return >= 0; affirm return <= n * 100; }] shrinks n { if n = 0 { return 0; }; return n + sumDownRec(n - 1); };\n")
+        .concatStr("fn computeTriple(x: Int) -> Int [{ affirm x >= 0; affirm x < 1000; }] [{ define t = tripleSpec(x); affirm return = t; rewrite addComm x doubleVal(x); rewrite magicAx x; }] { y = idGen(x); return doubleVal(y) + y; };\n")
+        .concatStr("fn makeCounter(x: Int) -> Counter [{ affirm isPositive(x); affirm x < 1000000; }] [{ affirm return.n = x; }] { return Counter { n: x }; };\n")
+        .concatStr("fn bumpCounter(c: &Counter) -> Int [{ }] [{ affirm return > 1; affirm return = c.n + 1; }] { return c.n + 1; };\n")
+        .concatStr("fn sumDownExport(n: Int) -> Int [{ affirm nonNeg(n); affirm n < 100; }] [{ affirm return >= 0; affirm return <= 10000; }] { return sumDownRec(n); };\n");
+    if !writeStr(joinPathStr(&posApi, "api.tersus"), apiSrc.asStr()) { return fail("write pclib/api/api.tersus"); };
+
+    lbPos = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &posPkg, String::fromStr("pclib"), [
+        String::fromStr("pclib::api::computeTriple"),
+        String::fromStr("pclib::api::makeCounter"),
+        String::fromStr("pclib::api::bumpCounter"),
+        String::fromStr("pclib::api::sumDownExport")
+    ]));
+    if !lbPos.ok || !lbPos.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("Phase A: lib-build pclib failed", &lbPos);
+    };
+    artKey = lineValue(&lbPos.stdout, "ARTIFACT_KEY=");
+    if size(&artKey.bytes) != 64 {
+        dRm = removeTree(&work, 8);
+        return failDetail("Phase A: missing 64-hex artifact_key", &lbPos);
+    };
+
+    // Delete ALL provider sources before source-free consumer tests!
+    dRmSrc = removeTree(&posSrc, 8);
+
+    // Consumer program exercising ALL proof closure features without provider source.
+    consDir = joinPathStr(&work, "consumer");
+    if !ensureDir(&consDir) { dRm = removeTree(&work, 8); return fail("create consumer dir"); };
+    consFile = joinPathStr(&consDir, "main.tersus");
+    consSrc = String::fromStr("import pclib::api { Counter, bumpCounter, computeTriple, makeCounter, sumDownExport };\n")
+        .concatStr("fn useCounter(c: &Counter) -> Int [{ }] [{ affirm return > 0; }] { affirm c.n > 0; return c.n; };\n")
+        .concatStr("t = computeTriple(7);\n")
+        .concatStr("affirm t = 21;\n")
+        .concatStr("c = makeCounter(5);\n")
+        .concatStr("u = useCounter(&c);\n")
+        .concatStr("affirm u > 0;\n")
+        .concatStr("b = bumpCounter(&c);\n")
+        .concatStr("affirm b > 1;\n")
+        .concatStr("affirm b = 6;\n")
+        .concatStr("s = sumDownExport(4);\n")
+        .concatStr("affirm s >= 0;\n")
+        .concatStr("return t + b + s;\n");
+    if !writeStr(clone(consFile), consSrc.asStr()) { dRm = removeTree(&work, 8); return fail("write consumer main.tersus"); };
+
+    pkgSpec = String::fromStr("pclib=").concat(&artKey);
+    runPos = runCmd(&tersusBin, nativePkgArgs(&repoRoot, &cacheDir, &pkgSpec, "run", &consFile));
+    if !runPos.ok || !runPos.exitedZero || !runPos.stdout.eqStr("37\n") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Phase A: source-free consumer run expected stdout 37 (21+6+10)", &runPos);
+    };
+
+    // `assumptions` MUST attribute the provider's `magicAx` axiom!
+    assmPos = runCmd(&tersusBin, nativePkgArgs(&repoRoot, &cacheDir, &pkgSpec, "assumptions", &consFile));
+    if !assmPos.ok || !assmPos.exitedZero || !assmPos.stdout.contains("provider pclib") || !assmPos.stdout.contains("axiom") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Phase A: assumptions must report provider pclib axiom", &assmPos);
+    };
+
+    // Private helper MUST NOT be importable by the consumer.
+    badPrivImp = joinPathStr(&consDir, "bad_priv.tersus");
+    if !writeStr(clone(badPrivImp), "import pclib::api { doubleVal };\nreturn doubleVal(1);\n") {
+        dRm = removeTree(&work, 8);
+        return fail("write bad_priv.tersus");
+    };
+    rPriv = runCmd(&tersusBin, nativePkgArgs(&repoRoot, &cacheDir, &pkgSpec, "check", &badPrivImp));
+    if !rPriv.ok || rPriv.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("Phase A: private proof helper doubleVal must not be importable by consumer", &rPriv);
+    };
+
+    // =========================================================================
+    // Phase B: Tamper-resistance — raw manifest tamper AND re-keyed manifest tamper (reaches E0 op 12)!
+    // =========================================================================
+    recordsRoot = joinPathStr(&cacheDir, "native-artifacts-v1");
+    recordsRoot = joinPathStr(&recordsRoot, "records");
+    recDir = joinPathStr(&recordsRoot, artKey.asStr());
+    manPath = joinPathStr(&recDir, "manifest.rec");
+    objPath = joinPathStr(&recDir, "object.o");
+    manOrig = readFileAll(&manPath);
+    objOrig = readFileAll(&objPath);
+    if !manOrig.ok || !objOrig.ok { dRm = removeTree(&work, 8); return fail("Phase B: read manifest.rec/object.o failed"); };
+    // B1: Re-keyed tampered manifest mutating ONLY a closure helper's `declaringUnit` inside `export_checked=`
+    // (keeps manifest SHA-256, resolver_payload SHA-256, contributions_payload SHA-256, and E0 preflight valid
+    // so execution reaches E0 op 12 `checkedDigest` comparison -> "checked contract fingerprint mismatch"!).
+    tampChecked = replaceFirstSub(&manOrig.value, "10:pclib::api", "10:pclib::apX");
+    if tampChecked = manOrig.value { dRm = removeTree(&work, 8); return fail("Phase B1: manifest did not contain 10:pclib::api"); };
+    rekeySha = sha256String(&tampChecked);
+    rekeyDir = joinPathStr(&recordsRoot, rekeySha.asStr());
+    if !ensureDir(&rekeyDir) { dRm = removeTree(&work, 8); return fail("Phase B1: create rekey dir"); };
+    if !writeFileMode(joinPathStr(&rekeyDir, "manifest.rec"), tampChecked, 420)
+        || !writeFileMode(joinPathStr(&rekeyDir, "object.o"), objOrig.value, 420) {
+        dRm = removeTree(&work, 8);
+        return fail("Phase B1: write rekeyed tampered artifact");
+    };
+    rekeySpec = String::fromStr("pclib=").concat(&rekeySha);
+    rRekey = runCmd(&tersusBin, nativePkgArgs(&repoRoot, &cacheDir, &rekeySpec, "check", &consFile));
+    if !rRekey.ok || rRekey.exitedZero || !rRekey.stderr.contains("checked contract fingerprint mismatch") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Phase B1: re-keyed tampered manifest must fail E0 checkedDigest verification with fingerprint mismatch", &rRekey);
+    };
+    // B2: Raw manifest tamper at original key (rejected by manifest SHA-256 check).
+    tampText = replaceFirstSub(&manOrig.value, "doubleVal", "doubleXal");
+    if tampText = manOrig.value { dRm = removeTree(&work, 8); return fail("Phase B2: manifest did not contain doubleVal"); };
+    dRmMan = removeFile(manPath.asStr());
+    if !writeFileMode(&manPath, tampText, 420) { dRm = removeTree(&work, 8); return fail("Phase B2: write tampered manifest"); };
+    rTamp = runCmd(&tersusBin, nativePkgArgs(&repoRoot, &cacheDir, &pkgSpec, "check", &consFile));
+    if !rTamp.ok || rTamp.exitedZero {
+        dRm = removeTree(&work, 8);
+        return failDetail("Phase B2: tampered manifest.rec must be rejected fail-closed", &rTamp);
+    };
+
+    // =========================================================================
+    // Phase C: Fail-closed rejection of cyclic proof-closure helpers (self + mutual)
+    // =========================================================================
+    cyc1Pkg = joinPathStr(&work, "cyc1");
+    cyc1Api = joinPathStr(&cyc1Pkg, "api");
+    if !ensureDir(&cyc1Api) { dRm = removeTree(&work, 8); return fail("create cyc1 dir"); };
+    if !writeStr(joinPathStr(&cyc1Pkg, "package.tersus"), "\n") { dRm = removeTree(&work, 8); return fail("write cyc1 marker"); };
+    if !writeStr(joinPathStr(&cyc1Api, "api.tersus"),
+        String::fromStr("fn hSelf(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hSelf(x); }] { return 0; };\n")
+        .concatStr("fn badSelf(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hSelf(x); }] { return hSelf(x); };\n").asStr()
+    ) { dRm = removeTree(&work, 8); return fail("write cyc1 api"); };
+    lbCyc1 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &cyc1Pkg, String::fromStr("cyc1"), [String::fromStr("cyc1::api::badSelf")]));
+    rCyc1 = assertRejectedWith(&lbCyc1, "cyclic private proof closure", "Phase C1: self-cyclic proof-closure helper must be rejected at lib-build");
+    if rCyc1 != 0 { dRm = removeTree(&work, 8); return rCyc1; };
+
+    cyc2Pkg = joinPathStr(&work, "cyc2");
+    cyc2Api = joinPathStr(&cyc2Pkg, "api");
+    if !ensureDir(&cyc2Api) { dRm = removeTree(&work, 8); return fail("create cyc2 dir"); };
+    if !writeStr(joinPathStr(&cyc2Pkg, "package.tersus"), "\n") { dRm = removeTree(&work, 8); return fail("write cyc2 marker"); };
+    if !writeStr(joinPathStr(&cyc2Api, "api.tersus"),
+        String::fromStr("fn hA(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hB(x); }] { return 0; };\n")
+        .concatStr("fn hB(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hA(x); }] { return 0; };\n")
+        .concatStr("fn badMut(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hA(x); }] { return hA(x); };\n").asStr()
+    ) { dRm = removeTree(&work, 8); return fail("write cyc2 api"); };
+    lbCyc2 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &cyc2Pkg, String::fromStr("cyc2"), [String::fromStr("cyc2::api::badMut")]));
+    rCyc2 = assertRejectedWith(&lbCyc2, "cyclic private proof closure", "Phase C2: mutual-cycle proof-closure helpers must be rejected");
+    if rCyc2 != 0 { dRm = removeTree(&work, 8); return rCyc2; };
+
+    // Phase C3: Measured self-recursive helper in exported proof closure must be rejected at lib-build!
+    cyc3Pkg = joinPathStr(&work, "cyc3");
+    cyc3Api = joinPathStr(&cyc3Pkg, "api");
+    if !ensureDir(&cyc3Api) { dRm = removeTree(&work, 8); return fail("create cyc3 dir"); };
+    if !writeStr(joinPathStr(&cyc3Pkg, "package.tersus"), "\n") { dRm = removeTree(&work, 8); return fail("write cyc3 marker"); };
+    if !writeStr(joinPathStr(&cyc3Api, "api.tersus"),
+        String::fromStr("fn cntRec(n: Int) -> Int [{ affirm n >= 0; }] [{ affirm return >= 0; }] shrinks n { if n = 0 { return 0; }; return cntRec(n - 1); };\n")
+        .concatStr("fn badMeas(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = cntRec(x); }] { return cntRec(x); };\n").asStr()
+    ) { dRm = removeTree(&work, 8); return fail("write cyc3 api"); };
+    lbCyc3 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &cyc3Pkg, String::fromStr("cyc3"), [String::fromStr("cyc3::api::badMeas")]));
+    rCyc3 = assertRejectedWith(&lbCyc3, "measured recursive or diverging private proof helper is unsupported", "Phase C3: measured recursive proof helper must be rejected");
+    if rCyc3 != 0 { dRm = removeTree(&work, 8); return rCyc3; };
+
+    // Phase C4: Mixed runtime+contract cycle (hA ensures hB(x), hB body calls hA(x)) must be rejected at lib-build!
+    cyc4Pkg = joinPathStr(&work, "cyc4");
+    cyc4Api = joinPathStr(&cyc4Pkg, "api");
+    if !ensureDir(&cyc4Api) { dRm = removeTree(&work, 8); return fail("create cyc4 dir"); };
+    if !writeStr(joinPathStr(&cyc4Pkg, "package.tersus"), "\n") { dRm = removeTree(&work, 8); return fail("write cyc4 marker"); };
+    if !writeStr(joinPathStr(&cyc4Api, "api.tersus"),
+        String::fromStr("fn hMixA(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hMixB(x); }] { return 0; };\n")
+        .concatStr("fn hMixB(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = 0; }] { return hMixA(x); };\n")
+        .concatStr("fn badMix(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hMixA(x); }] { return hMixA(x); };\n").asStr()
+    ) { dRm = removeTree(&work, 8); return fail("write cyc4 api"); };
+    lbCyc4 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &cyc4Pkg, String::fromStr("cyc4"), [String::fromStr("cyc4::api::badMix")]));
+    rCyc4 = assertRejectedWith(&lbCyc4, "cyclic private proof closure", "Phase C4: mixed runtime+contract cycle must be rejected");
+    if rCyc4 != 0 { dRm = removeTree(&work, 8); return rCyc4; };
+
+    // Phase C5: Transitive mixed cycle through non-closure intermediate fn's contract:
+    //   hMixA ->(contract) hMixB ->(body) hMid ->(contract) hMixA!
+    cyc5Pkg = joinPathStr(&work, "cyc5");
+    cyc5Api = joinPathStr(&cyc5Pkg, "api");
+    if !ensureDir(&cyc5Api) { dRm = removeTree(&work, 8); return fail("create cyc5 dir"); };
+    if !writeStr(joinPathStr(&cyc5Pkg, "package.tersus"), "\n") { dRm = removeTree(&work, 8); return fail("write cyc5 marker"); };
+    if !writeStr(joinPathStr(&cyc5Api, "api.tersus"),
+        String::fromStr("fn hMixA(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hMixB(x); }] { return 0; };\n")
+        .concatStr("fn hMid(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hMixA(x); }] { return 0; };\n")
+        .concatStr("fn hMixB(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = 0; }] { return hMid(x); };\n")
+        .concatStr("fn badMid(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hMixA(x); }] { return hMixA(x); };\n").asStr()
+    ) { dRm = removeTree(&work, 8); return fail("write cyc5 api"); };
+    lbCyc5 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &cyc5Pkg, String::fromStr("cyc5"), [String::fromStr("cyc5::api::badMid")]));
+    rCyc5 = assertRejectedWith(&lbCyc5, "cyclic private proof closure", "Phase C5: intermediate non-closure fn contract cycle must be rejected");
+    if rCyc5 != 0 { dRm = removeTree(&work, 8); return rCyc5; };
+
+    // Phase C6: Body ghost-validation cycle (`hMixB` body has `affirm hMixA(x) = hMixB(x);` — ghost row in blocks)!
+    cyc6Pkg = joinPathStr(&work, "cyc6");
+    cyc6Api = joinPathStr(&cyc6Pkg, "api");
+    if !ensureDir(&cyc6Api) { dRm = removeTree(&work, 8); return fail("create cyc6 dir"); };
+    if !writeStr(joinPathStr(&cyc6Pkg, "package.tersus"), "\n") { dRm = removeTree(&work, 8); return fail("write cyc6 marker"); };
+    if !writeStr(joinPathStr(&cyc6Api, "api.tersus"),
+        String::fromStr("fn hMixA(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hMixB(x); }] { return 0; };\n")
+        .concatStr("fn hMixB(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = 0; }] { affirm hMixA(x) = 0; return 0; };\n")
+        .concatStr("fn badGhost(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hMixA(x); }] { return hMixA(x); };\n").asStr()
+    ) { dRm = removeTree(&work, 8); return fail("write cyc6 api"); };
+    lbCyc6 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &cyc6Pkg, String::fromStr("cyc6"), [String::fromStr("cyc6::api::badGhost")]));
+    rCyc6 = assertRejectedWith(&lbCyc6, "cyclic private proof closure", "Phase C6: body ghost-validation cycle must be rejected");
+    if rCyc6 != 0 { dRm = removeTree(&work, 8); return rCyc6; };
+
+    // Phase C7: Positive control — acyclic intermediate chain hAcA ->(contract) hAcB ->(body) hAcMid ->(contract) hAcLeaf MUST PASS!
+    acycPkg = joinPathStr(&work, "acyc");
+    acycApi = joinPathStr(&acycPkg, "api");
+    if !ensureDir(&acycApi) { dRm = removeTree(&work, 8); return fail("create acyc dir"); };
+    if !writeStr(joinPathStr(&acycPkg, "package.tersus"), "\n") { dRm = removeTree(&work, 8); return fail("write acyc marker"); };
+    if !writeStr(joinPathStr(&acycApi, "api.tersus"),
+        String::fromStr("fn hAcLeaf(x: Int) -> Int [{ affirm x >= 0; affirm x < 1000; }] [{ affirm return = x + 1; }] { return x + 1; };\n")
+        .concatStr("fn hAcMid(x: Int) -> Int [{ affirm x >= 0; affirm x < 1000; }] [{ affirm return = hAcLeaf(x); }] { return x + 1; };\n")
+        .concatStr("fn hAcB(x: Int) -> Int [{ affirm x >= 0; affirm x < 1000; }] [{ affirm return = x + 1; }] { return hAcMid(x); };\n")
+        .concatStr("fn hAcA(x: Int) -> Int [{ affirm x >= 0; affirm x < 1000; }] [{ affirm return = hAcB(x); }] { return hAcB(x); };\n")
+        .concatStr("fn okAcyc(x: Int) -> Int [{ affirm x >= 0; affirm x < 1000; }] [{ affirm return = hAcA(x); }] { return hAcA(x); };\n").asStr()
+    ) { dRm = removeTree(&work, 8); return fail("write acyc api"); };
+    lbAcyc = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &acycPkg, String::fromStr("acyc"), [String::fromStr("acyc::api::okAcyc")]));
+    if !lbAcyc.ok || !lbAcyc.exitedZero || !lbAcyc.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Phase C7: acyclic intermediate chain positive control must succeed", &lbAcyc);
+    };
+
+    // Phase C8: Nested-function mixed cycle (hMixB defines local `fn inner` whose contract calls hMixA,
+    // and affirms `inner(x) = 0;` — tests per-row declaring env on ghost validation rows!).
+    cyc8Pkg = joinPathStr(&work, "cyc8");
+    cyc8Api = joinPathStr(&cyc8Pkg, "api");
+    if !ensureDir(&cyc8Api) { dRm = removeTree(&work, 8); return fail("create cyc8 dir"); };
+    if !writeStr(joinPathStr(&cyc8Pkg, "package.tersus"), "\n") { dRm = removeTree(&work, 8); return fail("write cyc8 marker"); };
+    if !writeStr(joinPathStr(&cyc8Api, "api.tersus"),
+        String::fromStr("fn hMixA(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hMixB(x); }] { return 0; };\n")
+        .concatStr("fn hMixB(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = 0; }] { fn inner(y: Int) -> Int [{ affirm y >= 0; }] [{ affirm return = hMixA(y); }] { return 0; }; affirm inner(x) = 0; return 0; };\n")
+        .concatStr("fn badNested(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hMixA(x); }] { return hMixA(x); };\n").asStr()
+    ) { dRm = removeTree(&work, 8); return fail("write cyc8 api"); };
+    lbCyc8 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &cyc8Pkg, String::fromStr("cyc8"), [String::fromStr("cyc8::api::badNested")]));
+    rCyc8 = assertRejectedWith(&lbCyc8, "cyclic private proof closure", "Phase C8: nested-fn ghost-validation mixed cycle must be rejected");
+    if rCyc8 != 0 { dRm = removeTree(&work, 8); return rCyc8; };
+
+    // Phase C9: Mixed cycle with helper named `user` (ensures no spurious local-kind token filtering!).
+    cyc9Pkg = joinPathStr(&work, "cyc9");
+    cyc9Api = joinPathStr(&cyc9Pkg, "api");
+    if !ensureDir(&cyc9Api) { dRm = removeTree(&work, 8); return fail("create cyc9 dir"); };
+    if !writeStr(joinPathStr(&cyc9Pkg, "package.tersus"), "\n") { dRm = removeTree(&work, 8); return fail("write cyc9 marker"); };
+    if !writeStr(joinPathStr(&cyc9Api, "api.tersus"),
+        String::fromStr("fn user(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hPeer(x); }] { return 0; };\n")
+        .concatStr("fn hPeer(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = 0; }] { affirm user(x) = 0; return 0; };\n")
+        .concatStr("fn badUser(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = user(x); }] { return user(x); };\n").asStr()
+    ) { dRm = removeTree(&work, 8); return fail("write cyc9 api"); };
+    lbCyc9 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &cyc9Pkg, String::fromStr("cyc9"), [String::fromStr("cyc9::api::badUser")]));
+    rCyc9 = assertRejectedWith(&lbCyc9, "cyclic private proof closure", "Phase C9: mixed cycle with helper named user must be rejected");
+    if rCyc9 != 0 { dRm = removeTree(&work, 8); return rCyc9; };
+
+    // Phase C10: Positive getter + param-name control (`r.width` field access + param sharing a helper name
+    // MUST NOT falsely collide with `fn width`!).
+    getPkg = joinPathStr(&work, "getok");
+    getApi = joinPathStr(&getPkg, "api");
+    if !ensureDir(&getApi) { dRm = removeTree(&work, 8); return fail("create getok dir"); };
+    if !writeStr(joinPathStr(&getPkg, "package.tersus"), "\n") { dRm = removeTree(&work, 8); return fail("write getok marker"); };
+    if !writeStr(joinPathStr(&getApi, "api.tersus"),
+        String::fromStr("struct Rect { pub width: Int };\n")
+        .concatStr("fn width(r: &Rect) -> Int [{ }] [{ affirm return = r.width; }] { return r.width; };\n")
+        .concatStr("fn helperWithParam(width: Int) -> Int [{ affirm width >= 0; affirm width < 1000; }] [{ affirm return = width + 1; }] { return width + 1; };\n")
+        .concatStr("fn getWidth(r: &Rect) -> Int [{ affirm r.width >= 0; affirm r.width < 1000; }] [{ affirm return = helperWithParam(width(r)); }] { return helperWithParam(width(r)); };\n").asStr()
+    ) { dRm = removeTree(&work, 8); return fail("write getok api"); };
+    lbGet = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &getPkg, String::fromStr("getok"), [String::fromStr("getok::api::getWidth")]));
+    if !lbGet.ok || !lbGet.exitedZero || !lbGet.stdout.contains("LIB_BUILD_OK") {
+        dRm = removeTree(&work, 8);
+        return failDetail("Phase C10: getter r.width + param matching helper name must succeed", &lbGet);
+    };
+
+    // Phase C11: Mixed cycle through a bounded generic invoked inside a ghost validation row:
+    //   hMixA ->(contract) hMixB ->(ghost affirm gen(x, x) -> instance gen[Int] -> target) ->(body) hMixA!
+    cyc11Pkg = joinPathStr(&work, "cyc11");
+    cyc11Api = joinPathStr(&cyc11Pkg, "api");
+    if !ensureDir(&cyc11Api) { dRm = removeTree(&work, 8); return fail("create cyc11 dir"); };
+    if !writeStr(joinPathStr(&cyc11Pkg, "package.tersus"), "\n") { dRm = removeTree(&work, 8); return fail("write cyc11 marker"); };
+    if !writeStr(joinPathStr(&cyc11Api, "api.tersus"),
+        String::fromStr("fn hMixA(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hMixB(x); }] { return 0; };\n")
+        .concatStr("fn gen<T: Clone>(v: T, x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = 0; }] { return hMixA(x); };\n")
+        .concatStr("fn hMixB(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = 0; }] { affirm gen(x, x) = gen(x, x); return 0; };\n")
+        .concatStr("fn badGen(x: Int) -> Int [{ affirm x >= 0; }] [{ affirm return = hMixA(x); }] { return hMixA(x); };\n").asStr()
+    ) { dRm = removeTree(&work, 8); return fail("write cyc11 api"); };
+    lbCyc11 = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &cyc11Pkg, String::fromStr("cyc11"), [String::fromStr("cyc11::api::badGen")]));
+    rCyc11 = assertRejectedWith(&lbCyc11, "cyclic private proof closure", "Phase C11: bounded generic proof call mixed cycle must be rejected");
+    if rCyc11 != 0 { dRm = removeTree(&work, 8); return rCyc11; };
+
+    // =========================================================================
+    // Phase D: Fail-closed rejection of private non-`std` generic template in exported proof closure
+    // =========================================================================
+    genPkg = joinPathStr(&work, "genfc");
+    genApi = joinPathStr(&genPkg, "api");
+    if !ensureDir(&genApi) { dRm = removeTree(&work, 8); return fail("create genfc dir"); };
+    if !writeStr(joinPathStr(&genPkg, "package.tersus"), "\n") { dRm = removeTree(&work, 8); return fail("write genfc marker"); };
+    if !writeStr(joinPathStr(&genApi, "api.tersus"),
+        String::fromStr("fn privId<T>(v: T) -> T [{ }] [{ affirm return === v; }] { return v; };\n")
+        .concatStr("fn badGenExport(x: Int) -> Int [{ }] [{ affirm return = privId(x); }] { return privId(x); };\n").asStr()
+    ) { dRm = removeTree(&work, 8); return fail("write genfc api"); };
+    lbGen = runCmd(&tersusBin, libBuildArgs(&repoRoot, &cacheDir, &genPkg, String::fromStr("genfc"), [String::fromStr("genfc::api::badGenExport")]));
+    rGen = assertRejectedWith(&lbGen, "private generic template in exported proof closure is out of Phase 1 scope", "Phase D: private non-std generic template in exported proof closure must be rejected");
+    if rGen != 0 { dRm = removeTree(&work, 8); return rGen; };
+
+    dRmEnd = removeTree(&work, 8);
+    return 0;
+};
+
+fn testAll() -> Int ~ {
+    rU = testWorkBoundsAndTamperUnit();
+    if rU != 0 { return rU; };
+    rE = testEndToEnd();
+    if rE != 0 { return rE; };
+    dOk = "PASS native_proof_closure\n".print();
+    return 0;
+};
+
+rtEntryFinish(testAll());

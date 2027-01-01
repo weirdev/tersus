@@ -164,6 +164,7 @@ def manifest(compiler):
                 native('native_consumer', mir, checked=False, entry_finish=True),
                 native('native_abi_widening', mir, checked=False, entry_finish=True),
                 native('native_rich_contracts', mir, checked=False, entry_finish=True),
+                native('native_proof_closure', mir, checked=False, entry_finish=True),
             ]),
             Lane(2, [
                 Suite('check-alloc', ['python3', 'scripts/perf_guard.py', 'check-alloc', compiler]),

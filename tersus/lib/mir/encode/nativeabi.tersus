@@ -1,20 +1,48 @@
-// Canonical two-role native ABI contract encoding verification (provider + caller) over mir::encode::contracts.
-// Shared identically by E0 op 12 (CLI `lib-build`) and `compiler::nativeabi::verify` (integration tests).
+// Canonical two-role native ABI contract & proof-closure encoding verification (provider + caller + closure)
+// over mir::encode::contracts / mir::encode::program.
+// Shared identically by E0 op 12 (CLI `lib-build` / `--native-package`) and `compiler::nativeabi::verify`.
 import std::core::types { Result };
 import std::map::map { HashMap };
 import std::set::set { HashSet };
 
-import data::ast::ast { AstName, AstNode, AstStatement, AstStatements, AstValidation };
+import data::ast::ast {
+    AstName,
+    AstNode,
+    AstOptTermination,
+    AstStatement,
+    AstStatements,
+    AstTermination,
+    AstValidation
+};
 import data::codec::codec { Token };
 
-import mir::abi::nativecalls { NativeMode };
-import mir::abi::selected { SelectedBinding, SelectedParam };
-import mir::analysis::fninfo { bindSplitLocal, bindSplitOldLocal, ownSplitEnv };
-import mir::encode::contracts {
-    RuleState, applyEntryContractDefs, calleeEnsuresContractWithDefs, exportContractDefs,
-    functionContractWithDefs, functionRequiresContractWithDefs
+import mir::abi::nativecalls { NativeMode, findBoundaryStruct };
+import mir::abi::selected { ProofEnvBinding, SelectedBinding, SelectedParam };
+import mir::analysis::fninfo {
+    appendProofEnvEntries,
+    bindSplitLocal,
+    bindSplitOldLocal,
+    emptyFnTable,
+    insertFnTable,
+    noStorage,
+    ownSplitEnv,
+    proofEnvBindingsToEntries,
+    proofHelperToFnInfo
 };
-import mir::encode::types { ruleProgramEnv };
+import mir::analysis::types { addBoundaryStructsToTypeTable, emptyTypeTable };
+import mir::encode::contracts {
+    RuleState,
+    applyEntryContractDefs,
+    calleeEnsuresContractWithDefs,
+    contractClauses,
+    contractSteps,
+    exportContractDefs,
+    functionContractWithDefs,
+    functionRequiresContractWithDefs
+};
+import mir::encode::loops { exprOperand };
+import mir::encode::program { encodeRuleWire };
+import mir::encode::types { ProgramEnv, invariantSplitEnvFor, ruleProgramEnv };
 import mir::encode::wire { ProofRule, emptyBuildWithLocals };
 import mir::full::records { EnvEntry, entryAt };
 import mir::full::tokens { intToken, word };
@@ -37,139 +65,213 @@ fn nativeHasAllExports(exports: &HashMap<String, List<Token>>, expected: &List<S
     return true;
 };
 
-fn checkNativeProviderContractEncoding(
+fn buildSelectedClosureProgramEnv(arena: &List<AstNode>, sel: &SelectedBinding) -> Result<ProgramEnv, String> ~ {
+    ft = emptyFnTable();
+    let fnNames: List<String> = [];
+    let readers: HashSet<String> = HashSet::new();
+    let inputReaders: HashSet<String> = HashSet::new();
+    let ghostFns: HashSet<String> = HashSet::new();
+    for h in &sel.closure.helpers {
+        ft = insertFnTable(ft, clone(h.declaration), proofHelperToFnInfo(h));
+        fnNames.push(clone(h.declaration));
+        if h.readsWorld { readers.insert(clone(h.declaration)); };
+        if h.readsInput { inputReaders.insert(clone(h.declaration)); };
+        if h.isGhost { ghostFns.insert(clone(h.declaration)); };
+    };
+    let rules: HashMap<String, ProofRule> = HashMap::new();
+    for r in &sel.closure.rules {
+        rules.insert(clone(r.name), ProofRule {
+            params: clone(r.params),
+            ins: clone(r.insNodes),
+            outs: clone(r.outsNodes),
+            hasBody: r.hasBody,
+            body: clone(r.bodyNodes),
+            hasCustomEnv: true,
+            envOwn: proofEnvBindingsToEntries(&r.env),
+            fromSelected: true
+        });
+    };
+    let invClauses: HashMap<String, List<Int>> = HashMap::new();
+    let invEnvs: HashMap<String, List<EnvEntry>> = HashMap::new();
+    let emptyExtra: List<AstNode> = [];
+    for inv in &sel.closure.invariants {
+        cls = contractClauses(arena, &emptyExtra, inv.invariantNode);
+        if !cls.ok { return Result::Err { error: String::fromStr("native interface: invalid invariant block in proof closure") }; };
+        invClauses.insert(clone(inv.structName), cls.items);
+        invEnvs.insert(clone(inv.structName), proofEnvBindingsToEntries(&inv.env));
+    };
+    tt = emptyTypeTable();
+    tt.modelElems.insert(String::fromStr("std$core$types$List"), [word(String::fromStr("int"))]);
+    tt = addBoundaryStructsToTypeTable(tt, &sel.structs);
+    return Result::Ok {
+        value: ProgramEnv {
+            baseArena: clone(*arena),
+            functions: ft,
+            functionNames: fnNames,
+            callGraph: HashMap::new(),
+            rules: rules,
+            sharedData: [],
+            readers: readers,
+            inputReaders: inputReaders,
+            mutRefParamFns: HashSet::new(),
+            storage: noStorage(),
+            table: tt,
+            invariants: invClauses,
+            invariantEnvs: invEnvs,
+            checkToImpl: HashMap::new(),
+            stubBlankets: HashMap::new(),
+            genericStructParams: HashMap::new(),
+            instanceTargets: HashMap::new(),
+            ghostFns: ghostFns
+        }
+    };
+};
+
+fn extractTermMeasureExprId(arena: &List<AstNode>, termNode: Int) -> Result<Int, String> ~ {
+    if termNode < 0 { return Result::Ok { value: 0 - 1 }; };
+    if termNode >= size(arena) {
+        return Result::Err { error: String::fromStr("native interface: termination node out of range") };
+    };
+    nd = get(arena, termNode);
+    if !(nd is AstNode::Statement) || !((nd as AstNode::Statement).value is AstStatement::While) {
+        return Result::Err { error: String::fromStr("native interface: unexpected termination wrapper node") };
+    };
+    optId = ((nd as AstNode::Statement).value as AstStatement::While).t;
+    if optId < 0 || optId >= size(arena) || !(get(arena, optId) is AstNode::OptTermination) {
+        return Result::Err { error: String::fromStr("native interface: invalid termination wrapper node") };
+    };
+    optV = (get(arena, optId) as AstNode::OptTermination).value;
+    if optV is AstOptTermination::NoTermination { return Result::Ok { value: 0 - 1 }; };
+    tId = (optV as AstOptTermination::SomeTermination).t;
+    if tId < 0 || tId >= size(arena) || !(get(arena, tId) is AstNode::Termination) {
+        return Result::Err { error: String::fromStr("native interface: invalid termination payload node") };
+    };
+    tv = (get(arena, tId) as AstNode::Termination).value;
+    if tv is AstTermination::MayDiverge { return Result::Ok { value: 0 - 1 }; };
+    if tv is AstTermination::Counting { return Result::Ok { value: (tv as AstTermination::Counting).e }; };
+    if tv is AstTermination::Parts { return Result::Ok { value: (tv as AstTermination::Parts).e }; };
+    if tv is AstTermination::Shrinks { return Result::Ok { value: (tv as AstTermination::Shrinks).e }; };
+    return Result::Err { error: String::fromStr("native interface: unsupported termination mode") };
+};
+
+fn checkTermExprEncoding(
+    penv: &ProgramEnv,
+    arena: &List<AstNode>,
+    termNode: Int,
+    entryOwn: &List<EnvEntry>,
+    nParams: Int
+) -> Result<(), String> ~ {
+    eRes = extractTermMeasureExprId(arena, termNode);
+    if eRes is Result::Err { return Result::Err { error: (eRes as Result::Err).error }; };
+    exprId = (eRes as Result::Ok).value;
+    if exprId < 0 { return Result::Ok { value: () }; };
+    se = ownSplitEnv(clone(*entryOwn));
+    ev = exprOperand(penv, &se, exprId, [], emptyBuildWithLocals(2 *| nParams +| 1));
+    if !ev.ok { return nativeAbiErr("termination measure encoding failed"); };
+    return Result::Ok { value: () };
+};
+
+fn checkNativeRoleContractEncodingWithEnv(
+    penv: &ProgramEnv,
     arena: &List<AstNode>,
     params: &List<SelectedParam>,
+    envBindings: &List<ProofEnvBinding>,
     requiresNode: Int,
     ensuresNode: Int,
+    terminationNode: Int,
     expectedReqDefs: &List<String>,
-    expectedEnsDefs: &List<String>
+    expectedEnsDefs: &List<String>,
+    isProvider: Bool
 ) -> Result<(), String> ~ {
     n = size(params);
-    let emptyRules: HashMap<String, ProofRule> = HashMap::new();
-    penv = ruleProgramEnv(clone(*arena), emptyRules);
     let entryOwn: List<EnvEntry> = [];
     for i in 0..n {
         p = get(params, i);
-        entryOwn.push(EnvEntry { name: clone(p.name), value: [word(String::fromStr("copy")), intToken(1 + i)] });
+        entryOwn.push(EnvEntry { name: clone(p.name), value: [word(String::fromStr("copy")), intToken(1 +| i)] });
     };
-    initState = emptyBuildWithLocals(2 * n + 1);
+    entryOwn = appendProofEnvEntries(entryOwn, envBindings);
+    if isProvider {
+        tmRes = checkTermExprEncoding(penv, arena, terminationNode, &entryOwn, n);
+        if tmRes is Result::Err { return tmRes; };
+    };
+    initState = emptyBuildWithLocals(2 *| n +| 1);
     init = RuleState { ok: true, extra: [], steps: [], state: initState, env: ownSplitEnv(entryOwn), nextLocal: 0 };
-    req = functionRequiresContractWithDefs(&penv, requiresNode, init);
+    req = if isProvider {
+        functionRequiresContractWithDefs(penv, requiresNode, init)
+    } else {
+        functionContractWithDefs(penv, requiresNode, false, init)
+    };
     reqRs = req.ruleState;
     reqDefs = req.defs;
-    if !reqRs.ok { return nativeAbiErr("provider requires encoding failed"); };
-    if !nativeHasAllDefs(&reqDefs, expectedReqDefs) || !nativeHasAllExports(&reqRs.state.exports, expectedReqDefs) {
-        return nativeAbiErr("provider requires missing exported definition");
+    if !reqRs.ok {
+        return nativeAbiErr(if isProvider { "provider requires encoding failed" } else { "caller requires encoding failed" });
+    };
+    if !nativeHasAllDefs(&reqDefs, expectedReqDefs) || (isProvider && !nativeHasAllExports(&reqRs.state.exports, expectedReqDefs)) {
+        return nativeAbiErr(if isProvider { "provider requires missing exported definition" } else { "caller requires missing exported definition" });
     };
 
     let retOwn: List<EnvEntry> = [];
     for i in 0..n {
         p = get(params, i);
-        loc = if p.mode is NativeMode::Update { n + 1 + i } else { 1 + i };
+        loc = if p.mode is NativeMode::Update { n +| 1 +| i } else { 1 +| i };
         retOwn.push(EnvEntry { name: clone(p.name), value: [word(String::fromStr("copy")), intToken(loc)] });
     };
+    retOwn = appendProofEnvEntries(retOwn, envBindings);
     retEnv = ownSplitEnv(retOwn);
     for i in 0..n {
         p = get(params, i);
-        if p.mode is NativeMode::Update {
-            retEnv = bindSplitOldLocal(retEnv, clone(p.name), 1 + i);
-        };
+        if p.mode is NativeMode::Update { retEnv = bindSplitOldLocal(retEnv, clone(p.name), 1 +| i); };
     };
     retEnv = bindSplitLocal(retEnv, String::fromStr("return"), 0);
-    retEnv = applyEntryContractDefs(&penv, retEnv, &reqDefs);
+    if isProvider { retEnv = applyEntryContractDefs(penv, retEnv, &reqDefs); };
 
-    ensInit = RuleState {
-        ok: true,
-        extra: reqRs.extra,
-        steps: reqRs.steps,
-        state: reqRs.state,
-        env: retEnv,
-        nextLocal: 0,
+    ensInit = RuleState { ok: true, extra: reqRs.extra, steps: reqRs.steps, state: reqRs.state, env: retEnv, nextLocal: 0 };
+    ens = if isProvider {
+        functionContractWithDefs(penv, ensuresNode, false, ensInit)
+    } else {
+        calleeEnsuresContractWithDefs(penv, &reqDefs, ensuresNode, ensInit)
     };
-    ens = functionContractWithDefs(&penv, ensuresNode, false, ensInit);
     ensRs = ens.ruleState;
     ensDefs = ens.defs;
-    if !ensRs.ok { return nativeAbiErr("provider ensures encoding failed"); };
-    finalState = exportContractDefs(ensRs.state, &ensDefs);
+    if !ensRs.ok {
+        return nativeAbiErr(if isProvider { "provider ensures encoding failed" } else { "caller ensures encoding failed" });
+    };
+    finalState = if isProvider {
+        exportContractDefs(ensRs.state, &ensDefs)
+    } else {
+        exportContractDefs(exportContractDefs(ensRs.state, &reqDefs), &ensDefs)
+    };
     if !nativeHasAllDefs(&ensDefs, expectedEnsDefs) || !nativeHasAllExports(&finalState.exports, expectedReqDefs) || !nativeHasAllExports(&finalState.exports, expectedEnsDefs) {
-        return nativeAbiErr("provider ensures missing exported definition");
+        return nativeAbiErr(if isProvider { "provider ensures missing exported definition" } else { "caller ensures missing exported definition" });
     };
     return Result::Ok { value: () };
 };
 
-fn checkNativeCallerContractEncoding(
+fn checkNativeProviderContractEncodingWithEnv(
+    penv: &ProgramEnv,
     arena: &List<AstNode>,
     params: &List<SelectedParam>,
+    envBindings: &List<ProofEnvBinding>,
+    requiresNode: Int,
+    ensuresNode: Int,
+    terminationNode: Int,
+    expectedReqDefs: &List<String>,
+    expectedEnsDefs: &List<String>
+) -> Result<(), String> ~ {
+    return checkNativeRoleContractEncodingWithEnv(penv, arena, params, envBindings, requiresNode, ensuresNode, terminationNode, expectedReqDefs, expectedEnsDefs, true);
+};
+
+fn checkNativeCallerContractEncodingWithEnv(
+    penv: &ProgramEnv,
+    params: &List<SelectedParam>,
+    envBindings: &List<ProofEnvBinding>,
     requiresNode: Int,
     ensuresNode: Int,
     expectedReqDefs: &List<String>,
     expectedEnsDefs: &List<String>
 ) -> Result<(), String> ~ {
-    n = size(params);
-    let emptyRules: HashMap<String, ProofRule> = HashMap::new();
-    penv = ruleProgramEnv(clone(*arena), emptyRules);
-    let entryOwn: List<EnvEntry> = [];
-    for i in 0..n {
-        p = get(params, i);
-        entryOwn.push(EnvEntry { name: clone(p.name), value: [word(String::fromStr("copy")), intToken(1 + i)] });
-    };
-    initState = emptyBuildWithLocals(2 * n + 1);
-    init = RuleState { ok: true, extra: [], steps: [], state: initState, env: ownSplitEnv(entryOwn), nextLocal: 0 };
-    req = functionContractWithDefs(&penv, requiresNode, false, init);
-    reqRs = req.ruleState;
-    reqDefs = req.defs;
-    if !reqRs.ok { return nativeAbiErr("caller requires encoding failed"); };
-    if !nativeHasAllDefs(&reqDefs, expectedReqDefs) {
-        return nativeAbiErr("caller requires missing exported definition");
-    };
-
-    let postOwn: List<EnvEntry> = [];
-    for i in 0..n {
-        p = get(params, i);
-        loc = if p.mode is NativeMode::Update { n + 1 + i } else { 1 + i };
-        postOwn.push(EnvEntry { name: clone(p.name), value: [word(String::fromStr("copy")), intToken(loc)] });
-    };
-    postEnv = ownSplitEnv(postOwn);
-    for i in 0..n {
-        p = get(params, i);
-        if p.mode is NativeMode::Update {
-            postEnv = bindSplitOldLocal(postEnv, clone(p.name), 1 + i);
-        };
-    };
-    postEnv = bindSplitLocal(postEnv, String::fromStr("return"), 0);
-
-    ensInit = RuleState {
-        ok: true,
-        extra: reqRs.extra,
-        steps: reqRs.steps,
-        state: reqRs.state,
-        env: postEnv,
-        nextLocal: 0,
-    };
-    ens = calleeEnsuresContractWithDefs(&penv, &reqDefs, ensuresNode, ensInit);
-    ensRs = ens.ruleState;
-    ensDefs = ens.defs;
-    if !ensRs.ok { return nativeAbiErr("caller ensures encoding failed"); };
-    finalState = exportContractDefs(ensRs.state, &reqDefs);
-    finalState = exportContractDefs(finalState, &ensDefs);
-    if !nativeHasAllDefs(&ensDefs, expectedEnsDefs) || !nativeHasAllExports(&finalState.exports, expectedReqDefs) || !nativeHasAllExports(&finalState.exports, expectedEnsDefs) {
-        return nativeAbiErr("caller ensures missing exported definition");
-    };
-    return Result::Ok { value: () };
-};
-
-fn checkNativeContractEncodingWithExpected(
-    arena: &List<AstNode>,
-    params: &List<SelectedParam>,
-    requiresNode: Int,
-    ensuresNode: Int,
-    expectedReqDefs: &List<String>,
-    expectedEnsDefs: &List<String>
-) -> Result<(), String> ~ {
-    prov = checkNativeProviderContractEncoding(arena, params, requiresNode, ensuresNode, expectedReqDefs, expectedEnsDefs);
-    if prov is Result::Err { return prov; };
-    return checkNativeCallerContractEncoding(arena, params, requiresNode, ensuresNode, expectedReqDefs, expectedEnsDefs);
+    let emptyA: List<AstNode> = [];
+    return checkNativeRoleContractEncodingWithEnv(penv, &emptyA, params, envBindings, requiresNode, ensuresNode, 0 - 1, expectedReqDefs, expectedEnsDefs, false);
 };
 
 fn collectBlockDefNames(arena: &List<AstNode>, blockNode: Int, out: &mut List<String>) -> Bool writes(out) ~ {
@@ -216,6 +318,123 @@ fn collectBlockDefNames(arena: &List<AstNode>, blockNode: Int, out: &mut List<St
     return false;
 };
 
+fn checkSelectedClosureEncoding(arena: &List<AstNode>, sel: &SelectedBinding, penv: &ProgramEnv) -> Result<(), String> ~ {
+    err = String::new();
+    for h in &sel.closure.helpers {
+        if size(&err.bytes) = 0 {
+            let hReqDefs: List<String> = [];
+            let hEnsDefs: List<String> = [];
+            if !collectBlockDefNames(arena, h.requiresNode, &mut hReqDefs) { err = String::fromStr("native interface: invalid helper requires clause node"); }
+            else if !collectBlockDefNames(arena, h.ensuresNode, &mut hEnsDefs) { err = String::fromStr("native interface: invalid helper ensures clause node"); }
+            else {
+                hp = checkNativeProviderContractEncodingWithEnv(penv, arena, &h.params, &h.env, h.requiresNode, h.ensuresNode, h.terminationNode, &hReqDefs, &hEnsDefs);
+                if hp is Result::Err { err = (hp as Result::Err).error; }
+                else {
+                    hc = checkNativeCallerContractEncodingWithEnv(penv, &h.params, &h.env, h.requiresNode, h.ensuresNode, &hReqDefs, &hEnsDefs);
+                    if hc is Result::Err { err = (hc as Result::Err).error; };
+                };
+            };
+        };
+    };
+    let emptyExtra: List<AstNode> = [];
+    for inv in &sel.closure.invariants {
+        if size(&err.bytes) = 0 {
+            si = findBoundaryStruct(&sel.structs, &inv.structName);
+            if si < 0 || si >= size(&sel.structs) { err = String::fromStr("native interface: proof closure invariant names unknown boundary struct"); }
+            else {
+                st = &get(sel.structs, si);
+                nF = size(&(*st).fields);
+                let fieldOwn: List<EnvEntry> = [];
+                for fi in 0..nF {
+                    fld = &get((*st).fields, fi);
+                    fieldOwn.push(EnvEntry { name: clone((*fld).name), value: [word(String::fromStr("copy")), intToken(fi)] });
+                };
+                invCls = contractClauses(arena, &emptyExtra, inv.invariantNode);
+                if !invCls.ok { err = String::fromStr("native interface: invalid proof closure invariant block"); }
+                else {
+                    invEnv = invariantSplitEnvFor(penv, &inv.structName, fieldOwn);
+                    rsAssm = contractSteps(penv, true, &invCls.items, RuleState { ok: true, extra: [], steps: [], state: emptyBuildWithLocals(nF +| 1), env: clone(invEnv), nextLocal: 0 });
+                    if !rsAssm.ok { err = String::fromStr("native interface: proof closure invariant assume encoding failed"); }
+                    else {
+                        rsChk = contractSteps(penv, false, &invCls.items, RuleState { ok: true, extra: [], steps: [], state: emptyBuildWithLocals(nF +| 1), env: invEnv, nextLocal: 0 });
+                        if !rsChk.ok { err = String::fromStr("native interface: proof closure invariant check encoding failed"); };
+                    };
+                };
+            };
+        };
+    };
+    if size(&err.bytes) = 0 {
+        ruleEnv = ruleProgramEnv(clone(penv.baseArena), clone(penv.rules));
+        for r in &sel.closure.rules {
+            if size(&err.bytes) = 0 && r.hasBody {
+                rIdx = ruleEnv.rules.lookupIndex(&r.name);
+                if rIdx < 0 { err = String::fromStr("native interface: missing proof rule in rule environment"); }
+                else {
+                    renc = encodeRuleWire(&ruleEnv, [], ruleEnv.rules.valueRefAt(rIdx), false);
+                    if !renc.ok { err = String::fromStr("native interface: proof closure rule body encoding failed"); };
+                };
+            };
+        };
+    };
+    if size(&err.bytes) > 0 { return Result::Err { error: err }; };
+    return Result::Ok { value: () };
+};
+
+fn checkSelectedContractEncodingWithExpected(
+    arena: &List<AstNode>,
+    sel: &SelectedBinding,
+    expectedReqDefs: &List<String>,
+    expectedEnsDefs: &List<String>
+) -> Result<(), String> ~ {
+    penvRes = buildSelectedClosureProgramEnv(arena, sel);
+    if penvRes is Result::Err { return Result::Err { error: (penvRes as Result::Err).error }; };
+    penv = (penvRes as Result::Ok).value;
+    prov = checkNativeProviderContractEncodingWithEnv(&penv, arena, &sel.params, &sel.closure.exportEnv, sel.requiresNode, sel.ensuresNode, sel.terminationNode, expectedReqDefs, expectedEnsDefs);
+    if prov is Result::Err { return prov; };
+    cal = checkNativeCallerContractEncodingWithEnv(&penv, &sel.params, &sel.closure.exportEnv, sel.requiresNode, sel.ensuresNode, expectedReqDefs, expectedEnsDefs);
+    if cal is Result::Err { return cal; };
+    return checkSelectedClosureEncoding(arena, sel, &penv);
+};
+
+fn checkNativeProviderContractEncoding(
+    arena: &List<AstNode>,
+    params: &List<SelectedParam>,
+    requiresNode: Int,
+    ensuresNode: Int,
+    expectedReqDefs: &List<String>,
+    expectedEnsDefs: &List<String>
+) -> Result<(), String> ~ {
+    let emptyRules: HashMap<String, ProofRule> = HashMap::new();
+    penv = ruleProgramEnv(clone(*arena), emptyRules);
+    return checkNativeProviderContractEncodingWithEnv(&penv, arena, params, [], requiresNode, ensuresNode, 0 - 1, expectedReqDefs, expectedEnsDefs);
+};
+
+fn checkNativeCallerContractEncoding(
+    arena: &List<AstNode>,
+    params: &List<SelectedParam>,
+    requiresNode: Int,
+    ensuresNode: Int,
+    expectedReqDefs: &List<String>,
+    expectedEnsDefs: &List<String>
+) -> Result<(), String> ~ {
+    let emptyRules: HashMap<String, ProofRule> = HashMap::new();
+    penv = ruleProgramEnv(clone(*arena), emptyRules);
+    return checkNativeCallerContractEncodingWithEnv(&penv, params, [], requiresNode, ensuresNode, expectedReqDefs, expectedEnsDefs);
+};
+
+fn checkNativeContractEncodingWithExpected(
+    arena: &List<AstNode>,
+    params: &List<SelectedParam>,
+    requiresNode: Int,
+    ensuresNode: Int,
+    expectedReqDefs: &List<String>,
+    expectedEnsDefs: &List<String>
+) -> Result<(), String> ~ {
+    prov = checkNativeProviderContractEncoding(arena, params, requiresNode, ensuresNode, expectedReqDefs, expectedEnsDefs);
+    if prov is Result::Err { return prov; };
+    return checkNativeCallerContractEncoding(arena, params, requiresNode, ensuresNode, expectedReqDefs, expectedEnsDefs);
+};
+
 fn checkSelectedContractEncoding(arena: &List<AstNode>, sel: &SelectedBinding) -> Result<(), String> ~ {
     let reqDefs: List<String> = [];
     let ensDefs: List<String> = [];
@@ -225,5 +444,5 @@ fn checkSelectedContractEncoding(arena: &List<AstNode>, sel: &SelectedBinding) -
     if !collectBlockDefNames(arena, sel.ensuresNode, &mut ensDefs) {
         return nativeAbiErr("invalid ensures clause node");
     };
-    return checkNativeContractEncodingWithExpected(arena, &sel.params, sel.requiresNode, sel.ensuresNode, &reqDefs, &ensDefs);
+    return checkSelectedContractEncodingWithExpected(arena, sel, &reqDefs, &ensDefs);
 };

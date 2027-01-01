@@ -12,7 +12,7 @@ import std::set::set { HashSet };
 import data::arena::arena { remapNode };
 import data::defs::defs { DefEntry, DefKind };
 import data::meta::meta { FnKind };
-import mir::abi::selected { SelectedBinding, SelectedImport };
+import mir::abi::selected { SelectedBinding, SelectedImport, emptyProofClosure };
 import mir::full::full { FullProgram, fnIndex };
 import mir::full::handoff { E0DirectUnit };
 import mir::full::read { noFull };
@@ -34,12 +34,12 @@ import compiler::handoff {
 import compiler::nativeabi::interfaces {
     ImportExpectation,
     NativeInterface,
-    NativeProjectionUnit,
+    NativeProjectionContext,
     ProjectedHeaderOut,
     ProjectedInterface,
     computeUnitGraphReaders,
-    makeNativeProjectionUnit,
-    projectNativeInterfaceHeaderBoxed,
+    makeNativeProjectionContext,
+    projectNativeInterfaceHeaderInContext,
     toSelectedBinding,
     trailerHas
 };
@@ -369,6 +369,7 @@ fn libBuildElaborateAndProject(
     let emptySel: List<SelectedImport> = [];
     worldReaders = computeUnitGraphReaders(&parsed.units, &emptySel, true);
     inputReaders = computeUnitGraphReaders(&parsed.units, &emptySel, false);
+    projCtx = makeNativeProjectionContext(clone(parsed.units), worldReaders, inputReaders);
     let projected: List<ProjectedInterface> = [];
     let exportSyms: List<String> = [];
     let expectedSymSet: HashSet<String> = HashSet::new();
@@ -376,18 +377,19 @@ fn libBuildElaborateAndProject(
     for decl in &resolvedDecls {
         sym = nativeExportSymbol(decl);
         foundUnit = false;
-        for u in &parsed.units {
-            if !foundUnit && u.pkg = cfg.pkgName && trailerHas(&u.program, "declared", decl) && fnIndex(&u.program.functions, decl) >= 0 {
+        for ui in 0..size(&projCtx.allUnits) {
+            u = &get(projCtx.allUnits, ui);
+            if !foundUnit && (*u).pkg = cfg.pkgName && trailerHas(&(*u).program, "declared", decl) && fnIndex(&(*u).program.functions, decl) >= 0 {
                 foundUnit = true;
-                nUnit = makeNativeProjectionUnit(clone(u), clone(worldReaders), clone(inputReaders));
-                hdrRes = projectNativeInterfaceHeaderBoxed(&nUnit, decl, &sym, runtimeSha);
+                hdrRes = projectNativeInterfaceHeaderInContext(&projCtx, ui, decl, &sym, runtimeSha);
                 if hdrRes is Result::Err { return Result::Err { error: (hdrRes as Result::Err).error }; };
                 ProjectedHeaderOut {
                     checked: checked,
                     srcArena: srcArena,
                     srcParams: srcParams,
                     srcInsNode: srcInsNode,
-                    srcOutsNode: srcOutsNode
+                    srcOutsNode: srcOutsNode,
+                    srcTermNode: srcTermNode
                 } = Box::unbox((hdrRes as Result::Ok).value);
                 sb = toSelectedBinding(&checked);
                 arena = clone(checked.arena);
@@ -408,9 +410,10 @@ fn libBuildElaborateAndProject(
                     bindings: [],
                     requiresNode: base +| srcInsNode,
                     ensuresNode: base +| srcOutsNode,
-                    terminationNode: 0 - 1,
+                    terminationNode: if srcTermNode >= 0 { base +| srcTermNode } else { 0 - 1 },
                     readsWorld: false,
-                    readsInput: false
+                    readsInput: false,
+                    closure: emptyProofClosure()
                 };
                 vProg = noFull();
                 vProg.arena = arena;
@@ -476,7 +479,8 @@ fn libBuildLinkUnits(
     pkgName: &String,
     hasStd: Bool,
     units: &List<ElaboratedUnit>,
-    resolvedDecls: &List<String>
+    resolvedDecls: &List<String>,
+    projected: &List<ProjectedInterface>
 ) -> Result<Box<LinkOut>, String> ~ {
     let workUnits: List<ElaboratedUnit> = clone(*units);
     finAll = if size(&workUnits) < 4 {
@@ -504,6 +508,11 @@ fn libBuildLinkUnits(
     let seenLinkRoots: HashSet<String> = HashSet::new();
     for rd in resolvedDecls {
         if seenLinkRoots.insert(clone(rd)) { linkRoots.push(clone(rd)); };
+    };
+    for pi in projected {
+        for h in &pi.checked.closure.helpers {
+            if seenLinkRoots.insert(clone(h.declaration)) { linkRoots.push(clone(h.declaration)); };
+        };
     };
     for u in units {
         if u.pkg = *pkgName {
@@ -534,7 +543,7 @@ fn libBuildValidateProgram(
     pkgName: &String,
     elab: &LibBuildElabOut
 ) -> Result<Box<LibBuildValidatedOut>, String> ~ {
-    linkRes = libBuildLinkUnits(e0, pkgName, elab.hasStd, &elab.units, &elab.resolvedDecls);
+    linkRes = libBuildLinkUnits(e0, pkgName, elab.hasStd, &elab.units, &elab.resolvedDecls, &elab.projected);
     if linkRes is Result::Err { return Result::Err { error: (linkRes as Result::Err).error }; };
     LinkOut {
         ok: dLkOk,

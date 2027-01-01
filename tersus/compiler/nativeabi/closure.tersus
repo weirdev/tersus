@@ -1,0 +1,429 @@
+// Private proof-closure extraction helpers for Phase 1 D4b.3.
+// Keeps declaring-environment extraction, helper body hashing, and rule/invariant lookup
+// compact by reusing compactArenaRoots + pushNode + ContractErr.
+import std::core::types { Result };
+import std::map::map { HashMap };
+import std::set::set { HashSet };
+
+import data::arena::arena { compactArenaRoots };
+import data::ast::ast {
+    AstEntries,
+    AstEntry,
+    AstNode,
+    AstStatement,
+    AstStatements,
+    pushNode
+};
+import data::codec::codec { GenericArg, Token, Type };
+import mir::abi::nativecalls { BoundaryStruct, findBoundaryStruct };
+import mir::abi::selected { ProofEnvBinding };
+import mir::full::full { FullFunction };
+import mir::full::records { EnvEntry, envEnd, envEntries, envStart };
+import mir::full::tokens { integerAt, textAt, wordIs };
+
+import compiler::handoff { ElaboratedUnit };
+import compiler::nativeabi::contract { ContractErr, ceFail, ceFailStr, ceStrictName };
+import compiler::nativeabi::obligations { appendFnCanonicalRows };
+import compiler::nativeabi::records { atom, integer };
+import compiler::os { sha256String };
+
+fn unitKeyOf(u: &ElaboratedUnit) -> String ~ {
+    if (*u).hasSub && size(&(*u).sub.bytes) > 0 {
+        out = clone((*u).pkg);
+        d0 = out.pushStrView("::");
+        d1 = out.pushStr(&(*u).sub);
+        return out;
+    };
+    return clone((*u).pkg);
+};
+
+struct DeclaringEnv {
+    pub exact: HashMap<String, String>,
+    pub exactAmbig: HashSet<String>,
+    pub suffix: HashMap<String, String>,
+    pub suffixAmbig: HashSet<String>
+};
+
+fn sourceSuffixOfDecl(s: &String) -> String ~ {
+    n = size(&s.bytes);
+    last = 0 - 1;
+    for i in 0..n {
+        if toInt(get(&s.bytes, i)) = 36 { last = i; };
+    };
+    if last >= 0 && last + 1 < n { return s.sub(last + 1, n).toString(); };
+    return clone(*s);
+};
+
+fn recordFnEnvEntry(
+    e: &EnvEntry,
+    exact: &mut HashMap<String, String>,
+    exactAmbig: &mut HashSet<String>
+) -> Int writes(exact, exactAmbig) ~ {
+    if size(&e.value) >= 3 && wordIs(&e.value, 0, "const") && wordIs(&e.value, 1, "fn") {
+        tgt = textAt(&e.value, 2);
+        idx = exact.lookupIndex(&e.name);
+        if idx >= 0 {
+            if *exact.valueRefAt(idx) != tgt { exactAmbig.insert(clone(e.name)); };
+        } else {
+            exact.insert(clone(e.name), tgt);
+        };
+    };
+    return 0;
+};
+
+fn finalizeDeclaringEnv(exact: HashMap<String, String>, exactAmbig: HashSet<String>) -> DeclaringEnv ~ {
+    let suffix: HashMap<String, String> = HashMap::new();
+    let suffixAmbig: HashSet<String> = HashSet::new();
+    let ks = exact.keys();
+    for k in &ks {
+        isAngle = size(&k.bytes) > 0 && toInt(get(&k.bytes, 0)) = 60;
+        if !exactAmbig.contains(k) && !isAngle {
+            idx = exact.lookupIndex(k);
+            if idx >= 0 {
+                tgt = clone(*exact.valueRefAt(idx));
+                suf = sourceSuffixOfDecl(k);
+                if size(&suf.bytes) > 0 {
+                    sIdx = suffix.lookupIndex(&suf);
+                    if sIdx >= 0 {
+                        if *suffix.valueRefAt(sIdx) != tgt { suffixAmbig.insert(suf); };
+                    } else {
+                        suffix.insert(suf, tgt);
+                    };
+                };
+            };
+        };
+    };
+    return DeclaringEnv { exact: exact, exactAmbig: exactAmbig, suffix: suffix, suffixAmbig: suffixAmbig };
+};
+
+fn extractSharedRowDeclaringEnv(shared: &List<List<Token>>, envRow: &List<Token>) -> DeclaringEnv ~ {
+    let exact: HashMap<String, String> = HashMap::new();
+    let exactAmbig: HashSet<String> = HashSet::new();
+    let ownShadow: HashSet<String> = HashSet::new();
+    st = envStart(envRow);
+    if st >= 0 && st <= size(envRow) {
+        for e in envEntries(envRow, st) {
+            ownShadow.insert(clone(e.name));
+            d0 = recordFnEnvEntry(&e, &mut exact, &mut exactAmbig);
+        };
+        if size(envRow) > st && !wordIs(envRow, st, "none") {
+            sid = integerAt(envRow, st).unwrapOr(-1);
+            if sid >= 0 && sid < size(shared) {
+                for e in envEntries(&get(*shared, sid), 0) {
+                    if !ownShadow.contains(&e.name) {
+                        d1 = recordFnEnvEntry(&e, &mut exact, &mut exactAmbig);
+                    };
+                };
+            };
+        };
+    };
+    return finalizeDeclaringEnv(exact, exactAmbig);
+};
+
+fn extractFnDeclaringEnv(u: &ElaboratedUnit, envRow: &List<Token>) -> DeclaringEnv ~ {
+    return extractSharedRowDeclaringEnv(&(*u).program.shared, envRow);
+};
+
+fn extractUnitDeclaringEnv(u: &ElaboratedUnit) -> DeclaringEnv ~ {
+    let exact: HashMap<String, String> = HashMap::new();
+    let exactAmbig: HashSet<String> = HashSet::new();
+    for sRow in &(*u).program.shared {
+        for e in envEntries(sRow, 0) {
+            d0 = recordFnEnvEntry(&e, &mut exact, &mut exactAmbig);
+        };
+    };
+    for f in &(*u).program.functions {
+        st = envStart(&f.env);
+        if st <= size(&f.env) {
+            for e in envEntries(&f.env, st) {
+                d1 = recordFnEnvEntry(&e, &mut exact, &mut exactAmbig);
+            };
+        };
+    };
+    return finalizeDeclaringEnv(exact, exactAmbig);
+};
+
+fn isSurfaceProofBuiltin(name: &String) -> Bool ~ {
+    return name.eqStr("size") || name.eqStr("toInt") || name.eqStr("toByte") || name.eqStr("get");
+};
+
+fn resolveProofNameInDeclaringEnvSt(
+    st: &mut ContractErr,
+    env: &DeclaringEnv,
+    name: &String,
+    hasOut: &mut Bool,
+    out: &mut String
+) -> Int writes(st, hasOut, out) ~ {
+    *hasOut = false;
+    if !(*st).ok { return 0; };
+    if env.exactAmbig.contains(name) {
+        return ceFailStr(st, "native interface: ambiguous proof helper reference: ".concatString(name));
+    };
+    eIdx = env.exact.lookupIndex(name);
+    if eIdx >= 0 {
+        *hasOut = true;
+        *out = clone(*env.exact.valueRefAt(eIdx));
+        return 0;
+    };
+    if isSurfaceProofBuiltin(name) { return 0; };
+    if !name.contains("$") && !name.contains("::") {
+        if env.suffixAmbig.contains(name) {
+            return ceFailStr(st, "native interface: ambiguous proof helper reference: ".concatString(name));
+        };
+        sIdx = env.suffix.lookupIndex(name);
+        if sIdx >= 0 {
+            *hasOut = true;
+            *out = clone(*env.suffix.valueRefAt(sIdx));
+            return 0;
+        };
+    };
+    return ceFailStr(st, "native interface: unresolved proof helper reference: ".concatString(name));
+};
+
+fn sortProofEnvBindings(xs: List<ProofEnvBinding>) -> List<ProofEnvBinding> ~ {
+    let byName: HashMap<String, String> = HashMap::new();
+    let names: List<String> = [];
+    for b in &xs {
+        if !byName.contains(&b.name) {
+            byName.insert(clone(b.name), clone(b.target));
+            names.push(clone(b.name));
+        };
+    };
+    dS = sortStringsInPlace(&mut names);
+    let out: List<ProofEnvBinding> = List::withCapacity(size(&names));
+    for nm in &names {
+        idx = byName.lookupIndex(nm);
+        if idx >= 0 {
+            out.push(ProofEnvBinding { name: clone(nm), target: clone(*byName.valueRefAt(idx)) });
+        };
+    };
+    return out;
+};
+
+fn hashHelperArenaAndEnv(nodes: &List<AstNode>, declEnv: &DeclaringEnv, out: &mut String) -> Int writes(out) ~ {
+    let refNames: List<String> = [];
+    let seenNames: HashSet<String> = HashSet::new();
+    integer(out, size(nodes));
+    for ni in 0..size(nodes) {
+        nd = &get(*nodes, ni);
+        nb = String::new();
+        dPn = pushNode(&mut nb, nd);
+        atom(out, nb.asStr());
+        if (*nd) is AstNode::Name {
+            nSt = ContractErr { ok: true, error: String::new() };
+            nm = ceStrictName(&mut nSt, nodes, ni);
+            if nSt.ok && size(&nm.bytes) > 0 && seenNames.insert(clone(nm)) { refNames.push(nm); };
+        };
+    };
+    dSortN = sortStringsInPlace(&mut refNames);
+    atom(out, "eff-env");
+    for nm in &refNames {
+        if declEnv.exactAmbig.contains(nm) {
+            atom(out, nm.asStr()); atom(out, "<ambig>");
+        } else {
+            eIdx = declEnv.exact.lookupIndex(nm);
+            if eIdx >= 0 {
+                atom(out, nm.asStr()); atom(out, (*declEnv.exact.valueRefAt(eIdx)).asStr());
+            } else if !isSurfaceProofBuiltin(nm) && !nm.contains("$") && !nm.contains("::") {
+                if declEnv.suffixAmbig.contains(nm) {
+                    atom(out, nm.asStr()); atom(out, "<ambig>");
+                } else {
+                    sIdx = declEnv.suffix.lookupIndex(nm);
+                    if sIdx >= 0 { atom(out, nm.asStr()); atom(out, (*declEnv.suffix.valueRefAt(sIdx)).asStr()); };
+                };
+            };
+        };
+    };
+    return 0;
+};
+
+fn helperBodyDigestSt(
+    st: &mut ContractErr,
+    hf: &FullFunction,
+    arena: &List<AstNode>,
+    shared: &List<List<Token>>
+) -> String writes(st) ~ {
+    if !(*st).ok { return String::new(); };
+    declEnv = extractSharedRowDeclaringEnv(shared, &(*hf).env);
+    let out = String { bytes: List::withCapacity(1024) };
+    atom(&mut out, "tersus-helper-body-v3");
+    nodes = appendFnCanonicalRows(hf, arena, true, &mut out);
+    dHae = hashHelperArenaAndEnv(&nodes, &declEnv, &mut out);
+    dig = sha256String(&out);
+    if size(&dig.bytes) != 64 {
+        dErr = ceFail(st, "could not hash private proof helper body");
+        return String::new();
+    };
+    return dig;
+};
+
+fn collectStructNamesFromTypeRec(
+    ty: &Type,
+    structs: &List<BoundaryStruct>,
+    seen: &mut HashSet<String>,
+    out: &mut List<String>,
+    depth: Int
+) -> Bool writes(seen, out) ~ {
+    if depth > 64 { return false; };
+    if (*ty) is Type::TRef { return collectStructNamesFromTypeRec(&*((*ty) as Type::TRef).inner, structs, seen, out, depth +| 1); }
+    else if (*ty) is Type::TMutRef { return collectStructNamesFromTypeRec(&*((*ty) as Type::TMutRef).inner, structs, seen, out, depth +| 1); }
+    else if (*ty) is Type::TAddr { return collectStructNamesFromTypeRec(&*((*ty) as Type::TAddr).inner, structs, seen, out, depth +| 1); }
+    else if (*ty) is Type::TBlock { return collectStructNamesFromTypeRec(&*((*ty) as Type::TBlock).inner, structs, seen, out, depth +| 1); }
+    else if (*ty) is Type::TArray { return collectStructNamesFromTypeRec(&*((*ty) as Type::TArray).elem, structs, seen, out, depth +| 1); }
+    else if (*ty) is Type::TTuple {
+        for e in &((*ty) as Type::TTuple).elems {
+            if !collectStructNamesFromTypeRec(e, structs, seen, out, depth +| 1) { return false; };
+        };
+        return true;
+    } else if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        si = findBoundaryStruct(structs, &nt.base);
+        if si >= 0 && si < size(structs) && seen.insert(clone(nt.base)) {
+            out.push(clone(nt.base));
+            bs = &get(*structs, si);
+            for f in &(*bs).fields {
+                if !collectStructNamesFromTypeRec(&f.ty, structs, seen, out, depth +| 1) { return false; };
+            };
+        };
+        for a in &nt.args {
+            if a is GenericArg::TypeArg {
+                if !collectStructNamesFromTypeRec(&(a as GenericArg::TypeArg).ty, structs, seen, out, depth +| 1) { return false; };
+            };
+        };
+    };
+    return true;
+};
+
+fn collectStructNamesFromTypeCl(ty: &Type, structs: &List<BoundaryStruct>, out: &mut List<String>, depth: Int) -> Result<(), String> writes(out) ~ {
+    let seen: HashSet<String> = HashSet::new();
+    for s in out { seen.insert(clone(s)); };
+    if !collectStructNamesFromTypeRec(ty, structs, &mut seen, out, depth) {
+        return Result::Err { error: String::fromStr("native interface: type nesting depth exceeds limit") };
+    };
+    return Result::Ok { value: () };
+};
+
+fn findLoweredRuleInUnitSt(
+    st: &mut ContractErr,
+    u: &ElaboratedUnit,
+    ruleName: &String,
+    found: &mut Bool,
+    hasBodyOut: &mut Bool,
+    stmtIdOut: &mut Int,
+    rowOut: &mut List<Token>
+) -> Int writes(st, found, hasBodyOut, stmtIdOut, rowOut) ~ {
+    *found = false;
+    if !(*st).ok { return 0; };
+    arena = &(*u).program.arena;
+    for b in &(*u).program.entry.blocks {
+        for row in &b.lines {
+            if wordIs(row, 0, "ghost") && (wordIs(row, 1, "proof") || wordIs(row, 1, "axiom")) {
+                ep = envEnd(row, 2);
+                sid = if ep >= 0 { integerAt(row, ep).unwrapOr(-1) } else { 0 - 1 };
+                if sid >= 0 && sid < size(arena) && get(*arena, sid) is AstNode::Statement {
+                    sv = (get(*arena, sid) as AstNode::Statement).value;
+                    if sv is AstStatement::ProofDef {
+                        nm = ceStrictName(st, arena, (sv as AstStatement::ProofDef).n);
+                        if !(*st).ok { return 0; };
+                        if nm = *ruleName {
+                            if *found { return ceFail(st, "duplicate private proof rule in unit"); };
+                            *found = true; *hasBodyOut = true; *stmtIdOut = sid; *rowOut = clone(row);
+                        };
+                    } else if sv is AstStatement::AxiomDef {
+                        nm = ceStrictName(st, arena, (sv as AstStatement::AxiomDef).n);
+                        if !(*st).ok { return 0; };
+                        if nm = *ruleName {
+                            if *found { return ceFail(st, "duplicate private proof rule in unit"); };
+                            *found = true; *hasBodyOut = false; *stmtIdOut = sid; *rowOut = clone(row);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    return 0;
+};
+
+fn findSourceRuleInStmtsSt(st: &mut ContractErr, nodes: &List<AstNode>, startId: Int, ruleName: &String, hasBody: Bool) -> Int writes(st) ~ {
+    if !(*st).ok || startId < 0 { return 0 - 1; };
+    id = startId;
+    let seen: HashSet<Int> = HashSet::new();
+    found = 0 - 1;
+    while id >= 0 && id < size(nodes) ~ {
+        if !seen.insert(id) { d = ceFail(st, "cyclic source rule statements list"); return 0 - 1; };
+        nd = get(nodes, id);
+        if !(nd is AstNode::Statements) { d = ceFail(st, "expected AstStatements in source rule list"); return 0 - 1; };
+        sv = (nd as AstNode::Statements).value;
+        if sv is AstStatements::End { return found; };
+        cell = sv as AstStatements::Cons;
+        if cell.head < 0 || cell.head >= size(nodes) || !(get(nodes, cell.head) is AstNode::Statement) {
+            d = ceFail(st, "invalid source rule statement node");
+            return 0 - 1;
+        };
+        stVal = (get(nodes, cell.head) as AstNode::Statement).value;
+        if hasBody && stVal is AstStatement::ProofDef {
+            nm = ceStrictName(st, nodes, (stVal as AstStatement::ProofDef).n);
+            if !(*st).ok { return 0 - 1; };
+            if nm = *ruleName {
+                if found >= 0 { d = ceFail(st, "duplicate source proof rule declaration"); return 0 - 1; };
+                found = cell.head;
+            };
+        } else if !hasBody && stVal is AstStatement::AxiomDef {
+            nm = ceStrictName(st, nodes, (stVal as AstStatement::AxiomDef).n);
+            if !(*st).ok { return 0 - 1; };
+            if nm = *ruleName {
+                if found >= 0 { d = ceFail(st, "duplicate source axiom rule declaration"); return 0 - 1; };
+                found = cell.head;
+            };
+        };
+        id = cell.tail;
+    };
+    d = ceFail(st, "unterminated source rule statements list");
+    return 0 - 1;
+};
+
+fn findSourceInvariantVsSt(st: &mut ContractErr, nodes: &List<AstNode>, invsStart: Int, structName: &String) -> Int writes(st) ~ {
+    if !(*st).ok || invsStart < 0 { return 0 - 1; };
+    id = invsStart;
+    let seen: HashSet<Int> = HashSet::new();
+    found = 0 - 1;
+    while id >= 0 && id < size(nodes) ~ {
+        if !seen.insert(id) { d = ceFail(st, "cyclic source invariants entries list"); return 0 - 1; };
+        nd = get(nodes, id);
+        if !(nd is AstNode::Entries) { d = ceFail(st, "expected AstEntries in source invariants"); return 0 - 1; };
+        ev = (nd as AstNode::Entries).value;
+        if ev is AstEntries::End { return found; };
+        cell = ev as AstEntries::Cons;
+        if cell.head < 0 || cell.head >= size(nodes) { d = ceFail(st, "source invariant entry index out of range"); return 0 - 1; };
+        item = get(nodes, cell.head);
+        if item is AstNode::Entry && (item as AstNode::Entry).value is AstEntry::InvariantEntry {
+            ie = (item as AstNode::Entry).value as AstEntry::InvariantEntry;
+            nm = ceStrictName(st, nodes, ie.n);
+            if !(*st).ok { return 0 - 1; };
+            if nm = *structName {
+                if found >= 0 { d = ceFail(st, "duplicate source InvariantEntry for boundary struct"); return 0 - 1; };
+                found = ie.vs;
+            };
+        };
+        id = cell.tail;
+    };
+    d = ceFail(st, "unterminated source invariants entries list");
+    return 0 - 1;
+};
+
+fn findLoweredInvariantBlockSt(st: &mut ContractErr, u: &ElaboratedUnit, structName: &String) -> Int writes(st) ~ {
+    if !(*st).ok { return 0 - 1; };
+    found = 0 - 1;
+    for row in &(*u).program.invariants {
+        if wordIs(&row.tokens, 0, "invariant") && size(&row.tokens) >= 3 && textAt(&row.tokens, 1) = *structName {
+            blkId = integerAt(&row.tokens, 2).unwrapOr(-1);
+            if blkId < 0 || blkId >= size(&(*u).program.arena) {
+                d = ceFail(st, "invalid lowered invariant block node");
+                return 0 - 1;
+            };
+            if found >= 0 { d = ceFail(st, "duplicate lowered invariant for boundary struct"); return 0 - 1; };
+            found = blkId;
+        };
+    };
+    return found;
+};

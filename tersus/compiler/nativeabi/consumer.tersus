@@ -38,6 +38,7 @@ import data::ast::ast {
 };
 import data::codec::codec { Lifetime, Token, Type, pushIntDigits };
 import data::defs::defs {
+    DefEntry,
     DefKind,
     canonicalModulePath,
     defFlagsPackFull,
@@ -47,7 +48,7 @@ import data::defs::defs {
 import data::reader::reader { parseAstStr, tokenizeMir };
 import mir::abi::nativecalls { BoundaryField, BoundaryStruct, LifetimeOutlives, NativeMode };
 import mir::abi::selected { SelectedImport };
-import mir::full::full { FullProgram };
+import mir::full::full { FullProgram, FullRecord };
 import mir::full::tokens { textAt, tokenLine };
 
 import compiler::capture { pushQuotedWire };
@@ -58,7 +59,15 @@ import compiler::handoff {
     ResolverPkg,
     ResolverReexport
 };
-import compiler::nativeabi::contract { strictBlockClauses, strictTerminationPayload };
+import compiler::nativeabi::closure { collectStructNamesFromTypeCl };
+import compiler::nativeabi::contract {
+    ContractErr,
+    TerminationKind,
+    ceFail,
+    ceStrictBlockClauses,
+    ceStrictTermPayloadKind,
+    strictBlockClauses
+};
 import compiler::nativeabi::interfaces { CheckedInterface, toSelectedImport };
 import compiler::nativeabi::obligations {
     AttributedAssumption, GlobalDepGen, GlobalLangItem,
@@ -182,13 +191,245 @@ struct ModuleExportRef {
 };
 impl Clone for ModuleExportRef { };
 
+fn collectPublicExportStructNames(c: &CheckedInterface, out: &mut HashSet<String>) -> Result<(), String> writes(out) ~ {
+    let names: List<String> = [];
+    for p in &c.params {
+        r = collectStructNamesFromTypeCl(&p.ty, &c.structs, &mut names, 0);
+        if r is Result::Err { return r; };
+    };
+    rRet = collectStructNamesFromTypeCl(&c.result, &c.structs, &mut names, 0);
+    if rRet is Result::Err { return rRet; };
+    for nm in &names { out.insert(clone(nm)); };
+    return Result::Ok { value: () };
+};
+
+fn emitOneNativeExportEntrySt(
+    st: &mut ContractErr,
+    pkgName: &String,
+    modMatch: &String,
+    defKindFn: Int,
+    r: &ModuleExportRef,
+    c: &CheckedInterface,
+    nextDefId: &mut Int,
+    nodes: &mut List<AstNode>,
+    fnEntryIds: &mut List<Int>,
+    templateEntryIds: &mut List<Int>,
+    defEntryIds: &mut List<Int>
+) -> Int writes(st, nextDefId, nodes, fnEntryIds, templateEntryIds, defEntryIds) ~ {
+    if !(*st).ok { return 0; };
+    reqIds = ceStrictBlockClauses(st, &(*c).arena, (*c).requiresNode);
+    ensIds = ceStrictBlockClauses(st, &(*c).arena, (*c).ensuresNode);
+    termKind = ceStrictTermPayloadKind(st, &(*c).arena, (*c).terminationNode);
+    if !(*st).ok { return 0; };
+
+    shift = spliceCheckedArena(nodes, &(*c).arena);
+    insId = emitValidationsList(nodes, &reqIds, &shift);
+    outsId = emitValidationsList(nodes, &ensIds, &shift);
+    termId = 0;
+    if termKind is TerminationKind::MayDiverge {
+        tNd = emitAstNode(nodes, AstNode::Termination { value: AstTermination::MayDiverge });
+        termId = emitAstNode(nodes, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: tNd } });
+    } else if termKind is TerminationKind::Counting {
+        eNew = intAtOr(&shift, (termKind as TerminationKind::Counting).exprId, 0 - 1);
+        tNd = emitAstNode(nodes, AstNode::Termination { value: AstTermination::Counting { e: eNew } });
+        termId = emitAstNode(nodes, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: tNd } });
+    } else if termKind is TerminationKind::Parts {
+        eNew = intAtOr(&shift, (termKind as TerminationKind::Parts).exprId, 0 - 1);
+        tNd = emitAstNode(nodes, AstNode::Termination { value: AstTermination::Parts { e: eNew } });
+        termId = emitAstNode(nodes, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: tNd } });
+    } else if termKind is TerminationKind::Shrinks {
+        eNew = intAtOr(&shift, (termKind as TerminationKind::Shrinks).exprId, 0 - 1);
+        tNd = emitAstNode(nodes, AstNode::Termination { value: AstTermination::Shrinks { e: eNew } });
+        termId = emitAstNode(nodes, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: tNd } });
+    } else {
+        termId = emitAstNode(nodes, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+    };
+
+    let pNames: List<String> = [];
+    let pTypes: List<Type> = [];
+    for p in &(*c).params {
+        pNames.push(clone(p.name));
+        if p.mode is NativeMode::Shared {
+            pTypes.push(Type::TRef { inner: Box::new(clone(p.ty)), lt: clone(p.lt) });
+        } else if p.mode is NativeMode::Update {
+            pTypes.push(Type::TMutRef { inner: Box::new(clone(p.ty)), lt: clone(p.lt) });
+        } else {
+            pTypes.push(clone(p.ty));
+        };
+    };
+    let wNames: List<String> = [];
+    for w in &(*c).writes {
+        if w.param >= 0 && w.param < size(&(*c).params) {
+            baseW = clone(get(&(*c).params, w.param).name);
+            if size(&w.field.bytes) > 0 { wNames.push(baseW.concatStr(".").concat(&w.field)); }
+            else { wNames.push(baseW); };
+        };
+    };
+    let fNames: List<String> = [];
+    for fSlot in &(*c).from {
+        if fSlot >= 0 && fSlot < size(&(*c).params) { fNames.push(clone(get(&(*c).params, fSlot).name)); };
+    };
+
+    fnNameId = emitAstName(nodes, &(*c).declaration);
+    psId = emitAstNames(nodes, &pNames);
+    tsId = emitAstTypes(nodes, &pTypes);
+    retId = emitAstNode(nodes, AstNode::Type { value: clone((*c).result) });
+    ssId = emitAstNames(nodes, &(*c).lifetimeParams);
+    tpsId = emitAstNames(nodes, []);
+    wsId = emitAstNames(nodes, &wNames);
+    fsId = emitAstNames(nodes, &fNames);
+    sigId = emitAstNode(nodes, AstNode::Signature {
+        value: AstSignature { ts: tsId, ret: retId, ss: ssId, ps: tpsId, ws: wsId, fs: fsId }
+    });
+    hasOutlives = size(&(*c).outlives) > 0;
+    if hasOutlives {
+        bsId = emitAstNode(nodes, AstNode::Bounds { value: AstBounds::End });
+        whId = emitAstOutlives(nodes, &(*c).outlives);
+        emptyFnsId = emitAstEntries(nodes, []);
+        noRetOptId = emitAstNode(nodes, AstNode::OptType { value: AstOptType::NoType });
+        emptyBodyId = emitAstNode(nodes, AstNode::Statements { value: AstStatements::End });
+        teId = emitAstNode(nodes, AstNode::Entry {
+            value: AstEntry::TemplateEntry {
+                n: fnNameId, bs: bsId, wh: whId, fns: emptyFnsId, ret: noRetOptId,
+                ps: psId, sig: sigId, ins: insId, outs: outsId, term: termId, body: emptyBodyId
+            }
+        });
+        templateEntryIds.push(teId);
+    } else {
+        expId = emitAstNode(nodes, AstNode::Proofs { value: AstProofs::End });
+        feId = emitAstNode(nodes, AstNode::Entry {
+            value: AstEntry::FunctionEntry {
+                n: fnNameId, ps: psId, sig: sigId, ins: insId, outs: outsId, term: termId, exports: expId
+            }
+        });
+        fnEntryIds.push(feId);
+    };
+
+    dCanonId = emitAstName(nodes, &(*c).declaration);
+    dDispId = emitAstName(nodes, &(*r).localName);
+    dPkgId = emitAstName(nodes, pkgName);
+    dModId = emitAstName(nodes, modMatch);
+    dStemId = emitAstName(nodes, &(*r).fileStem);
+    dExtId = emitAstName(nodes, String::new());
+    dAttrsId = emitAstNode(nodes, AstNode::Attrs { value: AstAttrs::End });
+    fnFlags = defFlagsPackFull(false, hasOutlives || size(&(*c).lifetimeParams) > 0, false, Option::None, Option::None);
+    deId = emitAstNode(nodes, AstNode::Entry {
+        value: AstEntry::DefEntryNode {
+            id: *nextDefId,
+            kind: defKindFn,
+            canonical: dCanonId,
+            display: dDispId,
+            pkg: dPkgId,
+            modu: dModId,
+            fileStem: dStemId,
+            line: 1,
+            col: 1,
+            owner: 0 - 1,
+            traitDef: 0 - 1,
+            targetDef: 0 - 1,
+            externSym: dExtId,
+            attrs: dAttrsId,
+            flags: fnFlags
+        }
+    });
+    defEntryIds.push(deId);
+    *nextDefId = *nextDefId +| 1;
+    return 0;
+};
+
+fn emitOneNativeStructEntrySt(
+    st: &mut ContractErr,
+    pkgName: &String,
+    modMatch: &String,
+    defKindStruct: Int,
+    bs: &BoundaryStruct,
+    exports: &List<LoadedNativeExport>,
+    invExIdx: Int,
+    invBlkId: Int,
+    nextDefId: &mut Int,
+    nodes: &mut List<AstNode>,
+    typeEntryIds: &mut List<Int>,
+    ctorEntryIds: &mut List<Int>,
+    genericEntryIds: &mut List<Int>,
+    genBoundsEntryIds: &mut List<Int>,
+    invEntryIds: &mut List<Int>,
+    ownEntryIds: &mut List<Int>,
+    copyNames: &mut List<String>,
+    defEntryIds: &mut List<Int>
+) -> Int writes(st, nextDefId, nodes, typeEntryIds, ctorEntryIds, genericEntryIds, genBoundsEntryIds, invEntryIds, ownEntryIds, copyNames, defEntryIds) ~ {
+    if !(*st).ok { return 0; };
+    fsId = emitAstFields(nodes, &(*bs).fields);
+    isGenS = size(&(*bs).lifetimeParams) > 0;
+    if !isGenS {
+        sNameId = emitAstName(nodes, &(*bs).name);
+        oneList = [clone((*bs).name)];
+        nsId = emitAstNames(nodes, &oneList);
+        typeEntryIds.push(emitAstNode(nodes, AstNode::Entry { value: AstEntry::NamesEntry { n: sNameId, ns: nsId } }));
+        cNameId = emitAstName(nodes, &(*bs).name);
+        cOwnId = emitAstName(nodes, &(*bs).name);
+        ctorEntryIds.push(emitAstNode(nodes, AstNode::Entry { value: AstEntry::CtorEntry { n: cNameId, owner: cOwnId, fs: fsId } }));
+    } else {
+        gNameId = emitAstName(nodes, &(*bs).name);
+        gPsId = emitAstNames(nodes, &(*bs).lifetimeParams);
+        genericEntryIds.push(emitAstNode(nodes, AstNode::Entry { value: AstEntry::GenericEntry { n: gNameId, ps: gPsId, fs: fsId } }));
+        if size(&(*bs).outlives) > 0 {
+            gbNameId = emitAstName(nodes, &(*bs).name);
+            gbWhId = emitAstOutlives(nodes, &(*bs).outlives);
+            genBoundsEntryIds.push(emitAstNode(nodes, AstNode::Entry { value: AstEntry::GenericBoundsEntry { n: gbNameId, wh: gbWhId } }));
+        };
+    };
+    if invExIdx >= 0 && invExIdx < size(exports) && invBlkId >= 0 {
+        cInv = &get(*exports, invExIdx).checked;
+        invIds = ceStrictBlockClauses(st, &(*cInv).arena, invBlkId);
+        if (*st).ok {
+            invShift = spliceCheckedArena(nodes, &(*cInv).arena);
+            invVsId = emitValidationsList(nodes, &invIds, &invShift);
+            invNmId = emitAstName(nodes, &(*bs).name);
+            invEntryIds.push(emitAstNode(nodes, AstNode::Entry { value: AstEntry::InvariantEntry { n: invNmId, vs: invVsId } }));
+        };
+    };
+    oNameId = emitAstName(nodes, &(*bs).name);
+    oFacts = [
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+    ];
+    oFactsId = emitAstNames(nodes, &oFacts);
+    ownEntryIds.push(emitAstNode(nodes, AstNode::Entry { value: AstEntry::NamesEntry { n: oNameId, ns: oFactsId } }));
+    if (*bs).isCopy { copyNames.push(clone((*bs).name)); };
+
+    sdCanonId = emitAstName(nodes, &(*bs).name);
+    sdDispId = emitAstName(nodes, &(*bs).displayName);
+    sdPkgId = emitAstName(nodes, pkgName);
+    sdModId = emitAstName(nodes, modMatch);
+    sdStemId = emitAstName(nodes, &(*bs).fileStem);
+    sdExtId = emitAstName(nodes, String::new());
+    sdAttrsId = emitAstNode(nodes, AstNode::Attrs { value: AstAttrs::End });
+    sdFlags = defFlagsPackFull(false, isGenS, false, Option::None, Option::None);
+    defEntryIds.push(emitAstNode(nodes, AstNode::Entry {
+        value: AstEntry::DefEntryNode {
+            id: *nextDefId, kind: defKindStruct, canonical: sdCanonId, display: sdDispId,
+            pkg: sdPkgId, modu: sdModId, fileStem: sdStemId, line: 1, col: 1,
+            owner: 0 - 1, traitDef: 0 - 1, targetDef: 0 - 1, externSym: sdExtId, attrs: sdAttrsId, flags: sdFlags
+        }
+    }));
+    *nextDefId = *nextDefId +| 1;
+    return 0;
+};
+
 // Build a strict-tree AstProgram (stage = "interface", root = OwnershipInterface -> Interface)
-// containing ONLY the verified exported scalar FunctionEntry + DefEntryNode records for one module.
+// containing ONLY the verified exported FunctionEntry / lifetime-only TemplateEntry,
+// public BoundaryStruct, InvariantEntry, and DefEntryNode records for one module.
 fn buildNativeModuleInterface(
     pkgName: &String,
     hasMod: Bool,
     modu: &String,
     exports: &List<LoadedNativeExport>,
+    exportedStructs: &HashSet<String>,
     refs: &List<ModuleExportRef>
 ) -> Result<AstProgram, String> ~ {
     let nodes: List<AstNode> = [];
@@ -196,6 +437,7 @@ fn buildNativeModuleInterface(
     let ctorEntryIds: List<Int> = [];
     let genericEntryIds: List<Int> = [];
     let genBoundsEntryIds: List<Int> = [];
+    let invEntryIds: List<Int> = [];
     let ownEntryIds: List<Int> = [];
     let copyNames: List<String> = [];
     let fnEntryIds: List<Int> = [];
@@ -207,91 +449,39 @@ fn buildNativeModuleInterface(
 
     modMatch = if hasMod { clone(*modu) } else { String::new() };
     let structByName: HashMap<String, BoundaryStruct> = HashMap::new();
+    let structInvExIdx: HashMap<String, Int> = HashMap::new();
+    let structInvBlkId: HashMap<String, Int> = HashMap::new();
     let structNames: List<String> = [];
     for ei in 0..size(exports) {
         cEx = &get(*exports, ei).checked;
         for bs in &(*cEx).structs {
-            if bs.pkg = *pkgName && bs.modu = modMatch && !structByName.contains(&bs.name) {
+            if bs.pkg = *pkgName && bs.modu = modMatch && HashSet::contains(exportedStructs, &bs.name) && !structByName.contains(&bs.name) {
                 structByName.insert(clone(bs.name), clone(bs));
                 structNames.push(clone(bs.name));
+            };
+        };
+        for inv in &(*cEx).closure.invariants {
+            if HashSet::contains(exportedStructs, &inv.structName) && !structInvExIdx.contains(&inv.structName) {
+                structInvExIdx.insert(clone(inv.structName), ei);
+                structInvBlkId.insert(clone(inv.structName), inv.invariantNode);
             };
         };
     };
     dSortStructs = sortStringsInPlace(&mut structNames);
 
+    stEx = ContractErr { ok: true, error: String::new() };
     for sni in 0..size(&structNames) {
-        sn = &get(structNames, sni);
-        sIdx = structByName.lookupIndex(sn);
-        if sIdx >= 0 {
-            bs = structByName.valueRefAt(sIdx);
-            fsId = emitAstFields(&mut nodes, &(*bs).fields);
-            isGenS = size(&(*bs).lifetimeParams) > 0;
-            if !isGenS {
-                sNameId = emitAstName(&mut nodes, &(*bs).name);
-                oneList = [clone((*bs).name)];
-                nsId = emitAstNames(&mut nodes, &oneList);
-                tEnt = emitAstNode(&mut nodes, AstNode::Entry { value: AstEntry::NamesEntry { n: sNameId, ns: nsId } });
-                typeEntryIds.push(tEnt);
-                cNameId = emitAstName(&mut nodes, &(*bs).name);
-                cOwnId = emitAstName(&mut nodes, &(*bs).name);
-                cEnt = emitAstNode(&mut nodes, AstNode::Entry { value: AstEntry::CtorEntry { n: cNameId, owner: cOwnId, fs: fsId } });
-                ctorEntryIds.push(cEnt);
-            } else {
-                gNameId = emitAstName(&mut nodes, &(*bs).name);
-                gPsId = emitAstNames(&mut nodes, &(*bs).lifetimeParams);
-                gEnt = emitAstNode(&mut nodes, AstNode::Entry { value: AstEntry::GenericEntry { n: gNameId, ps: gPsId, fs: fsId } });
-                genericEntryIds.push(gEnt);
-                if size(&(*bs).outlives) > 0 {
-                    gbNameId = emitAstName(&mut nodes, &(*bs).name);
-                    gbWhId = emitAstOutlives(&mut nodes, &(*bs).outlives);
-                    gbEnt = emitAstNode(&mut nodes, AstNode::Entry { value: AstEntry::GenericBoundsEntry { n: gbNameId, wh: gbWhId } });
-                    genBoundsEntryIds.push(gbEnt);
-                };
+        if stEx.ok {
+            sn = &get(structNames, sni);
+            sIdx = structByName.lookupIndex(sn);
+            if sIdx >= 0 {
+                dSE = emitOneNativeStructEntrySt(
+                    &mut stEx, pkgName, &modMatch, defKindStruct, structByName.valueRefAt(sIdx),
+                    exports, structInvExIdx.lookup(sn, 0 - 1), structInvBlkId.lookup(sn, 0 - 1),
+                    &mut nextDefId, &mut nodes, &mut typeEntryIds, &mut ctorEntryIds, &mut genericEntryIds,
+                    &mut genBoundsEntryIds, &mut invEntryIds, &mut ownEntryIds, &mut copyNames, &mut defEntryIds
+                );
             };
-            oNameId = emitAstName(&mut nodes, &(*bs).name);
-            oFacts = [
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ];
-            oFactsId = emitAstNames(&mut nodes, &oFacts);
-            oEnt = emitAstNode(&mut nodes, AstNode::Entry { value: AstEntry::NamesEntry { n: oNameId, ns: oFactsId } });
-            ownEntryIds.push(oEnt);
-            if (*bs).isCopy { copyNames.push(clone((*bs).name)); };
-
-            sdCanonId = emitAstName(&mut nodes, &(*bs).name);
-            sdDispId = emitAstName(&mut nodes, &(*bs).displayName);
-            sdPkgId = emitAstName(&mut nodes, pkgName);
-            sdModId = emitAstName(&mut nodes, &modMatch);
-            sdStemId = emitAstName(&mut nodes, &(*bs).fileStem);
-            sdExtId = emitAstName(&mut nodes, String::new());
-            sdAttrsId = emitAstNode(&mut nodes, AstNode::Attrs { value: AstAttrs::End });
-            sdFlags = defFlagsPackFull(false, isGenS, false, Option::None, Option::None);
-            sdEnt = emitAstNode(&mut nodes, AstNode::Entry {
-                value: AstEntry::DefEntryNode {
-                    id: nextDefId,
-                    kind: defKindStruct,
-                    canonical: sdCanonId,
-                    display: sdDispId,
-                    pkg: sdPkgId,
-                    modu: sdModId,
-                    fileStem: sdStemId,
-                    line: 1,
-                    col: 1,
-                    owner: 0 - 1,
-                    traitDef: 0 - 1,
-                    targetDef: 0 - 1,
-                    externSym: sdExtId,
-                    attrs: sdAttrsId,
-                    flags: sdFlags
-                }
-            });
-            defEntryIds.push(sdEnt);
-            nextDefId = nextDefId +| 1;
         };
     };
 
@@ -314,132 +504,23 @@ fn buildNativeModuleInterface(
     dSortRefs = sortStringsInPlace(&mut sortedDecls);
 
     for sri in 0..size(&sortedDecls) {
-        ri = refByDecl.lookup(&get(sortedDecls, sri), 0 - 1);
-        if ri < 0 || ri >= size(refs) {
-            return Result::Err { error: String::fromStr("internal error: sorted native export ref out of bounds") };
-        };
-        r = &get(*refs, ri);
-        exIdx = (*r).exportIdx;
-        if exIdx < 0 || exIdx >= size(exports) {
-            return Result::Err { error: String::fromStr("internal error: native export index out of bounds") };
-        };
-        c = &get(*exports, exIdx).checked;
-        reqIdsRes = strictBlockClauses(&(*c).arena, (*c).requiresNode);
-        if reqIdsRes is Result::Err { return Result::Err { error: (reqIdsRes as Result::Err).error }; };
-        ensIdsRes = strictBlockClauses(&(*c).arena, (*c).ensuresNode);
-        if ensIdsRes is Result::Err { return Result::Err { error: (ensIdsRes as Result::Err).error }; };
-        termKindRes = strictTerminationPayload(&(*c).arena, (*c).terminationNode);
-        if termKindRes is Result::Err { return Result::Err { error: (termKindRes as Result::Err).error }; };
-        mayDiv = (termKindRes as Result::Ok).value;
-
-        reqIds = (reqIdsRes as Result::Ok).value;
-        ensIds = (ensIdsRes as Result::Ok).value;
-        shift = spliceCheckedArena(&mut nodes, &(*c).arena);
-        insId = emitValidationsList(&mut nodes, &reqIds, &shift);
-        outsId = emitValidationsList(&mut nodes, &ensIds, &shift);
-        termId = 0;
-        if mayDiv {
-            tNd = emitAstNode(&mut nodes, AstNode::Termination { value: AstTermination::MayDiverge });
-            termId = emitAstNode(&mut nodes, AstNode::OptTermination { value: AstOptTermination::SomeTermination { t: tNd } });
-        } else {
-            termId = emitAstNode(&mut nodes, AstNode::OptTermination { value: AstOptTermination::NoTermination });
-        };
-
-        let pNames: List<String> = [];
-        let pTypes: List<Type> = [];
-        for p in &(*c).params {
-            pNames.push(clone(p.name));
-            if p.mode is NativeMode::Shared {
-                pTypes.push(Type::TRef { inner: Box::new(clone(p.ty)), lt: clone(p.lt) });
-            } else if p.mode is NativeMode::Update {
-                pTypes.push(Type::TMutRef { inner: Box::new(clone(p.ty)), lt: clone(p.lt) });
+        if stEx.ok {
+            ri = refByDecl.lookup(&get(sortedDecls, sri), 0 - 1);
+            if ri < 0 || ri >= size(refs) {
+                dE0 = ceFail(&mut stEx, "internal error: sorted native export ref out of bounds");
             } else {
-                pTypes.push(clone(p.ty));
-            };
-        };
-        let wNames: List<String> = [];
-        for w in &(*c).writes {
-            if w.param >= 0 && w.param < size(&(*c).params) {
-                baseW = clone(get(&(*c).params, w.param).name);
-                if size(&w.field.bytes) > 0 {
-                    wNames.push(baseW.concatStr(".").concat(&w.field));
+                r = &get(*refs, ri);
+                exIdx = (*r).exportIdx;
+                if exIdx < 0 || exIdx >= size(exports) {
+                    dE1 = ceFail(&mut stEx, "internal error: native export index out of bounds");
                 } else {
-                    wNames.push(baseW);
+                    c = &get(*exports, exIdx).checked;
+                    dEmit = emitOneNativeExportEntrySt(&mut stEx, pkgName, &modMatch, defKindFn, r, c, &mut nextDefId, &mut nodes, &mut fnEntryIds, &mut templateEntryIds, &mut defEntryIds);
                 };
             };
         };
-        let fNames: List<String> = [];
-        for fSlot in &(*c).from {
-            if fSlot >= 0 && fSlot < size(&(*c).params) {
-                fNames.push(clone(get(&(*c).params, fSlot).name));
-            };
-        };
-
-        fnNameId = emitAstName(&mut nodes, &(*c).declaration);
-        psId = emitAstNames(&mut nodes, &pNames);
-        tsId = emitAstTypes(&mut nodes, &pTypes);
-        retId = emitAstNode(&mut nodes, AstNode::Type { value: clone((*c).result) });
-        ssId = emitAstNames(&mut nodes, &(*c).lifetimeParams);
-        tpsId = emitAstNames(&mut nodes, []);
-        wsId = emitAstNames(&mut nodes, &wNames);
-        fsId = emitAstNames(&mut nodes, &fNames);
-        sigId = emitAstNode(&mut nodes, AstNode::Signature {
-            value: AstSignature { ts: tsId, ret: retId, ss: ssId, ps: tpsId, ws: wsId, fs: fsId }
-        });
-        hasOutlives = size(&(*c).outlives) > 0;
-        if hasOutlives {
-            bsId = emitAstNode(&mut nodes, AstNode::Bounds { value: AstBounds::End });
-            whId = emitAstOutlives(&mut nodes, &(*c).outlives);
-            emptyFnsId = emitAstEntries(&mut nodes, []);
-            noRetOptId = emitAstNode(&mut nodes, AstNode::OptType { value: AstOptType::NoType });
-            emptyBodyId = emitAstNode(&mut nodes, AstNode::Statements { value: AstStatements::End });
-            teId = emitAstNode(&mut nodes, AstNode::Entry {
-                value: AstEntry::TemplateEntry {
-                    n: fnNameId, bs: bsId, wh: whId, fns: emptyFnsId, ret: noRetOptId,
-                    ps: psId, sig: sigId, ins: insId, outs: outsId, term: termId, body: emptyBodyId
-                }
-            });
-            templateEntryIds.push(teId);
-        } else {
-            expId = emitAstNode(&mut nodes, AstNode::Proofs { value: AstProofs::End });
-            feId = emitAstNode(&mut nodes, AstNode::Entry {
-                value: AstEntry::FunctionEntry {
-                    n: fnNameId, ps: psId, sig: sigId, ins: insId, outs: outsId, term: termId, exports: expId
-                }
-            });
-            fnEntryIds.push(feId);
-        };
-
-        dCanonId = emitAstName(&mut nodes, &(*c).declaration);
-        dDispId = emitAstName(&mut nodes, &(*r).localName);
-        dPkgId = emitAstName(&mut nodes, pkgName);
-        dModId = emitAstName(&mut nodes, &modMatch);
-        dStemId = emitAstName(&mut nodes, &(*r).fileStem);
-        dExtId = emitAstName(&mut nodes, String::new());
-        dAttrsId = emitAstNode(&mut nodes, AstNode::Attrs { value: AstAttrs::End });
-        fnFlags = defFlagsPackFull(false, hasOutlives || size(&(*c).lifetimeParams) > 0, false, Option::None, Option::None);
-        deId = emitAstNode(&mut nodes, AstNode::Entry {
-            value: AstEntry::DefEntryNode {
-                id: nextDefId,
-                kind: defKindFn,
-                canonical: dCanonId,
-                display: dDispId,
-                pkg: dPkgId,
-                modu: dModId,
-                fileStem: dStemId,
-                line: 1,
-                col: 1,
-                owner: 0 - 1,
-                traitDef: 0 - 1,
-                targetDef: 0 - 1,
-                externSym: dExtId,
-                attrs: dAttrsId,
-                flags: fnFlags
-            }
-        });
-        defEntryIds.push(deId);
-        nextDefId = nextDefId +| 1;
     };
+    if !stEx.ok { return Result::Err { error: stEx.error }; };
 
     pkgId = emitAstName(&mut nodes, pkgName);
     moduId = 0;
@@ -452,7 +533,7 @@ fn buildNativeModuleInterface(
     typesId = emitAstEntries(&mut nodes, &typeEntryIds);
     ctorsId = emitAstEntries(&mut nodes, &ctorEntryIds);
     genericsId = emitAstEntries(&mut nodes, &genericEntryIds);
-    invariantsId = emitAstEntries(&mut nodes, []);
+    invariantsId = emitAstEntries(&mut nodes, &invEntryIds);
     traitsId = emitAstEntries(&mut nodes, []);
     traitParamsId = emitAstEntries(&mut nodes, []);
     functionsId = emitAstEntries(&mut nodes, &fnEntryIds);
@@ -606,7 +687,7 @@ fn appendNativeModWire(
         };
     };
 
-    ifaceRes = buildNativeModuleInterface(&rp.name, rm.hasMod, &rm.modu, &pkg.exports, &modExportRefs);
+    ifaceRes = buildNativeModuleInterface(&rp.name, rm.hasMod, &rm.modu, &pkg.exports, exportedStructs, &modExportRefs);
     if ifaceRes is Result::Err { return Result::Err { error: (ifaceRes as Result::Err).error }; };
     ifaceProg = (ifaceRes as Result::Ok).value;
     astBuf = String { bytes: List::withCapacity(1024) };
@@ -636,9 +717,8 @@ fn appendNativePkgWire(out: &mut String, pkg: &LoadedNativePackage) -> Result<()
         if ei < size(&pkg.exports) {
             ex = &get(pkg.exports, ei);
             exportIdxByDecl.insert(clone((*ex).checked.declaration), ei);
-            for bs in &(*ex).checked.structs {
-                exportedStructs.insert(clone(bs.name));
-            };
+            pubStRes = collectPublicExportStructNames(&(*ex).checked, &mut exportedStructs);
+            if pubStRes is Result::Err { return pubStRes; };
         };
     };
 
@@ -841,16 +921,20 @@ fn recordConversionWitness(convTargets: &mut HashMap<String, String>, key: &Stri
 
 // Run global coherence across ALL selected providers' authenticated composition contributions
 // AND the consumer's elaborated + linked units before reporting check, build, run, or assumptions.
-fn checkGlobalCoherenceWithConversions(
-    pkgs: &List<LoadedNativePackage>,
-    consumerUnits: &List<ElaboratedUnit>,
-    linkedProg: &FullProgram,
-    consumerConversions: &List<String>
-) -> Result<(), String> ~ {
-    // 1. @lang items (matching lib/mir/link/merge.tersus::checkCrossUnitLangItems across providers + consumer).
+fn checkDefsLangCoherence(defs: &List<DefEntry>, langByAttr: &mut HashMap<String, String>, langByName: &mut HashMap<String, String>) -> String writes(langByAttr, langByName) ~ {
+    for d in defs {
+        if d.originDef < 0 && d.langItem is Option::Some {
+            aname = langItemAttrName((d.langItem as Option::Some).value).toString();
+            lErr = recordLangItem(langByAttr, langByName, &aname, &d.canonicalName);
+            if size(&lErr.bytes) > 0 { return lErr; };
+        };
+    };
+    return String::new();
+};
+
+fn checkLangCoherence(pkgs: &List<LoadedNativePackage>, consumerUnits: &List<ElaboratedUnit>, linkedProg: &FullProgram) -> String ~ {
     let langByAttr: HashMap<String, String> = HashMap::new();
     let langByName: HashMap<String, String> = HashMap::new();
-
     for pi in 0..size(pkgs) {
         pkg = &get(*pkgs, pi);
         if (*pkg).obligations.exportCount != size(&(*pkg).exports)
@@ -860,129 +944,119 @@ fn checkGlobalCoherenceWithConversions(
             || (*pkg).obligations.genericCount < 0
             || (*pkg).obligations.ruleCount < 0
             || (*pkg).obligations.witnessCount < 0
-            || (*pkg).obligations.bridgeCount < 0
-        {
-            return Result::Err { error: "global coherence: incomplete obligation ledger for native package ".concatString(&(*pkg).packageName) };
+            || (*pkg).obligations.bridgeCount < 0 {
+            return "global coherence: incomplete obligation ledger for native package ".concatString(&(*pkg).packageName);
         };
         for li in &(*pkg).contributions.langItems {
             lErr = recordLangItem(&mut langByAttr, &mut langByName, &li.attr, &li.canonicalName);
-            if size(&lErr.bytes) > 0 { return Result::Err { error: lErr }; };
+            if size(&lErr.bytes) > 0 { return lErr; };
         };
     };
-
     for u in consumerUnits {
-        for d in &u.program.defs {
-            if d.originDef < 0 && d.langItem is Option::Some {
-                aname = langItemAttrName((d.langItem as Option::Some).value).toString();
-                lErr = recordLangItem(&mut langByAttr, &mut langByName, &aname, &d.canonicalName);
-                if size(&lErr.bytes) > 0 { return Result::Err { error: lErr }; };
-            };
-        };
+        lErr = checkDefsLangCoherence(&u.program.defs, &mut langByAttr, &mut langByName);
+        if size(&lErr.bytes) > 0 { return lErr; };
     };
-    for d in &linkedProg.defs {
-        if d.originDef < 0 && d.langItem is Option::Some {
-            aname = langItemAttrName((d.langItem as Option::Some).value).toString();
-            lErr = recordLangItem(&mut langByAttr, &mut langByName, &aname, &d.canonicalName);
-            if size(&lErr.bytes) > 0 { return Result::Err { error: lErr }; };
-        };
-    };
+    return checkDefsLangCoherence(&linkedProg.defs, &mut langByAttr, &mut langByName);
+};
 
-    // 2. Type and trait impl ownership coherence.
+fn recordCoherentFact(
+    map: &mut HashMap<String, String>,
+    key: &String,
+    val: &String,
+    errPrefix: Str<'static>,
+    insertIfMissing: Bool
+) -> String writes(map) ~ {
+    if size(&key.bytes) = 0 { return String::new(); };
+    idx = map.lookupIndex(key);
+    if idx >= 0 {
+        if *map.valueRefAt(idx) != *val { return errPrefix.concatString(key); };
+        return String::new();
+    };
+    if insertIfMissing { map.insert(clone(*key), clone(*val)); };
+    return String::new();
+};
+
+fn checkTypeImplCoherence(pkgs: &List<LoadedNativePackage>, consumerUnits: &List<ElaboratedUnit>) -> String ~ {
     let typeOwners: HashMap<String, String> = HashMap::new();
     let implOwners: HashMap<String, String> = HashMap::new();
+    err = String::new();
     for pi in 0..size(pkgs) {
         pkg = &get(*pkgs, pi);
         for t in &(*pkg).contributions.types {
-            (own, canon) = splitContribEntryOwnerAndCanon(t);
-            idx = typeOwners.lookupIndex(&canon);
-            if idx >= 0 {
-                if *typeOwners.valueRefAt(idx) != own {
-                    return Result::Err { error: "global coherence: conflicting type declaration ".concatString(&canon) };
-                };
-            } else {
-                typeOwners.insert(canon, own);
+            if size(&err.bytes) = 0 {
+                (own, canon) = splitContribEntryOwnerAndCanon(t);
+                err = recordCoherentFact(&mut typeOwners, &canon, &own, "global coherence: conflicting type declaration ", true);
             };
         };
         for im in &(*pkg).contributions.impls {
-            (own, canon) = splitContribEntryOwnerAndCanon(im);
-            idx = implOwners.lookupIndex(&canon);
-            if idx >= 0 {
-                if *implOwners.valueRefAt(idx) != own {
-                    return Result::Err { error: "global coherence: conflicting impl ".concatString(&canon) };
-                };
-            } else {
-                implOwners.insert(canon, own);
+            if size(&err.bytes) = 0 {
+                (own, canon) = splitContribEntryOwnerAndCanon(im);
+                err = recordCoherentFact(&mut implOwners, &canon, &own, "global coherence: conflicting impl ", true);
             };
         };
     };
     for u in consumerUnits {
         for d in &u.program.defs {
-            own = clone(d.pkg).concatStr("|").concat(&d.modu);
-            if d.kind = DefKind::Struct || d.kind = DefKind::Enum || d.kind = DefKind::Trait {
-                idx = typeOwners.lookupIndex(&d.canonicalName);
-                if idx >= 0 && *typeOwners.valueRefAt(idx) != own {
-                    return Result::Err { error: "global coherence: conflicting type declaration ".concatString(&d.canonicalName) };
+            if size(&err.bytes) = 0 {
+                own = clone(d.pkg).concatStr("|").concat(&d.modu);
+                if d.kind = DefKind::Struct || d.kind = DefKind::Enum || d.kind = DefKind::Trait {
+                    err = recordCoherentFact(&mut typeOwners, &d.canonicalName, &own, "global coherence: conflicting type declaration ", true);
                 };
-                if idx < 0 { typeOwners.insert(clone(d.canonicalName), clone(own)); };
-            };
-            if d.kind = DefKind::TraitImpl || d.kind = DefKind::TraitCheck || d.kind = DefKind::TraitMethod {
-                idx = implOwners.lookupIndex(&d.canonicalName);
-                if idx >= 0 && *implOwners.valueRefAt(idx) != own {
-                    return Result::Err { error: "global coherence: conflicting impl ".concatString(&d.canonicalName) };
+                if size(&err.bytes) = 0 && (d.kind = DefKind::TraitImpl || d.kind = DefKind::TraitCheck || d.kind = DefKind::TraitMethod) {
+                    err = recordCoherentFact(&mut implOwners, &d.canonicalName, &own, "global coherence: conflicting impl ", true);
                 };
-                if idx < 0 { implOwners.insert(clone(d.canonicalName), own); };
             };
         };
     };
+    return err;
+};
 
-    // 3. Ownership facts and instance coherence across providers + consumer.
+fn checkRowListCoherence(rows: &List<String>, map: &mut HashMap<String, String>, errPrefix: Str<'static>) -> String writes(map) ~ {
+    for r in rows {
+        k = secondTokenOfMirRow(r);
+        e = recordCoherentFact(map, &k, r, errPrefix, true);
+        if size(&e.bytes) > 0 { return e; };
+    };
+    return String::new();
+};
+
+fn checkMirRecListCoherence(recs: &List<FullRecord>, map: &mut HashMap<String, String>, errPrefix: Str<'static>) -> String writes(map) ~ {
+    for rec in recs {
+        ln = tokenLine(&rec.tokens);
+        k = secondTokenOfMirRow(&ln);
+        e = recordCoherentFact(map, &k, &ln, errPrefix, false);
+        if size(&e.bytes) > 0 { return e; };
+    };
+    return String::new();
+};
+
+fn checkOwnInstCoherence(pkgs: &List<LoadedNativePackage>, linkedProg: &FullProgram) -> String ~ {
     let ownRows: HashMap<String, String> = HashMap::new();
     let instRows: HashMap<String, String> = HashMap::new();
     for pi in 0..size(pkgs) {
         pkg = &get(*pkgs, pi);
-        for ow in &(*pkg).contributions.ownership {
-            k = secondTokenOfMirRow(ow);
-            if size(&k.bytes) > 0 {
-                idx = ownRows.lookupIndex(&k);
-                if idx >= 0 && *ownRows.valueRefAt(idx) != ow {
-                    return Result::Err { error: "global coherence: conflicting ownership facts for ".concatString(&k) };
-                };
-                if idx < 0 { ownRows.insert(k, clone(ow)); };
-            };
-        };
-        for ins in &(*pkg).contributions.instances {
-            k = secondTokenOfMirRow(ins);
-            if size(&k.bytes) > 0 {
-                idx = instRows.lookupIndex(&k);
-                if idx >= 0 && *instRows.valueRefAt(idx) != ins {
-                    return Result::Err { error: "global coherence: conflicting instance for ".concatString(&k) };
-                };
-                if idx < 0 { instRows.insert(k, clone(ins)); };
-            };
-        };
+        e1 = checkRowListCoherence(&(*pkg).contributions.ownership, &mut ownRows, "global coherence: conflicting ownership facts for ");
+        if size(&e1.bytes) > 0 { return e1; };
+        e2 = checkRowListCoherence(&(*pkg).contributions.instances, &mut instRows, "global coherence: conflicting instance for ");
+        if size(&e2.bytes) > 0 { return e2; };
     };
-    for rec in &linkedProg.ownership {
-        ow = tokenLine(&rec.tokens);
-        k = secondTokenOfMirRow(&ow);
-        if size(&k.bytes) > 0 {
-            idx = ownRows.lookupIndex(&k);
-            if idx >= 0 && *ownRows.valueRefAt(idx) != ow {
-                return Result::Err { error: "global coherence: conflicting ownership facts for ".concatString(&k) };
-            };
-        };
-    };
-    for rec in &linkedProg.instances {
-        ins = tokenLine(&rec.tokens);
-        k = secondTokenOfMirRow(&ins);
-        if size(&k.bytes) > 0 {
-            idx = instRows.lookupIndex(&k);
-            if idx >= 0 && *instRows.valueRefAt(idx) != ins {
-                return Result::Err { error: "global coherence: conflicting instance for ".concatString(&k) };
-            };
-        };
-    };
+    e3 = checkMirRecListCoherence(&linkedProg.ownership, &mut ownRows, "global coherence: conflicting ownership facts for ");
+    if size(&e3.bytes) > 0 { return e3; };
+    return checkMirRecListCoherence(&linkedProg.instances, &mut instRows, "global coherence: conflicting instance for ");
+};
 
-    // 4. Function-conversion witness coherence across providers + consumer.
+fn checkGlobalCoherenceWithConversions(
+    pkgs: &List<LoadedNativePackage>,
+    consumerUnits: &List<ElaboratedUnit>,
+    linkedProg: &FullProgram,
+    consumerConversions: &List<String>
+) -> Result<(), String> ~ {
+    e1 = checkLangCoherence(pkgs, consumerUnits, linkedProg);
+    if size(&e1.bytes) > 0 { return Result::Err { error: e1 }; };
+    e2 = checkTypeImplCoherence(pkgs, consumerUnits);
+    if size(&e2.bytes) > 0 { return Result::Err { error: e2 }; };
+    e3 = checkOwnInstCoherence(pkgs, linkedProg);
+    if size(&e3.bytes) > 0 { return Result::Err { error: e3 }; };
     let convTargets: HashMap<String, String> = HashMap::new();
     for pi in 0..size(pkgs) {
         pkg = &get(*pkgs, pi);

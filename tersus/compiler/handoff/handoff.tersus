@@ -392,6 +392,49 @@ fn replyEndsHere<'a>(tv: Str<'a>, pos: Int) -> Bool ~ {
 fn frameErr(msg: String) -> Result<Bool, String> ~ { return Result::Err { error: msg }; };
 
 // A framing refusal belongs *after* every preceding frame, including pending decodes.
+fn scanInterfaceSection<'a>(
+    tv: Str<'a>,
+    ls: &mut Lines,
+    keepIface: Bool,
+    ifaceStartOut: &mut Int,
+    ifaceLinesOut: &mut List<String>
+) -> String writes(ls, ifaceStartOut, ifaceLinesOut) ~ {
+    n = tv.bytes.len;
+    if (*ls).pos >= n { return String::fromStr("ownership handoff: missing interface block"); };
+    ifaceHdr = ls.nextLine(tv);
+    if ifaceHdr.same("interface none") { return String::new(); };
+    if !ifaceHdr.same("interface") { return String::fromStr("ownership handoff: unexpected interface section"); };
+    if (*ls).pos >= n { return String::fromStr("ownership handoff: missing interface data header"); };
+    ihLine = ls.nextLine(tv);
+    let Parsed { out: Option::Some { value: ih }, .. } = tokenizeMirStr(ihLine) else {
+        return String::fromStr("ownership handoff: malformed interface data header");
+    };
+    if size(&ih) != 2 || !wordIs(&ih, 0, "data") { return String::fromStr("ownership handoff: malformed interface data count"); };
+    let Option::Some { value: inNV } = integerAt(&ih, 1) else {
+        return String::fromStr("ownership handoff: malformed interface data count");
+    };
+    if inNV < 0 || inNV > n - (*ls).pos { return String::fromStr("ownership handoff: malformed interface data count"); };
+    *ifaceStartOut = (*ls).pos;
+    if keepIface && inNV > 0 { *ifaceLinesOut = List::withCapacity(inNV); };
+    for ii in 0..inNV {
+        if (*ls).pos >= n { return String::fromStr("ownership handoff: malformed interface data count"); };
+        il = ls.nextLine(tv);
+        if keepIface { ifaceLinesOut.push(il.toString()); };
+    };
+    return String::new();
+};
+
+fn parseMirHeaderCount<'a>(mirHdrLine: Str<'a>, maxRem: Int, countOut: &mut Int) -> String writes(countOut) ~ {
+    let Parsed { out: Option::Some { value: mh }, .. } = tokenizeMirStr(mirHdrLine) else {
+        return String::fromStr("ownership handoff: malformed mir header");
+    };
+    if size(&mh) != 2 || !wordIs(&mh, 0, "mir") { return String::fromStr("ownership handoff: malformed mir count"); };
+    let Option::Some { value: mirNV } = integerAt(&mh, 1) else { return String::fromStr("ownership handoff: malformed mir count"); };
+    if mirNV <= 0 || mirNV > maxRem { return String::fromStr("ownership handoff: malformed mir count"); };
+    *countOut = mirNV;
+    return String::new();
+};
+
 fn scanFrames<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, checkInterfaces: Bool, frames: &mut List<ReplyFrame>, refused: &mut Bool) -> Result<Bool, String> writes(ls, frames, refused) ~ {
     n = tv.bytes.len;
     while ls.pos < n && size(frames) < 4 [{ affirm n = tv.bytes.len; }] ~ {
@@ -401,7 +444,6 @@ fn scanFrames<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, checkInterfaces:
             if ls.pos < n { return frameErr(String::fromStr("ownership handoff: trailing lines after end")); };
             return Result::Ok { value: true };
         };
-        // Load failure is the entire package reply, not a module status.
         if line.startsWith("notLoaded ") {
             if start != "tersus-elaborated 1\n".bytes.len || ls.pos != n || !tv.endsWith("\n") {
                 return frameErr(String::fromStr("ownership handoff: malformed load refusal"));
@@ -415,23 +457,12 @@ fn scanFrames<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, checkInterfaces:
             return frameErr("ownership handoff: expected module header, got ".concat(line));
         };
         pkg = textAt(&mt, 1);
-        hasSub = false;
-        sub = String::new();
-        if wordIs(&mt, 2, "none") {
-            hasSub = false;
-        } else if quotedAt(&mt, 2) {
-            hasSub = true;
-            sub = textAt(&mt, 2);
-        } else {
-            return frameErr(String::fromStr("ownership handoff: malformed module submodule"));
-        };
-        if ls.pos >= n {
-            return frameErr(String::fromStr("ownership handoff: missing lowering line"));
-        };
+        hasSub = quotedAt(&mt, 2);
+        sub = if hasSub { textAt(&mt, 2) } else { String::new() };
+        if !hasSub && !wordIs(&mt, 2, "none") { return frameErr(String::fromStr("ownership handoff: malformed module submodule")); };
+        if ls.pos >= n { return frameErr(String::fromStr("ownership handoff: missing lowering line")); };
         lowLine = ls.nextLine(tv);
-        if !lowLine.startsWith("lowering ") {
-            return frameErr(String::fromStr("ownership handoff: missing lowering line"));
-        };
+        if !lowLine.startsWith("lowering ") { return frameErr(String::fromStr("ownership handoff: missing lowering line")); };
         let Option::Some { value: loweringStd } = parseLoweringStdStr(lowLine) else {
             return frameErr(String::fromStr("ownership handoff: malformed lowering line"));
         };
@@ -444,58 +475,20 @@ fn scanFrames<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, checkInterfaces:
             errText = readRefusal(statusLine, refused);
             labelCow = renderModLabelCow(&pkg, hasSub, &sub);
             lv = labelCow.asStr();
-            if lv.bytes.len > 0 {
-                return frameErr(formatModuleErr(lv, &errText));
-            };
-            return frameErr(errText);
+            return frameErr(if lv.bytes.len > 0 { formatModuleErr(lv, &errText) } else { errText });
         };
-        if ls.pos >= n { return frameErr(String::fromStr("ownership handoff: missing interface block")); };
         let ifaceLines: List<String> = [];
         ifaceStart = 0;
-        ifaceHdr = ls.nextLine(tv);
-        if ifaceHdr.same("interface none") {
-        } else if ifaceHdr.same("interface") {
-            if ls.pos >= n { return frameErr(String::fromStr("ownership handoff: missing interface data header")); };
-            ihLine = ls.nextLine(tv);
-            let Parsed { out: Option::Some { value: ih }, .. } = tokenizeMirStr(ihLine) else {
-                return frameErr(String::fromStr("ownership handoff: malformed interface data header"));
-            };
-            if size(&ih) != 2 || !wordIs(&ih, 0, "data") {
-                return frameErr(String::fromStr("ownership handoff: malformed interface data count"));
-            };
-            let Option::Some { value: inNV } = integerAt(&ih, 1) else {
-                return frameErr(String::fromStr("ownership handoff: malformed interface data count"));
-            };
-            if inNV < 0 || inNV > n - ls.pos {
-                return frameErr(String::fromStr("ownership handoff: malformed interface data count"));
-            };
-            ifaceStart = ls.pos;
-            if keepIface && inNV > 0 {
-                ifaceLines = List::withCapacity(inNV);
-            };
-            for ii in 0..inNV {
-                if ls.pos >= n {
-                    return frameErr(String::fromStr("ownership handoff: malformed interface data count"));
-                };
-                il = ls.nextLine(tv);
-                if keepIface { ifaceLines.push(il.toString()); };
-            };
-        } else {
-            return frameErr(String::fromStr("ownership handoff: unexpected interface section"));
-        };
-
+        ifErr = scanInterfaceSection(tv, ls, keepIface, &mut ifaceStart, &mut ifaceLines);
+        if size(&ifErr.bytes) > 0 { return frameErr(ifErr); };
         if ls.pos >= n { return frameErr(String::fromStr("ownership handoff: missing mir block")); };
         ifaceEnd = ls.pos;
         mirHdrLine = ls.nextLine(tv);
         loweringRefused = mirHdrLine.startsWith("mir refused ");
-        if ifaceStart != 0 && (loweringRefused || checkInterfaces) {
-            if !validReplyAst(tv, ifaceStart, ifaceEnd, "interface") {
-                return frameErr(String::fromStr("ownership handoff: malformed interface AST"));
-            };
+        if ifaceStart != 0 && (loweringRefused || checkInterfaces) && !validReplyAst(tv, ifaceStart, ifaceEnd, "interface") {
+            return frameErr(String::fromStr("ownership handoff: malformed interface AST"));
         };
         if mirHdrLine.bytes.len >= 4 && loweringRefused {
-            // Lowering also reports broken compiler arenas as `mir refused`.
-            // Accept only source diagnostics, after checking the optional ownership trailer.
             trailer = ReplyFrame { pkg: pkg, hasSub: hasSub, sub: sub, loweringStd: loweringStd, ifaceLines: ifaceLines,
                 mirStart: ls.pos, mirCount: 0, ownStart: 0, ownEnd: 0, payloadError: Option::None };
             if let Option::Some { value: err } = scanPayload(tv, ls, &mut trailer) { return frameErr(err); };
@@ -507,18 +500,9 @@ fn scanFrames<'a>(tv: Str<'a>, ls: &mut Lines, keepIface: Bool, checkInterfaces:
             *refused = *refused && (msg.startsWith("Type error: ") || msg.startsWith("Integer literal out of range") || msg.startsWith("intrinsic::"));
             return frameErr(msg);
         };
-        let Parsed { out: Option::Some { value: mh }, .. } = tokenizeMirStr(mirHdrLine) else {
-            return frameErr(String::fromStr("ownership handoff: malformed mir header"));
-        };
-        if size(&mh) != 2 || !wordIs(&mh, 0, "mir") {
-            return frameErr(String::fromStr("ownership handoff: malformed mir count"));
-        };
-        let Option::Some { value: mirNV } = integerAt(&mh, 1) else {
-            return frameErr(String::fromStr("ownership handoff: malformed mir count"));
-        };
-        if mirNV <= 0 || mirNV > n - ls.pos {
-            return frameErr(String::fromStr("ownership handoff: malformed mir count"));
-        };
+        mirNV = 0;
+        mErr = parseMirHeaderCount(mirHdrLine, n - ls.pos, &mut mirNV);
+        if size(&mErr.bytes) > 0 { return frameErr(mErr); };
         frame = ReplyFrame { pkg: pkg, hasSub: hasSub, sub: sub, loweringStd: loweringStd, ifaceLines: ifaceLines,
             mirStart: ls.pos, mirCount: mirNV, ownStart: 0, ownEnd: 0, payloadError: Option::None };
         err = scanPayload(tv, ls, &mut frame);
@@ -888,15 +872,102 @@ fn parseResolverFile(startPos: Int, text: &String) -> ParsedResFile ~ {
     };
 };
 
+fn parseResolverPkgLine(ts: &List<Token>) -> Result<ResolverPkg, String> ~ {
+    err = String::new();
+    if size(ts) < 7 || !quotedAt(ts, 1) || !quotedAt(ts, 2) || !(wordIs(ts, 3, "true") || wordIs(ts, 3, "false")) {
+        return Result::Err { error: String::fromStr("library handoff: malformed resolver pkg line") };
+    };
+    let cores: List<String> = [];
+    let rfs: List<String> = [];
+    let mods: List<String> = [];
+    nCoreOpt = integerAt(ts, 4);
+    if nCoreOpt is Option::None { err = String::fromStr("library handoff: malformed core count"); }
+    else {
+        nCore = (nCoreOpt as Option::Some).value;
+        if nCore < 0 || nCore > size(ts) - 7 { err = String::fromStr("library handoff: malformed core list"); }
+        else {
+            coresOpt = readQuotedList(ts, 5, nCore);
+            if coresOpt is Option::None { err = String::fromStr("library handoff: malformed core list"); }
+            else {
+                cores = (coresOpt as Option::Some).value;
+                at1 = 5 + nCore;
+                nRfOpt = integerAt(ts, at1);
+                if nRfOpt is Option::None { err = String::fromStr("library handoff: malformed rootFiles count"); }
+                else {
+                    nRf = (nRfOpt as Option::Some).value;
+                    if nRf < 0 || nRf > size(ts) - at1 - 2 { err = String::fromStr("library handoff: malformed rootFiles list"); }
+                    else {
+                        rfsOpt = readQuotedList(ts, at1 + 1, nRf);
+                        if rfsOpt is Option::None { err = String::fromStr("library handoff: malformed rootFiles list"); }
+                        else {
+                            rfs = (rfsOpt as Option::Some).value;
+                            at2 = at1 + 1 + nRf;
+                            nModOpt = integerAt(ts, at2);
+                            if nModOpt is Option::None { err = String::fromStr("library handoff: malformed modNames count"); }
+                            else {
+                                nMod = (nModOpt as Option::Some).value;
+                                if nMod < 0 || nMod != size(ts) - at2 - 1 { err = String::fromStr("library handoff: malformed modNames list"); }
+                                else {
+                                    modsOpt = readQuotedList(ts, at2 + 1, nMod);
+                                    if modsOpt is Option::None { err = String::fromStr("library handoff: malformed modNames list"); }
+                                    else { mods = (modsOpt as Option::Some).value; };
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    if size(&err.bytes) > 0 { return Result::Err { error: err }; };
+    return Result::Ok { value: ResolverPkg {
+        name: textAt(ts, 1), root: textAt(ts, 2), noPrelude: wordIs(ts, 3, "true"),
+        coreModules: cores, rootFiles: rfs, modNames: mods, modules: []
+    } };
+};
+
+fn parseResolverModBlock(ts: &List<Token>, ls: &mut Lines, text: &String) -> Result<ResolverModule, String> writes(ls) ~ {
+    if size(ts) != 6 || !quotedAt(ts, 1) || !(wordIs(ts, 3, "true") || wordIs(ts, 3, "false")) {
+        return Result::Err { error: String::fromStr("library handoff: malformed resolver mod line") };
+    };
+    mPkg = textAt(ts, 1);
+    mHas = quotedAt(ts, 2);
+    mSub = if mHas { textAt(ts, 2) } else { String::new() };
+    mCol = wordIs(ts, 3, "true");
+    mColStem = if quotedAt(ts, 4) { textAt(ts, 4) } else { String::new() };
+    err = String::new();
+    if !mHas && !wordIs(ts, 2, "none") { err = String::fromStr("library handoff: malformed mod id"); }
+    else if !quotedAt(ts, 4) && !wordIs(ts, 4, "none") { err = String::fromStr("library handoff: malformed collapsed stem"); };
+    nFiles = 0;
+    if size(&err.bytes) = 0 {
+        nFilesOpt = integerAt(ts, 5);
+        if nFilesOpt is Option::None { err = String::fromStr("library handoff: malformed file count"); }
+        else {
+            nFiles = (nFilesOpt as Option::Some).value;
+            if nFiles < 0 { err = String::fromStr("library handoff: negative file count"); };
+        };
+    };
+    let rFiles: List<ResolverFile> = [];
+    if size(&err.bytes) = 0 && nFiles >= 0 {
+        for fi in 0..nFiles {
+            if size(&err.bytes) = 0 {
+                rf = parseResolverFile((*ls).pos, text);
+                if rf.nextPos >= 0 { (*ls).pos = rf.nextPos; };
+                if !rf.ok { err = rf.error; } else { rFiles.push(rf.file); };
+            };
+        };
+    };
+    if size(&err.bytes) > 0 { return Result::Err { error: err }; };
+    return Result::Ok { value: ResolverModule { pkg: mPkg, hasMod: mHas, modu: mSub, collapsed: mCol, collapsedStem: mColStem, files: rFiles } };
+};
+
 fn parseLibraryReplyText(text: &String) -> LibraryReplyParseResult ~ {
     tv = text.asStr();
     n = tv.bytes.len;
     ls = Lines::new();
     if ls.pos >= n { return libReplyErr(String::fromStr("elaborator returned empty library reply")); };
     firstLine = ls.nextLine(tv);
-    if !firstLine.same("tersus-elaborated 1") {
-        return libReplyErr("elaborator error: ".concat(firstLine));
-    };
+    if !firstLine.same("tersus-elaborated 1") { return libReplyErr("elaborator error: ".concat(firstLine)); };
     if ls.pos >= n { return libReplyErr(String::fromStr("elaborator returned truncated library reply")); };
     resHdr = ls.nextLine(tv);
     if resHdr.startsWith("notLoaded ") || resHdr.startsWith("refused ") || resHdr.startsWith("unmodelled ") {
@@ -920,80 +991,23 @@ fn parseLibraryReplyText(text: &String) -> LibraryReplyParseResult ~ {
             if size(&pkgs) != nPkgs { return libReplyErr(String::fromStr("library handoff: resolver package count mismatch")); };
             parsedUnits = parsePackageUnitsFromPos(text, ls.pos, true);
             if !parsedUnits.ok { return libReplyErr(parsedUnits.error); };
-            return LibraryReplyParseResult {
-                ok: true,
-                error: String::new(),
-                resolver: ResolverInventory { packages: pkgs },
-                units: parsedUnits.units
-            };
+            return LibraryReplyParseResult { ok: true, error: String::new(), resolver: ResolverInventory { packages: pkgs }, units: parsedUnits.units };
         };
         tok = tokenizeMirStr(line);
         if tok.out is Option::None { return libReplyErr(String::fromStr("library handoff: malformed resolver line")); };
         ts = (tok.out as Option::Some).value;
         if wordIs(&ts, 0, "pkg") {
-            if size(&ts) < 7 || !quotedAt(&ts, 1) || !quotedAt(&ts, 2) || !(wordIs(&ts, 3, "true") || wordIs(&ts, 3, "false")) {
-                return libReplyErr(String::fromStr("library handoff: malformed resolver pkg line"));
-            };
-            pName = textAt(&ts, 1);
-            pRoot = textAt(&ts, 2);
-            pNoPre = wordIs(&ts, 3, "true");
-            nCoreOpt = integerAt(&ts, 4);
-            if nCoreOpt is Option::None { return libReplyErr(String::fromStr("library handoff: malformed core count")); };
-            nCore = (nCoreOpt as Option::Some).value;
-            if nCore < 0 || nCore > size(&ts) - 7 { return libReplyErr(String::fromStr("library handoff: malformed core list")); };
-            coresOpt = readQuotedList(&ts, 5, nCore);
-            if coresOpt is Option::None { return libReplyErr(String::fromStr("library handoff: malformed core list")); };
-            at1 = 5 + nCore;
-            nRfOpt = integerAt(&ts, at1);
-            if nRfOpt is Option::None { return libReplyErr(String::fromStr("library handoff: malformed rootFiles count")); };
-            nRf = (nRfOpt as Option::Some).value;
-            if nRf < 0 || nRf > size(&ts) - at1 - 2 { return libReplyErr(String::fromStr("library handoff: malformed rootFiles list")); };
-            rfsOpt = readQuotedList(&ts, at1 + 1, nRf);
-            if rfsOpt is Option::None { return libReplyErr(String::fromStr("library handoff: malformed rootFiles list")); };
-            at2 = at1 + 1 + nRf;
-            nModOpt = integerAt(&ts, at2);
-            if nModOpt is Option::None { return libReplyErr(String::fromStr("library handoff: malformed modNames count")); };
-            nMod = (nModOpt as Option::Some).value;
-            if nMod < 0 || nMod != size(&ts) - at2 - 1 { return libReplyErr(String::fromStr("library handoff: malformed modNames list")); };
-            modsOpt = readQuotedList(&ts, at2 + 1, nMod);
-            if modsOpt is Option::None {
-                return libReplyErr(String::fromStr("library handoff: malformed modNames list"));
-            };
-            pkgs.push(ResolverPkg {
-                name: pName,
-                root: pRoot,
-                noPrelude: pNoPre,
-                coreModules: (coresOpt as Option::Some).value,
-                rootFiles: (rfsOpt as Option::Some).value,
-                modNames: (modsOpt as Option::Some).value,
-                modules: []
-            });
+            pr = parseResolverPkgLine(&ts);
+            if pr is Result::Err { return libReplyErr((pr as Result::Err).error); };
+            pkgs.push((pr as Result::Ok).value);
         } else if wordIs(&ts, 0, "mod") {
-            if size(&pkgs) = 0 || size(&ts) != 6 || !quotedAt(&ts, 1) || !(wordIs(&ts, 3, "true") || wordIs(&ts, 3, "false")) {
-                return libReplyErr(String::fromStr("library handoff: malformed resolver mod line"));
-            };
-            mPkg = textAt(&ts, 1);
-            mHas = quotedAt(&ts, 2);
-            mSub = if mHas { textAt(&ts, 2) } else { String::new() };
-            if !mHas && !wordIs(&ts, 2, "none") { return libReplyErr(String::fromStr("library handoff: malformed mod id")); };
-            mCol = wordIs(&ts, 3, "true");
-            mColStem = if quotedAt(&ts, 4) { textAt(&ts, 4) } else { String::new() };
-            if !quotedAt(&ts, 4) && !wordIs(&ts, 4, "none") { return libReplyErr(String::fromStr("library handoff: malformed collapsed stem")); };
-            nFilesOpt = integerAt(&ts, 5);
-            if nFilesOpt is Option::None { return libReplyErr(String::fromStr("library handoff: malformed file count")); };
-            nFiles = (nFilesOpt as Option::Some).value;
-            if nFiles < 0 { return libReplyErr(String::fromStr("library handoff: negative file count")); };
-            let rFiles: List<ResolverFile> = [];
-            for fi in 0..nFiles {
-                rf = parseResolverFile(ls.pos, text);
-                if rf.nextPos >= 0 { ls.pos = rf.nextPos; };
-                if !rf.ok { return libReplyErr(rf.error); };
-                rFiles.push(rf.file);
-            };
+            if size(&pkgs) = 0 { return libReplyErr(String::fromStr("library handoff: malformed resolver mod line")); };
+            mr = parseResolverModBlock(&ts, &mut ls, text);
+            if mr is Result::Err { return libReplyErr((mr as Result::Err).error); };
             pLast = size(&pkgs) - 1;
             if pLast >= 0 && pLast < size(&pkgs) {
                 pkgVal = clone(get(&pkgs, pLast));
-                pkgVal.modules.push(ResolverModule { pkg: mPkg, hasMod: mHas, modu: mSub, collapsed: mCol, collapsedStem: mColStem, files: rFiles });
+                pkgVal.modules.push((mr as Result::Ok).value);
                 pkgs.set(pLast, pkgVal);
             };
         } else {
