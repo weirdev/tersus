@@ -152,6 +152,7 @@ def manifest(compiler):
             Lane(2, [
                 Suite('check_max_flow_certificate', ['bash', 'tests/integration/check_max_flow_certificate.sh', compiler]),
                 python('source_fixtures'),
+                python('mir_direct_provenance'),
             ]),
         ]),
         Bucket('integration-runtime-a', [

@@ -73,7 +73,7 @@ class ManifestTest(unittest.TestCase):
         helpers = {
             'alloc_attribution.tersus', 'inspect_direct_guard.tersus',
             'proofedit_overlay.tersus', 'loop_exit_readback.tersus', 'counted_loops.tersus',
-            'validation_state_local_laws.tersus',
+            'validation_state_local_laws.tersus', 'mir_direct_provenance.tersus',
         }
         manual = {
             'f0_lower_arena.tersus', 'f0_lower_arena.expected.mir',  # check-f0-lower-arena.sh
@@ -149,7 +149,7 @@ class ManifestTest(unittest.TestCase):
             'native_threads:checked', 'native_threads:fast',
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b2.lanes], [
-            ['flat-patterns-b2b'], ['check_max_flow_certificate', 'source_fixtures'],
+            ['flat-patterns-b2b'], ['check_max_flow_certificate', 'source_fixtures', 'mir_direct_provenance'],
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
             ['test_supervisor', 'differential_backends', 'differential_codec'],

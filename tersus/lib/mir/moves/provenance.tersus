@@ -1,0 +1,461 @@
+import data::codec::codec { Token };
+import data::defs::defs { DefKind, LangItem, defNameByLangItem, defKindFromFnKind, defKindIsType };
+import data::intrinsics::intrinsics {
+    MirIntrinsic,
+    mirIntrinsicFromStr,
+    isPureIntrinsic,
+    isIntBinOpMir,
+    isIntShiftMir,
+    isIntUnaryMir,
+    isIntBitCountMir,
+    isIntRotateMir
+};
+import data::meta::meta { LocalKind };
+
+import mir::analysis::fninfo { FnInfo, parseFnInfo, parseNameList };
+import mir::analysis::rows {
+    ParsedCall,
+    RefStepVal,
+    parseRefSteps,
+    operandLocalAt,
+    parseCallTerm,
+    termSuccessors,
+    blockTermLine
+};
+import mir::analysis::types { parseFieldList, fieldTypeLookup, listHasString };
+import mir::full::full { FullProgram, FullFunction, FullBlock, FullRecord, renderTokTypeForSpec };
+import mir::full::tokens {
+    argEnd,
+    integerAt,
+    isPrimitiveTypeTag,
+    isSharedRefTag,
+    numberAt,
+    sameTokens,
+    sliceTokens,
+    textAt,
+    textStrAt,
+    typeEnd,
+    wordIs,
+    unwrapRefTokens
+};
+import mir::instances::complete { instantiateFieldsAt };
+import mir::instances::names { instanceNameAt };
+import mir::mono::functions { monoMatch, monoSection, monoReturn };
+import mir::mono::tokens { MonoBinding, monoLookup, monoSubstituteRaw };
+import mir::mono::types { monoBuildGenericMap };
+import mir::moves::base { intListContains };
+import mir::moves::moves { functionHasPosition, trailerNameSet };
+import mir::moves::operands { isProjection, rvalueRoles };
+
+// The formal is a zero-based argument slot, not a local ID or a caller place.
+enum DirectReturn { Unknown, OwnStorage { formal: Int, exclusive: Bool, result: List<Token> } };
+
+struct Providers {
+    pub functions: HashMap<String, Int>,
+    pub blocked: HashSet<String>,
+    pub copies: HashSet<String>,
+    pub generics: HashMap<String, Int>,
+    pub types: HashMap<String, Int>,
+    pub instances: HashMap<String, Int>,
+    pub list: String
+};
+
+// A definition ID is local to this completed, unstripped unit. Never share a
+// proof cache with another snapshot, even when its names and signatures match.
+fn directReturn(p: &FullProgram, definition: Int) -> DirectReturn ~ {
+    if definition < 0 || definition >= size(&p.defs) || size(&p.trailer) <= 3 { return DirectReturn::Unknown; };
+    tr = &get(p.trailer, 3);
+    stubs = parseNameList(tr, 1);
+    if !wordIs(tr, 0, "stubs") || !stubs.ok || stubs.next != size(tr) { return DirectReturn::Unknown; };
+    let blocked: HashSet<String> = HashSet::new();
+    for n in &stubs.values { blocked.insert(clone(n)); };
+    for d in &p.defs { if d.kind = DefKind::BoundCall { blocked.insert(clone(d.canonicalName)); }; };
+    let functions: HashMap<String, Int> = HashMap::new();
+    for i in 0..size(&p.functions) {
+        f = &get(p.functions, i);
+        name = textAt(&(*f).header, 1);
+        if functions.contains(&name) { return DirectReturn::Unknown; };
+        functions.insert(name, i);
+    };
+    ix = Providers {
+        functions: functions, blocked: blocked, copies: trailerNameSet(&p.trailer, 0), generics: monoBuildGenericMap(&p.generics),
+        types: monoBuildGenericMap(&p.types), instances: monoBuildGenericMap(&p.instances),
+        list: defNameByLangItem(&p.defs, LangItem::ListLiteral)
+    };
+    i = ix.functions.lookup(&get(p.defs, definition).canonicalName, -1);
+    if i < 0 || i >= size(&p.functions) || get(p.functions, i).defId != definition { return DirectReturn::Unknown; };
+    let proofs: HashMap<Int, Int> = HashMap::new();
+    slot = prove(p, &ix, i, &mut proofs);
+    if slot < 0 { return DirectReturn::Unknown; };
+    return DirectReturn::OwnStorage { formal: slot, exclusive: true, result: monoReturn(get(&p.functions, i)) };
+};
+
+fn prove(p: &FullProgram, ix: &Providers, i: Int, proofs: &mut HashMap<Int, Int>) -> Int ~ {
+    if i < 0 || i >= size(&p.functions) { return -1; };
+    f = &get(p.functions, i);
+    id = (*f).defId;
+    if id < 0 || id >= size(&p.defs) || id != (*f).meta.defId || (*f).meta.hasExtern || (*f).meta.hasDispatch || (*f).meta.isMono { return -1; };
+    d = &get(p.defs, id);
+    if (*d).id != id || (*d).kind != defKindFromFnKind((*f).meta.kind) || ((*d).kind != DefKind::Fn && (*d).kind != DefKind::TraitImpl)
+        || (*d).isGhost || (*d).originDef >= 0 || (*d).canonicalName != textAt(&(*f).header, 1) || ix.blocked.contains(&(*d).canonicalName) { return -1; };
+    if proofs.contains(&id) { return proofs.lookup(&id, -1); };
+    if !functionHasPosition(f) { return -1; };
+    // An edge back into the active stack sees Unknown, never a provisional success.
+    proofs.insert(id, -1);
+    info = parseFnInfo(f);
+    if !declaredParameters(&info, monoSection(&(*f).header, "sizeparams")) || !formalsAgree(&info) { return -1; };
+    slot = solve(p, ix, &info, proofs);
+    proofs.insert(id, slot);
+    return slot;
+};
+
+// FnInfo.sizeParams deliberately omits lifetime and region binders.
+fn declaredParameters(f: &FnInfo, binders: &List<String>) -> Bool ~ {
+    if size(&f.localIds) != f.locals.size() { return false; };
+    for i in 0..f.locals.size() {
+        ty = &(*f.locals.valueRefAt(i)).ty;
+        for at in 0..size(ty) {
+            if wordIs(ty, at, "param") && !listHasString(&f.typeParams, textAt(ty, at +| 1)) { return false; };
+            if wordIs(ty, at, "lparam") || wordIs(ty, at, "lref") || wordIs(ty, at, "lmutref") {
+                if !listHasString(binders, textAt(ty, at +| 1)) { return false; };
+            };
+            if wordIs(ty, at, "rparam") && !listHasString(binders, "@".concatString(textAt(ty, at +| 1))) { return false; };
+        };
+    };
+    return true;
+};
+
+fn distinct(ids: &List<Int>, within: &List<Int>) -> Bool ~ {
+    let seen: HashSet<Int> = HashSet::new();
+    for id in ids { if !intListContains(within, id) || !seen.insert(id) { return false; }; };
+    return true;
+};
+
+fn namesMatch(f: &FnInfo, ids: &List<Int>, names: &List<String>) -> Bool ~ {
+    if size(ids) != size(names) { return false; };
+    for id in ids {
+        i = f.locals.lookupIndex(&id);
+        if i < 0 || !listHasString(names, &(*f.locals.valueRefAt(i)).name) { return false; };
+    };
+    return true;
+};
+
+// The header lists formals by ID and the spec lists them by name. A conflict
+// between the two proves nothing. Lowering never gives a mutable result a
+// `fromthrough` source.
+fn formalsAgree(f: &FnInfo) -> Bool ~ {
+    let names: HashSet<String> = HashSet::new();
+    for id in &f.params {
+        i = f.locals.lookupIndex(&id);
+        if i < 0 || !(*f.locals.valueRefAt(i)).hasName || !names.insertBorrowed(&(*f.locals.valueRefAt(i)).name) { return false; };
+    };
+    return distinct(&f.borrowed, &f.params) && distinct(&f.mutBorrowed, &f.borrowed) && distinct(&f.fromLocals, &f.params)
+        && namesMatch(f, &f.mutBorrowed, &f.specMutParams) && namesMatch(f, &f.fromLocals, &f.specFrom)
+        && size(&f.fromThroughLocals) = 0 && size(&f.specFromThrough) = 0;
+};
+
+fn localType(f: &FnInfo, id: Int) -> List<Token> ~ {
+    i = f.locals.lookupIndex(&id);
+    if i < 0 { return []; };
+    return clone((*f.locals.valueRefAt(i)).ty);
+};
+
+// A declaration in this unit, not an instance layout. Completion links an
+// instance to its generic by originDef or, without that definition, by name.
+fn declared(p: &FullProgram, ix: &Providers, rec: &FullRecord, generic: Bool) -> Bool ~ {
+    id = rec.defId;
+    if id < 0 || id >= size(&p.defs) { return false; };
+    d = &get(p.defs, id);
+    return (*d).id = id && defKindIsType((*d).kind) && (*d).originDef < 0 && (*d).canonicalName = rec.name
+        && (generic || !ix.generics.contains(&(*d).displayName));
+};
+
+// These spell an erased or unresolved argument, or (forall) a scope where
+// substitution drops lifetimes. Equal spellings do not prove equal types.
+fn unresolved(ty: &List<Token>, at: Int) -> Bool ~ {
+    return wordIs(ty, at, "lscoped") || wordIs(ty, at, "lvar") || wordIs(ty, at, "rvar") || wordIs(ty, at, "rkind") || wordIs(ty, at, "var")
+        || wordIs(ty, at, "proj") || wordIs(ty, at, "forall");
+};
+
+// Completion adds layout records but leaves the original locals, generic
+// declarations and instance arguments intact. Never infer from an erased layout.
+fn evidenced(p: &FullProgram, ix: &Providers, ty: &List<Token>) -> Bool ~ {
+    if typeEnd(ty, 0) != size(ty) { return false; };
+    for at in 0..size(ty) {
+        if unresolved(ty, at) { return false; };
+        if wordIs(ty, at, "named") {
+            base = textAt(ty, at +| 1);
+            gi = ix.generics.lookup(&base, -1);
+            ti = ix.types.lookup(&base, -1);
+            n = numberAt(ty, at +| 2);
+            if gi >= 0 && gi < size(&p.generics) {
+                g = &get(p.generics, gi).tokens;
+                if n < 0 || numberAt(g, 2) != n || !declared(p, ix, &get(p.generics, gi), true) { return false; };
+                pos = at +| 3;
+                for k in 0..n {
+                    if textAt(g, 4 +| 2 *| k) != textAt(ty, pos) { return false; };
+                    pos = argEnd(ty, pos);
+                };
+            } else if n != 0 || ti < 0 || ti >= size(&p.types) || !declared(p, ix, &get(p.types, ti), false) { return false; };
+        };
+    };
+    return true;
+};
+
+fn fieldType(p: &FullProgram, ix: &Providers, ty: &List<Token>, owner: &String, field: &String) -> List<Token> ~ {
+    if !wordIs(ty, 0, "named") || !evidenced(p, ix, ty) { return []; };
+    key = instanceNameAt(ty, 0);
+    if *owner != key && *owner != renderTokTypeForSpec(ty, 0, size(ty)) { return []; };
+    base = textAt(ty, 1);
+    gi = ix.generics.lookup(&base, -1);
+    ti = ix.types.lookup(&key, -1);
+    if ti < 0 || ti >= size(&p.types) { return []; };
+    layout = &get(p.types, ti);
+    if !wordIs(&(*layout).tokens, 0, "struct") { return []; };
+    if gi >= 0 {
+        made = instantiateFieldsAt(&p.generics, gi, &key, ty, true);
+        if !wordIs(&made.tokens, 0, "struct") { return []; };
+        fields = parseFieldList(&made.tokens, 2);
+        return fieldTypeLookup(&fields.fields, field).unwrapOr([]);
+    };
+    fields = parseFieldList(&(*layout).tokens, 2);
+    return fieldTypeLookup(&fields.fields, field).unwrapOr([]);
+};
+
+fn assigned(p: &FullProgram, ix: &Providers, f: &FnInfo, origins: &HashMap<Int, Int>, row: &List<Token>, dst: Int) -> Int ~ {
+    target = localType(f, dst);
+    if !wordIs(&target, 0, "mutref") || !evidenced(p, ix, &target) { return -1; };
+    if wordIs(row, 2, "use") {
+        src = operandLocalAt(row, 3).unwrapOr(-1);
+        if intListContains(&f.borrowed, src) || !sameTokens(&target, localType(f, src)) { return -1; };
+        return origins.lookup(&src, -1);
+    };
+    if !wordIs(row, 2, "borrowmut") { return -1; };
+    root = integerAt(row, 3).unwrapOr(-1);
+    origin = origins.lookup(&root, -1);
+    if origin < 0 { return -1; };
+    // Borrowed formals already name their pointee. Only a proven reference
+    // temporary can cross one more reference boundary, never a stored field.
+    ty = localType(f, root);
+    if !intListContains(&f.mutBorrowed, root) {
+        if !wordIs(&ty, 0, "mutref") { return -1; };
+        ty = unwrapRefTokens(&ty);
+    };
+    steps = parseRefSteps(row, 4);
+    // parseRefSteps skips explicit derefs. They are not storage projections.
+    if !steps.ok || steps.next != size(row) || size(&steps.steps) != numberAt(row, 4) { return -1; };
+    for s in &steps.steps {
+        if s is RefStepVal::RefField {
+            fld = s as RefStepVal::RefField;
+            ty = fieldType(p, ix, &ty, &fld.owner, &fld.field);
+        } else if s is RefStepVal::RefIndex {
+            index = s as RefStepVal::RefIndex;
+            op = &index.op;
+            id = operandLocalAt(op, 0).unwrapOr(-1);
+            if !(wordIs(op, 0, "const") && wordIs(op, 1, "int")) && !wordIs(localType(f, id), 0, "int") { return -1; };
+            if !evidenced(p, ix, &ty) || !wordIs(&ty, 0, "named") || size(&ix.list.bytes) = 0 || textAt(&ty, 1) != ix.list || !wordIs(&ty, 3, "type") { return -1; };
+            ty = sliceTokens(&ty, 4, typeEnd(&ty, 4));
+        } else { return -1; };
+    };
+    if !sameTokens(&ty, unwrapRefTokens(&target)) { return -1; };
+    return origin;
+};
+
+// Use matching only to propose a substitution. Recheck the original tokens
+// of *every* argument and the result, including repeated lifetime parameters.
+fn matches(p: &FullProgram, ix: &Providers, caller: &FnInfo, call: &ParsedCall, target: &FullFunction, f: &FnInfo, instance: Int) -> Bool ~ {
+    if size(&call.args) != size(&f.params) { return false; };
+    let actuals: List<List<Token>> = [];
+    let bindings: List<MonoBinding> = [];
+    for i in 0..size(&f.params) {
+        if i >= size(&call.args) { return false; };
+        id = get(&f.params, i);
+        op = get(&call.args, i);
+        arg = operandLocalAt(op, 0).unwrapOr(-1);
+        // A bool literal names its own type. An integer literal takes its width from context.
+        ty = if wordIs(op, 0, "const") && wordIs(op, 1, "bool") { sliceTokens(op, 1, 2) } else { localType(caller, arg) };
+        if !evidenced(p, ix, &ty) { return false; };
+        if intListContains(&f.borrowed, id) {
+            if intListContains(&caller.borrowed, arg) { return false; };
+            if intListContains(&f.mutBorrowed, id) {
+                if !wordIs(&ty, 0, "mutref") { return false; };
+            } else if !wordIs(&ty, 0, "ref") { return false; };
+            ty = unwrapRefTokens(&ty);
+        };
+        bindings = monoMatch(bindings, localType(f, id), &ty);
+        actuals.push(ty);
+    };
+    names = monoSection(&target.header, "sizeparams");
+    for name in &f.typeParams { names.push(clone(name)); };
+    for name in &names { if size(monoLookup(&bindings, name)) = 0 { return false; }; };
+    if instance >= 0 {
+        if instance >= size(&p.instances) { return false; };
+        row = &get(p.instances, instance).tokens;
+        if numberAt(row, 3) != size(&names) { return false; };
+        pos = 4;
+        for name in &names {
+            end = argEnd(row, pos);
+            if end <= pos || !sameTokens(monoLookup(&bindings, name), sliceTokens(row, pos +| 1, end)) { return false; };
+            pos = end;
+        };
+        if pos != size(row) { return false; };
+    };
+    for i in 0..size(&f.params) {
+        ty = localType(f, get(&f.params, i));
+        if i >= size(&actuals) || !sameTokens(monoSubstituteRaw(&ty, &bindings, &bindings), get(&actuals, i)) { return false; };
+    };
+    return sameTokens(monoSubstituteRaw(&f.retType, &bindings, &bindings), localType(caller, call.dest));
+};
+
+// Values these types hold are read, never moved.
+fn copied(ix: &Providers, ty: &List<Token>) -> Bool ~ {
+    tag = textStrAt(ty, 0);
+    return isPrimitiveTypeTag(tag) || isSharedRefTag(tag) || (tag.same("named") && numberAt(ty, 2) = 0 && ix.copies.contains(textAt(ty, 1)));
+};
+
+// A moved local keeps no fact. Moving a lent formal, or a view of lent storage,
+// empties storage that other facts rely on, so the proof stops.
+fn consume(ix: &Providers, f: &FnInfo, origins: &mut HashMap<Int, Int>, op: &List<Token>, taken: Bool) -> Bool ~ {
+    id = operandLocalAt(op, 0).unwrapOr(-1);
+    if id < 0 || (!wordIs(op, 0, "move") && (!taken || copied(ix, localType(f, id)))) { return true; };
+    if intListContains(&f.borrowed, id) || origins.lookup(&id, -1) = -2 { return false; };
+    origins.insert(id, -1);
+    return true;
+};
+
+// A proved callee has no writes, so its call only moves arguments and sets `dest`.
+fn forward(p: &FullProgram, ix: &Providers, f: &FnInfo, call: &ParsedCall, origins: &mut HashMap<Int, Int>, proofs: &mut HashMap<Int, Int>) -> Bool ~ {
+    if !call.isDirectFn || intListContains(&f.borrowed, call.dest) || ix.blocked.contains(&call.calleeName) { return false; };
+    inst = ix.instances.lookup(&call.calleeName, -1);
+    name = clone(call.calleeName);
+    if inst >= 0 && inst < size(&p.instances) {
+        row = &get(p.instances, inst).tokens;
+        if ix.functions.contains(&name) || wordIs(row, 2, "builtin") { return false; };
+        name = textAt(row, 2);
+    };
+    i = ix.functions.lookup(&name, -1);
+    if i < 0 || i >= size(&p.functions) { return false; };
+    slot = prove(p, ix, i, proofs);
+    if slot < 0 || slot >= size(&call.args) { return false; };
+    callee = parseFnInfo(get(&p.functions, i));
+    if !matches(p, ix, f, call, get(&p.functions, i), &callee, inst) { return false; };
+    fact = origins.lookup(operandLocalAt(get(&call.args, slot), 0).unwrapOr(-1), -1);
+    for k in 0..size(&call.args) {
+        if k >= size(&callee.params) || !consume(ix, f, origins, get(&call.args, k), !intListContains(&callee.borrowed, get(&callee.params, k))) { return false; };
+    };
+    origins.insert(call.dest, if fact < 0 { -1 } else { fact });
+    return true;
+};
+
+// Only intrinsics that cannot write are listed, so a new one fails closed.
+fn readsOnly(row: &List<Token>) -> Bool ~ {
+    op = mirIntrinsicFromStr(textStrAt(row, 3));
+    if op is Option::None { return false; };
+    kind = (op as Option::Some).value;
+    return isPureIntrinsic(kind) || kind is MirIntrinsic::IntCast || kind is MirIntrinsic::IntBitCast || isIntBinOpMir(kind) || isIntShiftMir(kind)
+        || isIntUnaryMir(kind) || isIntBitCountMir(kind) || isIntRotateMir(kind);
+};
+
+// These reads name their source in place instead of taking it (MIR.md, Views).
+fn isView(f: &FnInfo, row: &List<Token>, dst: Int) -> Bool ~ {
+    i = f.locals.lookupIndex(&dst);
+    if i < 0 { return false; };
+    kind = (*f.locals.valueRefAt(i)).kind;
+    return kind = LocalKind::MatchScrutinee || kind = LocalKind::ForLoopSource || isProjection(row, 2) || wordIs(row, 2, "asvariant");
+};
+
+// Whether a view reaches storage behind a reference or a lent formal.
+fn isLent(f: &FnInfo, origins: &HashMap<Int, Int>, row: &List<Token>) -> Bool ~ {
+    if wordIs(row, 2, "deref") { return true; };
+    for role in rvalueRoles(row, 2) {
+        src = operandLocalAt(&role.op, 0).unwrapOr(-1);
+        if intListContains(&f.borrowed, src) || origins.lookup(&src, -1) != -1 { return true; };
+    };
+    return false;
+};
+
+// Facts are a formal slot, -1 for unknown, or -2 for a view of lent storage.
+fn transfer(p: &FullProgram, ix: &Providers, f: &FnInfo, block: &FullBlock, origins: &mut HashMap<Int, Int>, proofs: &mut HashMap<Int, Int>) -> Bool ~ {
+    n = size(&block.lines);
+    if n = 0 { return false; };
+    for i in 0..size(&block.lines) {
+        row = &get(block.lines, i);
+        if i = n - 1 {
+            if wordIs(row, 0, "call") {
+                if !forward(p, ix, f, parseCallTerm(row), origins, proofs) { return false; };
+            } else if !wordIs(row, 0, "goto") && !wordIs(row, 0, "switch") && !wordIs(row, 0, "return") { return false; };
+        } else if wordIs(row, 0, "assign") {
+            dst = integerAt(row, 1).unwrapOr(-1);
+            if intListContains(&f.borrowed, dst) || wordIs(row, 2, "takefield") || wordIs(row, 2, "taketupleindex") || (wordIs(row, 2, "listop") && !readsOnly(row)) { return false; };
+            // Read the operands, then move them, then overwrite the destination.
+            view = isView(f, row, dst);
+            fact = if view && isLent(f, &*origins, row) && !copied(ix, localType(f, dst)) { -2 } else { assigned(p, ix, f, &*origins, row, dst) };
+            for role in rvalueRoles(row, 2) { if !consume(ix, f, origins, &role.op, role.consume && !view) { return false; }; };
+            origins.insert(dst, fact);
+        } else if !wordIs(row, 0, "ghost") { return false; };
+    };
+    return true;
+};
+
+// Unreached blocks have no entry. A slot survives only while every incoming
+// edge agrees; a possible lent view stays one. Neither loss can be undone.
+fn meet(before: &mut HashMap<Int, Int>, incoming: &HashMap<Int, Int>) -> Bool ~ {
+    changed = false;
+    ids = before.keys();
+    for id in incoming.keys() { if !before.contains(&id) { ids.push(id); }; };
+    for id in ids {
+        old = before.lookup(&id, -1);
+        new = incoming.lookup(&id, -1);
+        both = if old = new { old } else if old = -2 || new = -2 { -2 } else { -1 };
+        if both != old { before.insert(id, both); changed = true; };
+    };
+    return changed;
+};
+
+fn solve(p: &FullProgram, ix: &Providers, f: &FnInfo, proofs: &mut HashMap<Int, Int>) -> Int ~ {
+    if !wordIs(&f.retType, 0, "mutref") || !sameTokens(&f.retType, localType(f, 0)) || !evidenced(p, ix, &f.retType) { return -1; };
+    let entry: HashMap<Int, Int> = HashMap::new();
+    for i in 0..size(&f.params) {
+        id = get(&f.params, i);
+        if id <= 0 || entry.contains(&id) || !evidenced(p, ix, localType(f, id)) { return -1; };
+        entry.insert(id, if intListContains(&f.mutBorrowed, id) { i } else { -1 });
+    };
+    let blocks: HashMap<Int, Int> = HashMap::new();
+    for i in 0..size(&f.blocks) {
+        id = get(&f.blocks, i).id;
+        if blocks.contains(&id) { return -1; };
+        blocks.insert(id, i);
+    };
+    let states: HashMap<Int, HashMap<Int, Int>> = HashMap::new();
+    states.insert(0, entry);
+    work = [0];
+    while size(&work) > 0 ~ {
+        bid = last(&work); work.pop();
+        bi = blocks.lookup(&bid, -1);
+        si = states.lookupIndex(&bid);
+        if bi < 0 || bi >= size(&f.blocks) || si < 0 { return -1; };
+        block = &get(f.blocks, bi);
+        out = clone(*states.valueRefAt(si));
+        if !transfer(p, ix, f, block, &mut out, proofs) { return -1; };
+        for succ in termSuccessors(blockTermLine(block)) {
+            idx = states.lookupIndex(&succ);
+            if idx < 0 {
+                states.insert(succ, clone(out));
+                work.push(succ);
+            } else if meet(states.valueMutAt(idx), &out) { work.push(succ); };
+        };
+    };
+    result = -1;
+    for block in &f.blocks {
+        si = states.lookupIndex(&block.id);
+        if si >= 0 && wordIs(blockTermLine(block), 0, "return") {
+            out = clone(*states.valueRefAt(si));
+            if !transfer(p, ix, f, block, &mut out, proofs) { return -1; };
+            slot = out.lookup(0, -1);
+            if slot < 0 || (result >= 0 && slot != result) { return -1; };
+            result = slot;
+        };
+    };
+    if result < 0 || result >= size(&f.params) || !intListContains(&f.fromLocals, get(&f.params, result)) { return -1; };
+    return result;
+};
