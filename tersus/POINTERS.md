@@ -90,6 +90,7 @@ The validator knows a block through ghost functions, usable in contracts, `affir
 | `at(b, i)` | that value, known only when it is filled |
 | `origin(b)` | the allocation the block is part of (an opaque ghost value, compared with `=`) |
 | `whole(b)` | the block is all of its allocation |
+| `fresh(origin(b))` | the allocation's lineage can carry registration authority (see Lineage) |
 
 `filled(b, i)` and `at(b, i)` are `get(filledOf(b), i)` and `get(contentsOf(b), i)` on two ghost arrays of size `cap(b)`, so what is proved about them is proved as for arrays.
 
@@ -222,8 +223,13 @@ What the validator cannot prove, a program says explicitly:
 | `assume e;` | a fact, which the rest of the path then knows, as after an `affirm` |
 | `Block::assumeRaw(p, n)` | a whole block of `n` slots of `T` at `p`, with a new origin and no slot filled, for memory the program did not allocate |
 | `Block::assumeShared(p, n)` | a whole, exclusively owned slot buffer at `p` with `n` initialized shared references to immutable scalars that live for the whole program |
+| `Block::assumeResized(b, q, n)` | the reallocation of the whole, fully owned `b` with no slot filled from `n` on: a whole block of `n` slots at `q` with `b`'s slots below `min(n, cap(b))`; `b` is consumed |
 | `extern fn` | the contract of a function with no body that the emitter declares (step 30: `write`, `exit`, the system's allocator, a C library) |
 | `axiom` | a rule of proof, as now |
+
+### Lineage
+
+`Block::split`, `Block::join`, `Block::share`, `Block::unshare`, `Block::cast` and the operations on slots keep the origin they are given. Every permission that is reconstructed rather than allocated (`Block::assumeRaw`, `Block::assumeShared`, `Block::assumeResized`, `Block::empty`, and `Addr::resize`, whose storage moves) has a lineage that is not fresh, `fresh(origin(b)) = false`. `Block::retire`, `Addr::free`, `Addr::resize` and `Block::assumeResized` consume the permission they take, so a retired, freed or reallocated block cannot be used again, and memory assumed again after it is never fresh. `registrable(b)` in `std::core::ownership` is the right to register storage with a synchronization protocol: `whole(b)` and `fresh(origin(b)) = true`. It is inert: no operation gives a fresh lineage yet, not even `Addr::alloc`, so no permission is registrable.
 
 `tersus assumptions <file>` prints every one in the program and its prelude, with its line. That list is everything the program's proofs take on trust, besides the builtins.
 

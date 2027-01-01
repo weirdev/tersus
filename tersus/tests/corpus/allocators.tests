@@ -268,8 +268,22 @@ KIND run-eq
 EXPECT 3
 86
 
-SOURCE 1824
-struct TinyAlloc { tag: Int };
+SOURCE 3182
+import std::cell { Cell };
+import std::sys::console { rtFailOutOfMemory };
+import std::sys::mem { checkedSlotBytes, memCopy };
+// A bump allocator over an inline buffer, released with the allocator (so BulkFree): resize copies the old
+// slots into a new bump slot behind a size word, and free gives nothing back until the buffer goes.
+struct TinyAlloc { tag: Int, cursor: Cell<Int>, buf: Array<Int, 32> };
+fn tinyBump(a: &TinyAlloc, bytes: Int) -> Int [{}] [{}] ~ {
+    cur = a.cursor.get();
+    words = if bytes <= 0 { 1 } else { (bytes +| 7) / 8 };
+    if cur < 0 || words +| 1 > 32 -| cur { d = rtFailOutOfMemory(); return 0; };
+    addr = intrinsic::refAddr(&a.buf) +% (cur +| 1) *% 8;
+    d0 = intrinsic::rawStoreInt(addr -% 8, bytes);
+    d1 = a.cursor.set(cur +| words +| 1);
+    return addr;
+};
 impl Allocator for TinyAlloc {
     fn alloc<T: ?Drop>(self: &Self, n: Int) -> (Addr<T>, Block<T, Self>) [{ affirm n >= 0; }] [{
         affirm base(return.1) = return.0;
@@ -278,8 +292,8 @@ impl Allocator for TinyAlloc {
         affirm count(return.1) = 0;
         affirm forall j in 0..n: filled(return.1, j) = false;
     }] ~ {
-        (p, b) = Addr::alloc(n);
-        d = Block::retire(b);
+        let nullP: Addr<T> = Addr::null();
+        p = Addr::fromInt(tinyBump(self, checkedSlotBytes(n, intrinsic::slotSize(nullP))));
         return (p, Block::assumeRaw(p, n));
     };
     fn resize<T: ?Drop>(self: &Self, p: Addr<T>, n: Int, ghost b: Block<T, Self>) -> (Addr<T>, Block<T, Self>) [{
@@ -296,7 +310,12 @@ impl Allocator for TinyAlloc {
         affirm forall j where j >= 0, j < cap(b), j < n: at(return.1, j) === at(b, j);
         affirm forall j in cap(b)..n: filled(return.1, j) = false;
     }] ~ {
-        q = Addr::fromInt(Addr::toInt(p));
+        oldBytes = intrinsic::rawLoadInt(Addr::toInt(p) -% 8);
+        newBytes = checkedSlotBytes(n, intrinsic::slotSize(p));
+        qAddr = tinyBump(self, newBytes);
+        copyLen = if oldBytes < newBytes { oldBytes } else { newBytes };
+        if copyLen > 0 { d = memCopy(qAddr, Addr::toInt(p), copyLen); };
+        q = Addr::fromInt(qAddr);
         return (q, Block::assumeResized(b, q, n));
     };
     fn free<T: ?Drop>(self: &Self, p: Addr<T>, ghost b: Block<T, Self>) -> Int [{
@@ -304,22 +323,26 @@ impl Allocator for TinyAlloc {
         affirm whole(b);
         affirm count(b) = 0;
     }] [{ }] ~ {
-        d = Block::retire(b);
-        return 0;
+        return Block::retire(b);
     };
 };
 impl BulkFree for TinyAlloc { };
 fn runUser() -> Int ~ {
-    t = TinyAlloc { tag: 9 };
+    t = TinyAlloc { tag: 9, cursor: Cell::new(0), buf: array(32, 0) };
     v = 0;
     with t {
         (p, b) = t.alloc(1);
         b = Addr::write(p, 0, 77, b);
-        v = Addr::get(p, 0, b);
-        b = Addr::dropValue(p, 0, b);
-        d = t.free(p, b);
+        (q, b) = t.resize(p, 3, b);
+        b = Addr::write(q, 2, 5, b);
+        kept = Addr::get(q, 0, b);
+        added = Addr::get(q, 2, b);
+        v = kept *| added;
+        b = Addr::dropValue(q, 0, b);
+        b = Addr::dropValue(q, 2, b);
+        d = t.free(q, b);
     };
-    return v + t.tag;
+    return v / 5 +| t.tag;
 };
 return runUser();
 
@@ -900,7 +923,7 @@ KIND run-eq
 EXPECT 4
 100
 
-SOURCE 2208
+SOURCE 2236
 struct MultiPool<cap1, cap2> { limit: Int };
 impl<cap1, cap2> Allocator for MultiPool<cap1, cap2> {
     fn alloc<T: ?Drop>(self: &Self, count: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm count >= 0; }] [{
@@ -928,7 +951,7 @@ impl<cap1, cap2> Allocator for MultiPool<cap1, cap2> {
         affirm forall j where j >= 0, j < cap(b), j < count: at(return.1, j) === at(b, j);
         affirm forall j in cap(b)..count: filled(return.1, j) = false;
     }] ~ {
-        (q, b2) = Addr::alloc(count);
+        (q, b2) = Addr::resize(p, count, Block::assumeRaw(p, 0));
         d = Block::retire(b2);
         return (q, Block::assumeResized(b, q, count));
     };
@@ -1272,8 +1295,9 @@ KIND run-eq
 EXPECT 5
 4280
 
-SOURCE 3069
-struct CountAlloc { id: Int, calls: Int };
+SOURCE 2983
+import std::cell { Cell };
+struct CountAlloc { id: Int, calls: Cell<Int> };
 impl Allocator for CountAlloc {
     fn alloc<T: ?Drop>(self: &Self, count: Int) -> (Addr<T>, ghost Block<T, Self>) [{ affirm count >= 0; }] [{
         affirm base(return.1) = return.0;
@@ -1282,12 +1306,7 @@ impl Allocator for CountAlloc {
         affirm count(return.1) = 0;
         affirm forall j in 0..count: filled(return.1, j) = false;
     }] {
-        base = intrinsic::refAddr(self);
-        cp = Addr::fromInt(base +| 8);
-        cb = Block::assumeRaw(cp, 1);
-        cur = Addr::get(cp, 0, cb);
-        cb = Addr::write(cp, 0, cur +| 1, cb);
-        d0 = Block::retire(cb);
+        d0 = self.calls.set(self.calls.get() +| 1);
         (p, b) = Addr::alloc(count);
         d = Block::retire(b);
         return (p, Block::assumeRaw(p, count));
@@ -1306,7 +1325,7 @@ impl Allocator for CountAlloc {
         affirm forall j where j >= 0, j < cap(b), j < count: at(return.1, j) === at(b, j);
         affirm forall j in cap(b)..count: filled(return.1, j) = false;
     }] {
-        (q, b2) = Addr::alloc(count);
+        (q, b2) = Addr::resize(p, count, Block::assumeRaw(p, 0));
         d1 = Block::retire(b2);
         return (q, Block::assumeResized(b, q, count));
     };
@@ -1334,8 +1353,8 @@ struct Pair<a: Alloc, b: Alloc> { first: Tracked<a>, second: Tracked<b> };
 impl<a: Alloc, b: Alloc> Clone for Pair<a, b> { };
 fn dup<T: Clone>(x: &T) -> T ~ { return clone(x); };
 fn runCloneCounts() -> Int ~ {
-    outer = CountAlloc { id: 1, calls: 0 };
-    inner = CountAlloc { id: 2, calls: 0 };
+    outer = CountAlloc { id: 1, calls: Cell::new(0) };
+    inner = CountAlloc { id: 2, calls: Cell::new(0) };
     sum = 0;
     with outer {
         t1 = Tracked<outer> { val: 10 };
@@ -1349,7 +1368,7 @@ fn runCloneCounts() -> Int ~ {
             sum = sum +| pr2.first.val +| pr2.second.val +| pr3.first.val +| pr3.second.val;
         };
     };
-    return outer.calls *| 1000 +| inner.calls *| 100 +| sum;
+    return outer.calls.get() *| 1000 +| inner.calls.get() *| 100 +| sum;
 };
 return runCloneCounts();
 
@@ -2855,5 +2874,198 @@ fn runArena() -> Int ~ {
     return 7;
 };
 return runArena();
+
+END
+
+# Reconstructed and consumed permissions: Block::assumeResized, Block::retire, Addr::free and Addr::resize (D2a1)
+CASE allocators/Block::assumeResized of a whole block keeps the slots below the new end with a lineage that is not fresh
+KIND check-pass
+SOURCE 649
+// Block::assumeResized of a whole, fully owned block keeps the slots below the new end and gives a lineage
+// that is not fresh; the old permission is consumed.
+ghost fn regrow(b: Block<Int>, q: Addr<Int>) -> Block<Int>
+    [{ affirm whole(b); affirm cap(b) = 2; affirm filled(b, 0) = true; affirm filled(b, 1) = false; affirm count(b) = 1; }]
+    [{ affirm base(return) = q; affirm whole(return); affirm cap(return) = 3; affirm count(return) = 1; affirm filled(return, 0) = true; affirm at(return, 0) === at(b, 0); affirm filled(return, 2) = false; affirm fresh(origin(return)) = false; }]
+{
+    return Block::assumeResized(b, q, 3);
+};
+return 0;
+
+END
+CASE allocators/refused Block::assumeResized of a part of an allocation
+KIND proof-fail
+EXPECT 29
+Could not prove: start(b) = 0
+SOURCE 260
+// Block::assumeResized carries over only the whole of an allocation, never a part of one.
+ghost fn regrow(b: Block<Int>, q: Addr<Int>) -> Block<Int> [{ affirm start(b) = 2; affirm count(b) = 0; }] [{}] {
+    return Block::assumeResized(b, q, 4);
+};
+return 0;
+
+END
+CASE allocators/refused Block::assumeResized of a prefix of an allocation
+KIND proof-fail
+EXPECT 43
+Could not prove: cap(b) = extent(origin(b))
+SOURCE 337
+// Block::assumeResized carries over only the whole of an allocation, never a prefix of one.
+ghost fn regrow(b: Block<Int>, q: Addr<Int>) -> Block<Int> [{ affirm start(b) = 0; affirm cap(b) = 2; affirm extent(origin(b)) = 4; affirm frac(b) = full(b); affirm count(b) = 0; }] [{}] {
+    return Block::assumeResized(b, q, 4);
+};
+return 0;
+
+END
+CASE allocators/refused Block::assumeResized of a shared fraction
+KIND proof-fail
+EXPECT 34
+Could not prove: frac(b) = full(b)
+SOURCE 337
+// Block::assumeResized needs full ownership: a shared fraction cannot be resized into a whole permission.
+ghost fn regrow(b: Block<Int>, q: Addr<Int>) -> Block<Int> [{ affirm start(b) = 0; affirm cap(b) = extent(origin(b)); affirm frac(b) < full(b); affirm count(b) = 0; }] [{}] {
+    return Block::assumeResized(b, q, 4);
+};
+return 0;
+
+END
+CASE allocators/refused Block::assumeResized dropping a filled slot past the new end
+KIND proof-fail
+EXPECT 60
+Could not prove: forall j in n..cap(b): filled(b, j) = false
+SOURCE 263
+// Block::assumeResized refuses to drop a filled slot past the new end.
+ghost fn shrink(b: Block<Int>, q: Addr<Int>) -> Block<Int> [{ affirm whole(b); affirm cap(b) = 4; affirm filled(b, 3) = true; }] [{}] {
+    return Block::assumeResized(b, q, 2);
+};
+return 0;
+
+END
+CASE allocators/refused Block::assumeResized to a negative size
+KIND proof-fail
+EXPECT 23
+Could not prove: n >= 0
+SOURCE 236
+// Block::assumeResized refuses a negative size.
+ghost fn regrow(b: Block<Int>, q: Addr<Int>, n: Int) -> Block<Int> [{ affirm whole(b); affirm count(b) = 0; affirm n < 0; }] [{}] {
+    return Block::assumeResized(b, q, n);
+};
+return 0;
+
+END
+CASE allocators/refused reusing the permission Block::assumeResized consumed
+KIND check-fail
+EXPECT 48
+b was moved at line 3:5 and cannot be used again
+SOURCE 267
+// Block::assumeResized consumes the permission it carries over.
+ghost fn regrow(b: Block<Int>, q: Addr<Int>) -> Block<Int> [{ affirm whole(b); affirm count(b) = 0; }] [{}] {
+    r = Block::assumeResized(b, q, 4);
+    d = Block::retire(b);
+    return r;
+};
+return 0;
+
+END
+CASE allocators/refused Block::retire of a filled permission
+KIND proof-fail
+EXPECT 29
+Could not prove: count(b) = 0
+SOURCE 225
+// Block::retire consumes only an empty permission: retiring a filled slot would leak its value.
+fn run() -> Int ~ {
+    (p, b) = Addr::alloc(1);
+    b = Addr::write(p, 0, 7, b);
+    return Block::retire(b);
+};
+return run();
+
+END
+CASE allocators/refused Block::retire of a part of an allocation
+KIND proof-fail
+EXPECT 29
+Could not prove: start(b) = 0
+SOURCE 238
+// Block::retire consumes only the whole of an allocation, never a part of one.
+fn run() -> Int ~ {
+    (p, b) = Addr::alloc(4);
+    (lo, hi) = Block::split(b, 1);
+    d = Block::retire(hi);
+    return Block::retire(lo);
+};
+return run();
+
+END
+CASE allocators/refused Block::retire of a shared fraction
+KIND proof-fail
+EXPECT 34
+Could not prove: frac(b) = full(b)
+SOURCE 220
+// Block::retire needs full ownership, not a shared fraction.
+fn run() -> Int ~ {
+    (p, b) = Addr::alloc(1);
+    (s1, s2) = Block::share(b, 3);
+    d = Block::retire(s1);
+    return Block::retire(s2);
+};
+return run();
+
+END
+CASE allocators/refused using a permission after Block::retire
+KIND check-fail
+EXPECT 48
+b was moved at line 4:5 and cannot be used again
+SOURCE 202
+// A retired permission is consumed and cannot be used again.
+fn run() -> Int ~ {
+    (p, b) = Addr::alloc(1);
+    d = Block::retire(b);
+    b2 = Addr::write(p, 0, 7, b);
+    return 0;
+};
+return run();
+
+END
+CASE allocators/refused using a permission after Addr::free
+KIND check-fail
+EXPECT 48
+b was moved at line 4:5 and cannot be used again
+SOURCE 217
+// A freed permission is consumed: writing through it afterwards is refused.
+fn run() -> Int ~ {
+    (p, b) = Addr::alloc(1);
+    d = Addr::free(p, b);
+    b2 = Addr::write(p, 0, 7, b);
+    return 0;
+};
+return run();
+
+END
+CASE allocators/refused using the old permission after Addr::resize
+KIND check-fail
+EXPECT 48
+b was moved at line 4:5 and cannot be used again
+SOURCE 258
+// Addr::resize consumes the old permission: the stale address cannot be used with it again.
+fn run() -> Int ~ {
+    (p, b) = Addr::alloc(1);
+    (q, c) = Addr::resize(p, 2, b);
+    b2 = Addr::write(p, 0, 7, b);
+    return Addr::free(q, c);
+};
+return run();
+
+END
+CASE allocators/refused Addr::free of a permission based elsewhere
+KIND proof-fail
+EXPECT 28
+Could not prove: base(b) = p
+SOURCE 220
+// Addr::free needs the permission for the address it frees: a block based elsewhere is refused.
+fn run() -> Int ~ {
+    (p, b) = Addr::alloc(2);
+    q = Addr::offset(p, 1);
+    return Addr::free(q, b);
+};
+return run();
 
 END

@@ -81,6 +81,7 @@ class ManifestTest(unittest.TestCase):
             'out_serializer.tersus',  # check-out-serializer.sh (compiles full lib/elaborate)
             'hrtb_elaborate_pr1.tersus',  # check-hrtb-pr1.sh --with-elaborate (compiles full lib/elaborate)
             'handoff_spawn_failure.py',  # strace/prlimit on an already-built MIR fixture
+            'sync_baseline.py',  # synchronization trust ledger, run by hand at each trust cutover
             # check-formatter-integration.sh (offline unit fixtures; CI keeps formatter_cli.py)
             'formatter_trivia.tersus', 'formatter_imports.tersus', 'formatter_contracts.tersus',
             'formatter_headers.tersus', 'formatter_lists.tersus', 'formatter_conditionals.tersus',
