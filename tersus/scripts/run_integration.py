@@ -75,6 +75,7 @@ def manifest(compiler):
             Lane(2, [native('mir_passes_and_cli', mir, entry_finish=True)]),
             Lane(2, [
                 python('opt_replay'),
+                python('opt_peek_bool'),
                 python('counted_loops'),
                 python('native_build_options', env=('TERSUS_THINLTO_JOBS=2',)),
                 Suite('hrtb-pr1', ['bash', 'scripts/check-hrtb-pr1.sh', compiler]),

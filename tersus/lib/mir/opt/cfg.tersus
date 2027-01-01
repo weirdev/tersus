@@ -61,6 +61,12 @@ fn foldBinary(op: MirBinOp, a: &Operand, b: &Operand) -> Rvalue [{}] [{}] {
     return Rvalue::BinaryOp { op: op, a: clone(a), b: clone(b) };
 };
 
+// A later ref write can change the borrowed root, not just the reference's destination.
+fn mutableBorrowRoot(rv: &Rvalue) -> Int {
+    if rv is Rvalue::Borrow && (rv as Rvalue::Borrow).mutable { return (rv as Rvalue::Borrow).root; };
+    return 0 - 1;
+};
+
 // Track single-def constant Bool locals (never mutably borrowed or assigned through ref):
 // state per local: 0 = unknown, 1 = const false, 2 = const true, 3 = non-constant
 fn findGlobalConstBools(f: &Function, span: Int) -> List<Int> [{ affirm span >= 1; }] [{}] ~ {
@@ -83,18 +89,18 @@ fn findGlobalConstBools(f: &Function, span: Int) -> List<Int> [{ affirm span >= 
                     if cur = 0 { state = safeSetInt(state, d, val); }
                     else if cur != val { state = safeSetInt(state, d, 3); };
                 };
-                if a.rv is Rvalue::Borrow && (a.rv as Rvalue::Borrow).mutable {
-                    r = (a.rv as Rvalue::Borrow).root;
-                    state = safeSetInt(state, r, 3);
-                };
+                r = mutableBorrowRoot(&a.rv);
+                if r >= 0 { state = safeSetInt(state, r, 3); };
                 sr = swapRefRoot(st);
                 if sr >= 0 { state = safeSetInt(state, sr, 3); };
             } else if st is Statement::Peek {
-                d = (st as Statement::Peek).local;
-                state = safeSetInt(state, d, 3);
+                pk = st as Statement::Peek;
+                state = safeSetInt(state, pk.local, 3);
+                state = safeSetInt(state, mutableBorrowRoot(&pk.rv), 3);
             } else if st is Statement::AssignRef {
-                r = (st as Statement::AssignRef).local;
-                state = safeSetInt(state, r, 3);
+                ar = st as Statement::AssignRef;
+                state = safeSetInt(state, ar.local, 3);
+                state = safeSetInt(state, mutableBorrowRoot(&ar.rv), 3);
             };
         };
         td = termDef(&b.term);
@@ -139,12 +145,15 @@ fn foldBlockConsts(b: &MirBlock, globalBools: &List<Int>, span: Int) -> MirBlock
                     localBool.set(d, 3);
                 };
             };
-            if rv is Rvalue::Borrow && (rv as Rvalue::Borrow).mutable {
-                r = (rv as Rvalue::Borrow).root;
-                if r >= 0 && r < size(localBool) { localBool.set(r, 3); };
-            };
+            r = mutableBorrowRoot(&rv);
+            if r >= 0 && r < size(localBool) { localBool.set(r, 3); };
             if swapRefRoot(st) >= 0 { localBool = clone(globalBools); };
             stmts.push(Statement::Assign { local: d, rv: rv });
+        } else if st is Statement::Peek {
+            pk = st as Statement::Peek;
+            localBool = safeSetInt(localBool, pk.local, 3);
+            localBool = safeSetInt(localBool, mutableBorrowRoot(&pk.rv), 3);
+            stmts.push(clone(st));
         } else if st is Statement::AssignRef {
             // Any ref write might alias a borrowed local; clear non-global info
             localBool = clone(globalBools);
@@ -435,12 +444,11 @@ fn blockExitBoolFor(b: &MirBlock, targetLocal: Int) -> Int ~ {
                 };
                 return 3;
             };
-            if a.rv is Rvalue::Borrow && (a.rv as Rvalue::Borrow).mutable && (a.rv as Rvalue::Borrow).root = targetLocal {
-                return 3;
-            };
+            if mutableBorrowRoot(&a.rv) = targetLocal { return 3; };
             if swapRefRoot(st) >= 0 { return 3; };
         } else if st is Statement::Peek {
-            if (st as Statement::Peek).local = targetLocal { return 3; };
+            pk = st as Statement::Peek;
+            if pk.local = targetLocal || mutableBorrowRoot(&pk.rv) = targetLocal { return 3; };
         } else if st is Statement::AssignRef {
             return 3;
         };
