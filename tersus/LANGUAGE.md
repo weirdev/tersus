@@ -2715,7 +2715,9 @@ struct List<T> {
   numbers, Booleans or bytes (a string literal's among them) is copied from a
   constant array into an allocation of its own size. Set and pop drop the removed element;
   a full push grows the allocation with `Addr::resize`. The List Drop impl
-  frees its live elements and allocation. Clones have independent storage.
+  frees its live elements and allocation. `list.finish()` consumes a list
+  proved empty and releases its backing storage without dropping any elements.
+  Clones have independent storage.
 - **Box operations.** A scalar `Box<T>` has one runtime field, `addr`;
   `Box::new` and `Box::unbox` (`@model(boxNew)` / `@model(boxUnbox)` on `Box<T, A>` in `std::core::types`) allocate and take its value. Its Drop impl drops the
   value and frees the slot. A Box of an array uses List storage:
