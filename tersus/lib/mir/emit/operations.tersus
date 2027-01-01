@@ -109,7 +109,7 @@ import mir::emit::values {
     zeroWords
 };
 import mir::reader::reader { Constant, Operand, Rvalue, Statement, Function };
-import mir::support::support { noStrings, showInt, sizedArray, isAggregate };
+import mir::support::support { noStrings, showInt, sizedArray, isAggregate, runtimeTypeKey };
 
 // Whether a remainder and the divisor have opposite signs and the remainder is not 0, which is when truncating and rounding down differ
 fn roundsTheOtherWay<'a>(g: &mut Gen, dt: Str<'a>, r: &String, divisor: &String) -> String writes(g)
@@ -1157,6 +1157,67 @@ fn elementOf(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, ty: &Typ
     return elementAddress(g, &base, index, nBytes);
 };
 
+fn emitFromList(g: &mut Gen, cx: &Ctx, f: &Function, dropsOld: Bool, ty: &Type, dest: Int, target: &String, bytes: Int, srcOp: &Operand) -> Int ~ {
+    arr = sizedArray(ty);
+    err = "";
+    l = 0 - 1;
+    copyBytes = 0;
+    if !arr.ok || arr.length < 0 || !(*srcOp is Operand::Move) {
+        err = "Array::fromList requires a fixed-size array destination and moved list";
+    } else {
+        l = ((*srcOp) as Operand::Move).local;
+        for b in &f.borrowed { if b = l { err = "Array::fromList cannot consume a borrowed parameter"; }; };
+        for b in &f.mutBorrowed { if b = l { err = "Array::fromList cannot consume a borrowed parameter"; }; };
+    };
+    if err.bytes.len = 0 {
+        srcLt = localTypeOf(f, l);
+        if !srcLt.ok || !isListLayout(cx, &srcLt.ty) {
+            err = "Array::fromList requires owned list storage";
+        } else {
+            srcElem = sequenceElem(cx, &srcLt.ty);
+            elemBytes = bytesIn(g, cx, &arr.elem);
+            if !srcElem.ok || runtimeTypeKey(&srcElem.ty) != runtimeTypeKey(&arr.elem) || bytesIn(g, cx, &srcElem.ty) != elemBytes {
+                err = "Array::fromList list element layout mismatch";
+            } else if elemBytes < 0 || (elemBytes > 0 && arr.length > 9223372036854775807 / elemBytes) || arr.length *| elemBytes != bytes {
+                err = "Array::fromList layout size mismatch";
+            } else {
+                copyBytes = arr.length *| elemBytes;
+            };
+        };
+    };
+    if err.bytes.len > 0 { return failG(g, String::fromStr(err)); };
+    listLt = localTypeOf(f, l);
+    so = seqOffsetsIn(g, cx, &listLt.ty);
+    if !so.ok { return 0; };
+    listSlot = localAddress(g, l);
+    addrPtr = gepConst(g, "ap", &listSlot, so.addrOff);
+    p = ins(g, "p", "load ptr, ptr ".thenString(&addrPtr));
+    countAddress = gepConst(g, "q", &listSlot, so.lenOff);
+    count = ins(g, "c", "load i64, ptr ".thenString(&countAddress));
+    capAddress = gepConst(g, "cp", &listSlot, so.capOff);
+    cap = ins(g, "cap", "load i64, ptr ".thenString(&capAddress));
+    lenOk = ins(g, "lok", "icmp eq i64 ".thenString(&count).concatStr(", ").then(showInt(arr.length)));
+    flOk = freshLabel(g, "flok");
+    flTrap = freshLabel(g, "fltrap");
+    dLen = emit(g, "br i1 ".thenString(&lenOk).concatStr(", label %").then(&flOk).concatStr(", label %").then(&flTrap));
+    dT0 = label(g, flTrap);
+    dT1 = ins(g, "flsc", "call i64 asm sideeffect \"syscall\", \"".concat(syscallConstraints(2)).concatStr("\"(i64 231, i64 102)"));
+    dT2 = emit(g, String::fromStr("unreachable"));
+    dOk = label(g, flOk);
+    df = freeOld(g, cx, f, dropsOld, ty, dest);
+    if copyBytes > 0 {
+        d0 = emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr ".thenString(target).concatStr(", ptr ").then(&p).concatStr(", i64 ").then(showInt(copyBytes)).concatStr(", i1 false)"));
+    };
+    hasCap = ins(g, "hc", "icmp sgt i64 ".thenString(&cap).concatStr(", 0"));
+    flFree = freshLabel(g, "flfree");
+    flDone = freshLabel(g, "fldone");
+    d1 = emit(g, "br i1 ".thenString(&hasCap).concatStr(", label %").then(&flFree).concatStr(", label %").then(&flDone));
+    d2 = label(g, flFree);
+    d3 = emit(g, "call void @tersus_addr_free(ptr ".thenString(&p).concatStr(")"));
+    d4 = emit(g, "br label %".thenString(&flDone));
+    return label(g, flDone);
+};
+
 // The statement that gives a value held inline to a local, made where the local is, with no pointer to it. What the local
 // held is dropped by the statements of the MIR before it (the ownership pass), never here. The contracts (an index in range) are assumed.
 fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, isPeek: Bool, dest: Int, ty: &Type, rv: &Rvalue) -> Int ~ {
@@ -1219,34 +1280,7 @@ fn assignAggregate(g: &mut Gen, pool: &mut ConstPool, cx: &Ctx, f: &Function, is
                 },
                 // Array::fromList: the elements of the list move into the array, and only the buffer of the list is freed when cap > 0
                 MirIntrinsic::FromList if n = 1 => {
-                    if ty is Type::TArray && get(args, 0) is Operand::Move {
-                        o = get(args, 0);
-                        l = (o as Operand::Move).local;
-                        listLt = localTypeOf(f, l);
-                        if !listLt.ok { return failG(g, "Undeclared local ".thenString(showInt(l))); };
-                        so = seqOffsetsIn(g, cx, &listLt.ty);
-                        if !so.ok { return 0; };
-                        elem = clone(Box::unbox((ty as Type::TArray).elem));
-                        elemBytes = bytesIn(g, cx, elem);
-                        listSlot = localAddress(g, l);
-                        addrPtr = gepConst(g, "ap", &listSlot, so.addrOff);
-                        p = ins(g, "p", "load ptr, ptr ".thenString(&addrPtr));
-                        countAddress = gepConst(g, "q", &listSlot, so.lenOff);
-                        count = ins(g, "c", "load i64, ptr ".thenString(&countAddress));
-                        capAddress = gepConst(g, "cp", &listSlot, so.capOff);
-                        cap = ins(g, "cap", "load i64, ptr ".thenString(&capAddress));
-                        total = ins(g, "b", "mul i64 ".thenString(&count).concatStr(", ").then(showInt(elemBytes)));
-                        df = freeOld(g, cx, f, dropsOld, ty, dest);
-                        d0 = emit(g, "call void @llvm.memcpy.p0.p0.i64(ptr ".thenString(&target).concatStr(", ptr ").then(&p).concatStr(", i64 ").then(&total).concatStr(", i1 false)"));
-                        hasCap = ins(g, "hc", "icmp sgt i64 ".thenString(&cap).concatStr(", 0"));
-                        flFree = freshLabel(g, "flfree");
-                        flDone = freshLabel(g, "fldone");
-                        d1 = emit(g, "br i1 ".thenString(&hasCap).concatStr(", label %").then(&flFree).concatStr(", label %").then(&flDone));
-                        d2 = label(g, flFree);
-                        d3 = emit(g, "call void @tersus_addr_free(ptr ".thenString(&p).concatStr(")"));
-                        d4 = emit(g, "br label %".thenString(&flDone));
-                        return label(g, flDone);
-                    };
+                    return emitFromList(g, cx, f, dropsOld, ty, dest, &target, bytes, get(args, 0));
                 },
                 MirIntrinsic::NewArray if n = 2 => {
                     if arr.ok {
