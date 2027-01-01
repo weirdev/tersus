@@ -1,0 +1,109 @@
+import data::codec::codec { Token };
+import data::defs::defs { DefEntry };
+
+import mir::full::full { FullProgram };
+import mir::full::originalfields { fieldIndex, originalFieldsOk };
+import mir::full::read { noFull };
+import mir::full::tokens {
+    appendTokens,
+    appendTokensInto,
+    intToken,
+    name,
+    sameTokens,
+    sliceTokens,
+    textAt,
+    typeEnd,
+    word
+};
+import mir::link::merge { LinkUnitRef };
+
+fn mappedFieldDef(defs: &List<DefEntry>, old: Int, ids: &HashMap<String, Int>) -> Int ~ {
+    if old < 0 || old >= size(defs) { return 0 - 1; };
+    return HashMap::lookup(ids, &get(defs, old).canonicalName, 0 - 1);
+};
+
+// A declaration or enclosing body in another input must independently carry the same binding.
+// Count the raw inputs, before duplicate-unit elimination, without touching cached programs.
+fn mergedOriginalFields(
+    cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>,
+    linked: &FullProgram, typeIds: &HashMap<String, Int>, fnIds: &HashMap<String, Int>
+) -> List<Token> ~ {
+    empty = noFull();
+    let rows: List<List<Token>> = [];
+    let indices: HashMap<(Int, Int), Int> = HashMap::new();
+    let supporters: HashMap<Int, Int> = HashMap::new();
+    let conflicts: HashSet<Int> = HashSet::new();
+    let declarations: HashMap<Int, Int> = HashMap::new();
+    let functions: HashMap<Int, Int> = HashMap::new();
+    for unit in input {
+        p = unit.program(cache, ephemeral, &empty);
+        if size(&(*p).trailer) = 8 {
+            row = &get((*p).trailer, 7);
+            if !originalFieldsOk(p, row) { return []; };
+            at = 3;
+            fields = fieldIndex(row, 2);
+            if fields <= 0 { return []; };
+            for i in 0..fields {
+                end = typeEnd(row, at +| 5);
+                if at < 0 || end <= at +| 5 || end > size(row) { return []; };
+                decl = mappedFieldDef(&(*p).defs, fieldIndex(row, at), typeIds);
+                owner = mappedFieldDef(&(*p).defs, fieldIndex(row, at +| 3), fnIds);
+                if decl >= 0 && owner >= 0 {
+                    pos = fieldIndex(row, at +| 1);
+                    header = [
+                        intToken(decl),
+                        intToken(pos),
+                        name(textAt(row, at +| 2)),
+                        intToken(owner),
+                    ];
+                    fact = appendTokens(header, sliceTokens(row, at +| 4, end));
+                    key = (decl, pos);
+                    k = HashMap::lookup(&indices, &key, size(&rows));
+                    if k >= 0 && k < size(&rows) {
+                        if !sameTokens(get(&rows, k), &fact) { conflicts.insert(k); };
+                    } else {
+                        indices.insert(key, k);
+                        rows.push(fact);
+                        declarations.insert(decl, 0);
+                        functions.insert(owner, 0);
+                    };
+                    n = HashMap::lookup(&supporters, &k, 0);
+                    supporters.insert(k, n +| 1);
+                };
+                at = end;
+            };
+        };
+    };
+    if size(&rows) = 0 { return []; };
+    for unit in input {
+        p = unit.program(cache, ephemeral, &empty);
+        for t in &(*p).types {
+            id = HashMap::lookup(typeIds, &t.name, 0 - 1);
+            n = HashMap::lookup(&declarations, &id, 0 - 1);
+            if n >= 0 { declarations.insert(id, n +| 1); };
+        };
+        for f in &(*p).functions {
+            if size(&f.header) < 2 { return []; };
+            id = HashMap::lookup(fnIds, &get(f.header, 1).text, 0 - 1);
+            n = HashMap::lookup(&functions, &id, 0 - 1);
+            if n >= 0 { functions.insert(id, n +| 1); };
+        };
+    };
+    let body: List<Token> = [];
+    count = 0;
+    k = 0;
+    for fact in &rows {
+        decl = fieldIndex(fact, 0);
+        owner = fieldIndex(fact, 3);
+        n = HashMap::lookup(&supporters, &k, 0);
+        if !conflicts.contains(&k) && n > 0 && n = HashMap::lookup(&declarations, &decl, 0) && n = HashMap::lookup(&functions, &owner, 0) {
+            d = appendTokensInto(&mut body, fact);
+            count = count +| 1;
+        };
+        k = k +| 1;
+    };
+    if count = 0 { return []; };
+    out = appendTokens([word(String::fromStr("originalfields")), intToken(1), intToken(count)], &body);
+    if !originalFieldsOk(linked, &out) { return []; };
+    return out;
+};

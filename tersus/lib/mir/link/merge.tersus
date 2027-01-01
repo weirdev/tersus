@@ -16,12 +16,20 @@ import data::defs::defs {
     langItemTag,
     langItemAttrName
 };
-import data::meta::meta { FnKind, FnMeta, sameFnMeta };
+import data::meta::meta { BoundRegionSite, FnKind, FnMeta, sameFnMeta };
 
 import mir::abi::selected { SelectedBinding, remapSelectedBinding };
 import mir::full::environments { sameEnv, withoutEnv, completeShared, mapEnvReference };
 import mir::full::equality { sameAst };
-import mir::full::full { FullProgram, FullFunction, FullRecord, FullBlock, rowIndex, fnIndex };
+import mir::full::full {
+    FullProgram,
+    FullFunction,
+    FullRecord,
+    FullBlock,
+    rowIndex,
+    fnIndex,
+    retainValidBoundSites
+};
 import mir::full::read { noFull, noFunction };
 import mir::full::records {
     EnvEntry,
@@ -50,6 +58,7 @@ import mir::full::tokens {
     namesEnd,
     intsEnd,
     quotedAt,
+    sameTokens,
     sliceTokens,
     textAt,
     textStrAt,
@@ -58,9 +67,10 @@ import mir::full::tokens {
     wordIs
 };
 import mir::full::write { mapFunctionPayloads, mapFunctionEnvRefs, sortFunctions, sortRecords };
+import mir::link::fieldfacts { mergedOriginalFields };
 import mir::mono::tokens { stripAllLifetimesFromName };
 
-struct NormUnit { pub unitIdx: Int, pub arenaBase: Int, pub envBase: Int, pub envLen: Int };
+struct NormUnit { pub unitIdx: Int, pub arenaBase: Int, pub envBase: Int, pub envLen: Int, pub duplicates: List<Int> };
 impl Clone for NormUnit { };
 struct LinkUnitRef {
     pub pkg: String,
@@ -489,6 +499,52 @@ fn mergeBoundedFacts(cache: &HashMap<String, FullProgram>, ephemeral: &List<Full
     };
     return out;
 };
+fn sameInputBoundRegion(a: &BoundRegionSite, b: &BoundRegionSite) -> Bool ~ {
+    return a.linked is Option::None && b.linked is Option::None
+        && a.site = b.site && a.block = b.block && a.template = b.template && a.templateKind = b.templateKind
+        && a.typeArg = b.typeArg && a.regionArg = b.regionArg
+        && sameTokens(&a.originalType, &b.originalType) && sameTokens(&a.call, &b.call);
+};
+
+fn commonBoundRegions(a: &List<BoundRegionSite>, b: &List<BoundRegionSite>) -> List<BoundRegionSite> ~ {
+    let kept: List<BoundRegionSite> = [];
+    for x in a {
+        matches = 0;
+        for y in b {
+            if sameInputBoundRegion(x, y) { matches = matches +| 1; };
+        };
+        if matches = 1 { kept.push(clone(x)); };
+    };
+    return kept;
+};
+
+// A site number identifies an occurrence within its caller, not a payload in the merged arena.
+fn intersectUnitBoundRegions(
+    f: FullFunction,
+    isEntry: Bool,
+    duplicates: &List<Int>,
+    cache: &HashMap<String, FullProgram>,
+    ephemeral: &List<FullProgram>,
+    input: &List<LinkUnitRef>,
+    empty: &FullProgram
+) -> FullFunction ~ {
+    for idx in duplicates {
+        if size(&f.meta.boundRegions) = 0 { return f; };
+        if idx < 0 || idx >= size(input) { f.meta.boundRegions = []; return f; };
+        prog = get(input, idx).program(cache, ephemeral, empty);
+        if isEntry {
+            f.meta.boundRegions = commonBoundRegions(&f.meta.boundRegions, &(*prog).entry.meta.boundRegions);
+        } else {
+            fnName = textAt(&f.header, 1);
+            i = fnIndex(&(*prog).functions, &fnName);
+            if i < 0 || i >= size(&(*prog).functions) { f.meta.boundRegions = []; return f; };
+            rhs = &get((*prog).functions, i);
+            f.meta.boundRegions = commonBoundRegions(&f.meta.boundRegions, &(*rhs).meta.boundRegions);
+        };
+    };
+    return f;
+};
+
 struct MergeFns { pub ok: Bool, pub message: String, pub functions: List<FullFunction>, pub renames: List<EnvEntry> };
 impl Clone for MergeFns { };
 fn mergeFunctions(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>, units: &List<NormUnit>, mapping: &List<Int>, default: Int, arena: &List<AstNode>, shared: &List<List<Token>>, expectedFns: Int) -> MergeFns ~ {
@@ -512,6 +568,9 @@ fn mergeFunctions(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullPro
             for fi in 0..size(&(*prog).functions) {
                 f = &get((*prog).functions, fi);
                 fun = completeFunction(shiftFunctionPayloads(clone(*f), (*u).arenaBase), &unitEnvMap, default, false);
+                if size(&fun.meta.boundRegions) > 0 && size(&(*u).duplicates) > 0 {
+                    fun = intersectUnitBoundRegions(fun, false, &(*u).duplicates, cache, ephemeral, input, &emptyProg);
+                };
                 if fun.meta.kind = FnKind::ExternFn {
                     ePos = findEntryMap(&externIndex, &fun.meta.externSymbol);
                     if ePos >= 0 {
@@ -554,6 +613,11 @@ fn mergeFunctions(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullPro
                         if !same {
                             nOwned = nView.toString();
                             return MergeFns { ok: false, message: collision(String::fromStr("function"), &nOwned, &get(origins, i), unitRefName(unitRef)), functions: [], renames: [] };
+                        };
+                        if size(&(*existing).meta.boundRegions) > 0 {
+                            common = commonBoundRegions(&(*existing).meta.boundRegions, &fun.meta.boundRegions);
+                            owned = &mut get(out.functions, i);
+                            (*owned).meta.boundRegions = common;
                         };
                     } else {
                         nOwned = nView.toString();
@@ -618,6 +682,7 @@ fn linkPrograms(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgr
     if anyChecked && anyUnchecked { return failedLink(String::fromStr("link error: some modules have checked ownership facts and others do not")); };
     let seenUnitIdx: HashMap<String, Int> = HashMap::new();
     let keepIndices: List<Int> = [];
+    let duplicateUnits: HashMap<Int, List<Int>> = HashMap::new();
     for ui in 0..size(input) {
         unit = &get(*input, ui);
         un = unitRefName(unit);
@@ -637,6 +702,9 @@ fn linkPrograms(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgr
                     dm2 = msg.pushStrView(" has inconsistent units");
                     return failedLink(msg);
                 };
+                group = duplicateUnits.lookup(&prev, []);
+                group.push(ui);
+                duplicateUnits.insert(prev, group);
             };
         } else {
             seenUnitIdx.insert(ukey, ui);
@@ -668,7 +736,7 @@ fn linkPrograms(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgr
             for si in 0..uSharedLen {
                 if si < size(&(*prog).shared) { shared.push(clone(*(&get((*prog).shared, si)))); };
             };
-            normUnits.push(NormUnit { unitIdx: ui, arenaBase: base, envBase: envBase, envLen: uSharedLen });
+            normUnits.push(NormUnit { unitIdx: ui, arenaBase: base, envBase: envBase, envLen: uSharedLen, duplicates: duplicateUnits.lookup(&ui, []) });
         };
     };
     return linkNormalized(cache, ephemeral, input, &normUnits, nodes, shared);
@@ -799,9 +867,16 @@ fn tagFunctionWithDefs(fun: FullFunction, fnIdx: &HashMap<String, Int>) -> FullF
     did = HashMap::lookup(fnIdx, &fname, 0 - 1);
     fun.defId = did;
     fun.meta.defId = did;
-    // Until linking maps site identities across input units, no input site is a linked witness.
-    fun.meta.boundRegions = [];
-    return fun;
+    if size(&fun.meta.boundRegions) = 0 { return fun; };
+    // Only the copy that synthesizes the formal may turn a fresh input site into a linked witness.
+    let fresh: List<BoundRegionSite> = [];
+    if fun.meta.kind = FnKind::Fn || fun.meta.kind = FnKind::Entry {
+        for s in &fun.meta.boundRegions {
+            if s.linked is Option::None { fresh.push(clone(s)); };
+        };
+    };
+    fun.meta.boundRegions = fresh;
+    return retainValidBoundSites(fun);
 };
 fn tagFunctionsWithDefsInPlace(fns: List<FullFunction>, fnIdx: &HashMap<String, Int>) -> List<FullFunction> ~ {
     n = size(&fns);
@@ -860,7 +935,7 @@ fn mergeAssumes(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgr
         u = &get(*units, ui);
         if (*u).unitIdx >= 0 && (*u).unitIdx < size(input) {
             prog = get(*input, (*u).unitIdx).program(cache, ephemeral, &emptyProg);
-            if size(&(*prog).trailer) = 7 {
+            if size(&(*prog).trailer) >= 7 {
                 row = &get((*prog).trailer, 6);
                 n = assumeCount(row);
                 if n >= 0 {
@@ -888,7 +963,7 @@ fn mergeAssumes(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgr
 };
 
 fn mergeTrailer(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullProgram>, input: &List<LinkUnitRef>, units: &List<NormUnit>, rootTrailer: &List<List<Token>>, rootArenaBase: Int) -> List<List<Token>> ~ {
-    if size(rootTrailer) != 7 {
+    if size(rootTrailer) < 7 || size(rootTrailer) > 8 {
         tr = [];
         for ti in 0..size(rootTrailer) {
             tr.push(shiftPayloadLine(clone(*(&get(*rootTrailer, ti))), rootArenaBase));
@@ -973,6 +1048,10 @@ fn buildRootEntry(
     rootEntryNorm = mapFunctionEnvRefs(shiftFunctionPayloads(clone((*root).entry), (*rootNu).arenaBase), &rootEnvShift, 0 - 1, false);
     entry = completeFunction(prependGhosts(rootEntryNorm, cache, ephemeral, input, units), mapping, emptyEnv, true);
     if size(renames) > 0 { entry = renameFunction(entry, renames); };
+    if size(&entry.meta.boundRegions) > 0 && size(&(*rootNu).duplicates) > 0 {
+        empty = noFull();
+        entry = intersectUnitBoundRegions(entry, true, &(*rootNu).duplicates, cache, ephemeral, input, &empty);
+    };
     return tagFunctionWithDefs(entry, defFnIdx);
 };
 struct MergeSelected { pub ok: Bool, pub message: String, pub selected: List<SelectedBinding> };
@@ -1060,5 +1139,8 @@ fn linkNormalized(cache: &HashMap<String, FullProgram>, ephemeral: &List<FullPro
     mergedTrailer = mergeTrailer(cache, ephemeral, input, units, &(*root).trailer, (*rootNu).arenaBase);
     mergedSel = mergeSelectedBindings(cache, ephemeral, input, units, &taggedFns, &nodes);
     if !mergedSel.ok { return failedLink(mergedSel.message); };
-    return Linked { ok: true, message: String::new(), program: FullProgram { defs: mergedDefs, types: tagRecordsWithDefs(types.rows, &defTypeIdx, &defAllIdx), functions: taggedFns, entry: entry, generics: tagRecordsWithDefs(generics.rows, &defTypeIdx, &defAllIdx), invariants: tagRecordsWithDefs(invariants.rows, &defTypeIdx, &defAllIdx), bounded: tagRecordsWithDefs(bounded.rows, &defFnIdx, &defAllIdx), boundedFacts: tagRecordsWithDefs(boundedFacts.rows, &defFnIdx, &defAllIdx), instances: tagRecordsWithDefs(instances.rows, &defAllIdx, &defAllIdx), ghostTypes: tagRecordsWithDefs(ghostTypes.rows, &defTypeIdx, &defAllIdx), ghostFns: tagRecordsWithDefs(ghostFns.rows, &defFnIdx, &defAllIdx), assocTypes: assocTypes.rows, ownedElems: [], ownership: tagRecordsWithDefs(ownership.rows, &defTypeIdx, &defAllIdx), checked: (*root).checked, trailer: mergedTrailer, arena: nodes, shared: mergedShared, selected: mergedSel.selected } };
+    program = FullProgram { defs: mergedDefs, types: tagRecordsWithDefs(types.rows, &defTypeIdx, &defAllIdx), functions: taggedFns, entry: entry, generics: tagRecordsWithDefs(generics.rows, &defTypeIdx, &defAllIdx), invariants: tagRecordsWithDefs(invariants.rows, &defTypeIdx, &defAllIdx), bounded: tagRecordsWithDefs(bounded.rows, &defFnIdx, &defAllIdx), boundedFacts: tagRecordsWithDefs(boundedFacts.rows, &defFnIdx, &defAllIdx), instances: tagRecordsWithDefs(instances.rows, &defAllIdx, &defAllIdx), ghostTypes: tagRecordsWithDefs(ghostTypes.rows, &defTypeIdx, &defAllIdx), ghostFns: tagRecordsWithDefs(ghostFns.rows, &defFnIdx, &defAllIdx), assocTypes: assocTypes.rows, ownedElems: [], ownership: tagRecordsWithDefs(ownership.rows, &defTypeIdx, &defAllIdx), checked: (*root).checked, trailer: mergedTrailer, arena: nodes, shared: mergedShared, selected: mergedSel.selected };
+    fields = mergedOriginalFields(cache, ephemeral, input, &program, &defTypeIdx, &defFnIdx);
+    if size(&fields) > 0 { program.trailer.push(fields); };
+    return Linked { ok: true, message: String::new(), program: program };
 };

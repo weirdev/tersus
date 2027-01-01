@@ -563,9 +563,18 @@ quoted template name, function kind, original type (with explicit trailing
 `region rsys`), and either `unlinked` or `linked CALLER TEMPLATE TARGET "formal"`.
 It ends with a token count and the exact direct-call terminator. Version 1
 allows one site per block. The suffix is omitted when empty; MIR 1/2 do not
-use it. Readers discard stale sites. Until linking can remap a site's identity,
-linking drops input sites. A record does not establish compiler provenance or
-approve a transfer.
+use it. Readers discard stale sites. Unit and function deduplication retain only
+fresh sites on which every contributor agrees. The site number is local to its
+caller, not an AST index into the merged payload table. A record does not
+establish compiler provenance or approve a transfer.
+
+A proof program can also have an `originalfields 1 N` row after `assumes`.
+Each fact contains the closure definition ID, field ordinal and name, enclosing
+function definition ID, `closed`, and the original type with its explicit
+trailing `System` region. The compact field declaration checks the identity but
+cannot supply the region. Link remaps both definition IDs and drops a fact if
+any duplicate contributor disagrees or lacks it. Ordinary MIR does not carry
+this row. Version 1 does not describe generic binding contexts.
 
 The `exit` field records the block at the lexical boundary of the loop in
 that function. `pruned` means that no single corresponding block survives;

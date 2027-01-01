@@ -22,12 +22,28 @@ import data::defs::defs {
     defIsCoroFuture,
     defTypeIndexMap
 };
-import data::meta::meta { FnKind, FnMeta, hasMirAttr, hasMirModelAttr };
+import data::meta::meta {
+    BoundRegionLink,
+    BoundRegionSite,
+    FnKind,
+    FnMeta,
+    hasMirAttr,
+    hasMirModelAttr
+};
 
 import mir::copies::finishPack { isVariadic, packGeneric, packSlice, packCons, tupleEmpty };
 import mir::copies::finishProofs { NameMode, payloadNames, namedPayload, proofTargets };
-import mir::copies::keys { CopyMade, DispatchEdge };
-import mir::copies::keys { instanceAt, concreteKey, nameOf, boundCallOf, traitBaseOf };
+import mir::copies::keys { CopyBoundCall, CopyMade, CopyRegionSlot, DispatchEdge };
+import mir::copies::keys {
+    instanceAt,
+    concreteKey,
+    copyKeyId,
+    nameOf,
+    boundCallOf,
+    sameCopyType,
+    stripRegionsInKeyTy,
+    traitBaseOf
+};
 import mir::full::environments { functionEntry, replaceEnvBase };
 import mir::full::full {
     FullProgram,
@@ -35,7 +51,8 @@ import mir::full::full {
     FullBlock,
     FullRecord,
     normalizeFunctionAssocWithSys,
-    normalizeRecordAssocWithSys
+    normalizeRecordAssocWithSys,
+    retainValidBoundSites
 };
 import mir::full::read { noFunction };
 import mir::full::records {
@@ -65,6 +82,7 @@ import mir::full::tokens {
     word,
     wordIs
 };
+import mir::mono::functions { monoSection };
 import mir::pack::body { RowKind, rowSites };
 import mir::pack::expand { headerTypes };
 fn functionName(fun: &FullFunction) -> String ~ { return textAt(&fun.header, 1); };
@@ -374,6 +392,8 @@ fn renameFunction(fun: FullFunction, program: &FullProgram, ix: &FinishIndex, na
     fun.env = env;
     fun.loops = loops;
     fun.blocks = blocks;
+    // These bodies are kept beside the copies, so none of their calls was linked.
+    fun.meta.boundRegions = [];
     return fun;
 };
 fn markGeneric(fun: FullFunction) -> FullFunction ~ {
@@ -787,7 +807,7 @@ fn closeStubDispatch(fun: FullFunction, index: &HashMap<String, HashSet<String>>
     m = FnMeta { hasDispatch: true, dispatchTargets: dt, ..fun.meta };
     return FullFunction { meta: m, ..fun };
 };
-fn finishCopies(program: FullProgram, named: &HashMap<String, String>, used: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, made: List<CopyMade>, madeInvs: &List<FullRecord>, dispatch: List<DispatchEdge>) -> FullProgram ~ {
+fn finishCopies(program: FullProgram, named: &HashMap<String, String>, used: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, made: List<CopyMade>, madeInvs: &List<FullRecord>, dispatch: List<DispatchEdge>, bound: List<CopyBoundCall>) -> FullProgram ~ {
     ix = finishIndex(&program); kept = retained(&program, &ix, used, &made); stubs = emptyFinishFunctions();
     keptRoots = roots;
     for b in &program.bounded {
@@ -822,7 +842,7 @@ fn finishCopies(program: FullProgram, named: &HashMap<String, String>, used: &Ha
     };
     program.functions = [];
     stubs = emptyFinishFunctions();
-    return finishWithGenerics(program, &ix, &kept, keptRoots, entry, made, madeInvs, &invTargets, generic, generated.arena, generated.variadic, dispatchIndex(&dispatch));
+    return finishWithGenerics(program, &ix, &kept, keptRoots, entry, made, madeInvs, &invTargets, generic, generated.arena, generated.variadic, dispatchIndex(&dispatch), &bound);
 };
 fn populateMadeCopies(
     madeIn: List<CopyMade>,
@@ -906,7 +926,81 @@ fn populateMadeCopies(
     };
     return 0;
 };
-fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, madeIn: List<CopyMade>, madeInvs: &List<FullRecord>, invTargets: &HashMap<String, String>, generic: HashMap<String,FullFunction>, arena: List<AstNode>, variadic: Bool, dispatch: HashMap<String, HashSet<String>>) -> FullProgram ~ {
+struct BoundTarget { pub copies: Int, pub keyId: String, pub slots: List<CopyRegionSlot> };
+fn boundTargets(bound: &List<CopyBoundCall>, made: &List<CopyMade>) -> HashMap<String, BoundTarget> ~ {
+    let out: HashMap<String, BoundTarget> = HashMap::new();
+    if size(bound) = 0 { return out; };
+    for b in bound { out.insertIfAbsent(textAt(&b.site.call, 3), BoundTarget { copies: 0, keyId: String::new(), slots: [] }); };
+    for m in made {
+        n = functionName(&m.fun);
+        i = out.lookupIndex(&n);
+        if i >= 0 {
+            t = out.valueMutAt(i);
+            (*t).copies = (*t).copies +| 1;
+            (*t).keyId = clone(m.keyId);
+            (*t).slots = clone(m.regionSlots);
+        };
+    };
+    return out;
+};
+fn boundDefIs(defs: &List<DefEntry>, fnDefIdx: &HashMap<String, Int>, id: Int, n: &String) -> Bool ~ {
+    return id >= 0 && id < size(defs) && get(defs, id).canonicalName = n && HashMap::lookup(fnDefIdx, n, 0 - 1) = id;
+};
+// Every ID is read back from the final definition table; any disagreement leaves the call without evidence.
+fn linkBoundCall(defs: &List<DefEntry>, fnDefIdx: &HashMap<String, Int>, fnIdx: &HashMap<String, Int>, pool: &List<FullFunction>, targets: &HashMap<String, BoundTarget>, b: &CopyBoundCall) -> Option<BoundRegionLink> ~ {
+    s = &b.site; template = b.need.defId; callee = textAt(&(*s).call, 3);
+    if b.need.function != (*s).template || !boundDefIs(defs, fnDefIdx, b.callerDef, &b.caller) || !boundDefIs(defs, fnDefIdx, template, &(*s).template) { return Option::None; };
+    if template < 0 || template >= size(defs) || get(defs, template).kind != defKindFromFnKind((*s).templateKind) { return Option::None; };
+    ti = targets.lookupIndex(&callee);
+    if ti < 0 { return Option::None; };
+    t = targets.valueRefAt(ti);
+    if (*t).copies != 1 || (*t).keyId != copyKeyId(&b.need) { return Option::None; };
+    ta = (*s).typeArg;
+    if ta < 0 || ta >= size(&b.need.types) || !sameCopyType(stripRegionsInKeyTy(&(*s).originalType), get(&b.need.types, ta)) { return Option::None; };
+    fi = HashMap::lookup(fnIdx, &callee, 0 - 1);
+    if fi < 0 || fi >= size(pool) { return Option::None; };
+    f = &get(*pool, fi); did = (*f).defId;
+    if !(*f).meta.isCopy || did != (*f).meta.defId || !boundDefIs(defs, fnDefIdx, did, &callee) { return Option::None; };
+    if did < 0 || did >= size(defs) || get(defs, did).originDef != template { return Option::None; };
+    for slot in &(*t).slots {
+        if slot.typeArg = ta && slot.regionArg = (*s).regionArg {
+            declared = "@".concatString(&slot.formal); count = 0;
+            for p in monoSection(&(*f).header, "sizeparams") { if p = declared { count = count +| 1; }; };
+            if count != 1 { return Option::None; };
+            return Option::Some { value: BoundRegionLink { callerDef: b.callerDef, templateDef: template, targetDef: did, formal: clone(slot.formal) } };
+        };
+    };
+    return Option::None;
+};
+fn linkBoundCalls(defs: &List<DefEntry>, fnDefIdx: &HashMap<String, Int>, fnIdx: &HashMap<String, Int>, pool: &List<FullFunction>, targets: &HashMap<String, BoundTarget>, bound: &List<CopyBoundCall>) -> HashMap<Int, List<BoundRegionSite>> ~ {
+    let out: HashMap<Int, List<BoundRegionSite>> = HashMap::new();
+    for b in bound {
+        link = linkBoundCall(defs, fnDefIdx, fnIdx, pool, targets, b);
+        if link is Option::Some {
+            site = clone(b.site);
+            site.linked = link;
+            i = out.lookupIndex(&b.callerDef);
+            if i >= 0 { (*out.valueMutAt(i)).push(site); } else { out.insert(b.callerDef, [site]); };
+        };
+    };
+    return out;
+};
+fn attachBoundSites(fun: FullFunction, defs: &List<DefEntry>, fnDefIdx: &HashMap<String, Int>, linked: &HashMap<Int, List<BoundRegionSite>>) -> FullFunction ~ {
+    if linked.size() = 0 || fun.meta.isCopy { return fun; };
+    n = functionName(&fun);
+    did = HashMap::lookup(fnDefIdx, &n, 0 - 1);
+    i = linked.lookupIndex(&did);
+    if i < 0 || did < 0 || did >= size(defs) || get(defs, did).kind != defKindFromFnKind(fun.meta.kind) { return fun; };
+    fun.meta.boundRegions = clone(*linked.valueRefAt(i));
+    fun = retainValidBoundSites(fun);
+    if size(&fun.meta.boundRegions) > 0 {
+        // The row's own ID lets a reader check each link's caller; roots without evidence stay unstamped.
+        fun.defId = did;
+        fun.meta.defId = did;
+    };
+    return fun;
+};
+fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<String>, roots: List<FullFunction>, entry: FullFunction, madeIn: List<CopyMade>, madeInvs: &List<FullRecord>, invTargets: &HashMap<String, String>, generic: HashMap<String,FullFunction>, arena: List<AstNode>, variadic: Bool, dispatch: HashMap<String, HashSet<String>>, bound: &List<CopyBoundCall>) -> FullProgram ~ {
     list = if variadic { defNameByLangItem(&program.defs, LangItem::ListLiteral) } else { String::new() };
     defs = mem::replace(&mut program.defs, []);
     sysAlloc = defNameByLangItem(&defs, LangItem::SystemAllocator);
@@ -946,7 +1040,9 @@ fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<Str
         names.insertBorrowed(&n);
         if HashMap::contains(ix.bounded, &n) { markers.insert(n); };
     };
+    boundMade = boundTargets(bound, &madeIn);
     dPopMade = populateMadeCopies(madeIn, kept, &mut defs, &mut fnDefIdx, &mut ghostFnNames, &mut outGhostFns, &mut markers, &mut names, &mut keptCopies, &mut fnIdx, &mut fnPool);
+    linked = linkBoundCalls(&defs, &fnDefIdx, &fnIdx, &fnPool, &boundMade, bound);
     for n in HashMap::keys(&generic) {
         names.insertBorrowed(n);
         if HashMap::contains(&ix.bounded, &n) || !HashMap::contains(&ix.functions, &n) { markers.insertBorrowed(n); };
@@ -1002,12 +1098,14 @@ fn finishWithGenerics(program: FullProgram, ix: &FinishIndex, kept: &HashSet<Str
                 fnName = textStrAt(&f.header, 1);
                 if keptCopies.contains(&fnName) { f = markCovered(f); };
                 cf = completeEnvs(&defs, &arena, f, &ctx, false, true);
-                out.set(dst, if hasAssoc { normalizeFunctionAssocWithSys(cf, &program.assocTypes, &sysAlloc) } else { cf });
+                nf = if hasAssoc { normalizeFunctionAssocWithSys(cf, &program.assocTypes, &sysAlloc) } else { cf };
+                out.set(dst, attachBoundSites(nf, &defs, &fnDefIdx, &linked));
             };
         };
     };
     ce = completeEntry(entry, &arena, ix, &markers, &markerEnv, &ctx);
-    newEntry = if hasAssoc { normalizeFunctionAssocWithSys(ce, &program.assocTypes, &sysAlloc) } else { ce };
+    ne = if hasAssoc { normalizeFunctionAssocWithSys(ce, &program.assocTypes, &sysAlloc) } else { ce };
+    newEntry = attachBoundSites(ne, &defs, &fnDefIdx, &linked);
     let generics: HashSet<String> = HashSet::new(); for g in &program.generics { generics.insertBorrowed(&g.name); };
     dynVTableProv = defNameByLangItem(&defs, LangItem::DynVTable);
     types = List::withCapacity(size(&program.types));

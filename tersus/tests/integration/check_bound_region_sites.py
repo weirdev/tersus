@@ -2,7 +2,8 @@
 """Probe bounded-call region sites using only the ordinary CLI and pass replays.
 
 Usage: python3 tests/integration/check_bound_region_sites.py /path/to/tersus
-       [--baseline /path/to/d1-tersus] [--typed-finish /path/to/typed-helper]
+       [--baseline /path/to/d2a-tersus] [--typed-finish /path/to/typed-helper]
+       [--typed-link /path/to/typed-link-helper]
 Run from tersus/ (or set TERSUS_ROOT) with the usual runtime/toolchain env.
 """
 
@@ -76,6 +77,10 @@ BOUND_SUFFIX = re.compile(r'(?m)^fnmeta [^\n]* boundregions(?= |$).*$')
 SITE = re.compile(
     r'(\d+) (\d+) (\d+) (\d+) "wrap" fn '
     r'(named "[^"\n]+" [0-9]+(?: type int)? region rsys) unlinked (\d+) '
+)
+LINKED_SITE = re.compile(
+    r'(\d+) (\d+) (\d+) (\d+) "wrap" fn '
+    r'(named "[^"\n]+" [0-9]+(?: type int)? region rsys) linked (\d+) (\d+) (\d+) "([^"\n]+)" (\d+) '
 )
 CALL = re.compile(r'call const fn "([^"]+)"(?: |$)')
 
@@ -177,7 +182,49 @@ def check_sites(mir, expected_calls, expected_sites, label, *, loop_body=False):
     return sites
 
 
-def inspect(binary, source, expected_calls, expected_sites, dump, label, typed_finish=None):
+def check_linked_sites(mir, source_sites, label):
+    rows = BOUND_SUFFIX.findall(mir)
+    if not source_sites:
+        require(not rows, f"{label}: unproved site survived link")
+        return
+    entry = only(re.findall(r'^main "main" [^\n]*\n([\s\S]*?)^end$', mir, re.MULTILINE), f"{label}: linked entry")
+    row = only(rows, f"{label}: linked fnmeta evidence")
+    require(row in entry.splitlines(), f"{label}: evidence moved to a different caller")
+    caller = re.search(r' def (\d+) boundregions ', row)
+    require(caller, f"{label}: caller has no definition ID before decoding the site")
+    defs = {int(i): key for i, key in re.findall(r'^def (\d+) [^ ]+ "([^"\n]+)" ', mir, re.MULTILINE)}
+    terms = {int(b): body.splitlines()[-1] for b, body in
+             re.findall(r'^block (\d+)\n([\s\S]*?)(?=^block |\Z)', entry, re.MULTILINE)}
+    suffix = row.split(" boundregions ", 1)[1].split()
+    require(suffix[:2] == ["1", str(len(source_sites))], f"{label}: wrong linked count")
+    used_sites, used_blocks = set(), set()
+    for _ in source_sites:
+        site = LINKED_SITE.match(" ".join(suffix[2:]))
+        require(site, f"{label}: unlinked or malformed output site: {row}")
+        sid, block, type_arg, region_arg = map(int, site.groups()[:4])
+        require(sid in source_sites and sid not in used_sites and block not in used_blocks,
+                f"{label}: lost or duplicate site {sid}/{block}")
+        require(type_arg == 0 and REGION_TYPES[source_sites[sid][1]] == (region_arg, site[5]),
+                f"{label}: original binding changed for {sid}")
+        call = CALL.match(terms.get(block, ""))
+        start = 2 + len(site[0].split())
+        end = start + int(site[10])
+        require(call and suffix[start:end] == terms[block].split(), f"{label}: stale linked call at {block}")
+        require(int(site[6]) == int(caller[1]) and defs.get(int(site[6])) == "main"
+                and defs.get(int(site[7])) == "wrap" and defs.get(int(site[8])) == call[1],
+                f"{label}: mismatched linked caller, template or target definition: {site[0]}")
+        target = re.escape(call[1])
+        header = re.search(r'^function "' + target + r'" [^\n]+$', mir, re.MULTILINE)
+        sizeparams = re.search(r' sizeparams \d+ (.*?)typeparams ', header[0]) if header else None
+        require(sizeparams and sizeparams[1].split().count(f'"@{site[9]}"') == 1,
+                f"{label}: allocator formal {site[9]} is not uniquely declared by the target")
+        used_sites.add(sid)
+        used_blocks.add(block)
+        suffix = suffix[:2] + suffix[end:]
+    require(len(suffix) == 2, f"{label}: trailing linked-site tokens")
+
+
+def inspect(binary, source, expected_calls, expected_sites, dump, label, typed_finish=None, typed_link=None):
     # Dumping changes E0 dispatch; live typed acceptance is tested separately.
     linked = invoke(binary, "0", ("mir", "--ghost-data", "-"), source, dump)
     check_route(linked, "0", label)
@@ -214,14 +261,19 @@ def inspect(binary, source, expected_calls, expected_sites, dump, label, typed_f
         require(not POSITION.search(typed_out), f"{label}: typed finish-lowered did not strip positions")
         require(typed_out == after, f"{label}: typed finish-lowered MIR differs from framed finish-lowered MIR")
 
-    link = only(sorted(dump.glob("*_em_link.req")), f"{label}: link request").read_text().split("\n")
+    request = only(sorted(dump.glob("*_em_link.req")), f"{label}: link request").read_bytes()
+    link = request.decode().split("\n")
     user = only([(i, m[1]) for i, line in enumerate(link) if (m := re.fullmatch(r'unit "" none (\d+)', line))],
                 f"{label}: user link unit")
     incoming = counted_mir(link, user[0] + 1, user[1], label)
     require(check_sites(incoming, expected_calls, expected_sites, f"{label}: actual link input") == sites,
             f"{label}: site identity changed before link")
-    check_mir_format(linked.stdout, 4, f"{label}: actual link output")
-    print(f"{label}: {len(sites)} exact unlinked site(s) at F0/finish-lowered/link input; none after link", flush=True)
+    check_linked_sites(linked.stdout.decode(), sites, f"{label}: actual link output")
+    if typed_link is not None:
+        observed = invoke(typed_link, "1", (), request).stdout.decode()
+        check_linked_sites(observed, sites, f"{label}: typed link output after in-memory ID checks")
+    print(f"{label}: {len(sites)} exact site(s) at F0/finish-lowered and after link", flush=True)
+    return sites
 
 
 def check_mir_format(output, version, label):
@@ -229,13 +281,13 @@ def check_mir_format(output, version, label):
     require(not BOUND_SUFFIX.search(output.decode()), f"{label}: leaked bound-region evidence")
 
 
-def check_public_output(binary, baseline):
+def check_public_output(binary, baseline, source_sites):
     for mode in ("0", "1"):
         plain = invoke(binary, mode, ("mir", "-"), COMBINED).stdout
         owned = invoke(binary, mode, ("owned", "-"), COMBINED).stdout
         ghost = invoke(binary, mode, ("mir", "--ghost-data", "-"), COMBINED)
         check_route(ghost, mode, f"no-dump mode {mode} linked MIR")
-        check_mir_format(ghost.stdout, 4, f"no-dump mode {mode} linked MIR")
+        check_linked_sites(ghost.stdout.decode(), source_sites, f"no-dump mode {mode} linked MIR")
         check_mir_format(plain, 1, f"no-dump mode {mode} plain MIR")
         require(plain == owned, f"mode {mode}: plain mir no longer matches owned")
         require(invoke(binary, mode, ("run", "-"), COMBINED).stdout == b"42\n", f"mode {mode}: expected run to print 42")
@@ -244,11 +296,9 @@ def check_public_output(binary, baseline):
             invoke(binary, mode, ("build", "-", "-o", built), COMBINED)
             require(built.is_file() and built.stat().st_size > 0, f"mode {mode}: build did not write its output")
         if baseline is not None:
-            for args, current in ((("mir", "-"), plain), (("mir", "--ghost-data", "-"), ghost.stdout)):
-                require(invoke(baseline, mode, args, COMBINED).stdout == current, f"mode {mode}: D1 stdout changed for {args}")
-    print("Both no-dump transports: run=42; plain mir == owned; no evidence in plain or linked proof MIR.")
-    if baseline is not None:
-        print("Plain and linked proof MIR stdout are byte-identical to D1 on each transport.")
+            old = invoke(baseline, mode, ("mir", "-"), COMBINED).stdout
+            require(old == plain, f"mode {mode}: ordinary MIR changed")
+    print("Both no-dump transports: run=42; plain mir == owned; only proof MIR contains linked evidence.")
 
 
 def main():
@@ -256,18 +306,22 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--baseline", type=Path, help="optional D1 binary for exact CLI-output comparison")
     parser.add_argument("--typed-finish", type=Path, help="test-only caller of the matching typed finish-lowered E0 entry")
+    parser.add_argument("--typed-link", type=Path, help="test-only caller of the typed link E0 entry")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     baseline = args.baseline.resolve(strict=True) if args.baseline else None
     typed_finish = args.typed_finish.resolve(strict=True) if args.typed_finish else None
+    typed_link = args.typed_link.resolve(strict=True) if args.typed_link else None
     with TemporaryDirectory(prefix="tersus-bound-regions-") as tmp:
         for label, source, calls, sites in FIXTURES:
             for mode in ("0", "1"):
                 result = invoke(binary, mode, ("check", "-"), source)
                 check_route(result, mode, f"{label}: no-dump mode {mode} check")
                 require(result.stdout == b"OK\n", f"{label}: mode {mode} check output changed: {result.stdout!r}")
-            inspect(binary, source, calls, sites, Path(tmp) / label, label, typed_finish)
-    check_public_output(binary, baseline)
+            observed = inspect(binary, source, calls, sites, Path(tmp) / label, label, typed_finish, typed_link)
+            if label == "combined":
+                combined_sites = observed
+    check_public_output(binary, baseline, combined_sites)
     if typed_finish is None:
         print("Typed E0 route proved by no-dump profile markers; no direct typed finish-lowered site readout.")
     else:

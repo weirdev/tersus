@@ -4,7 +4,7 @@ import std::core::types { Option };
 import data::ast::ast { AstNode };
 import data::codec::codec { Token, isClosureModeWord, isImplicitRegionParamStr, isRegionParamName };
 import data::defs::defs { DefKind, LangItem, defCanonicalName };
-import data::meta::meta { FnMeta };
+import data::meta::meta { BoundRegionSite, FnKind, FnMeta };
 
 import mir::copies::calls {
     CopyCall,
@@ -26,7 +26,9 @@ import mir::copies::calls {
 };
 import mir::copies::keys {
     CloneBoundFn,
+    CopyBoundCall,
     CopyCx,
+    CopyRegionSlot,
     RegionArity,
     CopyKey,
     CopyNeed,
@@ -62,7 +64,8 @@ import mir::full::full {
     FullFunction,
     FullProgram,
     FullRecord,
-    normalizeProjTypeWithSys
+    normalizeProjTypeWithSys,
+    validBoundSites
 };
 import mir::full::read { noFunction };
 import mir::full::records {
@@ -110,9 +113,10 @@ import mir::pack::body { RowKind, constInt, operandLocal, rowSites, rvalueSites,
 struct CopyWalk {
     pub needs: List<CopyNeed>, pub dispatch: List<DispatchEdge>, pub error: String,
     pub nextLocal: Int, pub nextBlock: Int, pub locals: List<FullRecord>,
-    pub callerLocTysBuilt: Bool, pub callerLocTys: HashMap<Int, List<Token>>
+    pub callerLocTysBuilt: Bool, pub callerLocTys: HashMap<Int, List<Token>>,
+    pub sites: List<BoundRegionSite>, pub chosen: Option<CopyKey>
 };
-struct WrittenBlock { pub block: FullBlock, pub inlined: Bool };
+struct WrittenBlock { pub block: FullBlock, pub inlined: Bool, pub bound: Option<CopyBoundCall> };
 impl Clone for WrittenBlock { };
 fn bindingAt(bindings: &List<CopyBinding>, key: &String) -> Int ~ {
     i = 0;
@@ -255,7 +259,7 @@ fn appendRows(rows: List<List<Token>>, more: &List<List<Token>>) -> List<List<To
     return rows;
 };
 fn failedCopy(fun: FullFunction, arena: List<AstNode>, st: CopyWalk) -> CopiedFunction ~ {
-    return CopiedFunction { fun: fun, needs: [], dispatch: [], arena: arena, error: st.error };
+    return CopiedFunction { fun: fun, needs: [], dispatch: [], arena: arena, error: st.error, bound: [] };
 };
 fn transformBlockWithExtra(program: &FullProgram, own: &CopyCx, extra: List<CopyBinding>, constants: &HashMap<Int,String>, fun: &FullFunction, body: &FullFunction, b: &FullBlock, blocks: List<WrittenBlock>, arena: List<AstNode>, st: &mut CopyWalk) -> WrittenBody ~ {
     bc = CopyCx {
@@ -348,6 +352,16 @@ fn collapseBorrowLocalTypes(blocks: &List<WrittenBlock>, locals: List<FullRecord
     };
     return locals;
 };
+// Only a root caller keeps its own definition; a copied caller would share one site among several definitions.
+fn freshBoundSites(own: &CopyCx, fun: &FullFunction) -> List<BoundRegionSite> ~ {
+    let out: List<BoundRegionSite> = [];
+    if size(&fun.meta.boundRegions) = 0 || !own.copy.eqStr("") || fun.defId < 0 || fun.defId != fun.meta.defId { return out; };
+    if fun.meta.kind != FnKind::Entry && fun.meta.kind != FnKind::Fn { return out; };
+    for s in validBoundSites(fun) {
+        if s.linked is Option::None { out.push(clone(s)); };
+    };
+    return out;
+};
 fn transformFunction(program: &FullProgram, cx: &CopyCx, fun: FullFunction, arena: List<AstNode>) -> CopiedFunction ~ {
     originalName = textStrAt(&fun.header, 1);
     if cx.lifted.contains(&originalName) {
@@ -415,7 +429,7 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
         };
     };
     for b in &fun.blocks { if b.id > maxBlock { maxBlock = b.id; }; };
-    st = CopyWalk { needs: [], dispatch: [], error: String::new(), nextLocal: maxLocal +| 1, nextBlock: maxBlock +| 1, locals: [], callerLocTysBuilt: false, callerLocTys: HashMap::new() };
+    st = CopyWalk { needs: [], dispatch: [], error: String::new(), nextLocal: maxLocal +| 1, nextBlock: maxBlock +| 1, locals: [], callerLocTysBuilt: false, callerLocTys: HashMap::new(), sites: freshBoundSites(own, &fun), chosen: Option::None };
     body = FullFunction {
         defId: fun.defId,
         header: renameVariantTokens(copiedHeader(program, &fun, own, returns, sizesAt, typesAt, false), &renames),
@@ -515,10 +529,10 @@ fn transformFunctionWith(program: &FullProgram, own: &CopyCx, fun: FullFunction,
     };
     merged = mergeInlined(loops, blocks);
     out = FullFunction { defId: 0 - 1, header: header, meta: outMeta, spec: spec, env: env, locals: locals, loops: merged.loops, blocks: merged.blocks };
-    return CopiedFunction { fun: out, needs: st.needs, dispatch: st.dispatch, arena: arena, error: String::new() };
+    return CopiedFunction { fun: out, needs: st.needs, dispatch: st.dispatch, arena: arena, error: String::new(), bound: merged.bound };
 };
 struct ForwardedBoundCall { pub rootParam: String, pub traitName: String, pub method: String, pub stubDef: Int };
-struct PlainCopyHeader { pub header: List<Token>, pub types: List<CopyBinding>, pub headerChanged: Bool };
+struct PlainCopyHeader { pub header: List<Token>, pub types: List<CopyBinding>, pub headerChanged: Bool, pub regionSlots: List<CopyRegionSlot> };
 // Each generic type whose last parameters are regions: its parameter count and how many trailing regions it has.
 fn trailingRegionGenericArity(program: &FullProgram) -> HashMap<String, RegionArity> ~ {
     out = HashMap::new();
@@ -671,6 +685,20 @@ fn headerHasZeroSizeParams(header: &List<Token>) -> Bool ~ {
     };
     return false;
 };
+// The slot is unambiguous only when `ty` is a named type whose last argument is the sole region put back.
+fn addedRegionSlot(ty: &List<Token>, typeArg: Int, formal: &String) -> Option<CopyRegionSlot> ~ {
+    if !wordIs(ty, 0, "named") { return Option::None; };
+    n = numberAt(ty, 2);
+    if n <= 0 || n > size(ty) { return Option::None; };
+    at = 3;
+    for i in 0..n - 1 {
+        end = argEnd(ty, at);
+        if end <= at { return Option::None; };
+        at = end;
+    };
+    if !wordIs(ty, at, "region") || !wordIs(ty, at +| 1, "rparam") || !textStrAt(ty, at +| 2).sameString(formal) || argEnd(ty, at) != size(ty) { return Option::None; };
+    return Option::Some { value: CopyRegionSlot { typeArg: typeArg, regionArg: n - 1, formal: clone(formal) } };
+};
 // A copy key's types lost their regions. A copy that can take new region parameters (no function-typed key,
 // and no size parameters or just its own region) gets one per erased slot after its own; any other copy with
 // one region parameter keeps binding every slot to it.
@@ -683,22 +711,28 @@ fn plainCopyHeader(regArity: &HashMap<String, RegionArity>, fun: &FullFunction, 
     fixed = if freshSlots { String::new() } else { clone(regParam) };
     bindings = [];
     slots = [];
+    let regionSlots: List<CopyRegionSlot> = [];
     anyChanged = false;
     for i in 0..size(params) {
         if i < size(key.types) {
             orig = get(&key.types, i);
             kt = clone(orig);
             if bindSlots {
+                before = size(&slots);
                 kt = bindRegionInCopyTy(&kt, &fixed, &regParam, regArity, &mut slots);
+                if before >= 0 && before < size(&slots) && size(&slots) - before = 1 {
+                    added = addedRegionSlot(&kt, i, get(&slots, before));
+                    if added is Option::Some { regionSlots.push((added as Option::Some).value); };
+                };
                 if kt != orig { anyChanged = true; };
             };
             bindings.push(CopyBinding { name: clone(get(params, i)), tokens: kt });
         };
     };
     if freshSlots && anyChanged && size(&slots) > 0 {
-        return PlainCopyHeader { header: addRegionSizeParamsToHeader(&fun.header, &slots), types: bindings, headerChanged: true };
+        return PlainCopyHeader { header: addRegionSizeParamsToHeader(&fun.header, &slots), types: bindings, headerChanged: true, regionSlots: regionSlots };
     };
-    return PlainCopyHeader { header: [], types: bindings, headerChanged: false };
+    return PlainCopyHeader { header: [], types: bindings, headerChanged: false, regionSlots: [] };
 };
 struct ResolvedGhostCalls { pub blocks: List<FullBlock>, pub needs: List<CopyNeed>, pub dispatch: List<DispatchEdge> };
 fn fnHasLocal0(fun: &FullFunction) -> Bool ~ {
@@ -1212,7 +1246,7 @@ fn resolveGhostBoundCalls(program: &FullProgram, library: &HashSet<String>, fnIn
     end = returns +| 2;
     if wordIs(headerIn, returns +| 1, "some") { end = typeEnd(headerIn, end); };
     constants = functionConstants(own, headerIn, end +| 1);
-    st = CopyWalk { needs: [], dispatch: [], error: String::new(), nextLocal: 1, nextBlock: 1, locals: [], callerLocTysBuilt: false, callerLocTys: HashMap::new() };
+    st = CopyWalk { needs: [], dispatch: [], error: String::new(), nextLocal: 1, nextBlock: 1, locals: [], callerLocTysBuilt: false, callerLocTys: HashMap::new(), sites: [], chosen: Option::None };
     blocks = [];
     if size(bodyBoundCalls) > 0 {
         if !fnHasLocal0(fun) { return Option::None; };
@@ -1299,7 +1333,7 @@ fn transformGhostContractFunction(program: &FullProgram, own: &CopyCx, fun: &Ful
     typesAt = namesEnd(headerIn, sizesAt) +| 1;
     constants = functionConstants(own, headerIn, sizesAt);
     ResolvedGhostCalls { blocks: rBlocks, needs: rNeeds, dispatch: rDispatch } = resolved;
-    st = CopyWalk { needs: rNeeds, dispatch: rDispatch, error: String::new(), nextLocal: 1, nextBlock: 1, locals: [], callerLocTysBuilt: false, callerLocTys: HashMap::new() };
+    st = CopyWalk { needs: rNeeds, dispatch: rDispatch, error: String::new(), nextLocal: 1, nextBlock: 1, locals: [], callerLocTysBuilt: false, callerLocTys: HashMap::new(), sites: [], chosen: Option::None };
     renames = renamesOf(program, own, fun);
     let keptLocalIds: HashSet<Int> = HashSet::new();
     keptLocalIds.insert(0);
@@ -1369,7 +1403,7 @@ fn transformGhostContractFunction(program: &FullProgram, own: &CopyCx, fun: &Ful
         boundRegions: []
     };
     out = FullFunction { defId: 0 - 1, header: header, meta: outMeta, spec: spec, env: env, locals: locals, loops: [], blocks: rBlocks };
-    return CopiedFunction { fun: out, needs: st.needs, dispatch: st.dispatch, arena: arena, error: String::new() };
+    return CopiedFunction { fun: out, needs: st.needs, dispatch: st.dispatch, arena: arena, error: String::new(), bound: [] };
 };
 struct ProofRow { pub row: List<Token>, pub arena: List<AstNode> };
 fn transformPayloads(program: &FullProgram, cx: &CopyCx, renames: &HashMap<String, String>, row: List<Token>, arena: List<AstNode>, st: &mut CopyWalk) -> ProofRow ~ {
@@ -1387,17 +1421,45 @@ fn transformPayloads(program: &FullProgram, cx: &CopyCx, renames: &HashMap<Strin
     };
     return ProofRow { row: row, arena: arena };
 };
-struct MergedInlined { pub loops: List<FullRecord>, pub blocks: List<FullBlock> };
+struct MergedInlined { pub loops: List<FullRecord>, pub blocks: List<FullBlock>, pub bound: List<CopyBoundCall> };
+fn boundSiteAt(sites: &List<BoundRegionSite>, block: Int) -> Int ~ {
+    for i in 0..size(sites) { if get(sites, i).block = block { return i; }; };
+    return 0 - 1;
+};
+fn sameCallButCallee(a: &List<Token>, b: &List<Token>) -> Bool ~ {
+    if size(a) != size(b) || size(a) <= 3 { return false; };
+    for i in 0..size(a) {
+        x = get(a, i); y = get(b, i);
+        if x.quoted != y.quoted || (i != 3 && x.text != y.text) { return false; };
+    };
+    return true;
+};
+// Re-anchors to the block's final ID and row, which splitting and absorption can both change.
+fn pushWrittenBound(out: &mut List<CopyBoundCall>, b: &WrittenBlock) -> Int ~ {
+    n = size(&b.block.lines);
+    if b.bound is Option::None || n <= 0 { return 0; };
+    call = clone((b.bound as Option::Some).value);
+    row = get(&b.block.lines, n - 1);
+    if !sameCallButCallee(&call.site.call, row) { return 0; };
+    call.site.block = b.block.id;
+    call.site.call = clone(row);
+    out.push(call);
+    return 0;
+};
 fn mergeInlined(loops: List<FullRecord>, blocks: List<WrittenBlock>) -> MergedInlined ~ {
     anyInlined = false;
+    anyBound = false;
     sorted = true;
     prevId = 0 - 1;
     for b in &blocks {
         if b.inlined { anyInlined = true; };
+        if b.bound is Option::Some { anyBound = true; };
         if b.block.id < prevId { sorted = false; };
         prevId = b.block.id;
     };
+    let bound: List<CopyBoundCall> = [];
     if !anyInlined && sorted {
+        if anyBound { for b in &blocks { dBound = pushWrittenBound(&mut bound, b); }; };
         bs = blocks;
         let rev: List<FullBlock> = List::withCapacity(size(&bs));
         while size(&bs) > 0 [{ affirm size(bs) >= 0; }] shrinks size(bs) {
@@ -1411,7 +1473,7 @@ fn mergeInlined(loops: List<FullRecord>, blocks: List<WrittenBlock>) -> MergedIn
             rev = rev2;
             fastOut.push(fb);
         };
-        return MergedInlined { loops: loops, blocks: fastOut };
+        return MergedInlined { loops: loops, blocks: fastOut, bound: bound };
     };
     kept = HashSet::new();
     for l in &loops {
@@ -1445,7 +1507,7 @@ fn mergeInlined(loops: List<FullRecord>, blocks: List<WrittenBlock>) -> MergedIn
                     if wordIs(term, 0, "goto") && dest != b.block.id && !HashSet::contains(&kept, dest) && HashMap::lookup(&incoming, dest, 0) = 1 && next >= 0 && next < size(blocks) {
                         after = get(&blocks, next);
                         prefix = []; for j in 0..n - 1 { prefix.push(clone(get(&b.block.lines, j))); };
-                        combined = WrittenBlock { block: FullBlock { id: b.block.id, lines: appendRows(prefix, &after.block.lines) }, inlined: after.inlined };
+                        combined = WrittenBlock { block: FullBlock { id: b.block.id, lines: appendRows(prefix, &after.block.lines) }, inlined: after.inlined, bound: clone(after.bound) };
                         blocks.set(i, combined);
                         removed.insert(next); absorbed.insert(dest); changed = true;
                     };
@@ -1454,7 +1516,12 @@ fn mergeInlined(loops: List<FullRecord>, blocks: List<WrittenBlock>) -> MergedIn
         };
     };
     out = [];
-    for i in &order { if i >= 0 && i < size(blocks) && !HashSet::contains(&removed, i) { out.push(clone(get(&blocks, i).block)); }; };
+    for i in &order {
+        if i >= 0 && i < size(blocks) && !HashSet::contains(&removed, i) {
+            out.push(clone(get(&blocks, i).block));
+            if anyBound { dBound = pushWrittenBound(&mut bound, get(&blocks, i)); };
+        };
+    };
     nLoops = size(&loops);
     for i in 0..nLoops [{ affirm size(loops) = nLoops; }] {
         l = get(&loops, i);
@@ -1464,7 +1531,7 @@ fn mergeInlined(loops: List<FullRecord>, blocks: List<WrittenBlock>) -> MergedIn
             loops.set(i, updated);
         };
     };
-    return MergedInlined { loops: loops, blocks: out };
+    return MergedInlined { loops: loops, blocks: out, bound: bound };
 };
 fn replaceEnvFast(ts: &List<Token>, entries: &List<EnvEntry>) -> List<Token> ~ {
     p = envStart(ts); end = envEnd(ts, p);
@@ -1929,7 +1996,12 @@ fn enqueueBoundedCloneCallNeeds(program: &FullProgram, cx: &CopyRowCx, n: &Strin
 fn transformConstFnCall(program: &FullProgram, cx: &CopyRowCx, row: &List<Token>, n: &String, callArgs: &List<List<Token>>, dest: Int, next: Int, noConsts: Bool, before: List<List<Token>>, st: &mut CopyWalk) -> List<List<Token>> ~ {
     dE = enqueueBoundedCloneCallNeeds(program, cx, n, callArgs, dest, &mut *st);
     if !(*st).error.eqStr("") { return before; };
-    t = collectCall(target(program, cx.bindings, cx.constants, cx.fun, n, callArgs, Option::Some { value: dest }), &mut *st);
+    found = target(program, cx.bindings, cx.constants, cx.fun, n, callArgs, Option::Some { value: dest });
+    // A trait call also needs one copy, but reaches it by dispatch.
+    if size(&(*st).sites) > 0 && size(&found.needs) = 1 && size(&found.dispatch) = 0 {
+        (*st).chosen = Option::Some { value: clone(get(&found.needs, 0).key) };
+    };
+    t = collectCall(found, &mut *st);
     if !(*st).error.eqStr("") { return before; };
     if t is CopyTarget::Named {
         named = t as CopyTarget::Named;
@@ -1986,7 +2058,7 @@ fn transformBlock(program: &FullProgram, bindings: &CopyCx, renames: &HashMap<St
     at = block.id;
     n = size(block.lines);
     before = if n > 0 { List::withCapacity(n) } else { [] };
-    if n = 0 { p4t4 = blocks; p4t4.push(WrittenBlock { block: clone(block), inlined: false }); return WrittenBody { blocks: p4t4, arena: arena }; };
+    if n = 0 { p4t4 = blocks; p4t4.push(WrittenBlock { block: clone(block), inlined: false, bound: Option::None }); return WrittenBody { blocks: p4t4, arena: arena }; };
     for i in 0..n - 1 {
         row = get(&block.lines, i);
         split = false;
@@ -2022,7 +2094,7 @@ fn transformBlock(program: &FullProgram, bindings: &CopyCx, renames: &HashMap<St
                         before = appendRows(before, &input.before);
                         cloneArgs = [input.value];
                         before.push(callRow(functionOperand(clone(named.name)), &cloneArgs, &named.extras, dest, next));
-                        blocks.push(WrittenBlock { block: FullBlock { id: at, lines: before }, inlined: false });
+                        blocks.push(WrittenBlock { block: FullBlock { id: at, lines: before }, inlined: false, bound: Option::None });
                         at = next; before = []; split = true;
                     };
                 };
@@ -2037,10 +2109,19 @@ fn transformBlock(program: &FullProgram, bindings: &CopyCx, renames: &HashMap<St
         if !(*st).error.eqStr("") { return WrittenBody { blocks: blocks, arena: arena }; };
     };
     term = get(&block.lines, n - 1);
+    siteAt = boundSiteAt(&(*st).sites, block.id);
+    (*st).chosen = Option::None;
     before = transformTerminator(program, &cx, term, before, &mut *st);
+    let bound: Option<CopyBoundCall> = Option::None;
+    if siteAt >= 0 && siteAt < size(&(*st).sites) && (*st).chosen is Option::Some {
+        bound = Option::Some { value: CopyBoundCall {
+            caller: textAt(&generic.header, 1), callerDef: generic.defId,
+            site: clone(get(&(*st).sites, siteAt)), need: clone(((*st).chosen as Option::Some).value)
+        } };
+    };
     inlined = false;
     if wordIs(term, 0, "call") && size(before) > 0 { inlined = wordIs(get(&before, size(before) - 1), 0, "goto"); };
-    blocks.push(WrittenBlock { block: FullBlock { id: at, lines: before }, inlined: inlined });
+    blocks.push(WrittenBlock { block: FullBlock { id: at, lines: before }, inlined: inlined, bound: bound });
     return WrittenBody { blocks: blocks, arena: arena };
 };
 

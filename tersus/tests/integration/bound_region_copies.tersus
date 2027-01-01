@@ -1,0 +1,235 @@
+import std::sys::exit { rtEntryFinish };
+
+import compiler::os { splitLines };
+import data::codec::codec { Token };
+import data::meta::meta { BoundRegionLink, BoundRegionSite, FnKind, boundRegionTokens };
+import data::reader::reader { tokenizeMir };
+import mir::copies::keys { CopyBoundCall, CopyKey };
+import mir::copies::transform { WrittenBlock, mergeInlined };
+import mir::copies::worklist { makeCopiesWithPolicy, makeLinkedCopiesWithPolicy };
+import mir::full::full { FullBlock, FullFunction, FullProgram, fullAt };
+import mir::full::tokens { textStrAt, tokenLine };
+
+fn row<'a>(s: Str<'a>) -> List<Token> ~ {
+    text = s.toString();
+    parsed = tokenizeMir(&text);
+    if parsed.out is Option::None { return []; };
+    return (parsed.out as Option::Some).value;
+};
+fn swap<'a, 'b, 'c>(hay: Str<'a>, needle: Str<'b>, rep: Str<'c>) -> String ~ {
+    n = hay.bytes.len; m = needle.bytes.len;
+    if m = 0 || m > n { return String::fromStr("bad fixture replacement"); };
+    i = 0;
+    while i + m <= n [{ affirm i >= 0; affirm i + m <= n + 1; }] ~ {
+        if hay.sub(i, i + m).same(needle) {
+            return hay.sub(0, i).toString().concatStr(rep).concatStr(hay.sub(i + m, n));
+        };
+        i = i + 1;
+    };
+    return String::fromStr("fixture replacement did not apply");
+};
+// One empty block for each of the six payloads.
+fn payloads() -> String ~ {
+    out = String::fromStr("data 21\ntersus-ast 2 mir\nStatementsEnd\n");
+    b = 0;
+    while b < 18 ~ {
+        out = out.concatStr("StatementsEnd\nBlock ").concat(String::fromInt(b +| 1)).concatStr("\nStatementsCons ").concat(String::fromInt(b +| 2)).concatStr(" ").concat(String::fromInt(b)).concatStr("\n");
+        b = b +| 3;
+    };
+    return out.concatStr("root 18\n");
+};
+// `caller` and `main` each call the bounded `wrap` once; both record the call.
+fn fixture() -> String ~ {
+    rows = [
+        "tersus-mir 4",
+        "defs 4",
+        "def 0 struct \"L\" \"L\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0",
+        "def 1 fn \"caller\" \"caller\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0",
+        "def 2 fn \"wrap\" \"wrap\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 1 0 0",
+        "def 3 entry \"main\" \"main\" \"\" \"\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0",
+        "generic \"L\" 2 \"T\" type \"@a\" region 1 \"x\" int",
+        "bounded \"wrap\" 0 0 0 0",
+        "instance \"wrap[L<Int>]\" \"wrap\" 1 type named \"L\" 1 type int",
+        "ownership 0",
+        "function \"caller\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0",
+        "fnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 1 boundregions 1 1 7 4 0 1 \"wrap\" fn named \"L\" 2 type int region rsys unlinked 9 call const fn \"wrap[L<Int>]\" 1 move 1 0 5",
+        "spec requires 0 ensures 1 termination none writes 0 mutparams 0 from 0",
+        "env none 0",
+        "local 0 return none int",
+        "local 1 user some \"xs\" named \"L\" 1 type int",
+        "block 0",
+        "goto 4",
+        "block 4",
+        "call const fn \"wrap[L<Int>]\" 1 move 1 0 5",
+        "block 5",
+        "return",
+        "end",
+        "function \"wrap\" params 1 1 returns some int sizeparams 0 typeparams 1 \"T\" borrowed 0",
+        "fnmeta kind fn span 1 1 extern none flags 1 0 attrs 0 def 2",
+        "spec requires 2 ensures 3 termination none writes 0 mutparams 0 from 0",
+        "env none 0",
+        "local 0 return none int",
+        "local 1 user some \"value\" param \"T\" type",
+        "block 0",
+        "assign 0 use const int 0",
+        "return",
+        "end",
+        "main \"main\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0",
+        "fnmeta kind entry span 2 1 extern none flags 0 0 attrs 0 def 3 boundregions 1 1 7 0 0 1 \"wrap\" fn named \"L\" 2 type int region rsys unlinked 9 call const fn \"wrap[L<Int>]\" 1 move 1 0 1",
+        "spec requires 4 ensures 5 termination none writes 0 mutparams 0 from 0",
+        "env none 0",
+        "local 0 return none int",
+        "local 1 temp none named \"L\" 1 type int",
+        "block 0",
+        "call const fn \"wrap[L<Int>]\" 1 move 1 0 1",
+        "block 1",
+        "return",
+        "end",
+        "copies 0",
+        "linear 0",
+        "drops 0",
+        "stubs 0",
+        "declared 1 \"wrap\"",
+        "nested 0",
+        "assumes 0",
+    ];
+    text = String::new();
+    for r in rows { d0 = text.pushStrView(r); d1 = text.pushStrView("\n"); };
+    return text.concat(payloads());
+};
+fn parse(text: &String) -> Option<FullProgram> ~ {
+    let rows: List<List<Token>> = [];
+    for l in splitLines(text) {
+        t = tokenizeMir(&l);
+        if t.out is Option::None { return Option::None; };
+        rows.push((t.out as Option::Some).value);
+    };
+    return fullAt(&rows).out;
+};
+// A root carries its definition ID exactly when it carries evidence, and each link names it.
+fn evidence(f: &FullFunction) -> String ~ {
+    root = f.meta.kind = FnKind::Entry || textStrAt(&f.header, 1).same("caller");
+    if root && (f.defId != f.meta.defId || (f.defId >= 0) != (size(&f.meta.boundRegions) > 0)) { return String::fromStr("caller ID does not match its evidence"); };
+    for s in &f.meta.boundRegions {
+        if s.linked is Option::None || (s.linked as Option::Some).value.callerDef != f.defId { return String::fromStr("link names another caller"); };
+    };
+    return tokenLine(boundRegionTokens(&f.meta.boundRegions));
+};
+fn siteLine<'a, 'b, 'c>(at: Str<'a>, link: Str<'b>, call: Str<'c>) -> String ~ {
+    return "boundregions 1 1 7 ".concat(at).concatStr(" 0 1 \"wrap\" fn named \"L\" 2 type int region rsys linked ").concatStr(link)
+        .concatStr(" 9 call const fn \"wrap[L<Int>]\" 1 move 1 ").concatStr(call);
+};
+fn fails<'a, 'b>(label: Str<'a>, detail: Str<'b>) -> Bool ~ {
+    d = "bound_region_copies: ".concat(label).concatStr(": ").concatStr(detail).concatStr("\n").printError();
+    return true;
+};
+// Empty `main`/`caller` expectations mean that the call must carry no evidence.
+fn check<'a, 'b, 'c>(label: Str<'a>, text: &String, linked: Bool, recording: Bool, main: Str<'b>, caller: Str<'c>) -> Bool ~ {
+    parsed = parse(text);
+    if parsed is Option::None { return fails(label, "fixture did not parse"); };
+    let library: HashSet<String> = HashSet::new();
+    program = (parsed as Option::Some).value;
+    r = if linked { makeLinkedCopiesWithPolicy(program, &library, recording) } else { makeCopiesWithPolicy(program, &library, recording) };
+    if size(&r.error.bytes) > 0 { return fails(label, r.error.asStr()); };
+    got = evidence(&r.value.entry);
+    if !got.eqStr(main) { return fails(label, "main: ".concatString(&got).asStr()); };
+    seen = 0;
+    for f in &r.value.functions {
+        got = evidence(f);
+        if textStrAt(&f.header, 1).same("caller") {
+            seen = seen +| 1;
+            if !got.eqStr(caller) { return fails(label, "caller: ".concatString(&got).asStr()); };
+        } else if size(&got.bytes) > 0 { return fails(label, "evidence outside its caller"); };
+    };
+    if seen != 1 { return fails(label, "expected one caller"); };
+    return false;
+};
+fn checkPrograms() -> Bool ~ {
+    base = fixture();
+    b = base.asStr();
+    m = siteLine("0", "3 2 4 \"$r\"", "0 1"); c = siteLine("4", "1 2 4 \"$r\"", "0 5");
+    bad = check("linked", &base, true, false, m.asStr(), c.asStr());
+    bad = check("recording", &base, true, true, m.asStr(), c.asStr()) || bad;
+    bad = check("standalone", &base, false, false, "", "") || bad;
+
+    // The template's own region keeps its name, so the added formal is the next one.
+    own = swap(b, "\"wrap\" params 1 1 returns some int sizeparams 0", "\"wrap\" params 1 1 returns some int sizeparams 1 \"@$r\"");
+    m1 = siteLine("0", "3 2 4 \"$r1\"", "0 1"); c1 = siteLine("4", "1 2 4 \"$r1\"", "0 5");
+    bad = check("own region", &own, true, false, m1.asStr(), c1.asStr()) || bad;
+
+    // Linking can register the instance before copying; its existing ID is the target.
+    known = swap(swap(b, "defs 4", "defs 5").asStr(), "generic \"L\"", "def 4 fn \"wrap[L<Int>]\" \"wrap\" \"\" \"\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\ngeneric \"L\"");
+    bad = check("registered target", &known, true, false, m.asStr(), c.asStr()) || bad;
+    foreign = swap(known.asStr(), "1 1 -1 -1 -1 \"\" 0 0 0 0\ngeneric", "1 1 -1 -1 -1 \"\" 0 0 0 0 origin 1\ngeneric");
+    bad = check("target of another template", &foreign, true, false, "", "") || bad;
+
+    // One disagreeing caller must not affect the other.
+    mainSite = "def 3 boundregions 1 1 7 0 0 1 \"wrap\" fn named \"L\" 2 type int region rsys unlinked";
+    otherType = swap(b, mainSite, "def 3 boundregions 1 1 7 0 0 1 \"wrap\" fn named \"L\" 2 type byte region rsys unlinked");
+    bad = check("other original type", &otherType, true, false, "", c.asStr()) || bad;
+    otherArg = swap(b, mainSite, "def 3 boundregions 1 1 7 0 1 1 \"wrap\" fn named \"L\" 2 type int region rsys unlinked");
+    bad = check("other type argument", &otherArg, true, false, "", c.asStr()) || bad;
+    otherTemplate = swap(b, mainSite, "def 3 boundregions 1 1 7 0 0 1 \"caller\" fn named \"L\" 2 type int region rsys unlinked");
+    bad = check("other template", &otherTemplate, true, false, "", c.asStr()) || bad;
+    otherKind = swap(b, mainSite, "def 3 boundregions 1 1 7 0 0 1 \"wrap\" trait_impl named \"L\" 2 type int region rsys unlinked");
+    bad = check("other template kind", &otherKind, true, false, "", c.asStr()) || bad;
+    prelinked = swap(b, mainSite, "def 3 boundregions 1 1 7 0 0 1 \"wrap\" fn named \"L\" 2 type int region rsys linked 3 2 4 \"$r\"");
+    bad = check("already linked input", &prelinked, true, false, "", c.asStr()) || bad;
+    otherCaller = swap(b, mainSite, "def 1 boundregions 1 1 7 0 0 1 \"wrap\" fn named \"L\" 2 type int region rsys unlinked");
+    bad = check("other caller definition", &otherCaller, true, false, "", c.asStr()) || bad;
+
+    // Two regions put back in one argument: neither formal is unambiguous.
+    nested = clone(base);
+    for i in 0..3 { nested = swap(nested.asStr(), "named \"L\" 1 type int", "named \"L\" 1 type named \"L\"  1 type int"); };
+    for i in 0..2 { nested = swap(nested.asStr(), "named \"L\" 2 type int region rsys", "named \"L\" 2 type named \"L\"  2 type int region rsys region rsys"); };
+    bad = check("two added regions", &nested, true, false, "", "") || bad;
+
+    // A function-typed key binds the erased region to the template's own formal instead of adding one.
+    fnKey = clone(own);
+    for i in 0..3 { fnKey = swap(fnKey.asStr(), "named \"L\" 1 type int", "named \"L\" 1 type fn 0 int"); };
+    for i in 0..2 { fnKey = swap(fnKey.asStr(), "named \"L\" 2 type int region rsys", "named \"L\" 2 type fn 0 int region rsys"); };
+    bad = check("existing formal", &fnKey, true, false, "", "") || bad;
+    return bad;
+};
+
+fn boundCall(block: Int) -> Option<CopyBoundCall> ~ {
+    let noLink: Option<BoundRegionLink> = Option::None;
+    return Option::Some { value: CopyBoundCall {
+        caller: String::fromStr("caller"), callerDef: 1,
+        site: BoundRegionSite {
+            site: 7, block: block, template: String::fromStr("wrap"), templateKind: FnKind::Fn, typeArg: 0, regionArg: 1,
+            originalType: row("named \"L\" 2 type int region rsys"), call: row("call const fn \"wrap[L<Int>]\" 1 move 1 0 5"), linked: noLink
+        },
+        need: CopyKey { defId: 2, function: String::fromStr("wrap"), types: [row("named \"L\" 1 type int")], sizes: [] }
+    } };
+};
+fn plain<'a>(id: Int, last: Str<'a>, inlined: Bool) -> WrittenBlock ~ {
+    return WrittenBlock { block: FullBlock { id: id, lines: [row(last)] }, inlined: inlined, bound: Option::None };
+};
+fn calling<'a>(id: Int, last: Str<'a>, original: Int) -> WrittenBlock ~ {
+    return WrittenBlock { block: FullBlock { id: id, lines: [row("assign 2 use const int 1"), row(last)] }, inlined: false, bound: boundCall(original) };
+};
+fn checkBlocks() -> Bool ~ {
+    call = "call const fn \"wrap[L<Int>]\" 1 move 1 0 5";
+    // A split gives the tail of block 4 the fresh ID 9; an inlined call then absorbs block 9.
+    split = mergeInlined([], [plain(0, "goto 9", false), plain(5, "return", false), calling(9, call, 4)]);
+    if size(&split.bound) != 1 || get(&split.bound, 0).site.block != 9 { return fails("split", "lost the block holding the call"); };
+    absorbed = mergeInlined([], [plain(0, "goto 9", true), plain(5, "return", false), calling(9, call, 4)]);
+    if size(&absorbed.blocks) != 2 || size(&absorbed.bound) != 1 { return fails("absorption", "lost the call"); };
+    site = get(&absorbed.bound, 0).site;
+    if site.block != 0 || site.site != 7 { return fails("absorption", "lost the block holding the call"); };
+    if tokenLine(&site.call) != tokenLine(row(call)) { return fails("absorption", "changed the call"); };
+    erased = mergeInlined([], [calling(4, "goto 5", 4), plain(5, "return", false)]);
+    if size(&erased.bound) != 0 { return fails("erased call", "kept evidence"); };
+    moved = mergeInlined([], [calling(4, "call const fn \"wrap[L<Int>]\" 1 move 3 0 5", 4), plain(5, "return", false)]);
+    if size(&moved.bound) != 0 { return fails("changed argument", "kept evidence"); };
+    return false;
+};
+
+fn testAll() -> Int ~ {
+    bad = checkBlocks();
+    bad = checkPrograms() || bad;
+    if bad { return 1; };
+    return 0;
+};
+rtEntryFinish(testAll());
