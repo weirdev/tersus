@@ -75,11 +75,12 @@ class ManifestTest(unittest.TestCase):
         helpers = {
             'alloc_attribution.tersus', 'inspect_direct_guard.tersus',
             'proofedit_overlay.tersus', 'loop_exit_readback.tersus', 'counted_loops.tersus',
-            'validation_state_local_laws.tersus',
+            'validation_state_local_laws.tersus', 'impl_header_fixture.tersus',
         }
         manual = {
             'f0_lower_arena.tersus', 'f0_lower_arena.expected.mir',  # check-f0-lower-arena.sh
             'impl_header_context.tersus',  # check-impl-header-integration.sh --with-context (compiles full lib/elaborate)
+            'drop_domain.tersus',  # check-impl-header-integration.sh --with-drop-domain (same overlay)
             'out_serializer.tersus',  # check-out-serializer.sh (compiles full lib/elaborate)
             'hrtb_elaborate_pr1.tersus',  # check-hrtb-pr1.sh --with-elaborate (compiles full lib/elaborate)
             'hrtb_proof_engine_pr2.tersus',  # check-hrtb-pr2.sh --with-elaborate (compiles full lib/elaborate)

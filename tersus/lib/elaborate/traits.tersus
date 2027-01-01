@@ -1,3 +1,4 @@
+import std::bitset::bitset { BitSet };
 import std::core::types { Option };
 
 import data::ast::ast {
@@ -190,6 +191,7 @@ import elaborate::state {
     argAt,
     assocBoundsRelaxedDrop,
     dropCapabilityName,
+    genericBindKey,
     findAssocTraitInSuper,
     findConstTraitInSuper,
     futureBridgeEligible,
@@ -1112,17 +1114,24 @@ fn isPlainTypeParam(p: &String) -> Bool ~ {
     return isTypeName(p) && !isInterfaceParamName(p) && !isPackTypeName(p) && !isRegionParamName(p) && !isLifetimeParamName(p);
 };
 
+fn pushDropBound(out: &mut List<BoundInfo>, p: &String, dropCap: &String) -> Int writes(out) ~ {
+    out.push(BoundInfo { p: clone(*p), n: clone(*dropCap), ts: [], fnKind: Option::None });
+    return 0;
+};
+
+fn boundsImplyDrop(st: &St, bounds: &List<BoundInfo>, p: &String) -> Bool ~ {
+    for b in bounds {
+        if b.p = *p && traitImpliesDropInState(st, &b.n, 16) { return true; };
+    };
+    return false;
+};
+
 fn computeRelaxedDropParams(st: &St, typeParams: &List<String>, bounds: &List<BoundInfo>, includeSelf: Bool) -> List<String> ~ {
     let out: List<String> = [];
     for pi in 0..size(typeParams) {
         p = &get(*typeParams, pi);
         if isPlainTypeParam(p) && (includeSelf || !(*p).eqStr("Self")) {
-            hasDrop = false;
-            for bi in 0..size(bounds) {
-                b = &get(*bounds, bi);
-                if !hasDrop && (*b).p = *p && traitImpliesDropInState(st, &(*b).n, 16) { hasDrop = true; };
-            };
-            if !hasDrop && indexIn(&out, p) < 0 { out.push(clone(*p)); };
+            if !boundsImplyDrop(st, bounds, p) && indexIn(&out, p) < 0 { out.push(clone(*p)); };
         };
     };
     return out;
@@ -1159,7 +1168,7 @@ fn normalizeRelaxedDropBounds(st: &mut St, typeParams: &List<String>, rawBounds:
                     err = catStrS("conflicting Drop and ?Drop bounds on type parameter ", clone((*b).p));
                 } else if indexIn(&explicitDrop, &(*b).p) < 0 {
                     explicitDrop.push(clone((*b).p));
-                    cleaned.push(BoundInfo { p: clone((*b).p), n: clone(dropCap), ts: [], fnKind: Option::None });
+                    d = pushDropBound(&mut cleaned, &(*b).p, &dropCap);
                 };
             } else {
                 cleaned.push(clone(*b));
@@ -1173,7 +1182,7 @@ fn normalizeRelaxedDropBounds(st: &mut St, typeParams: &List<String>, rawBounds:
     for pi in 0..size(typeParams) {
         p = &get(*typeParams, pi);
         if isPlainTypeParam(p) && !(*p).eqStr("Self") && indexIn(&relaxed, p) < 0 && indexIn(&explicitDrop, p) < 0 {
-            cleaned.push(BoundInfo { p: clone(*p), n: clone(dropCap), ts: [], fnKind: Option::None });
+            d = pushDropBound(&mut cleaned, p, &dropCap);
         };
     };
     effRelaxed = computeRelaxedDropParams(st, typeParams, &cleaned, false);
@@ -1186,9 +1195,9 @@ fn hasNodeItems(nodes: &List<AstNode>, id: Int) -> Bool ~ {
     return h >= 0;
 };
 
-fn validateDropProviderTraitErr(st: &St, name: &String, params: &List<String>, supersCount: Int, fns: &List<Int>, itemsCount: Int, fnKind: Option<FnTraitKind>, whNode: Int) -> String ~ {
+fn validateDropProviderTraitErr(st: &St, name: &String, paramCount: Int, supersCount: Int, fns: &List<Int>, itemsCount: Int, fnKind: Option<FnTraitKind>, whNode: Int) -> String ~ {
     errMsg = "";
-    if !(fnKind is Option::None) || size(params) > 0 || supersCount > 0 || itemsCount > 0 || hasNodeItems(&st.nodes, whNode) {
+    if !(fnKind is Option::None) || paramCount > 0 || supersCount > 0 || itemsCount > 0 || hasNodeItems(&st.nodes, whNode) {
         errMsg = " must have no generic parameters, supertraits, associated items, or where clauses";
     } else if size(fns) != 1 {
         errMsg = " must declare exactly one method: fn drop(self: Self) -> Int";
@@ -1232,7 +1241,7 @@ fn validateDropProviderTraitErr(st: &St, name: &String, params: &List<String>, s
 };
 
 fn validateDropProviderTrait(st: St, name: &String, params: &List<String>, supersCount: Int, fns: &List<Int>, itemsCount: Int, fnKind: Option<FnTraitKind>, whNode: Int) -> St ~ {
-    errD = validateDropProviderTraitErr(&st, name, params, supersCount, fns, itemsCount, fnKind, whNode);
+    errD = validateDropProviderTraitErr(&st, name, size(params), supersCount, fns, itemsCount, fnKind, whNode);
     if size(&errD.bytes) > 0 { return typeError(st, errD); };
     return st;
 };
@@ -1242,9 +1251,8 @@ fn validateLoadedDropProvider(st: St) -> St ~ {
     if size(&dropProv.bytes) = 0 { return st; };
     tfIdx = st.traitFns.lookupIndex(&dropProv);
     if tfIdx < 0 { return st; };
-    fns = clone(*st.traitFns.valueRefAt(tfIdx));
     tpIdx = st.traitParams.lookupIndex(&dropProv);
-    params = if tpIdx >= 0 { clone(*st.traitParams.valueRefAt(tpIdx)) } else { [] };
+    paramCount = if tpIdx >= 0 { size(st.traitParams.valueRefAt(tpIdx)) } else { 0 };
     tsIdx = st.traitSupers.lookupIndex(&dropProv);
     supersCount = if tsIdx >= 0 { size(st.traitSupers.valueRefAt(tsIdx)) } else { 0 };
     taIdx = st.traitAssocTypes.lookupIndex(&dropProv);
@@ -1254,7 +1262,7 @@ fn validateLoadedDropProvider(st: St) -> St ~ {
     whNode = if whIdx >= 0 { *st.traitWhere.valueRefAt(whIdx) } else { 0 - 1 };
     fkIdx = st.defState.fnTraitKinds.lookupIndex(&dropProv);
     fkOpt = if fkIdx >= 0 { Option::Some { value: fnTraitKindFromTag(*st.defState.fnTraitKinds.valueRefAt(fkIdx)) } } else { Option::None };
-    errLd = validateDropProviderTraitErr(&st, &dropProv, &params, supersCount, &fns, itemsCount, fkOpt, whNode);
+    errLd = validateDropProviderTraitErr(&st, &dropProv, paramCount, supersCount, st.traitFns.valueRefAt(tfIdx), itemsCount, fkOpt, whNode);
     if size(&errLd.bytes) > 0 { return typeError(st, errLd); };
     return st;
 };
@@ -1315,7 +1323,7 @@ fn boundMatchesDropDomain(st: &St, a: &BoundInfo, b: &BoundInfo) -> Bool ~ {
     aIsDrop = isDropBoundName(st, &a.n);
     bIsDrop = isDropBoundName(st, &b.n);
     if aIsDrop || bIsDrop {
-        return aIsDrop && bIsDrop && size(&a.ts) = 0 && size(&b.ts) = 0;
+        return aIsDrop && bIsDrop && a.fnKind is Option::None && b.fnKind is Option::None && size(&a.ts) = 0 && size(&b.ts) = 0;
     };
     if a.n != b.n || size(&a.ts) != size(&b.ts) { return false; };
     for i in 0..size(&a.ts) {
@@ -1341,9 +1349,9 @@ fn projEqListHas(st: &St, xs: &List<ProjEq>, lhs: Int, rhs: Int) -> Bool ~ {
 fn defaultDropBoundsForParams(params: &List<String>, dropCap: &String, relaxed: &List<String>) -> List<BoundInfo> ~ {
     let out: List<BoundInfo> = [];
     for p in params {
-        if isTypeName(p) && !isInterfaceParamName(p) && !isPackTypeName(p) && !isRegionParamName(p) && !isLifetimeParamName(p) && !p.eqStr("Self") {
+        if isPlainTypeParam(p) && !p.eqStr("Self") {
             if indexIn(relaxed, p) < 0 {
-                out.push(BoundInfo { p: clone(p), n: clone(*dropCap), ts: [], fnKind: Option::None });
+                d = pushDropBound(&mut out, p, dropCap);
             };
         };
     };
@@ -1384,7 +1392,7 @@ fn constEqListHas(st: &St, xs: &List<ConstEq>, lhs: Int, rhs: Int) -> Bool ~ {
 };
 
 fn dropImplErrMsg<'a>(typeName: &String, msg: Str<'a>) -> String ~ {
-    return catSStr(catStrings(catSStr(catStrS("impl Drop for ", clone(typeName)), ": "), clone(typeName)), msg);
+    return "impl Drop for ".concatString(typeName).concatStr(": ").concat(typeName).concatStr(msg);
 };
 fn dropDomainBoundsIn(st: &St, a: &List<BoundInfo>, b: &List<BoundInfo>) -> Bool ~ {
     for i in 0..size(a) { if !boundListHasDropDomain(st, b, &get(*a, i)) { return false; }; };
@@ -1407,7 +1415,38 @@ fn dropDomainTyOutIn(st: &St, a: &List<(Int, String)>, b: &List<(Int, String)>) 
     return true;
 };
 
-fn checkDropImplDomainErr(st: &mut St, typeName: &String, selfInput: Int, normImplBounds: &List<BoundInfo>, implProjEqs: &List<ProjEq>, implConstEqs: &List<ConstEq>, implWhereNode: Int, declConstEqs: &List<ConstEq>, projBoundTys: &List<Int>) -> String writes(st) ~ {
+// Slots index the declaration's full argument list, not the impl's binder order.
+enum DropDomain {
+    Unconditional,
+    Conditional { slots: List<Int> },
+    Invalid { message: String },
+};
+
+fn collectDropSlots(st: &St, params: &List<String>, declWhere: Int, implKeys: &List<String>, declared: &List<BoundInfo>, actual: &List<BoundInfo>, slots: &mut BitSet, allowed: &mut List<BoundInfo>) -> Bool writes(slots, allowed) ~ {
+    relaxed = whereNodeRelaxedParams(&st.nodes, declWhere);
+    if size(&relaxed) = 0 { return true; };
+    cap = dropCapabilityName(st);
+    for b in actual {
+        if isDropBoundName(st, &b.n) {
+            if b.n != cap || size(&b.ts) != 0 || b.fnKind is Option::Some { return false; };
+            i = indexIn(implKeys, &b.p);
+            if i >= 0 && i < size(params) {
+                p = &get(*params, i);
+                if indexIn(&relaxed, p) >= 0 {
+                    if !isPlainTypeParam(p) || boundsImplyDrop(st, declared, p) { return false; };
+                    d = slots.insert(i);
+                    d2 = pushDropBound(allowed, &b.p, &cap);
+                };
+            };
+        };
+    };
+    if slots.isEmpty() { return true; };
+    role = String::fromStr("Drop");
+    return st.wireProtocols.lookupIndex(&role) < 0 || !protocolStr(st, "Drop").isEmpty();
+};
+
+fn classifyDropDomain(st: &mut St, typeName: &String, selfInput: Int, normImplBounds: &List<BoundInfo>, implProjEqs: &List<ProjEq>, implConstEqs: &List<ConstEq>, implWhereNode: Int, declConstEqs: &List<ConstEq>, projBoundTys: &List<Int>) -> DropDomain writes(st) ~ {
+    slots = BitSet::new();
     errMsg = "";
     dynErr = String::new();
     gIdx = st.generics.lookupIndex(typeName);
@@ -1418,8 +1457,9 @@ fn checkDropImplDomainErr(st: &mut St, typeName: &String, selfInput: Int, normIm
     } else {
         g = clone(*st.generics.valueRefAt(gIdx));
         sx = tyAt(st, resolve(st, selfInput));
-        effArgs = clone(sx.args);
-        if sx.kind != TyKind::Named || sx.name != *typeName {
+        matchesOwner = sx.kind = TyKind::Named && sx.name = *typeName;
+        effArgs = sx.args;
+        if !matchesOwner {
             errMsg = ": a Drop impl must cover the type's entire generic domain";
         } else {
             if size(&effArgs) < size(&g.params) && size(&effArgs) + 1 = size(&g.params) && isRegionParamName(&get(g.params, size(&effArgs))) {
@@ -1430,9 +1470,7 @@ fn checkDropImplDomainErr(st: &mut St, typeName: &String, selfInput: Int, normIm
             };
         };
         if errMsg.bytes.len = 0 {
-            let seenImplParams: List<String> = [];
-            let bareFrom: List<String> = [];
-            let bareTo: List<String> = [];
+            let implKeys: List<String> = [];
             let renKeys: List<String> = [];
             let renVals: List<Int> = [];
             hasParamIfaceSizeSpec = false;
@@ -1443,39 +1481,35 @@ fn checkDropImplDomainErr(st: &mut St, typeName: &String, selfInput: Int, normIm
                     ix = tyAt(st, ia);
                     wantK = TyKind::SizeParam;
                     kindWord = "size";
-                    pref = "$s$";
-                    bindBase = clone(*gp);
-                    trackBare = false;
-                    allowSizeIface = false;
                     if isInterfaceParamName(gp) {
-                        wantK = TyKind::IfaceParam; kindWord = "generic"; pref = "^"; bindBase = interfaceParamBase(gp); trackBare = true; allowSizeIface = true;
+                        wantK = TyKind::IfaceParam; kindWord = "generic";
                     } else if isRegionParamName(gp) {
-                        wantK = TyKind::RegionParam; kindWord = "region"; pref = "@"; bindBase = regionParamBase(gp);
+                        wantK = TyKind::RegionParam; kindWord = "region";
                     } else if isLifetimeParamName(gp) {
-                        wantK = TyKind::LifetimeParam; kindWord = "lifetime"; pref = "";
+                        wantK = TyKind::LifetimeParam; kindWord = "lifetime";
                     } else if isTypeName(gp) {
-                        wantK = TyKind::Param; kindWord = "type"; pref = ""; trackBare = true;
+                        wantK = TyKind::Param; kindWord = "type";
                     };
                     if ix.kind = wantK {
-                        skey = catStrS(pref, clone(ix.name));
-                        if indexIn(&seenImplParams, &skey) >= 0 {
-                            dynErr = catStrS(": a Drop impl cannot repeat a ", catStrS(kindWord, String::fromStr(" parameter")));
+                        skey = patBindKey(wantK, &ix.name);
+                        if indexIn(&implKeys, &skey) >= 0 {
+                            dynErr = ": a Drop impl cannot repeat a ".concat(kindWord).concatStr(" parameter");
                         } else {
-                            seenImplParams.push(clone(skey));
-                            if trackBare { bareFrom.push(clone(*gp)); bareTo.push(skey); };
-                            renKeys.push(patBindKey(wantK, &bindBase));
+                            implKeys.push(skey);
+                            renKeys.push(genericBindKey(gp));
                             renVals.push(ia);
                         };
-                    } else if allowSizeIface && ix.kind = TyKind::IfaceTrait && tyContainsSizeParam(st, ia) {
+                    } else if wantK = TyKind::IfaceParam && ix.kind = TyKind::IfaceTrait && tyContainsSizeParam(st, ia) {
                         hasParamIfaceSizeSpec = true;
                     } else {
-                        dynErr = catStrS(": a Drop impl cannot specialize ", catStrS(kindWord, catStrS(" parameter ", clone(*gp))));
+                        dynErr = ": a Drop impl cannot specialize ".concat(kindWord).concatStr(" parameter ").concat(gp);
                     };
                 };
             };
-            skipChecks = hasParamIfaceSizeSpec && size(&g.bounds) = 0 && size(&g.projEqs) = 0 && size(normImplBounds) = 0 && size(implProjEqs) = 0 && size(implConstEqs) = 0 && !whereNodeHasConstEq(&st.nodes, g.whereNode) && !whereNodeHasOutlives(&st.nodes, g.whereNode) && !whereNodeHasOutlives(&st.nodes, implWhereNode);
-            if size(&dynErr.bytes) = 0 && !skipChecks {
+            if size(&dynErr.bytes) = 0 {
                 let renDeclBounds: List<BoundInfo> = [];
+                // Only a one-to-one receiver can add requirements. The legacy size exception still needs exact bounds.
+                valid = hasParamIfaceSizeSpec || collectDropSlots(st, &g.params, g.whereNode, &implKeys, &g.bounds, normImplBounds, &mut slots, &mut renDeclBounds);
                 for gi in 0..size(&g.bounds) {
                     gb = &get(g.bounds, gi);
                     newP = clone((*gb).p);
@@ -1486,14 +1520,19 @@ fn checkDropImplDomainErr(st: &mut St, typeName: &String, selfInput: Int, normIm
                             newP = projOwnerKey(st, subPty);
                         };
                     } else {
-                        fi = indexIn(&bareFrom, &(*gb).p);
-                        if fi >= 0 && fi < size(&bareTo) { newP = clone(get(&bareTo, fi)); };
+                        fi = indexIn(&renKeys, &(*gb).p);
+                        if fi >= 0 && fi < size(&implKeys) { newP = clone(get(&implKeys, fi)); };
                     };
                     let newTs: List<Int> = [];
                     for bi in 0..size(&(*gb).ts) { newTs.push(substAssocTyIn(st, get(&(*gb).ts, bi), &renKeys, &renVals)); };
-                    renDeclBounds.push(BoundInfo { p: newP, n: clone((*gb).n), ts: newTs, fnKind: (*gb).fnKind });
+                    // Only conditional domains rename the predicate too; preserve the existing unconditional rule.
+                    iface = !slots.isEmpty() && isInterfaceParamName(&(*gb).n);
+                    j = if iface { indexIn(&renKeys, &(*gb).n) } else { -1 };
+                    if iface && (j < 0 || j >= size(&implKeys)) { valid = false; };
+                    predName = if j >= 0 && j < size(&implKeys) { clone(get(&implKeys, j)) } else { clone((*gb).n) };
+                    renDeclBounds.push(BoundInfo { p: newP, n: predName, ts: newTs, fnKind: (*gb).fnKind });
                 };
-                if !dropDomainBoundsIn(st, normImplBounds, &renDeclBounds) {
+                if !valid || !dropDomainBoundsIn(st, normImplBounds, &renDeclBounds) {
                     errMsg = ": a Drop impl cannot have bounds that differ from the type's declared domain";
                 } else if !dropDomainBoundsIn(st, &renDeclBounds, normImplBounds) {
                     errMsg = ": Drop impl domain does not match the type's declared bounds";
@@ -1537,10 +1576,14 @@ fn checkDropImplDomainErr(st: &mut St, typeName: &String, selfInput: Int, normIm
             };
         };
     };
-    out = String::new();
-    if size(&dynErr.bytes) > 0 { out = catStrings(dropImplErrMsg(typeName, ""), dynErr); }
-    else if errMsg.bytes.len > 0 { out = dropImplErrMsg(typeName, errMsg); };
-    return out;
+    if size(&dynErr.bytes) > 0 { return DropDomain::Invalid { message: catStrings(dropImplErrMsg(typeName, ""), dynErr) }; };
+    if errMsg.bytes.len > 0 {
+        // Added bounds were diagnosed before missing bounds or mismatched equalities.
+        if !slots.isEmpty() { errMsg = ": a Drop impl cannot have bounds that differ from the type's declared domain"; };
+        return DropDomain::Invalid { message: dropImplErrMsg(typeName, errMsg) };
+    };
+    if !slots.isEmpty() { return DropDomain::Conditional { slots: slots.toList() }; };
+    return DropDomain::Unconditional;
 };
 
 fn checkDropImplDomain(st: St, typeName: &String, selfInput: Int, normImplBounds: &List<BoundInfo>, implProjEqs: &List<ProjEq>, implConstEqs: &List<ConstEq>, implWhereNode: Int) -> St ~ {
@@ -1582,9 +1625,13 @@ fn checkDropImplDomain(st: St, typeName: &String, selfInput: Int, normImplBounds
             declConstEqs = takeConstEqsOut(&mut st);
         };
     };
-    errDom = checkDropImplDomainErr(&mut st, typeName, selfInput, normImplBounds, implProjEqs, implConstEqs, implWhereNode, &declConstEqs, &projBoundTys);
-    if size(&errDom.bytes) > 0 { return typeError(st, errDom); };
-    return st;
+    domain = classifyDropDomain(&mut st, typeName, selfInput, normImplBounds, implProjEqs, implConstEqs, implWhereNode, &declConstEqs, &projBoundTys);
+    match domain {
+        DropDomain::Invalid { message: msg } => { return typeError(st, msg); },
+        // A nominal Drop mark still grants cleanup to every instance downstream.
+        DropDomain::Conditional { .. } => { return typeError(st, dropImplErrMsg(typeName, ": a Drop impl cannot have bounds that differ from the type's declared domain")); },
+        DropDomain::Unconditional => { return st; },
+    };
 };
 
 fn traitMethodRelaxedInWrapper(st: &St, tf: &AstTraitFn, wrapperTypes: &List<String>) -> List<String> ~ {
@@ -1623,10 +1670,10 @@ fn applyWrapperDropBounds(st: &St, baseBounds: &List<BoundInfo>, wrapperTypes: &
     };
     dropCap = dropCapabilityName(st);
     for p in wrapperTypes {
-        isPlain = isTypeName(&p) && !isInterfaceParamName(&p) && !isPackTypeName(&p) && !isRegionParamName(&p) && !isLifetimeParamName(&p) && !p.eqStr("Self");
+        isPlain = isPlainTypeParam(p) && !p.eqStr("Self");
         if isPlain && indexIn(wRelaxed, &p) < 0 && indexIn(&st.relaxedDropParams, &p) < 0 && indexIn(&hasDropP, &p) < 0 {
             hasDropP.push(clone(p));
-            out.push(BoundInfo { p: clone(p), n: clone(dropCap), ts: [], fnKind: Option::None });
+            d = pushDropBound(&mut out, p, &dropCap);
         };
     };
     return out;
