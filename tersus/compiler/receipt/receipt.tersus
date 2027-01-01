@@ -29,7 +29,7 @@ fn emptyFullProgram() -> FullProgram [{}] [{}] {
     emptyEntry = FullFunction { defId: 0 - 1, header: [], meta: defaultFnMeta(FnKind::Fn), spec: [], env: [], locals: [], loops: [], blocks: [] };
     return FullProgram { defs: [], types: [], generics: [], invariants: [], bounded: [], boundedFacts: [], instances: [], ghostTypes: [], ghostFns: [], assocTypes: [], ownedElems: [], ownership: [], checked: false, functions: [], entry: emptyEntry, trailer: [], arena: [], shared: [], selected: [] };
 };
-fn receiptErr(msg: String) -> ReceiptResult [{}] [{}] {
+fn receiptErr(msg: String) -> ReceiptResult [{}] [{ affirm return.ok = false; }] {
     return ReceiptResult { ok: false, error: msg, program: emptyFullProgram() };
 };
 fn functionHasPackClosure(fun: &FullFunction) -> Bool [{}] [{}] {
@@ -47,25 +47,54 @@ fn programHasPackClosure(p: &FullProgram) -> Bool [{}] [{}] {
     };
     return false;
 };
-fn expectedLangItems(units: &List<LinkUnit>) -> HashMap<Int, String> [{}] [{}] {
+fn recordExpectedLangItem(expected: &mut HashMap<Int, String>, tag: Int, name: &String) -> Bool writes(expected)
+    [{}]
+    [{}]
+{
+    idx = findEntryMap(expected, &tag);
+    if idx >= 0 {
+        return *expected.valueRefAt(idx) = *name;
+    };
+    expected.insertAbsent(tag, clone(name));
+    return true;
+};
+
+struct ExpectedLangItemsOut {
+    pub conflict: Bool,
+    pub expected: HashMap<Int, String>
+};
+
+fn expectedLangItemsChecked(units: &List<LinkUnit>) -> ExpectedLangItemsOut [{}] [{}] {
     let expected: HashMap<Int, String> = HashMap::new();
+    conflict = false;
     for u in units {
         for r in &u.langItems {
-            expected.insertIfAbsent(r.tag, clone(r.name));
+            if !recordExpectedLangItem(&mut expected, r.tag, &r.name) {
+                conflict = true;
+            };
         };
     };
-    return expected;
+    return ExpectedLangItemsOut { conflict: conflict, expected: expected };
 };
+
+fn expectedLangItems(units: &List<LinkUnit>) -> HashMap<Int, String> [{}] [{}] {
+    return expectedLangItemsChecked(units).expected;
+};
+
 fn langItemsMatch(expected: &HashMap<Int, String>, actualDefs: &List<DefEntry>) -> Bool [{}] [{}] {
     let actual: HashMap<Int, String> = HashMap::new();
+    nDefs = size(actualDefs);
     for d in actualDefs {
-        if d.originDef < 0 && d.langItem is Option::Some {
-            t = langItemTag((d.langItem as Option::Some).value);
-            idx = findEntryMap(&actual, &t);
-            if idx >= 0 {
-                if *actual.valueRefAt(idx) != d.canonicalName { return false; };
-            } else {
-                actual.insertAbsent(t, clone(d.canonicalName));
+        if d.langItem is Option::Some {
+            if d.originDef >= nDefs { return false; };
+            if d.originDef < 0 {
+                t = langItemTag((d.langItem as Option::Some).value);
+                idx = findEntryMap(&actual, &t);
+                if idx >= 0 {
+                    if *actual.valueRefAt(idx) != d.canonicalName { return false; };
+                } else {
+                    actual.insertAbsent(t, clone(d.canonicalName));
+                };
             };
         };
     };
@@ -74,6 +103,7 @@ fn langItemsMatch(expected: &HashMap<Int, String>, actualDefs: &List<DefEntry>) 
 struct LinkReceiptExpect {
     pub nUnits: Int,
     pub anyChecked: Bool,
+    pub conflict: Bool,
     pub expected: HashMap<Int, String>
 };
 
@@ -82,28 +112,47 @@ fn captureLinkReceiptExpect(libUnits: &List<LinkUnit>, userUnits: &List<LinkUnit
     [{}]
 {
     anyChecked = false;
+    conflict = false;
     let expected: HashMap<Int, String> = HashMap::new();
     for u in libUnits {
         if u.checked { anyChecked = true; };
         for r in &u.langItems {
-            expected.insertIfAbsent(r.tag, clone(r.name));
+            if !recordExpectedLangItem(&mut expected, r.tag, &r.name) {
+                conflict = true;
+            };
         };
     };
     for u in userUnits {
         if u.checked { anyChecked = true; };
         for r in &u.langItems {
-            expected.insertIfAbsent(r.tag, clone(r.name));
+            if !recordExpectedLangItem(&mut expected, r.tag, &r.name) {
+                conflict = true;
+            };
         };
     };
-    return LinkReceiptExpect { nUnits: size(libUnits) + size(userUnits), anyChecked: anyChecked, expected: expected };
+    return LinkReceiptExpect { nUnits: size(libUnits) + size(userUnits), anyChecked: anyChecked, conflict: conflict, expected: expected };
 };
 
 fn checkLinkReceiptExpect(exp: &LinkReceiptExpect, libCount: Int, linked: FullProgram) -> ReceiptResult
     [{}]
-    [{}]
+    [{
+        affirm return.ok = true => !exp.conflict;
+        affirm return.ok = true => exp.nUnits > 0;
+        affirm return.ok = true => libCount >= 0 && libCount <= exp.nUnits;
+        affirm return.ok = true => return.program.checked = exp.anyChecked;
+    }]
 {
-    if exp.nUnits = 0 || libCount < 0 || libCount > exp.nUnits {
+    if exp.nUnits <= 0 {
         return receiptErr(String::fromStr("link error: no modules to link"));
+    };
+    if libCount < 0 {
+        return receiptErr(String::fromStr("link error: no modules to link"));
+    };
+    if libCount > exp.nUnits {
+        return receiptErr(String::fromStr("link error: no modules to link"));
+    };
+    if exp.conflict {
+        return receiptErr(String::fromStr("link error: conflicting lang item definitions across link units"));
     };
     if linked.checked != exp.anyChecked {
         return receiptErr(String::fromStr("the linker changed checked ownership transport"));
@@ -116,9 +165,18 @@ fn checkLinkReceiptExpect(exp: &LinkReceiptExpect, libCount: Int, linked: FullPr
 
 fn checkLinkReceipt(units: &List<LinkUnit>, libCount: Int, linked: FullProgram) -> ReceiptResult
     [{}]
-    [{}]
+    [{
+        affirm return.ok = true => size(units) > 0;
+        affirm return.ok = true => libCount >= 0 && libCount <= size(units);
+    }]
 {
-    if size(units) = 0 || libCount < 0 || libCount > size(units) {
+    if size(units) <= 0 {
+        return receiptErr(String::fromStr("link error: no modules to link"));
+    };
+    if libCount < 0 {
+        return receiptErr(String::fromStr("link error: no modules to link"));
+    };
+    if libCount > size(units) {
         return receiptErr(String::fromStr("link error: no modules to link"));
     };
     anyChecked = false;
@@ -128,8 +186,11 @@ fn checkLinkReceipt(units: &List<LinkUnit>, libCount: Int, linked: FullProgram) 
     if linked.checked != anyChecked {
         return receiptErr(String::fromStr("the linker changed checked ownership transport"));
     };
-    expected = expectedLangItems(units);
-    if !langItemsMatch(&expected, &linked.defs) {
+    exp = expectedLangItemsChecked(units);
+    if exp.conflict {
+        return receiptErr(String::fromStr("link error: conflicting lang item definitions across link units"));
+    };
+    if !langItemsMatch(&exp.expected, &linked.defs) {
         return receiptErr(String::fromStr("the linker changed checked lang items"));
     };
     return ReceiptResult { ok: true, error: String::new(), program: linked };

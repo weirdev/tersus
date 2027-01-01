@@ -1,8 +1,9 @@
+import std::core::storage { sliceGetByte };
 import std::sync::locks { OnceCell };
 
 import compiler::bootstrap::abi { checkedFlagOverrideIr, hostedEntryShimIr };
 import compiler::bootstrap::bootstrap { Toolchain, joinWrapStr };
-import compiler::bootstrap::materialize { compileIrToObject, objectCompileFlags };
+import compiler::bootstrap::materialize { compileIrToObject, isValidElfObject, objectCompileFlags };
 import compiler::os {
     StatusOut, ensureDirAsync, execMemfd, getEnv, getEnvStr, getExePath, isFile, isFileAsync, joinPath, joinPathStr,
     readFileAll, readFileAllAsync, sha256String, statusErr, statusOk, trimAscii, trimAsciiStr
@@ -17,13 +18,48 @@ fn toolchainErr(msg: String) -> Toolchain ~ {
     };
 };
 
-fn isValidSha256HexStr<'a>(hex: Str<'a>) -> Bool ~ {
-    if hex.bytes.len < 64 { return false; };
-    for i in 0..64 {
-        match hex.get(i) {
-            48..=57 | 97..=102 => { },
-            _ => { return false; },
-        };
+fn isHexLowerByte(b: Int) -> Bool
+    [{}]
+    [{
+        affirm return = true => b >= 48;
+        affirm return = true => b <= 102;
+        affirm b >= 48 && b <= 57 => return = true;
+        affirm b >= 97 && b <= 102 => return = true;
+        affirm b < 48 => return = false;
+        affirm b > 102 => return = false;
+        affirm b > 57 && b < 97 => return = false;
+    }]
+{
+    if b < 48 { return false; };
+    if b <= 57 { return true; };
+    if b < 97 { return false; };
+    if b <= 102 { return true; };
+    return false;
+};
+
+fn isValidSha256HexStr<'a>(hex: Str<'a>) -> Bool
+    [{}]
+    [{
+        affirm return = true => hex.bytes.len = 64;
+        affirm forall i in 0..hex.bytes.len: return = true
+            => isHexLowerByte(toInt(sliceGetByte(hex.bytes, i))) = true;
+    }]
+{
+    n = hex.bytes.len;
+    if n != 64 { return false; };
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = hex.bytes.len;
+            affirm n = 64;
+            affirm forall j in 0..i: isHexLowerByte(toInt(sliceGetByte(hex.bytes, j))) = true;
+        }]
+        shrinks n - i
+    {
+        if !isHexLowerByte(toInt(hex.get(i))) { return false; };
+        i = i + 1;
     };
     return true;
 };
@@ -35,12 +71,11 @@ fn readPinDigest(pinPath: &String) -> StatusOut
     if !rd.ok { return statusErr("could not read pin file: ".concatString(pinPath)); };
     rv = rd.value.asStr();
     trimmed = trimAsciiStr(rv);
-    if trimmed.bytes.len < 64 { return statusErr("malformed pin file: ".concatString(pinPath)); };
-    hex = trimmed.sub(0, 64);
-    if !isValidSha256HexStr(hex) {
+    if trimmed.bytes.len != 64 { return statusErr("malformed pin file: ".concatString(pinPath)); };
+    if !isValidSha256HexStr(trimmed) {
         return statusErr("invalid hex digest in pin file: ".concatString(pinPath));
     };
-    return statusOk(hex.toString());
+    return statusOk(trimmed.toString());
 };
 
 fn clangIdentity(clangPath: &String) -> StatusOut ~ {
@@ -214,7 +249,7 @@ async fn initToolchain(repoDir: String, stdRoot: String, cacheDir: String) -> To
     objFlags = objectCompileFlags(&o2, profileBuildEnabled());
     rtObjName = cachedObjName("runtime-", &clangId.value, &objFlags, &rtPin.value);
     rtObj = joinPath(&cacheDir, &rtObjName);
-    if !(await isFileAsync(clone(rtObj))) {
+    if !isValidElfObject(&rtObj) {
         rtIr = loadVerifiedRuntime(&repoDir);
         if !rtIr.ok { return toolchainErr(rtIr.error); };
         cRt = compileIrToObject(clone(clangPath), rtIr.value, clone(rtObj), String::fromStr("-O2"), clone(tmpDir));

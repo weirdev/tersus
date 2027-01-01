@@ -1,3 +1,4 @@
+import std::bitset::bitset { BitSet };
 import std::io { Write, writeAll };
 
 import data::codec::codec { Token };
@@ -9,7 +10,7 @@ import mir::full::read { noFull, noFunction };
 import mir::full::records { envEnd };
 pub import mir::full::runtimewire { ParsedMir12, localTypeStart, sortBlocksNumeric };
 import mir::full::runtimewire { pushFnMir, pushRow };
-import mir::full::tokens { intToken, integerAt, textAt, word, wordIs };
+import mir::full::tokens { intToken, integerAt, quotedAt, textAt, word, wordIs };
 import mir::full::write { outputFull, sortFunctions, sortRecords };
 import mir::ownership::mono { checkedMeta, ownershipRows };
 
@@ -43,10 +44,16 @@ fn keepSourceLocationsInFnMut(f: &mut FullFunction) -> Int writes(f) ~ {
                 row = &get(oldLines, ri);
                 if wordIs(row, 0, "ghost") && (wordIs(row, 1, "position") || wordIs(row, 1, "continuation")) {
                     at = envEnd(row, 2);
-                    line = integerAt(row, at).unwrapOr(0);
-                    col = integerAt(row, at +| 1).unwrapOr(0);
-                    if at >= 0 && line > 0 && line <= 16777215 {
-                        rows.push([word(String::fromStr("source")), intToken(line), intToken(if col > 0 && col <= 65535 { col } else { 0 })]);
+                    if at >= 0 {
+                        lineOpt = integerAt(row, at);
+                        colOpt = integerAt(row, at +| 1);
+                        if lineOpt is Option::Some {
+                            line = (lineOpt as Option::Some).value;
+                            col = if colOpt is Option::Some { (colOpt as Option::Some).value } else { 0 };
+                            if line > 0 && line <= 16777215 {
+                                rows.push([word(String::fromStr("source")), intToken(line), intToken(if col > 0 && col <= 65535 { col } else { 0 })]);
+                            };
+                        };
                     };
                 } else {
                     rows.push(clone(*row));
@@ -129,10 +136,19 @@ fn emitMirForOwnershipTo<W: Write>(w: &mut W, p: &FullProgram) -> Result<(), Str
     if r is Result::Err { return Result::Err { error: String::fromStr("could not write ownership prep MIR") }; };
     return Result::Ok { value: () };
 };
-fn validOwnedRowTokens(row: &List<Token>) -> Bool ~ {
-    if size(row) != 9 || !wordIs(row, 0, "owned") { return false; };
-    for i in 1..9 {
+fn validOwnedRowTokens(row: &List<Token>) -> Bool
+    [{}]
+    [{ affirm return = true => size(row) = 9; }]
+{
+    if size(row) != 9 { return false; };
+    if get(row, 0).quoted || !get(row, 0).text.eqStr("owned") { return false; };
+    i = 1;
+    while i < 9
+        [{ affirm i >= 1; affirm i <= 9; affirm size(row) = 9; }]
+        shrinks 9 - i
+    {
         if !get(row, i).quoted { return false; };
+        i = i + 1;
     };
     dp = size(&get(row, 3).text.bytes) = 0;
     df = size(&get(row, 4).text.bytes) = 0;
@@ -141,6 +157,14 @@ fn validOwnedRowTokens(row: &List<Token>) -> Bool ~ {
     rp = size(&get(row, 7).text.bytes) = 0;
     rf = size(&get(row, 8).text.bytes) = 0;
     return dp = df && cp = cf && rp = rf;
+};
+
+fn isMir12TopLevelWord(row: &List<Token>) -> Bool [{}] [{}] {
+    if size(row) = 0 || get(row, 0).quoted { return false; };
+    t = &get(row, 0).text;
+    return t.eqStr("function") || t.eqStr("main") || t.eqStr("defs")
+        || t.eqStr("struct") || t.eqStr("enum")
+        || t.eqStr("ownership") || t.eqStr("owned");
 };
 
 fn parsedMir12Err<'a>(msg: Str<'a>) -> ParsedMir12 ~ {
@@ -157,9 +181,12 @@ fn parseMir12Rows<'a>(rows: &List<List<Token>>, expectVer: Str<'a>) -> ParsedMir
     let types: List<FullRecord> = [];
     let functions: List<FullFunction> = [];
     let ownedRows: List<FullRecord> = [];
+    let seenTypes: HashSet<String> = HashSet::new();
+    let seenOwned: HashSet<String> = HashSet::new();
     let seenFns: HashSet<String> = HashSet::new();
     hasDefs = false;
     hasOwnership = false;
+    seenFnSection = false;
     entry = noFunction();
     hasMain = false;
     at = 1;
@@ -188,12 +215,18 @@ fn parseMir12Rows<'a>(rows: &List<List<Token>>, expectVer: Str<'a>) -> ParsedMir
     while at < size(rows) [{ affirm at >= 1; }] ~ {
         row = get(rows, at);
         if wordIs(row, 0, "struct") || wordIs(row, 0, "enum") {
+            if seenFnSection || size(row) < 2 || !quotedAt(row, 1) {
+                return parsedMir12Err("split backend: malformed or misplaced type declaration in reply");
+            };
             tname = textAt(row, 1);
+            if !seenTypes.insertBorrowed(&tname) {
+                return parsedMir12Err("split backend: the reply declares a type twice");
+            };
             tdid = HashMap::lookup(&defTypeIdx, &tname, 0 - 1);
             types.push(FullRecord { name: tname, defId: tdid, tokens: clone(row) });
             if at <= 9223372036854775807 - 1 { at = at + 1; };
         } else if wordIs(row, 0, "ownership") {
-            if hasOwnership || size(row) != 2 {
+            if seenFnSection || hasOwnership || size(row) != 2 {
                 return parsedMir12Err("split backend: malformed or duplicate ownership header in reply");
             };
             let Option::Some { value: ocv } = integerAt(row, 1) else {
@@ -213,14 +246,23 @@ fn parseMir12Rows<'a>(rows: &List<List<Token>>, expectVer: Str<'a>) -> ParsedMir
                 if !validOwnedRowTokens(orow) {
                     return parsedMir12Err("split backend: malformed owned row in reply");
                 };
-                ownedRows.push(FullRecord { name: textAt(orow, 1), defId: 0 - 1, tokens: clone(orow) });
+                oname = textAt(orow, 1);
+                if !seenOwned.insertBorrowed(&oname) {
+                    return parsedMir12Err("split backend: duplicate owned row in reply");
+                };
+                ownedRows.push(FullRecord { name: oname, defId: 0 - 1, tokens: clone(orow) });
                 if at <= 9223372036854775807 - 1 { at = at + 1; };
             };
         } else if wordIs(row, 0, "owned") {
             return parsedMir12Err("split backend: stray owned row without ownership header");
         } else if wordIs(row, 0, "allocators") || wordIs(row, 0, "bulkfree") {
+            if seenFnSection { return parsedMir12Err("split backend: misplaced metadata row in reply"); };
             if at <= 9223372036854775807 - 1 { at = at + 1; };
         } else if wordIs(row, 0, "function") || wordIs(row, 0, "main") {
+            if size(row) < 2 || !quotedAt(row, 1) {
+                return parsedMir12Err("split backend: unreadable MIR v1/v2");
+            };
+            seenFnSection = true;
             isMain = wordIs(row, 0, "main");
             fname = textAt(row, 1);
             if isMain {
@@ -245,26 +287,45 @@ fn parseMir12Rows<'a>(rows: &List<List<Token>>, expectVer: Str<'a>) -> ParsedMir
             };
             if at <= 9223372036854775807 - 1 { at = at + 1; };
             let locals: List<FullRecord> = [];
+            seenLocals = BitSet::new();
             while at < size(rows) && wordIs(get(rows, at), 0, "local") [{ affirm at >= 1; }] ~ {
                 lr = get(rows, at);
+                let Option::Some { value: lidVal } = integerAt(lr, 1) else {
+                    return parsedMir12Err("split backend: malformed local declaration in reply");
+                };
+                if lidVal < 0 || !seenLocals.insert(lidVal) {
+                    return parsedMir12Err("split backend: duplicate or negative local ID in reply");
+                };
                 locals.push(FullRecord { name: textAt(lr, 1), defId: 0 - 1, tokens: clone(lr) });
                 if at <= 9223372036854775807 - 1 { at = at + 1; };
             };
             let blocks: List<FullBlock> = [];
+            seenBlocks = BitSet::new();
             while at < size(rows) && wordIs(get(rows, at), 0, "block") [{ affirm at >= 1; }] ~ {
-                let Option::Some { value: bidVal } = integerAt(get(rows, at), 1) else {
+                brow = get(rows, at);
+                if size(brow) != 2 {
+                    return parsedMir12Err("split backend: malformed block header in reply");
+                };
+                let Option::Some { value: bidVal } = integerAt(brow, 1) else {
                     return parsedMir12Err("split backend: unreadable MIR v1/v2");
+                };
+                if bidVal < 0 || !seenBlocks.insert(bidVal) {
+                    return parsedMir12Err("split backend: duplicate or negative block ID in reply");
                 };
                 if at <= 9223372036854775807 - 1 { at = at + 1; };
                 let blines: List<List<Token>> = [];
                 while at < size(rows) && !wordIs(get(rows, at), 0, "block") && !wordIs(get(rows, at), 0, "end")
                     [{ affirm at >= 1; }] ~ {
-                    blines.push(clone(get(rows, at)));
+                    inst = get(rows, at);
+                    if isMir12TopLevelWord(inst) {
+                        return parsedMir12Err("split backend: unexpected top-level record inside block");
+                    };
+                    blines.push(clone(inst));
                     if at <= 9223372036854775807 - 1 { at = at + 1; };
                 };
                 blocks.push(FullBlock { id: bidVal, lines: blines });
             };
-            if at >= size(rows) || !wordIs(get(rows, at), 0, "end") { return parsedMir12Err("split backend: unreadable MIR v1/v2"); };
+            if at >= size(rows) || !wordIs(get(rows, at), 0, "end") || size(get(rows, at)) != 1 { return parsedMir12Err("split backend: unreadable MIR v1/v2"); };
             if at <= 9223372036854775807 - 1 { at = at + 1; };
             fnVal = FullFunction { defId: fdid, header: header, meta: fnMeta, spec: [], env: [], locals: locals, loops: [], blocks: blocks };
             if isMain {
@@ -299,7 +360,10 @@ fn parseMir12Text<'a>(text: &String, expectVer: Str<'a>) -> ParsedMir12 ~ {
     return parseMir12Str(tv, expectVer);
 };
 
-fn isCanonicalDataLine<'a>(line: Str<'a>, cntv: Int) -> Bool ~ {
+fn isCanonicalDataLine<'a>(line: Str<'a>, cntv: Int) -> Bool
+    [{}]
+    [{ affirm return = true => cntv >= 0; }]
+{
     if cntv < 0 { return false; };
     restOpt = line.stripPrefix("data ");
     if restOpt is Option::None { return false; };
@@ -307,11 +371,17 @@ fn isCanonicalDataLine<'a>(line: Str<'a>, cntv: Int) -> Bool ~ {
     if rest.isEmpty() { return false; };
     if rest.bytes.len > 1 && rest.get(0) = toByte(48) { return false; };
     acc = 0;
-    for i in 0..rest.bytes.len [{ affirm acc >= 0; }] {
+    i = 0;
+    n = rest.bytes.len;
+    while i < n
+        [{ affirm i >= 0; affirm i <= n; affirm n = rest.bytes.len; affirm acc >= 0; }]
+        shrinks n - i
+    {
         c = toInt(rest.get(i));
         if c < 48 || c > 57 { return false; };
         if acc > 922337203685477580 || (acc = 922337203685477580 && c - 48 > 7) { return false; };
         acc = acc * 10 + (c - 48);
+        i = i + 1;
     };
     return acc = cntv;
 };

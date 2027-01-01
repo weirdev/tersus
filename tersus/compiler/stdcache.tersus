@@ -2,7 +2,7 @@ import std::async::block { blockOn };
 import std::async::combinators { join2 };
 import std::async::fs { readToString };
 import std::cell { RefCell };
-import std::core::storage { listPopValue };
+import std::core::storage { listPopValue, sliceGetByte };
 
 import data::codec::codec { proofMirHeader, Token, pushIntDigits };
 import data::defs::defs { logicalModulePath };
@@ -11,6 +11,7 @@ import data::reader::reader { tokenizeMirStr };
 import mir::full::full { FullProgram, fullAt };
 import mir::full::read { noFull };
 
+import compiler::bootstrap::toolchain { isValidSha256HexStr };
 import compiler::capture { StdSnapshot, findPackageRoot, virtualStdPrefix };
 import compiler::handoff { ElaboratedUnit };
 import compiler::os {
@@ -68,9 +69,101 @@ fn parseFullText(text: &String) -> ParsedFull ~ {
     return ParsedFull { refused: false, ok: true, error: String::new(), program: (parsed.out as Option::Some).value };
 };
 
+fn isSafeModChar(b: Int) -> Bool
+    [{}]
+    [{
+        affirm return = true => b >= 45;
+        affirm return = true => b <= 122;
+        affirm return = true => b != 46;
+        affirm return = true => b != 47;
+        affirm return = true => b != 92;
+        affirm b >= 48 && b <= 58 => return = true;
+        affirm b >= 65 && b <= 90 => return = true;
+        affirm b >= 97 && b <= 122 => return = true;
+        affirm b = 95 => return = true;
+        affirm b = 45 => return = true;
+    }]
+{
+    if b < 45 { return false; };
+    if b = 45 { return true; };
+    if b < 48 { return false; };
+    if b <= 58 { return true; };
+    if b < 65 { return false; };
+    if b <= 90 { return true; };
+    if b = 95 { return true; };
+    if b < 97 { return false; };
+    if b <= 122 { return true; };
+    return false;
+};
+
+fn isValidStdModName<'a>(name: Str<'a>) -> Bool
+    [{}]
+    [{
+        affirm return = true => name.bytes.len > 0;
+        affirm return = true => name.bytes.len <= 128;
+        affirm forall i in 0..name.bytes.len: return = true
+            => isSafeModChar(toInt(sliceGetByte(name.bytes, i))) = true;
+    }]
+{
+    n = name.bytes.len;
+    if n <= 0 || n > 128 { return false; };
+    i = 0;
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = name.bytes.len;
+            affirm forall j in 0..i: isSafeModChar(toInt(sliceGetByte(name.bytes, j))) = true;
+        }]
+        shrinks n - i
+    {
+        if !isSafeModChar(toInt(name.get(i))) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+ghost fn lemmaSafeModNoPathTraversal<'a>(name: Str<'a>) -> Int
+    [{ affirm isValidStdModName(name) = true; }]
+    [{
+        affirm forall i in 0..name.bytes.len: toInt(sliceGetByte(name.bytes, i)) != 0;
+        affirm forall i in 0..name.bytes.len: toInt(sliceGetByte(name.bytes, i)) != 46;
+        affirm forall i in 0..name.bytes.len: toInt(sliceGetByte(name.bytes, i)) != 47;
+        affirm forall i in 0..name.bytes.len: toInt(sliceGetByte(name.bytes, i)) != 92;
+        affirm forall i in 0..name.bytes.len: toInt(sliceGetByte(name.bytes, i)) >= 32;
+    }]
+{
+    valid = isValidStdModName(name);
+    affirm valid = true;
+    n = name.bytes.len;
+    k = 0;
+    while k < n
+        [{
+            affirm k >= 0;
+            affirm k <= n;
+            affirm n = name.bytes.len;
+            affirm valid = true;
+            affirm forall i in 0..n: isSafeModChar(toInt(sliceGetByte(name.bytes, i))) = true;
+            affirm forall i in 0..k: toInt(sliceGetByte(name.bytes, i)) != 0;
+            affirm forall i in 0..k: toInt(sliceGetByte(name.bytes, i)) != 46;
+            affirm forall i in 0..k: toInt(sliceGetByte(name.bytes, i)) != 47;
+            affirm forall i in 0..k: toInt(sliceGetByte(name.bytes, i)) != 92;
+            affirm forall i in 0..k: toInt(sliceGetByte(name.bytes, i)) >= 32;
+        }]
+        shrinks n - k
+    {
+        b = toInt(sliceGetByte(name.bytes, k));
+        ok = isSafeModChar(b);
+        affirm ok = true;
+        k = k + 1;
+    };
+    return 0;
+};
+
 struct CachedStdUnit {
     pub modu: String,
     pub key: String,
+    pub mirSha: String,
     pub deps: List<String>,
     pub implOwners: List<String>,
     pub extraSyms: List<String>,
@@ -116,21 +209,24 @@ fn stdCacheDisabled() -> Bool ~ {
     ev = getEnvStr("TERSUS_NO_STD_CACHE");
     return ev.ok && (ev.value.eqStr("1") || ev.value.eqStr("true"));
 };
-struct StdUnitLoadInfo { pub valid: Bool, pub loaded: Bool, pub mirPath: String };
+struct StdUnitLoadInfo { pub valid: Bool, pub loaded: Bool, pub mirPath: String, pub mirSha: String };
 
 fn getStdUnitLoadInfo(sc: &RefCell<StdLibCache>, idx: Int, needProg: Bool) -> StdUnitLoadInfo ~ {
     g = sc.borrow();
     scRef = &*g;
     if idx < 0 || idx >= size(&(*scRef).units) {
-        return StdUnitLoadInfo { valid: false, loaded: false, mirPath: String::new() };
+        return StdUnitLoadInfo { valid: false, loaded: false, mirPath: String::new(), mirSha: String::new() };
     };
     u = &get((*scRef).units, idx);
     if (*u).loaded && (!needProg || (*u).hasProg) {
-        return StdUnitLoadInfo { valid: true, loaded: true, mirPath: String::new() };
+        return StdUnitLoadInfo { valid: true, loaded: true, mirPath: String::new(), mirSha: String::new() };
+    };
+    if !isValidStdModName((*u).modu.asStr()) || !isValidSha256HexStr((*u).mirSha.asStr()) {
+        return StdUnitLoadInfo { valid: false, loaded: false, mirPath: String::new(), mirSha: String::new() };
     };
     mirSubDir = joinPathStr(&(*scRef).cacheDir, "mir");
     mirFile = (*u).modu.clone().concatStr(".mir");
-    return StdUnitLoadInfo { valid: true, loaded: false, mirPath: joinPath(&mirSubDir, &mirFile) };
+    return StdUnitLoadInfo { valid: true, loaded: false, mirPath: joinPath(&mirSubDir, &mirFile), mirSha: (*u).mirSha.clone() };
 };
 
 fn storeLoadedStdUnit(sc: &RefCell<StdLibCache>, idx: Int, mirText: String, mirLines: Int, checked: Bool, langItems: List<LangItemRow>, needProg: Bool, prog: FullProgram) -> Bool ~ {
@@ -141,12 +237,14 @@ fn storeLoadedStdUnit(sc: &RefCell<StdLibCache>, idx: Int, mirText: String, mirL
     keep = needProg || (*u).modu.eqStr("core");
     modu = (*u).modu.clone();
     key = (*u).key.clone();
+    mirSha = (*u).mirSha.clone();
     deps = clone((*u).deps);
     implOwners = clone((*u).implOwners);
     extraSyms = clone((*u).extraSyms);
     (*s).units.set(idx, CachedStdUnit {
         modu: modu,
         key: key,
+        mirSha: mirSha,
         deps: deps,
         implOwners: implOwners,
         extraSyms: extraSyms,
@@ -167,6 +265,7 @@ fn ensureStdUnitLoaded(sc: &RefCell<StdLibCache>, idx: Int, needProg: Bool) -> B
     if info.loaded { return true; };
     rd = readFileAll(&info.mirPath);
     if !rd.ok { return false; };
+    if sha256String(&rd.value) != info.mirSha { return false; };
     fp = parseFullText(&rd.value);
     if !fp.ok { return false; };
     lc = countNewlines(&rd.value);
@@ -179,8 +278,26 @@ fn parseStdManifest(stdAbs: &String, cacheDir: &String, catPut: String, catUse: 
     mv = manText.asStr();
     n = mv.bytes.len;
     let units: List<CachedStdUnit> = [];
+    let seenMods: HashSet<String> = HashSet::new();
     ls = Lines::new();
     if n = 0 || !ls.nextLine(mv).same(proofMirHeader()) { return emptyStdCache(); };
+    if ls.pos >= n { return emptyStdCache(); };
+    catLine = ls.nextLine(mv);
+    spCat = Split::new(toByte(9));
+    c0 = spCat.next(catLine);
+    c1 = spCat.next(catLine);
+    c2 = spCat.next(catLine);
+    c3 = spCat.next(catLine);
+    if c0 is Option::None || c1 is Option::None || c2 is Option::None || !(c3 is Option::None) {
+        return emptyStdCache();
+    };
+    if !(c0 as Option::Some).value.same("cat-sha") { return emptyStdCache(); };
+    putSha = (c1 as Option::Some).value;
+    useSha = (c2 as Option::Some).value;
+    if !isValidSha256HexStr(putSha) || !isValidSha256HexStr(useSha) { return emptyStdCache(); };
+    if !sha256String(&catPut).asStr().same(putSha) || !sha256String(&catUse).asStr().same(useSha) {
+        return emptyStdCache();
+    };
     while ls.pos < n [{ affirm ls.pos >= 0; affirm ls.pos <= n; affirm n = mv.bytes.len; }] ~ {
         ml = ls.nextLine(mv);
         if !ml.isEmpty() {
@@ -191,11 +308,22 @@ fn parseStdManifest(stdAbs: &String, cacheDir: &String, catPut: String, catUse: 
             f3 = sp.next(ml);
             f4 = sp.next(ml);
             f5 = sp.next(ml);
-            if f0 is Option::None || f1 is Option::None || f2 is Option::None || f3 is Option::None || f4 is Option::None || f5 is Option::None {
+            f6 = sp.next(ml);
+            f7 = sp.next(ml);
+            if f0 is Option::None || f1 is Option::None || f2 is Option::None || f3 is Option::None || f4 is Option::None || f5 is Option::None || f6 is Option::None || !(f7 is Option::None) {
                 return emptyStdCache();
             };
-            modu = (f0 as Option::Some).value.toString();
-            key = (f1 as Option::Some).value.toString();
+            moduView = (f0 as Option::Some).value;
+            if !isValidStdModName(moduView) { return emptyStdCache(); };
+            dSafe = lemmaSafeModNoPathTraversal(moduView);
+            modu = moduView.toString();
+            if !seenMods.insertBorrowed(&modu) { return emptyStdCache(); };
+            keyView = (f1 as Option::Some).value;
+            if keyView.isEmpty() { return emptyStdCache(); };
+            key = keyView.toString();
+            mirShaView = (f6 as Option::Some).value;
+            if !isValidSha256HexStr(mirShaView) { return emptyStdCache(); };
+            mirSha = mirShaView.toString();
             f2v = (f2 as Option::Some).value;
             f3v = (f3 as Option::Some).value;
             f4v = (f4 as Option::Some).value;
@@ -208,6 +336,7 @@ fn parseStdManifest(stdAbs: &String, cacheDir: &String, catPut: String, catUse: 
             units.push(CachedStdUnit {
                 modu: modu,
                 key: key,
+                mirSha: mirSha,
                 deps: deps,
                 implOwners: implOwners,
                 extraSyms: extraSyms,
@@ -267,9 +396,7 @@ fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>
     dH3 = useStr.pushStrView("libraries ");
     dH4 = pushIntDigits(&mut useStr, nStd);
     dH5 = useStr.pushByte(toByte(10));
-    manifest = String { bytes: List::withCapacity(4096) };
-    dSchema = manifest.pushStrView(proofMirHeader());
-    dSchemaNl = manifest.pushByte(toByte(10));
+    manifestRows = String { bytes: List::withCapacity(4096) };
     let mirPaths: List<String> = List::withCapacity(nStd);
     let mirBodies: List<String> = List::withCapacity(nStd);
     let units: List<CachedStdUnit> = List::withCapacity(nStd);
@@ -277,7 +404,10 @@ fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>
     for idx in 0..nStd {
         if idx < size(stdUnits) && idx < size(finMirs) {
             u = get(stdUnits, idx);
+            if !isValidStdModName(u.sub.asStr()) { return bad; };
             finMir = get(finMirs, idx);
+            mirSha = sha256String(finMir);
+            if !isValidSha256HexStr(mirSha.asStr()) { return bad; };
             fp = parseFullText(finMir);
             if !fp.ok { return bad; };
             rev = extractStdUnitReverseDeps(&u.sub, &fp.program);
@@ -324,24 +454,27 @@ fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>
             ownerField = joinDelimList(&rev.implOwners, &listSep);
             symField = joinDelimList(&rev.extraSyms, &listSep);
             defField = joinDelimList(&rev.ownDefs, &listSep);
-            dM0 = manifest.pushStr(&u.sub);
-            dM1 = manifest.pushByte(toByte(9));
-            dM2 = manifest.pushStr(&key);
-            dM3 = manifest.pushByte(toByte(9));
-            dM4 = manifest.pushStr(&depCsv);
-            dM5 = manifest.pushByte(toByte(9));
-            dM6 = manifest.pushStr(&ownerField);
-            dM7 = manifest.pushByte(toByte(9));
-            dM8 = manifest.pushStr(&symField);
-            dM9 = manifest.pushByte(toByte(9));
-            dM10 = manifest.pushStr(&defField);
-            dM11 = manifest.pushByte(toByte(10));
+            dM0 = manifestRows.pushStr(&u.sub);
+            dM1 = manifestRows.pushByte(toByte(9));
+            dM2 = manifestRows.pushStr(&key);
+            dM3 = manifestRows.pushByte(toByte(9));
+            dM4 = manifestRows.pushStr(&depCsv);
+            dM5 = manifestRows.pushByte(toByte(9));
+            dM6 = manifestRows.pushStr(&ownerField);
+            dM7 = manifestRows.pushByte(toByte(9));
+            dM8 = manifestRows.pushStr(&symField);
+            dM9 = manifestRows.pushByte(toByte(9));
+            dM10 = manifestRows.pushStr(&defField);
+            dM11 = manifestRows.pushByte(toByte(9));
+            dM12 = manifestRows.pushStr(&mirSha);
+            dM13 = manifestRows.pushByte(toByte(10));
             keep = keepProg || u.sub.eqStr("core");
             checked = fp.program.checked;
             langItems = extractLangItems(&fp.program.defs);
             units.push(CachedStdUnit {
                 modu: u.sub.clone(),
                 key: key,
+                mirSha: mirSha,
                 deps: clone(u.loweringStd),
                 implOwners: rev.implOwners,
                 extraSyms: rev.extraSyms,
@@ -355,6 +488,20 @@ fn assembleStdCacheFiles(stdUnits: &List<ElaboratedUnit>, finMirs: &List<String>
             });
         };
     };
+    putSha = sha256String(&putStr);
+    useSha = sha256String(&useStr);
+    if !isValidSha256HexStr(putSha.asStr()) || !isValidSha256HexStr(useSha.asStr()) { return bad; };
+    manCap = size(&manifestRows.bytes) +| 160;
+    if manCap < 0 { manCap = 0; };
+    manifest = String { bytes: List::withCapacity(manCap) };
+    dSchema = manifest.pushStrView(proofMirHeader());
+    dSchemaNl = manifest.pushByte(toByte(10));
+    dCat0 = manifest.pushStrView("cat-sha\t");
+    dCat1 = manifest.pushStr(&putSha);
+    dCat2 = manifest.pushByte(toByte(9));
+    dCat3 = manifest.pushStr(&useSha);
+    dCat4 = manifest.pushByte(toByte(10));
+    dRows = manifest.pushStr(&manifestRows);
     return BuiltStdCacheData {
         ok: true,
         catPut: putStr,
@@ -396,7 +543,7 @@ fn stdCacheDirName(stdHash: &String, binHash: &String) -> String ~ {
     cCap = if n1 <= 1073741824 && n2 <= 1073741824 { n1 +| 5 +| n2 +| proofMirHeader().size() } else { 0 };
     if cCap < 0 { cCap = 0; };
     comb = String { bytes: List::withCapacity(cCap) };
-    dv = comb.pushStrView("v2:");
+    dv = comb.pushStrView("v3:");
     d0 = comb.pushStr(stdHash);
     d1 = comb.pushByte(toByte(58));
     d2 = comb.pushStr(binHash);
@@ -406,7 +553,7 @@ fn stdCacheDirName(stdHash: &String, binHash: &String) -> String ~ {
     kLen = if size(&combSha.bytes) < 16 { size(&combSha.bytes) } else { 16 };
     key16 = combSha.sub(0, kLen);
     out = String { bytes: List::withCapacity(13 + key16.bytes.len) };
-    d3 = out.pushStrView("std-cache-v2-");
+    d3 = out.pushStrView("std-cache-v3-");
     d4 = out.pushStrView(key16);
     return out;
 };
@@ -654,49 +801,49 @@ fn hashDirTree(dir0: String) -> String ~ {
             item = clone(get(&stack, sLen - 1));
             dPop = stack.pop();
             listing = listPackageDirectory(&item.dir);
-            if listing.ok {
-                nf = size(&listing.files);
-                fi = 0;
-                while fi < nf ~ {
-                    if fi >= 0 && fi < size(&listing.files) {
-                        f = clone(get(&listing.files, fi));
-                        if f.endsWith(".tersus") {
-                            fp = joinPath(&item.dir, &f);
-                            rd = readFileAll(&fp);
-                            if rd.ok {
-                                fh = sha256String(&rd.value);
-                                dA0 = acc.pushStr(&item.prefix);
-                                dA1 = acc.pushStr(&f);
-                                dA2 = acc.pushByte(toByte(58));
-                                dA3 = acc.pushStr(&fh);
-                                dA4 = acc.pushByte(toByte(10));
-                            };
-                        };
+            if !listing.ok { return String::new(); };
+            nf = size(&listing.files);
+            fi = 0;
+            while fi < nf ~ {
+                if fi >= 0 && fi < size(&listing.files) {
+                    f = clone(get(&listing.files, fi));
+                    if f.endsWith(".tersus") {
+                        fp = joinPath(&item.dir, &f);
+                        rd = readFileAll(&fp);
+                        if !rd.ok { return String::new(); };
+                        fh = sha256String(&rd.value);
+                        if !isValidSha256HexStr(fh.asStr()) { return String::new(); };
+                        dA0 = acc.pushStr(&item.prefix);
+                        dA1 = acc.pushStr(&f);
+                        dA2 = acc.pushByte(toByte(58));
+                        dA3 = acc.pushStr(&fh);
+                        dA4 = acc.pushByte(toByte(10));
                     };
-                    fi = fi +| 1;
                 };
-                nd = size(&listing.dirs);
-                di = nd -| 1;
-                while di >= 0 ~ {
-                    if di >= 0 && di < size(&listing.dirs) {
-                        sub = clone(get(&listing.dirs, di));
-                        if !sub.startsWith(".") && !sub.contains(":") {
-                            sp = joinPath(&item.dir, &sub);
-                            np1 = size(&item.prefix.bytes);
-                            np2 = size(&sub.bytes);
-                            nCap = if np1 <= 1073741824 && np2 <= 1073741824 { np1 + np2 + 1 } else { 0 };
-                            if nCap < 0 { nCap = 0; };
-                            nextPref = String { bytes: List::withCapacity(nCap) };
-                            dP0 = nextPref.pushStr(&item.prefix);
-                            dP1 = nextPref.pushStr(&sub);
-                            dP2 = nextPref.pushByte(toByte(47));
-                            stack.push(HashWorkItem { dir: sp, prefix: nextPref });
-                        };
+                fi = fi +| 1;
+            };
+            nd = size(&listing.dirs);
+            di = nd -| 1;
+            while di >= 0 ~ {
+                if di >= 0 && di < size(&listing.dirs) {
+                    sub = clone(get(&listing.dirs, di));
+                    if !sub.startsWith(".") && !sub.contains(":") {
+                        sp = joinPath(&item.dir, &sub);
+                        np1 = size(&item.prefix.bytes);
+                        np2 = size(&sub.bytes);
+                        nCap = if np1 <= 1073741824 && np2 <= 1073741824 { np1 + np2 + 1 } else { 0 };
+                        if nCap < 0 { nCap = 0; };
+                        nextPref = String { bytes: List::withCapacity(nCap) };
+                        dP0 = nextPref.pushStr(&item.prefix);
+                        dP1 = nextPref.pushStr(&sub);
+                        dP2 = nextPref.pushByte(toByte(47));
+                        stack.push(HashWorkItem { dir: sp, prefix: nextPref });
                     };
-                    di = di -| 1;
                 };
+                di = di -| 1;
             };
         };
     };
+    if size(&acc.bytes) = 0 { return String::new(); };
     return sha256String(&acc);
 };

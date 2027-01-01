@@ -1,3 +1,4 @@
+import std::bitset::bitset { BitSet };
 import std::core::types { Option };
 
 import data::ast::ast {
@@ -6,7 +7,7 @@ import data::ast::ast {
     AstTermination, AstValidation, AstValidations, AstValue, AstValueFields, AstValues
 };
 import data::codec::codec {
-    GenericArg, Interface, Region, Token, Type, floatKindName, fnClausesAt, primitiveFromWireStr, primitiveName
+    GenericArg, Interface, Region, Size, Token, Type, floatKindName, fnClausesAt, primitiveFromWireStr, primitiveName, wordKindName
 };
 import data::defs::defs {
     DefEntry,
@@ -85,7 +86,53 @@ struct StdModScan {
     pub proofNames: Bool,
     // The program's Allocator lang item, which a region's allocator call (`<@a as Allocator>::free`) names.
     pub allocDef: Int,
-    pub allocTrait: String
+    pub allocTrait: String,
+    pub astActive: BitSet,
+    pub astDoneFull: BitSet,
+    pub astDoneShallow: BitSet
+};
+
+fn isValidArenaNodeId(id: Int, arenaLen: Int) -> Bool
+    [{}]
+    [{
+        affirm return = true => id >= 0;
+        affirm return = true => id < arenaLen;
+        affirm id >= 0 && id < arenaLen => return = true;
+    }]
+{
+    if id < 0 { return false; };
+    if id < arenaLen { return true; };
+    return false;
+};
+
+fn astEnterNode(out: &mut StdModScan, id: Int, arenaLen: Int, full: Bool) -> Int writes(out) ~ {
+    if !isValidArenaNodeId(id, arenaLen) { return 0; };
+    if out.astActive.contains(id) {
+        out.missing = out.missing +| 1;
+        return 0 - 1;
+    };
+    if out.astDoneFull.contains(id) { return 0; };
+    if !full && out.astDoneShallow.contains(id) { return 0; };
+    dA = out.astActive.insert(id);
+    return 1;
+};
+
+fn astLeaveNode(out: &mut StdModScan, id: Int, full: Bool) -> Int writes(out) ~ {
+    if id < 0 { return 0; };
+    dR = out.astActive.remove(id);
+    if full {
+        dF = out.astDoneFull.insert(id);
+    } else {
+        dS = out.astDoneShallow.insert(id);
+    };
+    return 0;
+};
+
+fn astLeaveVisited(out: &mut StdModScan, visited: &List<Int>, full: Bool) -> Int writes(out) ~ {
+    for id in visited {
+        d = astLeaveNode(out, id, full);
+    };
+    return 0;
 };
 
 fn recordDefModsOf(d: &DefEntry, idx: &StdModIndex, out: &mut HashSet<String>) -> Int ~ {
@@ -686,18 +733,45 @@ fn collectAstRegionStdMods(
     return 0;
 };
 
+fn collectAstSizeStdMods(
+    p: &FullProgram,
+    defIdx: &HashMap<String, Int>,
+    idx: &StdModIndex,
+    sz: &Size,
+    out: &mut StdModScan
+) -> Int ~ {
+    if sz is Size::SAssoc {
+        sa = sz as Size::SAssoc;
+        if size(&sa.selfTokens) > 0 {
+            dSelf = collectTypeStdMods(p, defIdx, idx, &sa.selfTokens, 0, out);
+        };
+        if sa.traitDef >= 0 {
+            dTd = recordDefIdStdMods(&p.defs, sa.traitDef, idx, out);
+        };
+        dTr = recordSymbolStdMods(p, defIdx, idx, &sa.traitName, out);
+        for argToks in &sa.traitArgs {
+            if size(argToks) > 0 {
+                dArg = collectArgsStdMods(p, defIdx, idx, argToks, 0, 1, out);
+            };
+        };
+    };
+    return 0;
+};
+
 fn collectAstCodecArgsStdMods(
     p: &FullProgram,
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     args: &List<GenericArg<Type>>,
-    out: &mut StdModScan,
-    depth: Int
+    out: &mut StdModScan
 ) -> Int ~ {
     for a in args {
         if a is GenericArg::TypeArg {
             at = (a as GenericArg::TypeArg).ty;
-            dt = collectAstCodecTypeStdMods(p, defIdx, idx, &at, out, depth +| 1);
+            dt = collectAstCodecTypeStdMods(p, defIdx, idx, &at, out);
+        } else if a is GenericArg::SizeArg {
+            asz = (a as GenericArg::SizeArg).sz;
+            ds = collectAstSizeStdMods(p, defIdx, idx, &asz, out);
         } else if a is GenericArg::RegionArg {
             ar = (a as GenericArg::RegionArg).rg;
             dr = collectAstRegionStdMods(p, defIdx, idx, &ar, out);
@@ -706,8 +780,8 @@ fn collectAstCodecArgsStdMods(
             if iface is Interface::ITrait {
                 it = iface as Interface::ITrait;
                 dn = recordSymbolStdMods(p, defIdx, idx, &it.name, out);
-                for t in &it.args { da = collectAstCodecTypeStdMods(p, defIdx, idx, t, out, depth +| 1); };
-                for t in &it.eqTypes { de = collectAstCodecTypeStdMods(p, defIdx, idx, t, out, depth +| 1); };
+                for t in &it.args { da = collectAstCodecTypeStdMods(p, defIdx, idx, t, out); };
+                for t in &it.eqTypes { de = collectAstCodecTypeStdMods(p, defIdx, idx, t, out); };
             };
         };
     };
@@ -719,15 +793,26 @@ fn collectAstCodecTypeStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     ty: &Type,
-    out: &mut StdModScan,
-    depth: Int
+    out: &mut StdModScan
 ) -> Int ~ {
-    if depth > 64 { return 0; };
+    if ty is Type::TInt {
+        return recordImplOwnerMods(idx, "Int", &mut out.mods);
+    };
+    if ty is Type::TByte {
+        return recordImplOwnerMods(idx, "Byte", &mut out.mods);
+    };
+    if ty is Type::TBool {
+        return recordImplOwnerMods(idx, "Bool", &mut out.mods);
+    };
+    if ty is Type::TWord {
+        wnm = wordKindName((ty as Type::TWord).kind);
+        return recordImplOwnerMods(idx, wnm, &mut out.mods);
+    };
     if ty is Type::TNamed {
         tn = ty as Type::TNamed;
         if tn.defId >= 0 { d0 = recordDefIdStdMods(&p.defs, tn.defId, idx, out); };
         d1 = recordSymbolStdMods(p, defIdx, idx, &tn.base, out);
-        return collectAstCodecArgsStdMods(p, defIdx, idx, &tn.args, out, depth +| 1);
+        return collectAstCodecArgsStdMods(p, defIdx, idx, &tn.args, out);
     };
     if ty is Type::TVariant {
         vn = (ty as Type::TVariant).name;
@@ -740,50 +825,56 @@ fn collectAstCodecTypeStdMods(
     if ty is Type::TBlock {
         tb = ty as Type::TBlock;
         innerTy = Box::unbox(tb.inner);
-        d0 = collectAstCodecTypeStdMods(p, defIdx, idx, &innerTy, out, depth +| 1);
+        d0 = collectAstCodecTypeStdMods(p, defIdx, idx, &innerTy, out);
         return collectAstRegionStdMods(p, defIdx, idx, &tb.region, out);
     };
     if ty is Type::TArray {
-        elemTy = Box::unbox((ty as Type::TArray).elem);
-        return collectAstCodecTypeStdMods(p, defIdx, idx, &elemTy, out, depth +| 1);
+        ta = ty as Type::TArray;
+        elemTy = Box::unbox(ta.elem);
+        d0 = collectAstCodecTypeStdMods(p, defIdx, idx, &elemTy, out);
+        return collectAstSizeStdMods(p, defIdx, idx, &ta.size, out);
     };
     if ty is Type::TRef {
         innerTy = Box::unbox((ty as Type::TRef).inner);
-        return collectAstCodecTypeStdMods(p, defIdx, idx, &innerTy, out, depth +| 1);
+        return collectAstCodecTypeStdMods(p, defIdx, idx, &innerTy, out);
     };
     if ty is Type::TMutRef {
         innerTy = Box::unbox((ty as Type::TMutRef).inner);
-        return collectAstCodecTypeStdMods(p, defIdx, idx, &innerTy, out, depth +| 1);
+        return collectAstCodecTypeStdMods(p, defIdx, idx, &innerTy, out);
     };
     if ty is Type::TAddr {
         innerTy = Box::unbox((ty as Type::TAddr).inner);
-        return collectAstCodecTypeStdMods(p, defIdx, idx, &innerTy, out, depth +| 1);
+        return collectAstCodecTypeStdMods(p, defIdx, idx, &innerTy, out);
     };
     if ty is Type::TUninit {
         innerTy = Box::unbox((ty as Type::TUninit).inner);
-        return collectAstCodecTypeStdMods(p, defIdx, idx, &innerTy, out, depth +| 1);
+        return collectAstCodecTypeStdMods(p, defIdx, idx, &innerTy, out);
     };
     if ty is Type::TForall {
         bodyTy = Box::unbox((ty as Type::TForall).body);
-        return collectAstCodecTypeStdMods(p, defIdx, idx, &bodyTy, out, depth +| 1);
+        return collectAstCodecTypeStdMods(p, defIdx, idx, &bodyTy, out);
+    };
+    if ty is Type::TBoxedClosure {
+        sigTy = Box::unbox((ty as Type::TBoxedClosure).signature);
+        return collectAstCodecTypeStdMods(p, defIdx, idx, &sigTy, out);
     };
     if ty is Type::TTuple {
         for e in &(ty as Type::TTuple).elems {
-            de = collectAstCodecTypeStdMods(p, defIdx, idx, e, out, depth +| 1);
+            de = collectAstCodecTypeStdMods(p, defIdx, idx, e, out);
         };
         return 0;
     };
     if ty is Type::TFn {
         tf = ty as Type::TFn;
-        for a in &tf.args { da = collectAstCodecTypeStdMods(p, defIdx, idx, a, out, depth +| 1); };
+        for a in &tf.args { da = collectAstCodecTypeStdMods(p, defIdx, idx, a, out); };
         retTy = Box::unbox(tf.ret);
-        return collectAstCodecTypeStdMods(p, defIdx, idx, &retTy, out, depth +| 1);
+        return collectAstCodecTypeStdMods(p, defIdx, idx, &retTy, out);
     };
     if ty is Type::TFnContract {
         tfc = ty as Type::TFnContract;
-        for a in &tfc.args { da = collectAstCodecTypeStdMods(p, defIdx, idx, a, out, depth +| 1); };
+        for a in &tfc.args { da = collectAstCodecTypeStdMods(p, defIdx, idx, a, out); };
         retTy = Box::unbox(tfc.ret);
-        dr = collectAstCodecTypeStdMods(p, defIdx, idx, &retTy, out, depth +| 1);
+        dr = collectAstCodecTypeStdMods(p, defIdx, idx, &retTy, out);
         c = Box::unbox(tfc.contract);
         d1 = collectFnClauseListStdMods(p, defIdx, idx, &c.requires, out);
         return collectFnClauseListStdMods(p, defIdx, idx, &c.ensures, out);
@@ -791,11 +882,11 @@ fn collectAstCodecTypeStdMods(
     if ty is Type::TProj {
         tp = ty as Type::TProj;
         selfTy = Box::unbox(tp.selfTy);
-        d0 = collectAstCodecTypeStdMods(p, defIdx, idx, &selfTy, out, depth +| 1);
+        d0 = collectAstCodecTypeStdMods(p, defIdx, idx, &selfTy, out);
         if tp.traitDef >= 0 { d1 = recordDefIdStdMods(&p.defs, tp.traitDef, idx, out); };
         d2 = recordSymbolStdMods(p, defIdx, idx, &tp.traitName, out);
-        d3 = collectAstCodecArgsStdMods(p, defIdx, idx, &tp.traitArgs, out, depth +| 1);
-        return collectAstCodecArgsStdMods(p, defIdx, idx, &tp.assocArgs, out, depth +| 1);
+        d3 = collectAstCodecArgsStdMods(p, defIdx, idx, &tp.traitArgs, out);
+        return collectAstCodecArgsStdMods(p, defIdx, idx, &tp.assocArgs, out);
     };
     return 0;
 };
@@ -805,16 +896,26 @@ fn collectAstArgsStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     root: Int,
-    out: &mut StdModScan,
-    depth: Int
+    out: &mut StdModScan
 ) -> Int ~ {
-    if depth > 64 { return 0; };
+    let visited: List<Int> = [];
     at = root;
-    while at >= 0 && at < size(&p.arena) [{}] ~ {
+    while isValidArenaNodeId(at, size(&p.arena)) [{}] ~ {
+        if astEnterNode(out, at, size(&p.arena), true) <= 0 {
+            dLv = astLeaveVisited(out, &visited, true);
+            return 0;
+        };
+        visited.push(at);
         n = nodeAt(&p.arena, at);
-        if !(n is AstNode::Args) { return 0; };
+        if !(n is AstNode::Args) {
+            dLv = astLeaveVisited(out, &visited, true);
+            return 0;
+        };
         xs = (n as AstNode::Args).value;
-        if !(xs is AstArgs::Cons) { return 0; };
+        if !(xs is AstArgs::Cons) {
+            dLv = astLeaveVisited(out, &visited, true);
+            return 0;
+        };
         c = xs as AstArgs::Cons;
         an = nodeAt(&p.arena, c.head);
         if an is AstNode::Arg {
@@ -823,7 +924,13 @@ fn collectAstArgsStdMods(
                 tn = nodeAt(&p.arena, (av as AstArg::ArgType).t);
                 if tn is AstNode::Type {
                     tv = (tn as AstNode::Type).value;
-                    dt = collectAstCodecTypeStdMods(p, defIdx, idx, &tv, out, depth +| 1);
+                    dt = collectAstCodecTypeStdMods(p, defIdx, idx, &tv, out);
+                };
+            } else if av is AstArg::ArgSize {
+                sn = nodeAt(&p.arena, (av as AstArg::ArgSize).s);
+                if sn is AstNode::Size {
+                    sv = (sn as AstNode::Size).value;
+                    ds = collectAstSizeStdMods(p, defIdx, idx, &sv, out);
                 };
             } else if av is AstArg::ArgRegion {
                 rn = nodeAt(&p.arena, (av as AstArg::ArgRegion).r);
@@ -835,7 +942,7 @@ fn collectAstArgsStdMods(
         };
         at = c.tail;
     };
-    return 0;
+    return astLeaveVisited(out, &visited, true);
 };
 
 fn collectAstBuiltinStdMods(
@@ -843,36 +950,32 @@ fn collectAstBuiltinStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     id: Int,
-    out: &mut StdModScan,
-    depth: Int
+    out: &mut StdModScan
 ) -> Int ~ {
-    if depth > 64 { return 0; };
+    if astEnterNode(out, id, size(&p.arena), true) <= 0 { return 0; };
     n = nodeAt(&p.arena, id);
-    if !(n is AstNode::Builtin) { return 0; };
-    b = (n as AstNode::Builtin).value;
-    if b is AstBuiltin::Ctor {
-        c = b as AstBuiltin::Ctor;
-        sym = nameValue(&p.arena, c.n);
-        d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
-        return collectAstArgsStdMods(p, defIdx, idx, c.args, out, depth +| 1);
+    if n is AstNode::Builtin {
+        b = (n as AstNode::Builtin).value;
+        if b is AstBuiltin::Ctor {
+            c = b as AstBuiltin::Ctor;
+            sym = nameValue(&p.arena, c.n);
+            d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
+            d1 = collectAstArgsStdMods(p, defIdx, idx, c.args, out);
+        } else if b is AstBuiltin::FieldBuiltin {
+            sym = nameValue(&p.arena, (b as AstBuiltin::FieldBuiltin).owner);
+            d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
+        } else if b is AstBuiltin::Is {
+            sym = nameValue(&p.arena, (b as AstBuiltin::Is).n);
+            d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
+        } else if b is AstBuiltin::Project {
+            sym = nameValue(&p.arena, (b as AstBuiltin::Project).n);
+            d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
+        } else if b is AstBuiltin::Cast {
+            sym = nameValue(&p.arena, (b as AstBuiltin::Cast).n);
+            d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
+        };
     };
-    if b is AstBuiltin::FieldBuiltin {
-        sym = nameValue(&p.arena, (b as AstBuiltin::FieldBuiltin).owner);
-        return recordSymbolStdMods(p, defIdx, idx, &sym, out);
-    };
-    if b is AstBuiltin::Is {
-        sym = nameValue(&p.arena, (b as AstBuiltin::Is).n);
-        return recordSymbolStdMods(p, defIdx, idx, &sym, out);
-    };
-    if b is AstBuiltin::Project {
-        sym = nameValue(&p.arena, (b as AstBuiltin::Project).n);
-        return recordSymbolStdMods(p, defIdx, idx, &sym, out);
-    };
-    if b is AstBuiltin::Cast {
-        sym = nameValue(&p.arena, (b as AstBuiltin::Cast).n);
-        return recordSymbolStdMods(p, defIdx, idx, &sym, out);
-    };
-    return 0;
+    return astLeaveNode(out, id, true);
 };
 
 fn collectAstValueStdMods(
@@ -880,67 +983,88 @@ fn collectAstValueStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     id: Int,
-    out: &mut StdModScan,
-    depth: Int
+    out: &mut StdModScan
 ) -> Int ~ {
-    if depth > 64 { return 0; };
+    if astEnterNode(out, id, size(&p.arena), true) <= 0 { return 0; };
     n = nodeAt(&p.arena, id);
-    if !(n is AstNode::Value) { return 0; };
-    v = (n as AstNode::Value).value;
-    if v is AstValue::VFnRef {
-        sym = nameValue(&p.arena, (v as AstValue::VFnRef).n);
-        return recordSymbolStdMods(p, defIdx, idx, &sym, out);
-    };
-    if v is AstValue::VData {
-        vd = v as AstValue::VData;
-        sym = nameValue(&p.arena, vd.n);
-        d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
-        at = vd.xs;
-        while at >= 0 && at < size(&p.arena) [{}] ~ {
-            fnNode = nodeAt(&p.arena, at);
-            if !(fnNode is AstNode::ValueFields) { return 0; };
-            fs = (fnNode as AstNode::ValueFields).value;
-            if !(fs is AstValueFields::Cons) { return 0; };
-            fc = fs as AstValueFields::Cons;
-            item = nodeAt(&p.arena, fc.head);
-            if item is AstNode::ValueField {
-                dv = collectAstValueStdMods(p, defIdx, idx, (item as AstNode::ValueField).value.v, out, depth +| 1);
+    if n is AstNode::Value {
+        v = (n as AstNode::Value).value;
+        if v is AstValue::VFnRef {
+            sym = nameValue(&p.arena, (v as AstValue::VFnRef).n);
+            d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
+        } else if v is AstValue::VData {
+            vd = v as AstValue::VData;
+            sym = nameValue(&p.arena, vd.n);
+            d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
+            let visited: List<Int> = [];
+            at = vd.xs;
+            going = true;
+            while going && isValidArenaNodeId(at, size(&p.arena)) [{}] ~ {
+                if astEnterNode(out, at, size(&p.arena), true) <= 0 {
+                    going = false;
+                } else {
+                    visited.push(at);
+                    fnNode = nodeAt(&p.arena, at);
+                    if !(fnNode is AstNode::ValueFields) {
+                        going = false;
+                    } else {
+                        fs = (fnNode as AstNode::ValueFields).value;
+                        if !(fs is AstValueFields::Cons) {
+                            going = false;
+                        } else {
+                            fc = fs as AstValueFields::Cons;
+                            item = nodeAt(&p.arena, fc.head);
+                            if item is AstNode::ValueField {
+                                dv = collectAstValueStdMods(p, defIdx, idx, (item as AstNode::ValueField).value.v, out);
+                            };
+                            at = fc.tail;
+                        };
+                    };
+                };
             };
-            at = fc.tail;
-        };
-        return 0;
-    };
-    if v is AstValue::VList {
-        at = (v as AstValue::VList).xs;
-        while at >= 0 && at < size(&p.arena) [{}] ~ {
-            ln = nodeAt(&p.arena, at);
-            if !(ln is AstNode::Values) { return 0; };
-            vs = (ln as AstNode::Values).value;
-            if !(vs is AstValues::Cons) { return 0; };
-            vc = vs as AstValues::Cons;
-            dv = collectAstValueStdMods(p, defIdx, idx, vc.head, out, depth +| 1);
-            at = vc.tail;
-        };
-        return 0;
-    };
-    if v is AstValue::VFloat {
-        fnm = floatKindName((v as AstValue::VFloat).kind);
-        return recordImplOwnerMods(idx, fnm, &mut out.mods);
-    };
-    if v is AstValue::VFunct {
-        vf = v as AstValue::VFunct;
-        bn = nodeAt(&p.arena, vf.body);
-        if bn is AstNode::Body {
-            bv = (bn as AstNode::Body).value;
-            if bv is AstBody::BuiltinFunct {
-                return collectAstBuiltinStdMods(p, defIdx, idx, (bv as AstBody::BuiltinFunct).b, out, depth +| 1);
+            dLv = astLeaveVisited(out, &visited, true);
+        } else if v is AstValue::VList {
+            let visited: List<Int> = [];
+            at = (v as AstValue::VList).xs;
+            going = true;
+            while going && isValidArenaNodeId(at, size(&p.arena)) [{}] ~ {
+                if astEnterNode(out, at, size(&p.arena), true) <= 0 {
+                    going = false;
+                } else {
+                    visited.push(at);
+                    ln = nodeAt(&p.arena, at);
+                    if !(ln is AstNode::Values) {
+                        going = false;
+                    } else {
+                        vs = (ln as AstNode::Values).value;
+                        if !(vs is AstValues::Cons) {
+                            going = false;
+                        } else {
+                            vc = vs as AstValues::Cons;
+                            dv = collectAstValueStdMods(p, defIdx, idx, vc.head, out);
+                            at = vc.tail;
+                        };
+                    };
+                };
             };
-            if bv is AstBody::NativeFunct {
-                return collectAstStatementsStdMods(p, defIdx, idx, (bv as AstBody::NativeFunct).stmts, out, depth +| 1);
+            dLv = astLeaveVisited(out, &visited, true);
+        } else if v is AstValue::VFloat {
+            fnm = floatKindName((v as AstValue::VFloat).kind);
+            d0 = recordImplOwnerMods(idx, fnm, &mut out.mods);
+        } else if v is AstValue::VFunct {
+            vf = v as AstValue::VFunct;
+            bn = nodeAt(&p.arena, vf.body);
+            if bn is AstNode::Body {
+                bv = (bn as AstNode::Body).value;
+                if bv is AstBody::BuiltinFunct {
+                    d0 = collectAstBuiltinStdMods(p, defIdx, idx, (bv as AstBody::BuiltinFunct).b, out);
+                } else if bv is AstBody::NativeFunct {
+                    d0 = collectAstStatementsStdMods(p, defIdx, idx, (bv as AstBody::NativeFunct).stmts, out);
+                };
             };
         };
     };
-    return 0;
+    return astLeaveNode(out, id, true);
 };
 
 fn collectAstProofStdMods(
@@ -948,39 +1072,34 @@ fn collectAstProofStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     id: Int,
-    out: &mut StdModScan,
-    depth: Int
+    out: &mut StdModScan
 ) -> Int ~ {
-    if depth > 64 { return 0; };
+    if astEnterNode(out, id, size(&p.arena), true) <= 0 { return 0; };
     n = nodeAt(&p.arena, id);
-    if !(n is AstNode::Proof) { return 0; };
-    pr = (n as AstNode::Proof).value;
-    if pr is AstProof::ATerm {
-        sym = nameValue(&p.arena, (pr as AstProof::ATerm).n);
-        return recordSymbolStdMods(p, defIdx, idx, &sym, out);
+    if n is AstNode::Proof {
+        pr = (n as AstNode::Proof).value;
+        if pr is AstProof::ATerm {
+            sym = nameValue(&p.arena, (pr as AstProof::ATerm).n);
+            d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
+        } else if pr is AstProof::CTerm {
+            d0 = collectAstValueStdMods(p, defIdx, idx, (pr as AstProof::CTerm).v, out);
+        } else if pr is AstProof::FApp {
+            fa = pr as AstProof::FApp;
+            df = collectAstProofStdMods(p, defIdx, idx, fa.f, out);
+            dx = collectAstProofListStdMods(p, defIdx, idx, fa.xs, out);
+        } else if pr is AstProof::Forall {
+            fo = pr as AstProof::Forall;
+            dg = collectAstProofListStdMods(p, defIdx, idx, fo.gs, out);
+            db = collectAstProofStdMods(p, defIdx, idx, fo.b, out);
+        } else if pr is AstProof::Implies {
+            im = pr as AstProof::Implies;
+            dl = collectAstProofStdMods(p, defIdx, idx, im.lhs, out);
+            dr = collectAstProofStdMods(p, defIdx, idx, im.rhs, out);
+        } else if pr is AstProof::TupleIndex {
+            dt = collectAstProofStdMods(p, defIdx, idx, (pr as AstProof::TupleIndex).target, out);
+        };
     };
-    if pr is AstProof::CTerm {
-        return collectAstValueStdMods(p, defIdx, idx, (pr as AstProof::CTerm).v, out, depth +| 1);
-    };
-    if pr is AstProof::FApp {
-        fa = pr as AstProof::FApp;
-        df = collectAstProofStdMods(p, defIdx, idx, fa.f, out, depth +| 1);
-        return collectAstProofListStdMods(p, defIdx, idx, fa.xs, out, depth +| 1);
-    };
-    if pr is AstProof::Forall {
-        fo = pr as AstProof::Forall;
-        dg = collectAstProofListStdMods(p, defIdx, idx, fo.gs, out, depth +| 1);
-        return collectAstProofStdMods(p, defIdx, idx, fo.b, out, depth +| 1);
-    };
-    if pr is AstProof::Implies {
-        im = pr as AstProof::Implies;
-        dl = collectAstProofStdMods(p, defIdx, idx, im.lhs, out, depth +| 1);
-        return collectAstProofStdMods(p, defIdx, idx, im.rhs, out, depth +| 1);
-    };
-    if pr is AstProof::TupleIndex {
-        return collectAstProofStdMods(p, defIdx, idx, (pr as AstProof::TupleIndex).target, out, depth +| 1);
-    };
-    return 0;
+    return astLeaveNode(out, id, true);
 };
 
 fn collectAstProofListStdMods(
@@ -988,21 +1107,31 @@ fn collectAstProofListStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     root: Int,
-    out: &mut StdModScan,
-    depth: Int
+    out: &mut StdModScan
 ) -> Int ~ {
-    if depth > 64 { return 0; };
+    let visited: List<Int> = [];
     at = root;
-    while at >= 0 && at < size(&p.arena) [{}] ~ {
+    while isValidArenaNodeId(at, size(&p.arena)) [{}] ~ {
+        if astEnterNode(out, at, size(&p.arena), true) <= 0 {
+            dLv = astLeaveVisited(out, &visited, true);
+            return 0;
+        };
+        visited.push(at);
         n = nodeAt(&p.arena, at);
-        if !(n is AstNode::Proofs) { return 0; };
+        if !(n is AstNode::Proofs) {
+            dLv = astLeaveVisited(out, &visited, true);
+            return 0;
+        };
         ps = (n as AstNode::Proofs).value;
-        if !(ps is AstProofs::Cons) { return 0; };
+        if !(ps is AstProofs::Cons) {
+            dLv = astLeaveVisited(out, &visited, true);
+            return 0;
+        };
         pc = ps as AstProofs::Cons;
-        dp = collectAstProofStdMods(p, defIdx, idx, pc.head, out, depth +| 1);
+        dp = collectAstProofStdMods(p, defIdx, idx, pc.head, out);
         at = pc.tail;
     };
-    return 0;
+    return astLeaveVisited(out, &visited, true);
 };
 
 fn collectAstExprListStdMods(
@@ -1010,21 +1139,31 @@ fn collectAstExprListStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     root: Int,
-    out: &mut StdModScan,
-    depth: Int
+    out: &mut StdModScan
 ) -> Int ~ {
-    if depth > 64 { return 0; };
+    let visited: List<Int> = [];
     at = root;
-    while at >= 0 && at < size(&p.arena) [{}] ~ {
+    while isValidArenaNodeId(at, size(&p.arena)) [{}] ~ {
+        if astEnterNode(out, at, size(&p.arena), true) <= 0 {
+            dLv = astLeaveVisited(out, &visited, true);
+            return 0;
+        };
+        visited.push(at);
         n = nodeAt(&p.arena, at);
-        if !(n is AstNode::Expressions) { return 0; };
+        if !(n is AstNode::Expressions) {
+            dLv = astLeaveVisited(out, &visited, true);
+            return 0;
+        };
         es = (n as AstNode::Expressions).value;
-        if !(es is AstExpressions::Cons) { return 0; };
+        if !(es is AstExpressions::Cons) {
+            dLv = astLeaveVisited(out, &visited, true);
+            return 0;
+        };
         ec = es as AstExpressions::Cons;
-        de = collectAstExprStdMods(p, defIdx, idx, ec.head, out, depth +| 1);
+        de = collectAstExprStdMods(p, defIdx, idx, ec.head, out);
         at = ec.tail;
     };
-    return 0;
+    return astLeaveVisited(out, &visited, true);
 };
 
 fn collectAstExprStdMods(
@@ -1032,75 +1171,61 @@ fn collectAstExprStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     id: Int,
-    out: &mut StdModScan,
-    depth: Int
+    out: &mut StdModScan
 ) -> Int ~ {
-    if depth > 64 { return 0; };
+    if astEnterNode(out, id, size(&p.arena), true) <= 0 { return 0; };
     n = nodeAt(&p.arena, id);
-    if !(n is AstNode::Expression) { return 0; };
-    e = (n as AstNode::Expression).value;
-    if e is AstExpression::Var {
-        sym = nameValue(&p.arena, (e as AstExpression::Var).n);
-        return recordSymbolStdMods(p, defIdx, idx, &sym, out);
-    };
-    if e is AstExpression::Val {
-        return collectAstValueStdMods(p, defIdx, idx, (e as AstExpression::Val).v, out, depth +| 1);
-    };
-    if e is AstExpression::Range {
-        rg = e as AstExpression::Range;
-        dRs = collectAstExprStdMods(p, defIdx, idx, rg.start, out, depth +| 1);
-        return collectAstExprStdMods(p, defIdx, idx, rg.end, out, depth +| 1);
-    };
-    if e is AstExpression::IfExpr {
-        ie = e as AstExpression::IfExpr;
-        dc = collectAstExprStdMods(p, defIdx, idx, ie.c, out, depth +| 1);
-        da = collectAstExprStdMods(p, defIdx, idx, ie.a, out, depth +| 1);
-        return collectAstExprStdMods(p, defIdx, idx, ie.b, out, depth +| 1);
-    };
-    if e is AstExpression::BlockExpr {
-        be = e as AstExpression::BlockExpr;
-        ds = collectAstStatementsStdMods(p, defIdx, idx, be.xs, out, depth +| 1);
-        return collectAstExprStdMods(p, defIdx, idx, be.e, out, depth +| 1);
-    };
-    if e is AstExpression::Ascribed {
-        ae = e as AstExpression::Ascribed;
-        de = collectAstExprStdMods(p, defIdx, idx, ae.e, out, depth +| 1);
-        tn = nodeAt(&p.arena, ae.ty);
-        if tn is AstNode::Type {
-            tv = (tn as AstNode::Type).value;
-            dt = collectAstCodecTypeStdMods(p, defIdx, idx, &tv, out, depth +| 1);
+    if n is AstNode::Expression {
+        e = (n as AstNode::Expression).value;
+        if e is AstExpression::Var {
+            sym = nameValue(&p.arena, (e as AstExpression::Var).n);
+            d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
+        } else if e is AstExpression::Val {
+            d0 = collectAstValueStdMods(p, defIdx, idx, (e as AstExpression::Val).v, out);
+        } else if e is AstExpression::Range {
+            rg = e as AstExpression::Range;
+            dRs = collectAstExprStdMods(p, defIdx, idx, rg.start, out);
+            dRe = collectAstExprStdMods(p, defIdx, idx, rg.end, out);
+        } else if e is AstExpression::IfExpr {
+            ie = e as AstExpression::IfExpr;
+            dc = collectAstExprStdMods(p, defIdx, idx, ie.c, out);
+            da = collectAstExprStdMods(p, defIdx, idx, ie.a, out);
+            db = collectAstExprStdMods(p, defIdx, idx, ie.b, out);
+        } else if e is AstExpression::BlockExpr {
+            be = e as AstExpression::BlockExpr;
+            ds = collectAstStatementsStdMods(p, defIdx, idx, be.xs, out);
+            de = collectAstExprStdMods(p, defIdx, idx, be.e, out);
+        } else if e is AstExpression::Ascribed {
+            ae = e as AstExpression::Ascribed;
+            de = collectAstExprStdMods(p, defIdx, idx, ae.e, out);
+            tn = nodeAt(&p.arena, ae.ty);
+            if tn is AstNode::Type {
+                tv = (tn as AstNode::Type).value;
+                dt = collectAstCodecTypeStdMods(p, defIdx, idx, &tv, out);
+            };
+        } else if e is AstExpression::Rebind {
+            re = e as AstExpression::Rebind;
+            de = collectAstExprStdMods(p, defIdx, idx, re.e, out);
+            tn = nodeAt(&p.arena, re.ty);
+            if tn is AstNode::Type {
+                tv = (tn as AstNode::Type).value;
+                dt = collectAstCodecTypeStdMods(p, defIdx, idx, &tv, out);
+            };
+        } else if e is AstExpression::MethodCall {
+            mc = e as AstExpression::MethodCall;
+            dt = collectAstExprStdMods(p, defIdx, idx, mc.target, out);
+            da = collectAstExprListStdMods(p, defIdx, idx, mc.args, out);
+        } else if e is AstExpression::TupleLit {
+            d0 = collectAstExprListStdMods(p, defIdx, idx, (e as AstExpression::TupleLit).xs, out);
+        } else if e is AstExpression::TupleIndex {
+            d0 = collectAstExprStdMods(p, defIdx, idx, (e as AstExpression::TupleIndex).target, out);
+        } else if e is AstExpression::F {
+            fe = e as AstExpression::F;
+            df = collectAstExprStdMods(p, defIdx, idx, fe.f, out);
+            dx = collectAstExprListStdMods(p, defIdx, idx, fe.xs, out);
         };
-        return 0;
     };
-    if e is AstExpression::Rebind {
-        re = e as AstExpression::Rebind;
-        de = collectAstExprStdMods(p, defIdx, idx, re.e, out, depth +| 1);
-        tn = nodeAt(&p.arena, re.ty);
-        if tn is AstNode::Type {
-            tv = (tn as AstNode::Type).value;
-            dt = collectAstCodecTypeStdMods(p, defIdx, idx, &tv, out, depth +| 1);
-        };
-        return 0;
-    };
-    if e is AstExpression::MethodCall {
-        mc = e as AstExpression::MethodCall;
-        dt = collectAstExprStdMods(p, defIdx, idx, mc.target, out, depth +| 1);
-        return collectAstExprListStdMods(p, defIdx, idx, mc.args, out, depth +| 1);
-    };
-    if e is AstExpression::TupleLit {
-        return collectAstExprListStdMods(p, defIdx, idx, (e as AstExpression::TupleLit).xs, out, depth +| 1);
-    };
-    if e is AstExpression::TupleIndex {
-        return collectAstExprStdMods(p, defIdx, idx, (e as AstExpression::TupleIndex).target, out, depth +| 1);
-    };
-    if e is AstExpression::StringLit {
-        return 0;
-    };
-    // Parsed and checked patterns are lowered before checked MIR dependency collection.
-    if e is AstExpression::MatchExpr || e is AstExpression::IfLetExpr || e is AstExpression::MatchPlanExpr || e is AstExpression::InvOpen { return 0; };
-    fe = e as AstExpression::F;
-    df = collectAstExprStdMods(p, defIdx, idx, fe.f, out, depth +| 1);
-    return collectAstExprListStdMods(p, defIdx, idx, fe.xs, out, depth +| 1);
+    return astLeaveNode(out, id, true);
 };
 
 fn collectAstRuleStdMods(
@@ -1108,23 +1233,26 @@ fn collectAstRuleStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     id: Int,
-    out: &mut StdModScan,
-    depth: Int
+    out: &mut StdModScan
 ) -> Int ~ {
-    if depth > 64 { return 0; };
+    if astEnterNode(out, id, size(&p.arena), true) <= 0 { return 0; };
     n = nodeAt(&p.arena, id);
-    if !(n is AstNode::Rule) { return 0; };
-    r = (n as AstNode::Rule).value;
-    if r is AstRule::UserRewrite {
-        ur = r as AstRule::UserRewrite;
-        sym = nameValue(&p.arena, ur.n);
-        d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
-        return collectAstProofListStdMods(p, defIdx, idx, ur.xs, out, depth +| 1);
+    if n is AstNode::Rule {
+        r = (n as AstNode::Rule).value;
+        if r is AstRule::UserRewrite {
+            ur = r as AstRule::UserRewrite;
+            sym = nameValue(&p.arena, ur.n);
+            d0 = recordSymbolStdMods(p, defIdx, idx, &sym, out);
+            dx = collectAstProofListStdMods(p, defIdx, idx, ur.xs, out);
+        } else if r is AstRule::Refl {
+            d0 = collectAstProofStdMods(p, defIdx, idx, (r as AstRule::Refl).p, out);
+        } else if r is AstRule::CheckGtZero {
+            d0 = collectAstProofStdMods(p, defIdx, idx, (r as AstRule::CheckGtZero).p, out);
+        } else if r is AstRule::CheckRel {
+            d0 = collectAstProofStdMods(p, defIdx, idx, (r as AstRule::CheckRel).p, out);
+        };
     };
-    if r is AstRule::Refl { return collectAstProofStdMods(p, defIdx, idx, (r as AstRule::Refl).p, out, depth +| 1); };
-    if r is AstRule::CheckGtZero { return collectAstProofStdMods(p, defIdx, idx, (r as AstRule::CheckGtZero).p, out, depth +| 1); };
-    if r is AstRule::CheckRel { return collectAstProofStdMods(p, defIdx, idx, (r as AstRule::CheckRel).p, out, depth +| 1); };
-    return 0;
+    return astLeaveNode(out, id, true);
 };
 
 fn collectAstValidationStdMods(
@@ -1133,36 +1261,38 @@ fn collectAstValidationStdMods(
     idx: &StdModIndex,
     id: Int,
     full: Bool,
-    out: &mut StdModScan,
-    depth: Int
+    out: &mut StdModScan
 ) -> Int ~ {
-    if depth > 64 { return 0; };
+    if astEnterNode(out, id, size(&p.arena), full) <= 0 { return 0; };
     n = nodeAt(&p.arena, id);
-    if !(n is AstNode::Validation) { return 0; };
-    v = (n as AstNode::Validation).value;
-    if v is AstValidation::ProofAssert { return collectAstProofStdMods(p, defIdx, idx, (v as AstValidation::ProofAssert).p, out, depth +| 1); };
-    if v is AstValidation::Assume { return collectAstProofStdMods(p, defIdx, idx, (v as AstValidation::Assume).p, out, depth +| 1); };
-    if v is AstValidation::ProofBy {
-        pb = v as AstValidation::ProofBy;
-        d0 = collectAstProofStdMods(p, defIdx, idx, pb.p, out, depth +| 1);
-        if full { d1 = collectAstValidationsStdMods(p, defIdx, idx, pb.body, true, out, depth +| 1); };
-        return 0;
-    };
-    if v is AstValidation::ProofIf {
-        pi = v as AstValidation::ProofIf;
-        d0 = collectAstProofStdMods(p, defIdx, idx, pi.cond, out, depth +| 1);
-        if full {
-            d1 = collectAstValidationsStdMods(p, defIdx, idx, pi.yes, true, out, depth +| 1);
-            d2 = collectAstValidationsStdMods(p, defIdx, idx, pi.no, true, out, depth +| 1);
+    if n is AstNode::Validation {
+        v = (n as AstNode::Validation).value;
+        if v is AstValidation::ProofAssert {
+            d0 = collectAstProofStdMods(p, defIdx, idx, (v as AstValidation::ProofAssert).p, out);
+        } else if v is AstValidation::Assume {
+            d0 = collectAstProofStdMods(p, defIdx, idx, (v as AstValidation::Assume).p, out);
+        } else if v is AstValidation::ProofBy {
+            pb = v as AstValidation::ProofBy;
+            d0 = collectAstProofStdMods(p, defIdx, idx, pb.p, out);
+            if full { d1 = collectAstValidationsStdMods(p, defIdx, idx, pb.body, true, out); };
+        } else if v is AstValidation::ProofIf {
+            pi = v as AstValidation::ProofIf;
+            d0 = collectAstProofStdMods(p, defIdx, idx, pi.cond, out);
+            if full {
+                d1 = collectAstValidationsStdMods(p, defIdx, idx, pi.yes, true, out);
+                d2 = collectAstValidationsStdMods(p, defIdx, idx, pi.no, true, out);
+            };
+        } else if full {
+            if v is AstValidation::AssignProofVar {
+                d0 = collectAstExprStdMods(p, defIdx, idx, (v as AstValidation::AssignProofVar).e, out);
+            } else if v is AstValidation::ProofCall {
+                d0 = collectAstExprStdMods(p, defIdx, idx, (v as AstValidation::ProofCall).e, out);
+            } else if v is AstValidation::Rewrite {
+                d0 = collectAstRuleStdMods(p, defIdx, idx, (v as AstValidation::Rewrite).r, out);
+            };
         };
-        return 0;
     };
-    if full {
-        if v is AstValidation::AssignProofVar { return collectAstExprStdMods(p, defIdx, idx, (v as AstValidation::AssignProofVar).e, out, depth +| 1); };
-        if v is AstValidation::ProofCall { return collectAstExprStdMods(p, defIdx, idx, (v as AstValidation::ProofCall).e, out, depth +| 1); };
-        if v is AstValidation::Rewrite { return collectAstRuleStdMods(p, defIdx, idx, (v as AstValidation::Rewrite).r, out, depth +| 1); };
-    };
-    return 0;
+    return astLeaveNode(out, id, full);
 };
 
 fn collectAstValidationsStdMods(
@@ -1171,21 +1301,31 @@ fn collectAstValidationsStdMods(
     idx: &StdModIndex,
     root: Int,
     full: Bool,
-    out: &mut StdModScan,
-    depth: Int
+    out: &mut StdModScan
 ) -> Int ~ {
-    if depth > 64 { return 0; };
+    let visited: List<Int> = [];
     at = root;
-    while at >= 0 && at < size(&p.arena) [{}] ~ {
+    while isValidArenaNodeId(at, size(&p.arena)) [{}] ~ {
+        if astEnterNode(out, at, size(&p.arena), full) <= 0 {
+            dLv = astLeaveVisited(out, &visited, full);
+            return 0;
+        };
+        visited.push(at);
         n = nodeAt(&p.arena, at);
-        if !(n is AstNode::Validations) { return 0; };
+        if !(n is AstNode::Validations) {
+            dLv = astLeaveVisited(out, &visited, full);
+            return 0;
+        };
         vs = (n as AstNode::Validations).value;
-        if !(vs is AstValidations::Cons) { return 0; };
+        if !(vs is AstValidations::Cons) {
+            dLv = astLeaveVisited(out, &visited, full);
+            return 0;
+        };
         vc = vs as AstValidations::Cons;
-        dv = collectAstValidationStdMods(p, defIdx, idx, vc.head, full, out, depth +| 1);
+        dv = collectAstValidationStdMods(p, defIdx, idx, vc.head, full, out);
         at = vc.tail;
     };
-    return 0;
+    return astLeaveVisited(out, &visited, full);
 };
 
 fn collectAstStatementsStdMods(
@@ -1193,21 +1333,31 @@ fn collectAstStatementsStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     root: Int,
-    out: &mut StdModScan,
-    depth: Int
+    out: &mut StdModScan
 ) -> Int ~ {
-    if depth > 64 { return 0; };
+    let visited: List<Int> = [];
     at = root;
-    while at >= 0 && at < size(&p.arena) [{}] ~ {
+    while isValidArenaNodeId(at, size(&p.arena)) [{}] ~ {
+        if astEnterNode(out, at, size(&p.arena), true) <= 0 {
+            dLv = astLeaveVisited(out, &visited, true);
+            return 0;
+        };
+        visited.push(at);
         n = nodeAt(&p.arena, at);
-        if !(n is AstNode::Statements) { return 0; };
+        if !(n is AstNode::Statements) {
+            dLv = astLeaveVisited(out, &visited, true);
+            return 0;
+        };
         ss = (n as AstNode::Statements).value;
-        if !(ss is AstStatements::Cons) { return 0; };
+        if !(ss is AstStatements::Cons) {
+            dLv = astLeaveVisited(out, &visited, true);
+            return 0;
+        };
         sc = ss as AstStatements::Cons;
-        ds = collectAstStatementStdMods(p, defIdx, idx, sc.head, out, depth +| 1);
+        ds = collectAstStatementStdMods(p, defIdx, idx, sc.head, out);
         at = sc.tail;
     };
-    return 0;
+    return astLeaveVisited(out, &visited, true);
 };
 
 fn collectAstStatementStdMods(
@@ -1215,45 +1365,65 @@ fn collectAstStatementStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     id: Int,
-    out: &mut StdModScan,
-    depth: Int
+    out: &mut StdModScan
 ) -> Int ~ {
-    if depth > 64 { return 0; };
+    if astEnterNode(out, id, size(&p.arena), true) <= 0 { return 0; };
     s = statementAt(&p.arena, id);
-    if s is AstStatement::Assign { return collectAstExprStdMods(p, defIdx, idx, (s as AstStatement::Assign).e, out, depth +| 1); };
-    if s is AstStatement::AssignDeref {
+    if s is AstStatement::Assign {
+        d0 = collectAstExprStdMods(p, defIdx, idx, (s as AstStatement::Assign).e, out);
+    } else if s is AstStatement::AssignDeref {
         ad = s as AstStatement::AssignDeref;
-        da = collectAstExprStdMods(p, defIdx, idx, ad.a, out, depth +| 1);
-        return collectAstExprStdMods(p, defIdx, idx, ad.b, out, depth +| 1);
-    };
-    if s is AstStatement::Let { return collectAstExprStdMods(p, defIdx, idx, (s as AstStatement::Let).e, out, depth +| 1); };
-    if s is AstStatement::LoopStep { return collectAstStatementStdMods(p, defIdx, idx, (s as AstStatement::LoopStep).s, out, depth +| 1); };
-    if s is AstStatement::Return { return collectAstExprStdMods(p, defIdx, idx, (s as AstStatement::Return).e, out, depth +| 1); };
-    if s is AstStatement::ValidationStatement { return collectAstValidationStdMods(p, defIdx, idx, (s as AstStatement::ValidationStatement).v, true, out, depth +| 1); };
-    if s is AstStatement::Block { return collectAstStatementsStdMods(p, defIdx, idx, (s as AstStatement::Block).xs, out, depth +| 1); };
-    if s is AstStatement::If {
+        da = collectAstExprStdMods(p, defIdx, idx, ad.a, out);
+        db = collectAstExprStdMods(p, defIdx, idx, ad.b, out);
+    } else if s is AstStatement::Let {
+        d0 = collectAstExprStdMods(p, defIdx, idx, (s as AstStatement::Let).e, out);
+    } else if s is AstStatement::LoopStep {
+        d0 = collectAstStatementStdMods(p, defIdx, idx, (s as AstStatement::LoopStep).s, out);
+    } else if s is AstStatement::Return {
+        d0 = collectAstExprStdMods(p, defIdx, idx, (s as AstStatement::Return).e, out);
+    } else if s is AstStatement::ValidationStatement {
+        d0 = collectAstValidationStdMods(p, defIdx, idx, (s as AstStatement::ValidationStatement).v, true, out);
+    } else if s is AstStatement::Block {
+        d0 = collectAstStatementsStdMods(p, defIdx, idx, (s as AstStatement::Block).xs, out);
+    } else if s is AstStatement::If {
         iv = s as AstStatement::If;
-        de = collectAstExprStdMods(p, defIdx, idx, iv.e, out, depth +| 1);
-        da = collectAstStatementsStdMods(p, defIdx, idx, iv.a, out, depth +| 1);
-        return collectAstStatementsStdMods(p, defIdx, idx, iv.b, out, depth +| 1);
-    };
-    if s is AstStatement::While {
+        de = collectAstExprStdMods(p, defIdx, idx, iv.e, out);
+        da = collectAstStatementsStdMods(p, defIdx, idx, iv.a, out);
+        db = collectAstStatementsStdMods(p, defIdx, idx, iv.b, out);
+    } else if s is AstStatement::While {
         wv = s as AstStatement::While;
-        de = collectAstExprStdMods(p, defIdx, idx, wv.e, out, depth +| 1);
-        dv = collectAstValidationsStdMods(p, defIdx, idx, wv.vs, true, out, depth +| 1);
-        return collectAstStatementsStdMods(p, defIdx, idx, wv.xs, out, depth +| 1);
-    };
-    if s is AstStatement::PackLoop {
+        de = collectAstExprStdMods(p, defIdx, idx, wv.e, out);
+        dv = collectAstValidationsStdMods(p, defIdx, idx, wv.vs, true, out);
+        dx = collectAstStatementsStdMods(p, defIdx, idx, wv.xs, out);
+    } else if s is AstStatement::PackLoop {
         pv = s as AstStatement::PackLoop;
-        dl = collectAstExprStdMods(p, defIdx, idx, pv.lo, out, depth +| 1);
-        dh = collectAstExprStdMods(p, defIdx, idx, pv.hi, out, depth +| 1);
-        di = collectAstValidationsStdMods(p, defIdx, idx, pv.inv, true, out, depth +| 1);
-        return collectAstStatementsStdMods(p, defIdx, idx, pv.xs, out, depth +| 1);
+        dl = collectAstExprStdMods(p, defIdx, idx, pv.lo, out);
+        dh = collectAstExprStdMods(p, defIdx, idx, pv.hi, out);
+        di = collectAstValidationsStdMods(p, defIdx, idx, pv.inv, true, out);
+        dx = collectAstStatementsStdMods(p, defIdx, idx, pv.xs, out);
+    } else if s is AstStatement::AxiomDef {
+        av = s as AstStatement::AxiomDef;
+        wasProof = out.proofNames;
+        out.proofNames = true;
+        di = collectAstValidationsStdMods(p, defIdx, idx, av.ins, true, out);
+        do = collectAstValidationsStdMods(p, defIdx, idx, av.outs, true, out);
+        out.proofNames = wasProof;
+    } else if s is AstStatement::ProofDef {
+        pv = s as AstStatement::ProofDef;
+        wasProof = out.proofNames;
+        out.proofNames = true;
+        di = collectAstValidationsStdMods(p, defIdx, idx, pv.ins, true, out);
+        do = collectAstValidationsStdMods(p, defIdx, idx, pv.outs, true, out);
+        db = collectAstValidationsStdMods(p, defIdx, idx, pv.body, true, out);
+        out.proofNames = wasProof;
+    } else if s is AstStatement::PredDef {
+        pd = s as AstStatement::PredDef;
+        wasProof = out.proofNames;
+        out.proofNames = true;
+        dv = collectAstValidationsStdMods(p, defIdx, idx, pd.vs, true, out);
+        out.proofNames = wasProof;
     };
-    if s is AstStatement::AxiomDef || s is AstStatement::ProofDef {
-        return collectAstPayloadStdMods(p, defIdx, idx, id, true, out);
-    };
-    return 0;
+    return astLeaveNode(out, id, true);
 };
 
 fn collectAstPayloadStdMods(
@@ -1279,38 +1449,52 @@ fn collectAstPayloadStdModsIn(
     full: Bool,
     out: &mut StdModScan
 ) -> Int ~ {
+    if astEnterNode(out, id, size(&p.arena), full) <= 0 { return 0; };
     s = statementAt(&p.arena, id);
     if s is AstStatement::ValidationStatement {
-        return collectAstValidationStdMods(p, defIdx, idx, (s as AstStatement::ValidationStatement).v, full, out, 0);
-    };
-    if s is AstStatement::Block {
+        d0 = collectAstValidationStdMods(p, defIdx, idx, (s as AstStatement::ValidationStatement).v, full, out);
+    } else if s is AstStatement::Block {
+        let visited: List<Int> = [];
         at = (s as AstStatement::Block).xs;
-        while at >= 0 && at < size(&p.arena) [{}] ~ {
-            n = nodeAt(&p.arena, at);
-            if !(n is AstNode::Statements) { return 0; };
-            ss = (n as AstNode::Statements).value;
-            if !(ss is AstStatements::Cons) { return 0; };
-            sc = ss as AstStatements::Cons;
-            inner = statementAt(&p.arena, sc.head);
-            if inner is AstStatement::ValidationStatement {
-                dv = collectAstValidationStdMods(p, defIdx, idx, (inner as AstStatement::ValidationStatement).v, full, out, 0);
+        going = true;
+        while going && isValidArenaNodeId(at, size(&p.arena)) [{}] ~ {
+            if astEnterNode(out, at, size(&p.arena), full) <= 0 {
+                going = false;
+            } else {
+                visited.push(at);
+                n = nodeAt(&p.arena, at);
+                if !(n is AstNode::Statements) {
+                    going = false;
+                } else {
+                    ss = (n as AstNode::Statements).value;
+                    if !(ss is AstStatements::Cons) {
+                        going = false;
+                    } else {
+                        sc = ss as AstStatements::Cons;
+                        inner = statementAt(&p.arena, sc.head);
+                        if inner is AstStatement::ValidationStatement {
+                            dv = collectAstValidationStdMods(p, defIdx, idx, (inner as AstStatement::ValidationStatement).v, full, out);
+                        };
+                        at = sc.tail;
+                    };
+                };
             };
-            at = sc.tail;
         };
-        return 0;
-    };
-    if s is AstStatement::AxiomDef {
+        dLv = astLeaveVisited(out, &visited, full);
+    } else if s is AstStatement::AxiomDef {
         av = s as AstStatement::AxiomDef;
-        di = collectAstValidationsStdMods(p, defIdx, idx, av.ins, true, out, 0);
-        return collectAstValidationsStdMods(p, defIdx, idx, av.outs, true, out, 0);
-    };
-    if s is AstStatement::ProofDef {
+        di = collectAstValidationsStdMods(p, defIdx, idx, av.ins, true, out);
+        do = collectAstValidationsStdMods(p, defIdx, idx, av.outs, true, out);
+    } else if s is AstStatement::ProofDef {
         pv = s as AstStatement::ProofDef;
-        di = collectAstValidationsStdMods(p, defIdx, idx, pv.ins, true, out, 0);
-        do = collectAstValidationsStdMods(p, defIdx, idx, pv.outs, true, out, 0);
-        return collectAstValidationsStdMods(p, defIdx, idx, pv.body, true, out, 0);
+        di = collectAstValidationsStdMods(p, defIdx, idx, pv.ins, true, out);
+        do = collectAstValidationsStdMods(p, defIdx, idx, pv.outs, true, out);
+        db = collectAstValidationsStdMods(p, defIdx, idx, pv.body, true, out);
+    } else if s is AstStatement::PredDef {
+        pd = s as AstStatement::PredDef;
+        dv = collectAstValidationsStdMods(p, defIdx, idx, pd.vs, true, out);
     };
-    return 0;
+    return astLeaveNode(out, id, full);
 };
 
 fn collectAstTerminationStdMods(
@@ -1318,18 +1502,23 @@ fn collectAstTerminationStdMods(
     defIdx: &HashMap<String, Int>,
     idx: &StdModIndex,
     tid: Int,
-    out: &mut StdModScan,
-    depth: Int
+    out: &mut StdModScan
 ) -> Int ~ {
-    if depth > 64 { return 0; };
+    if astEnterNode(out, tid, size(&p.arena), true) <= 0 { return 0; };
     n = nodeAt(&p.arena, tid);
-    if !(n is AstNode::Termination) { return 0; };
-    t = (n as AstNode::Termination).value;
-    if t is AstTermination::Shrinks { return collectAstExprStdMods(p, defIdx, idx, (t as AstTermination::Shrinks).e, out, depth +| 1); };
-    if t is AstTermination::Counting { return collectAstExprStdMods(p, defIdx, idx, (t as AstTermination::Counting).e, out, depth +| 1); };
-    if t is AstTermination::Parts { return collectAstExprStdMods(p, defIdx, idx, (t as AstTermination::Parts).e, out, depth +| 1); };
-    if t is AstTermination::Recursing { return collectAstTerminationStdMods(p, defIdx, idx, (t as AstTermination::Recursing).t, out, depth +| 1); };
-    return 0;
+    if n is AstNode::Termination {
+        t = (n as AstNode::Termination).value;
+        if t is AstTermination::Shrinks {
+            d0 = collectAstExprStdMods(p, defIdx, idx, (t as AstTermination::Shrinks).e, out);
+        } else if t is AstTermination::Counting {
+            d0 = collectAstExprStdMods(p, defIdx, idx, (t as AstTermination::Counting).e, out);
+        } else if t is AstTermination::Parts {
+            d0 = collectAstExprStdMods(p, defIdx, idx, (t as AstTermination::Parts).e, out);
+        } else if t is AstTermination::Recursing {
+            d0 = collectAstTerminationStdMods(p, defIdx, idx, (t as AstTermination::Recursing).t, out);
+        };
+    };
+    return astLeaveNode(out, tid, true);
 };
 
 fn collectTerminationPayloadStdMods(
@@ -1359,7 +1548,7 @@ fn collectTerminationPayloadStdModsIn(
     if !(tn is AstNode::OptTermination) { return 0; };
     ot = (tn as AstNode::OptTermination).value;
     if !(ot is AstOptTermination::SomeTermination) { return 0; };
-    return collectAstTerminationStdMods(p, defIdx, idx, (ot as AstOptTermination::SomeTermination).t, out, 0);
+    return collectAstTerminationStdMods(p, defIdx, idx, (ot as AstOptTermination::SomeTermination).t, out);
 };
 
 fn collectLineStdMods(
@@ -1392,9 +1581,17 @@ fn collectLineStdMods(
     };
     if wordIs(row, 0, "ghost") {
         pAt = envEnd(row, 2);
-        if pAt < 0 { return 0; };
+        if pAt < 0 {
+            out.missing = out.missing +| 1;
+            return 0;
+        };
         if wordIs(row, 1, "validation") || wordIs(row, 1, "axiom") || wordIs(row, 1, "proof") {
-            return collectAstPayloadStdMods(p, defIdx, idx, integerAt(row, pAt).unwrapOr(0), true, out);
+            pid = integerAt(row, pAt);
+            if pid is Option::Some {
+                return collectAstPayloadStdMods(p, defIdx, idx, (pid as Option::Some).value, true, out);
+            };
+            out.missing = out.missing +| 1;
+            return 0;
         } else if wordIs(row, 1, "function") && quotedAt(row, pAt) {
             gFn = textAt(row, pAt);
             df = recordSymbolStdMods(p, defIdx, idx, &gFn, out);
@@ -1423,8 +1620,20 @@ fn collectFnStdMods(
     for dt in &fun.meta.dispatchTargets {
         dDt = recordSymbolStdMods(p, defIdx, idx, dt, out);
     };
-    dReq = collectAstPayloadStdMods(p, defIdx, idx, integerAt(&fun.spec, 2).unwrapOr(0), false, out);
-    dEns = collectAstPayloadStdMods(p, defIdx, idx, integerAt(&fun.spec, 4).unwrapOr(0), false, out);
+    if size(&fun.spec) > 0 {
+        reqId = integerAt(&fun.spec, 2);
+        if reqId is Option::Some {
+            dReq = collectAstPayloadStdMods(p, defIdx, idx, (reqId as Option::Some).value, false, out);
+        } else {
+            out.missing = out.missing +| 1;
+        };
+        ensId = integerAt(&fun.spec, 4);
+        if ensId is Option::Some {
+            dEns = collectAstPayloadStdMods(p, defIdx, idx, (ensId as Option::Some).value, false, out);
+        } else {
+            out.missing = out.missing +| 1;
+        };
+    };
     specTerm = integerAt(&fun.spec, 6);
     if specTerm is Option::Some {
         dSt = collectTerminationPayloadStdMods(p, defIdx, idx, (specTerm as Option::Some).value, out);
@@ -1543,7 +1752,16 @@ fn typeSpanHasUserOwnedNamed(
 fn collectProgramStdMods(p: &FullProgram, idx: &StdModIndex, out: &mut HashSet<String>) -> Bool ~ {
     allocDef = defByLangItem(&p.defs, LangItem::Allocator);
     allocTrait = if allocDef >= 0 && allocDef < size(&p.defs) { clone(get(&p.defs, allocDef).canonicalName) } else { String::new() };
-    scan = StdModScan { mods: mem::replace(out, HashSet::new()), missing: 0, proofNames: false, allocDef: allocDef, allocTrait: allocTrait };
+    scan = StdModScan {
+        mods: mem::replace(out, HashSet::new()),
+        missing: 0,
+        proofNames: false,
+        allocDef: allocDef,
+        allocTrait: allocTrait,
+        astActive: BitSet::new(),
+        astDoneFull: BitSet::new(),
+        astDoneShallow: BitSet::new()
+    };
     d = scanProgramStdMods(p, idx, &mut scan);
     missing = scan.missing;
     *out = scan.mods;
@@ -1570,7 +1788,12 @@ fn scanProgramStdMods(p: &FullProgram, idx: &StdModIndex, out: &mut StdModScan) 
     };
     for r in &p.invariants {
         if !isStdRecord(p, &defIdx, idx, r) {
-            d3 = collectAstPayloadStdMods(p, &defIdx, idx, integerAt(&r.tokens, 2).unwrapOr(0), false, out);
+            invId = integerAt(&r.tokens, 2);
+            if invId is Option::Some {
+                d3 = collectAstPayloadStdMods(p, &defIdx, idx, (invId as Option::Some).value, false, out);
+            } else {
+                out.missing = out.missing +| 1;
+            };
         };
     };
     for r in &p.bounded {

@@ -502,6 +502,17 @@ fn writeFileExclusiveSync(path: &String, data: &String, mode: Int) -> Bool ~ {
     };
     return true;
 };
+fn writeFileExclusive(path: &String, data: &String, mode: Int) -> Bool ~ {
+    opts = OpenOptions::new().write(true).createNew(true).mode(mode);
+    let Result::Ok { value: f } = opts.open(path.asStr()) else { return false; };
+    wr = writeStr(&mut f, data);
+    cr = f.close();
+    if (wr is Result::Err) || (cr is Result::Err) {
+        du = unlinkPath(path);
+        return false;
+    };
+    return true;
+};
 fn writeFileMode(path: &String, data: &String, mode: Int) -> Bool ~ {
     opts = OpenOptions::new().write(true).create(true).truncate(true).mode(mode);
     let Result::Ok { value: f } = opts.open(path.asStr()) else { return false; };
@@ -804,11 +815,17 @@ fn execSealedFdCaptured(memFd: Int, progName: &String, args: &List<String>, stdi
     let Result::Ok { value: errBytes } = errRead else { return bad; };
     return execOutFromStatus(st, String::fromBytes(outBytes), String::fromBytes(errBytes));
 };
-fn removeTree(path: &String, depth: Int) -> Bool ~ {
-    if depth <= 0 { return false; };
-    if isFile(path) { return unlinkPath(path); };
-    if !isDir(path) { return true; };
-    return fs::removeDirAllBounded(path.asStr(), depth) is Result::Ok;
+fn removeTree(path: &String, maxBound: Int) -> Bool ~ {
+    mdr = fs::symlinkMetadata(path.asStr());
+    if mdr is Result::Err {
+        return (mdr as Result::Err).error.kind = IoErrorKind::NotFound;
+    };
+    md = (mdr as Result::Ok).value;
+    if !(md.fileType is FileType::Directory) {
+        return unlinkPath(path);
+    };
+    bound = if maxBound > 256 { maxBound } else { 256 };
+    return fs::removeDirAllBounded(path.asStr(), bound) is Result::Ok;
 };
 fn isMetaDir(m: &Metadata) -> Bool [{}] [{}] { return m.fileType is FileType::Directory; };
 fn isMetaFile(m: &Metadata) -> Bool [{}] [{}] { return m.fileType is FileType::File; };
@@ -1033,14 +1050,95 @@ fn findWorkerStdoutEnd(bs: &List<Byte>) -> Int ~ {
     return 0 - 1;
 };
 
-fn parseSmallDec(bs: &List<Byte>, from: Int, to: Int) -> Int ~ {
-    if from < 0 || from >= to || to > size(bs) { return 0 - 1; };
+ghost fn decPow10(k: Int) -> Int
+    [{ affirm k >= 0; affirm k <= 9; }]
+    [{
+        affirm return >= 1;
+        affirm return <= 1000000000;
+        affirm k = 0 => return = 1;
+        affirm k <= 8 => return <= 100000000;
+        affirm k > 0 => return = decPow10(k - 1) * 10;
+    }]
+    shrinks k
+{
+    if k <= 0 { return 1; };
+    p = decPow10(k - 1);
+    if k <= 1 { affirm k - 1 = 0; affirm p = 1; return p * 10; };
+    p0 = decPow10(0); affirm p0 = 1;
+    if k <= 2 { affirm p = p0 * 10; return p * 10; };
+    p1 = decPow10(1); affirm p1 = p0 * 10;
+    if k <= 3 { affirm p = p1 * 10; return p * 10; };
+    p2 = decPow10(2); affirm p2 = p1 * 10;
+    if k <= 4 { affirm p = p2 * 10; return p * 10; };
+    p3 = decPow10(3); affirm p3 = p2 * 10;
+    if k <= 5 { affirm p = p3 * 10; return p * 10; };
+    p4 = decPow10(4); affirm p4 = p3 * 10;
+    if k <= 6 { affirm p = p4 * 10; return p * 10; };
+    p5 = decPow10(5); affirm p5 = p4 * 10;
+    if k <= 7 { affirm p = p5 * 10; return p * 10; };
+    p6 = decPow10(6); affirm p6 = p5 * 10;
+    if k <= 8 { affirm p = p6 * 10; return p * 10; };
+    affirm k = 9;
+    return p * 10;
+};
+
+ghost fn lemmaDecStepBound(val: Int, digit: Int, k: Int) -> Int
+    [{
+        affirm k >= 0;
+        affirm k <= 8;
+        affirm digit >= 0;
+        affirm digit <= 9;
+        affirm val >= 0;
+        affirm val < decPow10(k);
+    }]
+    [{ affirm val * 10 + digit >= 0; affirm val * 10 + digit < decPow10(k + 1); }]
+{
+    p = decPow10(k);
+    p1 = decPow10(k + 1);
+    affirm p1 = p * 10;
+    affirm val <= p - 1;
+    affirm val * 10 + digit <= (p - 1) * 10 + 9;
+    return 0;
+};
+
+fn parseSmallDec(bs: &List<Byte>, from: Int, to: Int) -> Int
+    [{}]
+    [{
+        affirm return >= -1;
+        affirm return <= 999999999;
+        affirm return >= 0 => from >= 0 && from < to && to <= size(bs) && to - from <= 9;
+    }]
+{
+    if from < 0 || from >= to || to > size(bs) || to - from > 9 { return 0 - 1; };
     val = 0;
-    for i in from..to [{ affirm from >= 0; affirm to <= size(bs); }] {
+    i = from;
+    dInit = decPow10(0);
+    affirm i - from = 0;
+    affirm val < decPow10(i - from);
+    while i < to
+        [{
+            affirm i >= from;
+            affirm i <= to;
+            affirm from >= 0;
+            affirm to <= size(bs);
+            affirm to - from <= 9;
+            affirm val >= 0;
+            affirm val < decPow10(i - from);
+        }]
+        shrinks to - i
+    {
         c = toInt(get(bs, i));
         if c < 48 || c > 57 { return 0 - 1; };
-        val = val *| 10 +| (c -| 48);
+        digit = c - 48;
+        k = i - from;
+        affirm k <= 8;
+        dB = lemmaDecStepBound(val, digit, k);
+        val = val * 10 + digit;
+        i = i + 1;
+        affirm i - from = k + 1;
+        affirm val < decPow10(i - from);
     };
+    dFin = decPow10(i - from);
     return val;
 };
 
@@ -1060,13 +1158,35 @@ fn findWorkerStdoutEndRaw(buf: Int, n: Int) -> Int ~ {
 };
 
 fn parseSmallDecRaw(buf: Int, from: Int, to: Int) -> Int ~ {
-    if buf = 0 || from < 0 || from >= to { return 0 - 1; };
+    if buf = 0 || from < 0 || from >= to || to - from > 9 { return 0 - 1; };
     val = 0;
-    for i in from..to {
+    i = from;
+    dInit = decPow10(0);
+    affirm i - from = 0;
+    affirm val < decPow10(i - from);
+    while i < to
+        [{
+            affirm i >= from;
+            affirm i <= to;
+            affirm from >= 0;
+            affirm to - from <= 9;
+            affirm val >= 0;
+            affirm val < decPow10(i - from);
+        }]
+        shrinks to - i
+    {
         c = toInt(intrinsic::rawLoadByte(buf +% i));
         if c < 48 || c > 57 { return 0 - 1; };
-        val = val *| 10 +| (c -| 48);
+        digit = c - 48;
+        k = i - from;
+        affirm k <= 8;
+        dB = lemmaDecStepBound(val, digit, k);
+        val = val * 10 + digit;
+        i = i + 1;
+        affirm i - from = k + 1;
+        affirm val < decPow10(i - from);
     };
+    dFin = decPow10(i - from);
     return val;
 };
 
@@ -1202,7 +1322,11 @@ fn callWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
                         mark = findWorkerStdoutEnd(&outBs);
                         if mark >= 0 {
                             code = parseSmallDec(&outBs, mark +| 1, size(&outBs) - 1);
-                            outDone = true;
+                            if code < 0 {
+                                ok = false;
+                            } else {
+                                outDone = true;
+                            };
                         };
                     } else if nr = 0 {
                         ok = false;
@@ -1230,18 +1354,18 @@ fn callWorkerRaw(w: &Worker, reqBytes: &String) -> ExecOut ~ {
         if wOff > reqLen { wOff = reqLen; };
         keepRunning = !outDone || !errDone || wOff < reqLen;
     };
-    if !ok { return bad; };
+    if !ok || code < 0 { return bad; };
     // Strip worker sentinels in place to avoid cloning multi-MB stdout/stderr buffers.
     mark = findWorkerStdoutEnd(&outBs);
-    if mark >= 0 && mark <= size(&outBs) {
-        while size(&outBs) > mark [{ affirm mark >= 0; }] ~ {
-            dP = outBs.pop();
-        };
+    if mark < 0 || mark > size(&outBs) { return bad; };
+    if size(&errBs) < 2 || toInt(get(&errBs, size(&errBs) - 2)) != 30 || toInt(get(&errBs, size(&errBs) - 1)) != 10 {
+        return bad;
     };
-    if size(&errBs) >= 2 {
-        dE1 = errBs.pop();
-        dE2 = errBs.pop();
+    while size(&outBs) > mark [{ affirm mark >= 0; }] ~ {
+        dP = outBs.pop();
     };
+    dE1 = errBs.pop();
+    dE2 = errBs.pop();
     outStr = String::fromBytes(outBs);
     errStr = String::fromBytes(errBs);
     return ExecOut { ok: true, exitedZero: code = 0, code: code, signaled: false, stdout: outStr, stderr: errStr };
