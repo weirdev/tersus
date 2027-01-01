@@ -90,7 +90,7 @@ import compiler::os {
     unlinkPath,
     writeFileMode
 };
-import compiler::proof { EncodedFrameSpan, pushBatchHeaderAndView };
+import compiler::proof { EncodedFrame, EncodedFrameSpan, packFrameViewsBatch, packFramesBatch, pushBatchHeaderAndView };
 import data::ast::ast { AstName, AstNode, AstProof, AstProofs };
 import data::codec::codec {
     GenericArg,
@@ -321,6 +321,84 @@ fn sameMathSort(m: MathSort, l: LawSort) -> Bool ~ {
     if m = MathSort::Map { return l is LawSort::Map; };
     return l is LawSort::Seq;
 };
+// Both validator batch packers write framed batches: a payload that already ends in
+// whitespace is framed byte for byte, any other gains one newline that its length counts,
+// and an index that names no frame is refused rather than skipped.
+fn framedText(payloads: &List<String>, lengths: List<Int>) -> String ~ {
+    out = String::fromStr("-2 1 ");
+    n = String::fromInt(size(payloads));
+    out = out.concat(&n);
+    out.pushStrView("\n");
+    for i in 0..size(payloads) {
+        l = if i < size(&lengths) { String::fromInt(get(&lengths, i)) } else { String::fromStr("x") };
+        out = out.concat(&l);
+        out.pushStrView("\n");
+        out = out.concat(&get(payloads, i));
+    };
+    return out;
+};
+fn decodesEveryFrame(batch: &String, count: Int) -> Bool ~ {
+    bs = textInts(batch);
+    hdr = wireReadBatchHeader(&bs, 0);
+    if !hdr.ok || !(hdr.kind is BatchKind::Framed) || hdr.count != count { return false; };
+    at = hdr.pos;
+    for i in 0..hdr.count {
+        d = decodeBatchFunction(&bs, at, true, wireMaxScopeDepth());
+        if !d.ok { return false; };
+        at = d.pos;
+    };
+    return at = size(&bs);
+};
+fn testBatchPackers() -> Int ~ {
+    // One empty block: entry 0, ten empty context lists, no locals, limits 0 and 0.
+    closed = String::fromStr("0\n0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 ");
+    bare = String::fromStr("0\n0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0");
+    frames = [EncodedFrame { name: String::fromStr("a"), payload: clone(closed) }, EncodedFrame { name: String::fromStr("b"), payload: clone(bare) }];
+    packed = packFramesBatch(&frames);
+    bareNl = clone(bare);
+    bareNl.pushStrView("\n");
+    inOrder = [clone(closed), clone(bareNl)];
+    want = framedText(&inOrder, [size(&closed.bytes), size(&bare.bytes) + 1]);
+    if !packed.eqStr(want.asStr()) { return fail(String::fromStr("packFramesBatch framing: ").concat(&packed)); };
+    if !decodesEveryFrame(&packed, 2) { return fail(String::fromStr("packFramesBatch output refused by the framed reader")); };
+
+    // The view packer reads spans out of the encoder reply, in the order it is given.
+    enc = String::fromStr("XX");
+    enc = enc.concat(&closed);
+    enc.pushStrView("YY");
+    enc = enc.concat(&bare);
+    c0 = 2;
+    c1 = c0 + size(&closed.bytes);
+    o0 = c1 + 2;
+    o1 = o0 + size(&bare.bytes);
+    spans = [EncodedFrameSpan { nameStart: 0, nameEnd: 1, payStart: c0, payEnd: c1 }, EncodedFrameSpan { nameStart: 0, nameEnd: 1, payStart: o0, payEnd: o1 }];
+    let reversed: List<Int> = [1, 0];
+    rv = packFrameViewsBatch(enc.asStr(), &spans, &reversed);
+    reordered = [clone(bareNl), clone(closed)];
+    wantRev = framedText(&reordered, [size(&bare.bytes) + 1, size(&closed.bytes)]);
+    if !(rv is Result::Ok) { return fail(String::fromStr("packFrameViewsBatch refused valid indices")); };
+    rvText = (rv as Result::Ok).value;
+    if !rvText.eqStr(wantRev.asStr()) { return fail(String::fromStr("packFrameViewsBatch framing: ").concat(&rvText)); };
+    if !decodesEveryFrame(&rvText, 2) { return fail(String::fromStr("packFrameViewsBatch output refused by the framed reader")); };
+    let replay: List<Int> = [0, 0, 1, 0];
+    rp = packFrameViewsBatch(enc.asStr(), &spans, &replay);
+    if !(rp is Result::Ok) { return fail(String::fromStr("packFrameViewsBatch refused replayed indices")); };
+    rpText = (rp as Result::Ok).value;
+    if !decodesEveryFrame(&rpText, 4) { return fail(String::fromStr("replayed frame indices")); };
+    let missing: List<Int> = [0, 2];
+    mv = packFrameViewsBatch(enc.asStr(), &spans, &missing);
+    if mv is Result::Ok { return fail(String::fromStr("packFrameViewsBatch skipped a missing frame")); };
+    let negative: List<Int> = [0 - 1];
+    nv = packFrameViewsBatch(enc.asStr(), &spans, &negative);
+    if nv is Result::Ok { return fail(String::fromStr("packFrameViewsBatch accepted a negative index")); };
+    let none: List<Int> = [];
+    empty = packFrameViewsBatch(enc.asStr(), &spans, &none);
+    if !(empty is Result::Ok) { return fail(String::fromStr("empty framed batch refused")); };
+    emptyText = (empty as Result::Ok).value;
+    if !emptyText.eqStr("-2 1 0\n") { return fail(String::fromStr("empty framed batch")); };
+    return 0;
+};
+
 // Collection-law summaries, the resolved binder record and framed batches, at the library level.
 fn testLawSummarySchema() -> Int ~ {
     // Law sorts mirror the math lang-item table row for row, and every law row names a known sort.
@@ -1702,6 +1780,8 @@ fn testAll() -> Int ~ {
     if wireRc != 0 { return wireRc; };
     lawRc = testLawSummarySchema();
     if lawRc != 0 { return lawRc; };
+    packRc = testBatchPackers();
+    if packRc != 0 { return packRc; };
 
     // 7. Test std::io::Write MIR printers via Cursor + failing Write error propagation
     for zFirst in [true, false] {

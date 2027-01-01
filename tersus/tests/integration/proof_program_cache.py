@@ -377,6 +377,110 @@ def exercise(binary, legacy, root):
     assert '[PROF] val_batches:' in regular.stderr
     assert '[PROF] val_batch_hashes:' not in regular.stderr and '[PROF] val_frame:' not in regular.stderr
 
+    exercise_batch_envelopes(binary, cache, validator, root, src, env, check, run)
+
+
+def encoder_payloads(binary, request, env):
+    """Replay one dumped validation-encode request through a subprocess E0 worker."""
+    proc = subprocess.Popen([str(binary), '__tersus_em', 'worker'], cwd=REPO, env=env,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert proc.stdout.readline() == b'tersus-worker 1\n'
+    out, err = proc.communicate(b'mir-records %d\n' % request.count(b'\n') + request, timeout=300)
+    assert proc.returncode == 0, err
+    reply, marker, code = out.rpartition(b'\x1e')
+    assert marker and code == b'0\n', out[-200:]
+    header, _, rest = reply.partition(b'\n')
+    count = int(header.split(b' ')[1])
+    assert header == b'OK %d' % count, header
+    frames = []
+    for _ in range(count):
+        line, _, rest = rest.partition(b'\n')
+        entry = re.fullmatch(rb'ENTRY "([^"]*)" (\d+)', line)
+        assert entry, line
+        size = int(entry[2])
+        frames.append((entry[1].decode(), rest[:size]))
+        assert rest[size:size + 1] == b'\n', rest[size:size + 20]
+        rest = rest[size + 1:]
+    assert rest == b'', rest[:100]
+    return frames
+
+
+def legacy_batch(payloads):
+    return b'%d\n' % len(payloads) + b''.join(payloads)
+
+
+def framed_batch(payloads, lengths=None):
+    lengths = lengths or [len(p) for p in payloads]
+    return b'-2 1 %d\n' % len(payloads) + b''.join(b'%d\n' % n + p for n, p in zip(lengths, payloads))
+
+
+def exercise_batch_envelopes(binary, cache, validator, root, src, env, check, run):
+    """Drive the certified validator with real encoder payloads in both batch envelopes."""
+    # Each image certifies its own copy of the same validator; any certified copy will do.
+    certified = sorted(p.with_suffix('') for p in cache.glob('validator-checked-*.cert')
+                       if p.read_text().split()[1] == validator and p.with_suffix('').is_file())
+    assert certified, validator
+    validator_exe = certified[0]
+
+    def verdict(batch):
+        proc = subprocess.run([str(validator_exe)], input=batch, capture_output=True, timeout=300)
+        assert proc.returncode == 0, proc.stderr
+        return proc.stdout.decode().splitlines()[0]
+
+    # f3 cannot prove its contract, f5 holds a branch that can never run.
+    program = ordinary_program(6, 5100, refuse=3).replace(
+        'return f0(1)', 'return dead(0) +| f0(1)').replace(
+        '\nreturn ', '\nfn dead(x: Int) -> Int [{ affirm x >= 0; affirm x <= 9; }] [{ affirm return = x; }] '
+        '{ if x < 0 { return x + 1; }; return x; };\nreturn ', 1)
+    src.write_text(program)
+    dumps = root / 'envelope-dumps'
+    dumps.mkdir()
+    run(binary, '--no-prelude', 'check', str(src), expected_rc=1, TERSUS_DUMP_PASS_DIR=str(dumps))
+    [request] = sorted(dumps.glob('*_em_validation*encode*.req'))
+    frames = encoder_payloads(binary, request.read_bytes(), env)
+    names = [name for name, _ in frames]
+    payloads = [payload for _, payload in frames]
+    assert 'f3' in names and 'dead' in names, names
+    # Encoder payloads end in whitespace, so the packer frames them byte for byte.
+    assert all(p and p[-1] <= 32 for p in payloads), [p[-5:] for p in payloads]
+    bad = names.index('f3')
+    good = [p for n, p in frames if n != 'f3']
+
+    want_refusal = verdict(legacy_batch(payloads))
+    code, _, _, _, index = want_refusal.split()
+    assert code == '1' and int(index) == bad, (want_refusal, names)
+    assert verdict(framed_batch(payloads)) == want_refusal, 'framed and legacy envelopes disagree'
+    print('PASS legacy and framed envelopes give one verdict on encoder payloads', flush=True)
+
+    # Reordered siblings: the refusal follows f3 to its new position.
+    reordered = payloads[::-1]
+    for batch in (legacy_batch(reordered), framed_batch(reordered)):
+        got = verdict(batch).split()
+        assert got[0] == '1' and int(got[4]) == len(payloads) - 1 - bad, (got, names)
+    # Replay: every proved frame twice, in both envelopes, still proves.
+    assert verdict(legacy_batch(good + good)) == '0 0 -1 -1 -1'
+    assert verdict(framed_batch(good + good)) == '0 0 -1 -1 -1'
+    print('PASS reordered and replayed sibling frames keep their own verdicts', flush=True)
+
+    # Shifted frame boundaries and a truncated last frame are malformed, never a verdict
+    # about the neighbouring function.
+    pair = good[:2]
+    lengths = [len(p) for p in pair]
+    for shifted in ([lengths[0] + 1, lengths[1] - 1], [lengths[0] - 1, lengths[1] + 1], [lengths[0], lengths[1] + 1]):
+        got = verdict(framed_batch(pair, shifted))
+        assert got.startswith('2 0 -1 -1 '), (shifted, got)
+    assert verdict(framed_batch(pair)) == '0 0 -1 -1 -1'
+    print('PASS shifted frame boundaries are malformed', flush=True)
+
+    # Closed initial context: a wire that adds an equality to its first state is refused,
+    # in either envelope and at its own index.
+    entry, nl, rest = good[0].partition(b'\n')
+    assert nl and rest.startswith(b'0 '), rest[:20]
+    forged = entry + nl + b'1 0 1 ' + rest[2:]
+    for batch in (legacy_batch([good[1], forged]), framed_batch([good[1], forged])):
+        assert verdict(batch) == '2 0 -1 -1 1', verdict(batch)
+    print('PASS an initial context with a relation is refused in both envelopes', flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

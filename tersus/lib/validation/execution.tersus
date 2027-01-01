@@ -663,6 +663,101 @@ fn maxScopeDepth() -> Int [{}] [{ affirm return >= 0; }] {
     return wireMaxScopeDepth();
 };
 
+// The encoder's initial context holds literal declarations, the constants they
+// use, and the field and constructor function tables (`contextWithApps` in
+// lib/mir/encode/wire). Anything else is refused, so a function's first state
+// says no more than its literals and declared constructors do.
+fn initialStateClosed(initial: &ExecutionState) -> Bool {
+    limit = initial.alloc.hostLimit;
+    if limit < 0 { return false; };
+    if size(initial.context.equalities) != 0 || size(initial.context.orders) != 0 || size(initial.context.different) != 0 { return false; };
+    if size(initial.context.variants) != 0 || size(initial.context.differences) != 0 { return false; };
+    // Function identities: each declared once, as a field or a constructor, never as a term.
+    functions = HashSet::new();
+    fields = HashSet::new();
+    for i in 0..size(initial.context.fieldFunctions) {
+        f = get(initial.context.fieldFunctions, i);
+        if f < 0 || f >= limit || !functions.insert(f) { return false; };
+        fields.insert(f);
+    };
+    constructors = HashSet::new();
+    for i in 0..size(initial.context.constructorFunctions) {
+        c = get(initial.context.constructorFunctions, i);
+        if c < 0 || c >= limit || !functions.insert(c) { return false; };
+        constructors.insert(c);
+    };
+    // A field of a constructor sits at one argument position. Both ids are below the
+    // limit, so the pair key is exact; a saturated key can only refuse.
+    placed = HashSet::new();
+    for i in 0..size(initial.context.constructorFields) {
+        cf = &get(initial.context.constructorFields, i);
+        if !constructors.contains((*cf).constructor) || !fields.contains((*cf).field) || (*cf).index < 0 { return false; };
+        if !placed.insert((*cf).constructor *| limit +| (*cf).field) { return false; };
+    };
+    constantIds = HashSet::new();
+    smallInts = emptyIntMap();
+    one = viOne();
+    for i in 0..size(initial.context.constants) {
+        c = &get(initial.context.constants, i);
+        if (*c).id < 0 || (*c).id >= limit || functions.contains((*c).id) || !constantIds.insert((*c).id) { return false; };
+        if ((*c).kind is ConstantKind::BoolConst) && !viIsZero(&(*c).value) && !viEq(&(*c).value, &one) { return false; };
+        if ((*c).kind is ConstantKind::IntConst) && viIsSmall(&(*c).value) { smallInts.insert((*c).id, viAsSmall(&(*c).value)); };
+    };
+    // Literal declarations come first; each element was built before its list.
+    lists = emptyIntMap();
+    for i in 0..size(initial.context.applications) {
+        app = &get(initial.context.applications, i);
+        if literalDeclaration((*app).function) {
+            id = (*app).id;
+            if id < 0 || id >= limit || functions.contains(id) || constantIds.contains(id) || lists.lookupIndex(id) >= 0 { return false; };
+            for k in 0..size((*app).arguments) {
+                e = get((*app).arguments, k);
+                if e < 0 || e >= id || functions.contains(e) { return false; };
+            };
+            lists.insert(id, i);
+        };
+    };
+    for i in 0..size(initial.context.applications) {
+        app = &get(initial.context.applications, i);
+        if !literalDeclaration((*app).function) && !literalFactDerived(&initial.context, &lists, &smallInts, app) { return false; };
+    };
+    for e in initial.locals.entryList() {
+        if e.value < 0 || e.value >= limit || functions.contains(e.value) { return false; };
+    };
+    return true;
+};
+
+fn literalDeclaration(function: ValidatorFn) -> Bool {
+    return isBuiltinFn(function, ValidatorBuiltin::ListLit) || isBuiltinFn(function, ValidatorBuiltin::ArrayLit);
+};
+
+// The size and element facts of a declared literal are rebuilt from the
+// declaration: their ids may be shared with equal literals elsewhere, but the
+// values must be the declaration's own.
+fn literalFactDerived(context: &ValidatorContext, lists: &HashMap<Int, Int>, smallInts: &HashMap<Int, Int>, app: &ApplicationTerm) -> Bool {
+    if size(app.arguments) = 0 { return false; };
+    at = lists.lookupIndex(get(app.arguments, 0));
+    if at < 0 { return false; };
+    position = *lists.valueRefAt(at);
+    if position < 0 || position >= size(context.applications) { return false; };
+    declared = &get(context.applications, position);
+    n = size((*declared).arguments);
+    if isBuiltinFn(app.function, ValidatorBuiltin::Size) {
+        if size(app.arguments) != 1 { return false; };
+        sizeAt = smallInts.lookupIndex(app.id);
+        return sizeAt >= 0 && *smallInts.valueRefAt(sizeAt) = n;
+    };
+    if isBuiltinFn(app.function, ValidatorBuiltin::Get) {
+        if size(app.arguments) != 2 { return false; };
+        indexAt = smallInts.lookupIndex(get(app.arguments, 1));
+        if indexAt < 0 { return false; };
+        index = *smallInts.valueRefAt(indexAt);
+        if index < 0 || index >= n { return false; };
+        return app.id = get((*declared).arguments, index);
+    };
+    return false;
+};
+
 fn executeStepsWithin(initial: ExecutionState, given: FactIndex, steps: &List<ExecutionStep>, depth: Int) -> StepsRun
     [{ affirm depth >= 0; }]
     [{}]

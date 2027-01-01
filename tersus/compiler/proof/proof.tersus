@@ -47,6 +47,7 @@ import mir::full::tokens {
 };
 import mir::full::write { sortFunctions };
 
+import data::validator::validator { batchFramedSentinel, framedBatchVersion };
 import compiler::proofbatch { DecPos };
 
 struct PrepResult { pub ok: Bool, pub error: String, pub mono: Bool, pub view: FullProgram };
@@ -612,52 +613,57 @@ fn pushBatchHeaderAndView<'a>(out: &mut String, count: Int, view: Str<'a>) -> In
     ghost eq = lemmaDecValEqForCount(&headerSnap, &(*out).bytes, start, digitsEnd, count);
     return 0;
 };
-fn packFrameViewsBatch<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, indices: &List<Int>, start: Int, end: Int) -> String ~ {
-    nIdx = size(indices);
-    hi = if end < 0 { 0 } else if end > nIdx { nIdx } else { end };
-    lo = if start < 0 { 0 } else if start > hi { hi } else { start };
-    validCount = 0;
-    total = 24;
+// A framed batch is `-2 <version> <count>\n`, then one `<length>\n<payload>`
+// frame per function. The validator reads a function's last integer up to the
+// next byte <= 32, so a payload must end in one inside its frame. Encoder
+// payloads already do and are framed byte for byte; any other gets a newline.
+fn pushFramedBatchHeader(out: &mut String, count: Int) -> Int writes(out) ~ {
+    d0 = pushIntDigits(out, batchFramedSentinel());
+    d1 = out.pushByte(toByte(32));
+    d2 = pushIntDigits(out, framedBatchVersion());
+    d3 = out.pushByte(toByte(32));
+    d4 = pushBatchHeader(out, count);
+    return 0;
+};
+fn pushFrame<'a>(out: &mut String, payload: Str<'a>) -> Int writes(out) ~ {
+    pLen = payload.bytes.len;
+    closed = pLen > 0 && toInt(payload.get(pLen - 1)) <= 32;
+    d0 = pushBatchHeader(out, if closed { pLen } else { pLen +| 1 });
+    d1 = out.pushStrView(payload);
+    if !closed { d2 = out.pushByte(toByte(10)); };
+    return 0;
+};
+// Every index must name a frame: a skipped one would shift the validator's
+// refusal ordinals onto the wrong functions.
+fn packFrameViewsBatch<'a>(encoded: Str<'a>, spans: &List<EncodedFrameSpan>, indices: &List<Int>) -> Result<String, String> ~ {
     nf = size(spans);
-    for pos in lo..hi {
-        idx = get(indices, pos);
-        if idx >= 0 && idx < nf {
-            validCount = validCount +| 1;
-            sp = get(spans, idx);
-            if sp.payEnd >= sp.payStart { total = total +| (sp.payEnd -| sp.payStart) +| 1; };
-        };
+    total = 32;
+    for idx in indices {
+        if idx < 0 || idx >= nf { return Result::Err { error: String::fromStr("validation batch names a missing frame") }; };
+        sp = get(spans, idx);
+        if sp.payEnd < sp.payStart { return Result::Err { error: String::fromStr("validation batch names a malformed frame") }; };
+        total = total +| (sp.payEnd -| sp.payStart) +| 24;
     };
     if total < 0 { total = 0; };
     out = String { bytes: List::withCapacity(total) };
-    d0 = pushBatchHeader(&mut out, validCount);
-    for pos in lo..hi {
-        idx = get(indices, pos);
-        if idx >= 0 && idx < nf {
-            fv = get(spans, idx).view(encoded);
-            d2 = out.pushStrView(fv.payload);
-            pLen = fv.payload.bytes.len;
-            if pLen = 0 || toInt(fv.payload.get(pLen - 1)) != 10 {
-                d3 = out.pushByte(toByte(10));
-            };
-        };
+    d0 = pushFramedBatchHeader(&mut out, size(indices));
+    for idx in indices {
+        if idx < 0 || idx >= nf { return Result::Err { error: String::fromStr("validation batch names a missing frame") }; };
+        fv = get(spans, idx).view(encoded);
+        d1 = pushFrame(&mut out, fv.payload);
     };
-    return out;
+    return Result::Ok { value: out };
 };
 fn packFramesBatch(frames: &List<EncodedFrame>) -> String ~ {
-    total = 24;
+    total = 32;
     for f in frames {
-        pLen = size(&f.payload.bytes);
-        total = total +| pLen +| 1;
+        total = total +| size(&f.payload.bytes) +| 24;
     };
     if total < 0 { total = 0; };
     out = String { bytes: List::withCapacity(total) };
-    d0 = pushBatchHeader(&mut out, size(frames));
+    d0 = pushFramedBatchHeader(&mut out, size(frames));
     for f in frames {
-        d2 = out.pushStr(&f.payload);
-        pLen = size(&f.payload.bytes);
-        if pLen = 0 || toInt(get(&f.payload.bytes, pLen - 1)) != 10 {
-            d3 = out.pushByte(toByte(10));
-        };
+        d1 = pushFrame(&mut out, f.payload.asStr());
     };
     return out;
 };

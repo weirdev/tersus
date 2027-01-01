@@ -1,10 +1,11 @@
 import compiler::os { execMemfd, getEnv, splitLines };
 import data::validator::validator {
-    BatchKind, CollectionLaw, ExecutionBlock, ExecutionEnd, ExecutionStep, ForallTemplate, LawSummary,
-    LawWitness, LocalBindingPair, TemplateNode, TemplateNodeKind, TemplateRelation, ValidatorBuiltin,
+    ApplicationTerm, BatchKind, CollectionLaw, ConstantKind, ConstantTerm, ConstructorField, EqualityFact,
+    ExecutionBlock, ExecutionEnd, ExecutionStep, ForallTemplate, LawSummary, LawWitness, LocalBindingPair,
+    OrderFact, TemplateNode, TemplateNodeKind, TemplateRelation, ValidatorBuiltin, ValidatorContext,
     ValidatorRelation, ValueRef, collectionLawAt, collectionLawCount, collectionLawFromTag,
     collectionLawToTag, decodeBatchFunction, decodeWireFunctionStr, emptyValidatorContext,
-    encodeWireFunctionWithBindings, fnBuiltin, fnSymbol, lawSummaryWellFormed, templateWellFormed,
+    encodeWireFunctionWithBindings, fnBuiltin, fnSymbol, lawSummaryWellFormed, templateWellFormed, viSmall,
     wireEndTagCount, wireMaxScopeDepth, wireReadBatchHeader, wireReadEnd, wireReadStep, wireReadTemplate,
     wireStepTagCount
 };
@@ -433,9 +434,272 @@ fn testFramedAndLaws(hasVal: Bool, valPath: &String) -> Int ~ {
     return 0;
 };
 
+// ---- Closed initial context, function identity and frame placement ----
+
+fn intConst(id: Int, v: Int) -> ConstantTerm ~ {
+    return ConstantTerm { id: id, kind: ConstantKind::IntConst, value: viSmall(v) };
+};
+fn litApp(id: Int, b: ValidatorBuiltin, args: List<Int>) -> ApplicationTerm ~ {
+    return ApplicationTerm { id: id, function: fnBuiltin(b), arguments: args };
+};
+fn termRef(t: Int) -> ValueRef ~ { return ValueRef::Term { term: t }; };
+fn localRef(l: Int) -> ValueRef ~ { return ValueRef::Local { local: l }; };
+fn relStep(assumed: Bool, rel: ValidatorRelation, left: ValueRef, right: ValueRef) -> ExecutionStep ~ {
+    if assumed { return ExecutionStep::Assume { relation: rel, left: left, right: right }; };
+    return ExecutionStep::Check { relation: rel, left: left, right: right, quiet: false };
+};
+fn constants3() -> ValidatorContext ~ {
+    ctx = emptyValidatorContext();
+    ctx.constants = [intConst(0, 0), intConst(1, 1), intConst(2, 2)];
+    return ctx;
+};
+// Terms 0, 1, 2 hold 0, 1, 2 and list 3 is [1, 2]. Its size is term 2 and its elements are
+// read at terms 0 and 1, so every id is shared, as the encoder shares equal literals.
+fn listContext() -> ValidatorContext ~ {
+    ctx = constants3();
+    ctx.applications = [
+        litApp(3, ValidatorBuiltin::ListLit, [1, 2]),
+        litApp(2, ValidatorBuiltin::Size, [3]),
+        litApp(1, ValidatorBuiltin::Get, [3, 0]),
+        litApp(2, ValidatorBuiltin::Get, [3, 1]),
+    ];
+    return ctx;
+};
+fn blocksFn(ctx: &ValidatorContext, binds: &List<LocalBindingPair>, hostLimit: Int, blks: &List<ExecutionBlock>) -> String ~ {
+    return encodeWireFunctionWithBindings(0, ctx, binds, hostLimit, 4, blks, wireMaxScopeDepth());
+};
+fn ctxFn(ctx: &ValidatorContext, binds: &List<LocalBindingPair>, hostLimit: Int, steps: List<ExecutionStep>) -> String ~ {
+    blks = [ExecutionBlock { id: 0, steps: steps, end: ExecutionEnd::Done }];
+    return blocksFn(ctx, binds, hostLimit, &blks);
+};
+// Reading list 3's size must find the declared size fact, term 2.
+fn sizeReadSteps() -> List<ExecutionStep> ~ {
+    return [
+        ExecutionStep::ApplyFresh { local: 0, function: fnBuiltin(ValidatorBuiltin::Size), arguments: [termRef(3)] },
+        relStep(false, ValidatorRelation::Equal, localRef(0), termRef(2)),
+    ];
+};
+fn legacyBatch(payloads: &List<String>) -> String ~ {
+    out = String::fromInt(size(payloads));
+    out.pushStrView("\n");
+    for p in payloads { out = out.concat(p); };
+    return out;
+};
+fn expectBoth(label: Str<'static>, payloads: List<String>, want: Str<'static>, validator: &String) -> Int ~ {
+    legacy = legacyBatch(&payloads);
+    rc = expectVerdict(label, &legacy, want, validator);
+    if rc != 0 { return rc; };
+    framed = framedBatch(&payloads);
+    return expectVerdict(label, &framed, want, validator);
+};
+fn expectMalformedCtx(label: Str<'static>, payload: String, validator: &String) -> Int ~ {
+    return expectBoth(label, [payload], "2 0 -1 -1 0", validator);
+};
+fn verdictOf(payloads: List<String>, framed: Bool, validator: &String) -> String ~ {
+    batch = if framed { framedBatch(&payloads) } else { legacyBatch(&payloads) };
+    return runBatchVerdict(&batch, validator);
+};
+fn framedWithLengths(payloads: &List<String>, lengths: List<Int>) -> String ~ {
+    out = String::fromStr("-2 1 ");
+    n = String::fromInt(size(payloads));
+    out = out.concat(&n);
+    out.pushStrView("\n");
+    for i in 0..size(payloads) {
+        l = if i < size(&lengths) { String::fromInt(get(&lengths, i)) } else { String::fromStr("x") };
+        out = out.concat(&l);
+        out.pushStrView("\n");
+        out = out.concat(&get(payloads, i));
+    };
+    return out;
+};
+fn trimEnd(s: &String) -> String ~ {
+    total = size(&s.bytes);
+    n = total;
+    while n > 0 && n <= total && toInt(get(&s.bytes, n - 1)) <= 32 [{ affirm n >= 0; affirm n <= total; }] ~ { n = n - 1; };
+    out = String::new();
+    for i in 0..n { out.pushByte(get(&s.bytes, i)); };
+    return out;
+};
+
+fn testClosedContext(hasVal: Bool, valPath: &String) -> Int ~ {
+    let noBinds: List<LocalBindingPair> = [];
+    lists = listContext();
+    validList = ctxFn(&lists, &noBinds, 4, sizeReadSteps());
+    if !decodeWireFunctionStr(&validList, wireMaxScopeDepth()).ok { return fail(String::fromStr("list context wire rejected by the reader")); };
+
+    // Duplicate and negative local bindings and a negative term limit are refused while decoding,
+    // before any binding reaches the locals map.
+    dupBinds = [LocalBindingPair { local: 0, term: 1 }, LocalBindingPair { local: 0, term: 2 }];
+    dupFn = ctxFn(&lists, &dupBinds, 4, [relStep(false, ValidatorRelation::Equal, localRef(0), termRef(1))]);
+    if decodeWireFunctionStr(&dupFn, wireMaxScopeDepth()).ok { return fail(String::fromStr("duplicate local binding accepted")); };
+    negBinds = [LocalBindingPair { local: 0 - 1, term: 1 }];
+    negFn = ctxFn(&lists, &negBinds, 4, [relStep(false, ValidatorRelation::Equal, termRef(1), termRef(1))]);
+    if decodeWireFunctionStr(&negFn, wireMaxScopeDepth()).ok { return fail(String::fromStr("negative local binding accepted")); };
+    negLimit = ctxFn(&lists, &noBinds, 0 - 1, [relStep(false, ValidatorRelation::Equal, termRef(1), termRef(1))]);
+    if decodeWireFunctionStr(&negLimit, wireMaxScopeDepth()).ok { return fail(String::fromStr("negative term limit accepted")); };
+    oneBind = [LocalBindingPair { local: 0, term: 1 }];
+    okBind = ctxFn(&lists, &oneBind, 4, [relStep(false, ValidatorRelation::Equal, localRef(0), termRef(1))]);
+    if !decodeWireFunctionStr(&okBind, wireMaxScopeDepth()).ok { return fail(String::fromStr("single local binding rejected")); };
+
+    if !hasVal { return 0; };
+    one = [clone(validList)];
+    rc = expectBoth("shared literal ids", one, "0 0 -1 -1 -1", valPath);
+    if rc != 0 { return rc; };
+    rc = expectMalformedCtx("duplicate local binding", clone(dupFn), valPath);
+    if rc != 0 { return rc; };
+    one = [clone(okBind)];
+    rc = expectBoth("bound local", one, "0 0 -1 -1 -1", valPath);
+    if rc != 0 { return rc; };
+
+    // Literal facts must be the declaration's own.
+    bad = listContext(); bad.applications = [litApp(3, ValidatorBuiltin::ListLit, [1, 2]), litApp(1, ValidatorBuiltin::Size, [3])];
+    rc = expectMalformedCtx("wrong literal size", ctxFn(&bad, &noBinds, 4, []), valPath); if rc != 0 { return rc; };
+    bad = listContext(); bad.applications = [litApp(3, ValidatorBuiltin::ListLit, [1, 2]), litApp(2, ValidatorBuiltin::Get, [3, 0])];
+    rc = expectMalformedCtx("wrong literal element", ctxFn(&bad, &noBinds, 4, []), valPath); if rc != 0 { return rc; };
+    bad = listContext(); bad.applications = [litApp(3, ValidatorBuiltin::ListLit, [1, 2]), litApp(1, ValidatorBuiltin::Get, [3, 2])];
+    rc = expectMalformedCtx("literal index past the end", ctxFn(&bad, &noBinds, 4, []), valPath); if rc != 0 { return rc; };
+    bad = listContext(); bad.applications = [litApp(1, ValidatorBuiltin::Size, [0])];
+    rc = expectMalformedCtx("size of an undeclared list", ctxFn(&bad, &noBinds, 4, []), valPath); if rc != 0 { return rc; };
+    bad = listContext(); bad.applications = [litApp(3, ValidatorBuiltin::ListLit, [1, 3])];
+    rc = expectMalformedCtx("list containing itself", ctxFn(&bad, &noBinds, 4, []), valPath); if rc != 0 { return rc; };
+    bad = listContext(); bad.applications = [litApp(3, ValidatorBuiltin::ListLit, [1]), litApp(3, ValidatorBuiltin::ArrayLit, [2])];
+    rc = expectMalformedCtx("list declared twice", ctxFn(&bad, &noBinds, 4, []), valPath); if rc != 0 { return rc; };
+    bad = listContext(); bad.applications = [litApp(2, ValidatorBuiltin::ListLit, [0, 1])];
+    rc = expectMalformedCtx("list id held by a constant", ctxFn(&bad, &noBinds, 4, []), valPath); if rc != 0 { return rc; };
+    bad = listContext(); bad.applications = [litApp(2, ValidatorBuiltin::Add, [1, 1])];
+    rc = expectMalformedCtx("arithmetic fact in the context", ctxFn(&bad, &noBinds, 4, []), valPath); if rc != 0 { return rc; };
+
+    // Relations are never part of an initial context: `1 = 2` would prove anything.
+    bad = constants3(); bad.equalities = [EqualityFact { left: 1, right: 2 }];
+    rc = expectMalformedCtx("equality in the context", ctxFn(&bad, &noBinds, 3, [relStep(false, ValidatorRelation::Equal, termRef(1), termRef(2))]), valPath); if rc != 0 { return rc; };
+    bad = constants3(); bad.orders = [OrderFact { smaller: 2, greater: 1, strict: true }];
+    rc = expectMalformedCtx("order in the context", ctxFn(&bad, &noBinds, 3, []), valPath); if rc != 0 { return rc; };
+
+    // Constants: one declaration per id, inside the term limit, booleans 0 or 1.
+    bad = constants3(); bad.constants = [intConst(1, 1), intConst(1, 2)];
+    rc = expectMalformedCtx("constant declared twice", ctxFn(&bad, &noBinds, 3, [relStep(false, ValidatorRelation::Equal, termRef(1), termRef(1))]), valPath); if rc != 0 { return rc; };
+    bad = constants3(); bad.constants.push(intConst(7, 7));
+    rc = expectMalformedCtx("constant past the term limit", ctxFn(&bad, &noBinds, 4, []), valPath); if rc != 0 { return rc; };
+    bad = constants3(); bad.constants.push(ConstantTerm { id: 3, kind: ConstantKind::BoolConst, value: viSmall(2) });
+    rc = expectMalformedCtx("boolean constant 2", ctxFn(&bad, &noBinds, 4, []), valPath); if rc != 0 { return rc; };
+
+    // Function identities: declared once, as a field or a constructor, never used as a term.
+    ctors = constants3();
+    ctors.fieldFunctions = [5, 6];
+    ctors.constructorFunctions = [4];
+    ctors.constructorFields = [ConstructorField { constructor: 4, field: 5, index: 0 }, ConstructorField { constructor: 4, field: 6, index: 1 }];
+    one = [ctxFn(&ctors, &noBinds, 8, [relStep(false, ValidatorRelation::Equal, termRef(1), termRef(1))])];
+    rc = expectBoth("declared constructor", one, "0 0 -1 -1 -1", valPath);
+    if rc != 0 { return rc; };
+    bad = clone(ctors); bad.constructorFunctions = [5];
+    rc = expectMalformedCtx("field and constructor share an id", ctxFn(&bad, &noBinds, 8, []), valPath); if rc != 0 { return rc; };
+    bad = clone(ctors); bad.fieldFunctions = [5, 6, 5];
+    rc = expectMalformedCtx("field declared twice", ctxFn(&bad, &noBinds, 8, []), valPath); if rc != 0 { return rc; };
+    bad = clone(ctors); bad.fieldFunctions = [2, 5, 6];
+    rc = expectMalformedCtx("field id held by a constant", ctxFn(&bad, &noBinds, 8, []), valPath); if rc != 0 { return rc; };
+    bad = clone(ctors); bad.constructorFields.push(ConstructorField { constructor: 7, field: 5, index: 0 });
+    rc = expectMalformedCtx("field of an undeclared constructor", ctxFn(&bad, &noBinds, 8, []), valPath); if rc != 0 { return rc; };
+    bad = clone(ctors); bad.constructorFields.push(ConstructorField { constructor: 4, field: 5, index: 1 });
+    rc = expectMalformedCtx("one field at two positions", ctxFn(&bad, &noBinds, 8, []), valPath); if rc != 0 { return rc; };
+    fnBind = [LocalBindingPair { local: 0, term: 5 }];
+    rc = expectMalformedCtx("local bound to a function", ctxFn(&ctors, &fnBind, 8, []), valPath); if rc != 0 { return rc; };
+    farBind = [LocalBindingPair { local: 0, term: 9 }];
+    rc = expectMalformedCtx("local bound past the term limit", ctxFn(&ctors, &farBind, 8, []), valPath); if rc != 0 { return rc; };
+
+    // Equal terms never make two symbols one function: f5(0) = f6(0) does not follow from 5 = 0 = 6,
+    // while congruence over equal arguments of one symbol still holds.
+    c3 = constants3();
+    conflated = ctxFn(&c3, &noBinds, 8, [
+        ExecutionStep::ApplyFresh { local: 0, function: fnSymbol(5), arguments: [termRef(0)] },
+        ExecutionStep::ApplyFresh { local: 1, function: fnSymbol(6), arguments: [termRef(0)] },
+        relStep(true, ValidatorRelation::Equal, termRef(5), termRef(0)),
+        relStep(true, ValidatorRelation::Equal, termRef(6), termRef(0)),
+        relStep(false, ValidatorRelation::Equal, localRef(0), localRef(1)),
+    ]);
+    v = verdictOf([clone(conflated)], false, valPath);
+    if !v.startsWith("1 ") { return fail(String::fromStr("term equality conflated two functions, verdict=").concat(&v)); };
+    argBind = [LocalBindingPair { local: 2, term: 4 }];
+    congruent = ctxFn(&c3, &argBind, 8, [
+        ExecutionStep::ApplyFresh { local: 0, function: fnSymbol(5), arguments: [termRef(1)] },
+        ExecutionStep::ApplyFresh { local: 1, function: fnSymbol(5), arguments: [localRef(2)] },
+        relStep(true, ValidatorRelation::Equal, localRef(2), termRef(1)),
+        relStep(false, ValidatorRelation::Equal, localRef(0), localRef(1)),
+    ]);
+    one = [clone(congruent)];
+    rc = expectBoth("congruence of one symbol", one, "0 0 -1 -1 -1", valPath);
+    if rc != 0 { return rc; };
+
+    // An unreachable block's failing check is never run; reaching it refuses.
+    falseCheck = [relStep(false, ValidatorRelation::Equal, termRef(1), termRef(2))];
+    trueCheck = [relStep(false, ValidatorRelation::Equal, termRef(1), termRef(1))];
+    unreachable = [
+        ExecutionBlock { id: 0, steps: clone(trueCheck), end: ExecutionEnd::Done },
+        ExecutionBlock { id: 1, steps: clone(falseCheck), end: ExecutionEnd::Done },
+    ];
+    reached = [
+        ExecutionBlock { id: 0, steps: clone(trueCheck), end: ExecutionEnd::Jump { target: 1 } },
+        ExecutionBlock { id: 1, steps: clone(falseCheck), end: ExecutionEnd::Done },
+    ];
+    deadFn = blocksFn(&c3, &noBinds, 3, &unreachable);
+    liveFn = blocksFn(&c3, &noBinds, 3, &reached);
+    one = [clone(deadFn)];
+    rc = expectBoth("unreachable failing block", one, "0 0 -1 -1 -1", valPath);
+    if rc != 0 { return rc; };
+    lv = verdictOf([clone(liveFn)], true, valPath);
+    if !lv.startsWith("1 ") || !lv.endsWith(" 0") { return fail(String::fromStr("reached failing block verdict=").concat(&lv)); };
+
+    // Siblings: each frame keeps its own verdict and index, in either order and replayed.
+    validFn = lawFn("1 11 0 1 1 1 1 0");
+    unprovedFn = lawFn("1 11 0 1 1 1 2 0");
+    closedBad = ctxFn(&lists, &dupBinds, 4, []);
+    rc = expectBoth("replayed frames", [clone(validFn), clone(deadFn), clone(validFn), clone(deadFn)], "0 0 -1 -1 -1", valPath);
+    if rc != 0 { return rc; };
+    for order in 0..2 {
+        sibs = if order = 0 { [clone(validFn), clone(deadFn), clone(liveFn)] } else { [clone(liveFn), clone(validFn), clone(deadFn)] };
+        want = if order = 0 { 2 } else { 0 };
+        wantNum = String::fromInt(want);
+        wantText = String::fromStr(" ").concat(&wantNum);
+        for framed in [false, true] {
+            sv = verdictOf(clone(sibs), framed, valPath);
+            if !sv.startsWith("1 ") || !sv.endsWith(wantText.asStr()) {
+                return fail(String::fromStr("reordered sibling verdict=").concat(&sv));
+            };
+        };
+    };
+    rc = expectBoth("closed-context refusal among siblings", [clone(validFn), clone(validFn), clone(closedBad)], "2 0 -1 -1 2", valPath);
+    if rc != 0 { return rc; };
+    uv = verdictOf([clone(validFn), clone(unprovedFn), clone(validFn)], true, valPath);
+    if !uv.startsWith("1 ") || !uv.endsWith(" 1") { return fail(String::fromStr("middle unproved frame verdict=").concat(&uv)); };
+
+    // Shifted boundaries: moving a frame edge by one byte either way, or a payload that
+    // ends in a digit (its last integer would run into the next frame's length), is refused.
+    pa = clone(validFn);
+    pb = clone(deadFn);
+    la = size(&pa.bytes);
+    lb = size(&pb.bytes);
+    pair = [clone(pa), clone(pb)];
+    exact = framedWithLengths(&pair, [la, lb]);
+    rc = expectVerdict("exact boundaries", &exact, "0 0 -1 -1 -1", valPath);
+    if rc != 0 { return rc; };
+    for shifted in [framedWithLengths(&pair, [la + 1, lb - 1]), framedWithLengths(&pair, [la - 1, lb + 1])] {
+        if decodesFramed(&shifted) { return fail(String::fromStr("shifted frame boundary decoded")); };
+        sv = runBatchVerdict(&shifted, valPath);
+        if !sv.startsWith("2 0 -1 -1 ") { return fail(String::fromStr("shifted frame boundary verdict=").concat(&sv)); };
+    };
+    bare = trimEnd(&pa);
+    runOn = [clone(bare), clone(pb)];
+    runOnBatch = framedWithLengths(&runOn, [size(&bare.bytes), lb]);
+    if decodesFramed(&runOnBatch) { return fail(String::fromStr("payload ending in a digit decoded")); };
+    rc = expectVerdict("payload ending in a digit", &runOnBatch, "2 0 -1 -1 0", valPath);
+    if rc != 0 { return rc; };
+    return 0;
+};
+
 rc = testAll();
 if rc != 0 { return rc; };
 valEnv = getEnv(String::fromStr("TERSUS_VALIDATOR_BIN"));
 hasVal = valEnv.ok && size(&valEnv.value.bytes) > 0;
 valPath = if hasVal { valEnv.value } else { String::new() };
-return testFramedAndLaws(hasVal, &valPath);
+rc = testFramedAndLaws(hasVal, &valPath);
+if rc != 0 { return rc; };
+return testClosedContext(hasVal, &valPath);
