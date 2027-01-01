@@ -1449,6 +1449,120 @@ fn findPred(st: &St, name: &String, arity: Int) -> Int ~ {
     };
     return -1;
 };
+// Every name a proof mentions, binders included, so a fresh binder can avoid them all.
+fn proofNamesInto(st: &St, id: Int, out: List<String>) -> List<String> ~ {
+    n = nodeAt(st, id);
+    if !(n is AstNode::Proof) { return out; };
+    v = (n as AstNode::Proof).value;
+    match v {
+        AstProof::ATerm { n: a } => { out.push(nameText(st, a)); },
+        AstProof::BVar { n: a } => { out.push(nameText(st, a)); },
+        AstProof::OldTerm { n: a } => { out.push(nameText(st, a)); },
+        AstProof::CTerm { v: a } => { },
+        AstProof::StringLit { v: a } => { },
+        AstProof::FApp { f: f, xs: xs } => {
+            out = proofNamesInto(st, f, out);
+            for x in proofListIds(st, xs) { out = proofNamesInto(st, x, out); };
+        },
+        AstProof::Forall { n: a, gs: gs, b: b } => {
+            out.push(nameText(st, a));
+            for g in proofListIds(st, gs) { out = proofNamesInto(st, g, out); };
+            out = proofNamesInto(st, b, out);
+        },
+        AstProof::Implies { lhs: l, rhs: r } => {
+            out = proofNamesInto(st, l, out);
+            out = proofNamesInto(st, r, out);
+        },
+        AstProof::TupleIndex { target: t, index: idx } => { out = proofNamesInto(st, t, out); },
+    };
+    return out;
+};
+fn freshProofBinder(base: &String, avoid: &List<String>) -> String ~ {
+    suffix = 0;
+    while true ~ {
+        stem = catSStr(base, "_");
+        digits = String::fromInt(suffix);
+        cand = catStrings(&stem, &digits);
+        if !containsName(avoid, &cand) { return cand; };
+        suffix = suffix +| 1;
+    };
+    return clone(base);
+};
+// A copy of a proof with the binder `from` renamed to `to` wherever it is in scope. An atom
+// of that name in scope also denotes the binder; a nested forall over `from` shadows it.
+fn renameBinder(st: St, id: Int, from: &String, to: &String) -> Res<Int> ~ {
+    n = nodeAt(st, id);
+    if n is AstNode::Proof {
+        v = (n as AstNode::Proof).value;
+        match v {
+            AstProof::ATerm { n: a } => {
+                if nameText(st, a) = *from { return atermProof(st, to); };
+                return copyATerm(st, a);
+            },
+            AstProof::BVar { n: a } => {
+                if nameText(st, a) = *from {
+                    nn = putName(st, to); Res { st: nnState, out: nnOk } = nn;
+                    if nnOk is Option::None { return Res<Int> { st: nnState, out: nnOk }; };
+                    return proofNode(nnState, AstProof::BVar { n: (nnOk as Option::Some).value });
+                };
+                return copyBVar(st, a);
+            },
+            AstProof::OldTerm { n: a } => { return copyOldTerm(st, a); },
+            AstProof::CTerm { v: a } => { return copyCTerm(st, a); },
+            AstProof::StringLit { v: a } => {
+                cv = copyValue(st, a); Res { st: cvState, out: cvOk } = cv;
+                if cvOk is Option::None { return Res<Int> { st: cvState, out: cvOk }; };
+                return proofNode(cvState, AstProof::StringLit { v: (cvOk as Option::Some).value });
+            },
+            AstProof::FApp { f: f, xs: xs } => {
+                rf = renameBinder(st, f, from, to); Res { st: rfState, out: rfOk } = rf;
+                if rfOk is Option::None { return Res<Int> { st: rfState, out: rfOk }; };
+                s = rfState;
+                out = [];
+                for item in proofListIds(s, xs) {
+                    ri = renameBinder(s, item, from, to); Res { st: riState, out: riOk } = ri;
+                    if riOk is Option::None { return Res<Int> { st: riState, out: riOk }; };
+                    s = riState;
+                    out.push((riOk as Option::Some).value);
+                };
+                lst = proofsList(s, out); Res { st: lstState, out: lstOk } = lst;
+                if lstOk is Option::None { return Res<Int> { st: lstState, out: lstOk }; };
+                return proofNode(lstState, AstProof::FApp { f: (rfOk as Option::Some).value, xs: (lstOk as Option::Some).value });
+            },
+            AstProof::Forall { n: a, gs: gs, b: b } => {
+                if nameText(st, a) = *from { return copyForall(st, a, gs, b); };
+                nn = copyNameId(st, a); Res { st: nnState, out: nnOk } = nn;
+                if nnOk is Option::None { return Res<Int> { st: nnState, out: nnOk }; };
+                s = nnState;
+                outGs = [];
+                for g in proofListIds(s, gs) {
+                    rg = renameBinder(s, g, from, to); Res { st: rgState, out: rgOk } = rg;
+                    if rgOk is Option::None { return Res<Int> { st: rgState, out: rgOk }; };
+                    s = rgState;
+                    outGs.push((rgOk as Option::Some).value);
+                };
+                rb = renameBinder(s, b, from, to); Res { st: rbState, out: rbOk } = rb;
+                if rbOk is Option::None { return Res<Int> { st: rbState, out: rbOk }; };
+                lst = proofsList(rbState, outGs); Res { st: lstState, out: lstOk } = lst;
+                if lstOk is Option::None { return Res<Int> { st: lstState, out: lstOk }; };
+                return proofNode(lstState, AstProof::Forall { n: (nnOk as Option::Some).value, gs: (lstOk as Option::Some).value, b: (rbOk as Option::Some).value });
+            },
+            AstProof::Implies { lhs: l, rhs: r } => {
+                rl = renameBinder(st, l, from, to); Res { st: rlState, out: rlOk } = rl;
+                if rlOk is Option::None { return Res<Int> { st: rlState, out: rlOk }; };
+                rr = renameBinder(rlState, r, from, to); Res { st: rrState, out: rrOk } = rr;
+                if rrOk is Option::None { return Res<Int> { st: rrState, out: rrOk }; };
+                return proofNode(rrState, AstProof::Implies { lhs: (rlOk as Option::Some).value, rhs: (rrOk as Option::Some).value });
+            },
+            AstProof::TupleIndex { target: t, index: idx } => {
+                rt = renameBinder(st, t, from, to); Res { st: rtState, out: rtOk } = rt;
+                if rtOk is Option::None { return Res<Int> { st: rtState, out: rtOk }; };
+                return proofNode(rtState, AstProof::TupleIndex { target: (rtOk as Option::Some).value, index: idx });
+            },
+        };
+    };
+    return failStr(st, "internal: not a proof");
+};
 fn substProof(st: St, id: Int, params: &List<String>, args: &List<Int>) -> Res<Int> ~ {
     n = nodeAt(st, id);
     if n is AstNode::Proof {
@@ -1494,19 +1608,45 @@ fn substProof(st: St, id: Int, params: &List<String>, args: &List<Int>) -> Res<I
                         keptArgs.push(get(args, k));
                     };
                 };
-                nn = copyNameId(st, a); Res { st: nnState, out: nnOk } = nn;
+                s = st;
+                binderName = clone(boundName);
+                guardIds = proofListIds(s, gs);
+                bodyId = b;
+                argNames = [];
+                for k in 0..size(&keptArgs) { argNames = proofNamesInto(s, get(&keptArgs, k), argNames); };
+                // An argument that names the binder would be captured by it, so the binder is renamed apart first.
+                if containsName(&argNames, &boundName) {
+                    avoid = argNames;
+                    for p in params { avoid.push(clone(p)); };
+                    for g in &guardIds { avoid = proofNamesInto(s, g, avoid); };
+                    avoid = proofNamesInto(s, b, avoid);
+                    binderName = freshProofBinder(&boundName, &avoid);
+                    renamedGs = [];
+                    for g in &guardIds {
+                        rg = renameBinder(s, g, &boundName, &binderName); Res { st: rgState, out: rgOk } = rg;
+                        if rgOk is Option::None { return Res<Int> { st: rgState, out: rgOk }; };
+                        s = rgState;
+                        renamedGs.push((rgOk as Option::Some).value);
+                    };
+                    rb = renameBinder(s, b, &boundName, &binderName); Res { st: rbState, out: rbOk } = rb;
+                    if rbOk is Option::None { return Res<Int> { st: rbState, out: rbOk }; };
+                    s = rbState;
+                    guardIds = renamedGs;
+                    bodyId = (rbOk as Option::Some).value;
+                };
+                nn = putName(s, &binderName); Res { st: nnState, out: nnOk } = nn;
                 if nnOk is Option::None { return Res<Int> { st: nnState, out: nnOk }; };
                 nnValue = (nnOk as Option::Some).value;
                 s = nnState;
                 outGs = [];
-                for g in proofListIds(s, gs) {
+                for g in guardIds {
                     sg = substProof(s, g, &keptParams, &keptArgs); Res { st: sgState, out: sgOk } = sg;
                     if sgOk is Option::None { return Res<Int> { st: sgState, out: sgOk }; };
                     sgValue = (sgOk as Option::Some).value;
                     s = sgState;
                     outGs.push(sgValue);
                 };
-                sb = substProof(s, b, &keptParams, &keptArgs); Res { st: sbState, out: sbOk } = sb;
+                sb = substProof(s, bodyId, &keptParams, &keptArgs); Res { st: sbState, out: sbOk } = sb;
                 if sbOk is Option::None { return Res<Int> { st: sbState, out: sbOk }; };
                 sbValue = (sbOk as Option::Some).value;
                 lst = proofsList(sbState, outGs); Res { st: lstState, out: lstOk } = lst;

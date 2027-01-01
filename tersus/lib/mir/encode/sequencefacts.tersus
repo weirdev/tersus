@@ -2,6 +2,7 @@ import std::core::types { Option };
 import std::set::set { HashSet };
 
 import data::ast::ast { AstBody, AstBuiltin, AstNode, AstRel, AstValue };
+import data::codec::codec { parseInt };
 import data::intrinsics::intrinsics { AstPrim, astPrimWord };
 import data::validator::validator { ValidatorBuiltin };
 
@@ -161,18 +162,26 @@ fn boundAt(base: &List<AstNode>, extra: &List<AstNode>, id: Int, index: &String)
     p = splitTermView(base, extra, id);
     return p is PackTerm::Bound && splitNameValue(base, extra, (p as PackTerm::Bound).n) = index;
 };
+// Callers rely on `false` to evaluate a term outside the binder's scope, so
+// any term shape this walk cannot see into counts as mentioning the index, and
+// so does an atom of its name, which the binder shadows.
 fn mentionsIndex(base: &List<AstNode>, extra: &List<AstNode>, id: Int, index: &String) -> Bool ~ {
-    if boundAt(base, extra, id, index) { return true; };
     p = splitTermView(base, extra, id);
-    if p is PackTerm::Call {
-        call = p as PackTerm::Call;
-        if mentionsIndex(base, extra, call.f, index) { return true; };
-        for argId in splitTermItems(base, extra, call.xs) { if mentionsIndex(base, extra, argId, index) { return true; }; };
+    match p {
+        PackTerm::Atom { n: n } => { return splitNameValue(base, extra, n) = index; },
+        PackTerm::Constant { v: v } => { return false; },
+        PackTerm::Bound { n: n } => { return splitNameValue(base, extra, n) = index; },
+        PackTerm::Old { n: n } => { return splitNameValue(base, extra, n) = index; },
+        PackTerm::Call { f: f, xs: xs } => {
+            if mentionsIndex(base, extra, f, index) { return true; };
+            for argId in splitTermItems(base, extra, xs) { if mentionsIndex(base, extra, argId, index) { return true; }; };
+            return false;
+        },
+        PackTerm::TupleIndex { target: target, index: field } => { return mentionsIndex(base, extra, target, index); },
+        PackTerm::Quantifier { n: n, gs: gs, b: b } => { return true; },
+        PackTerm::Implies { lhs: lhs, rhs: rhs } => { return true; },
+        PackTerm::Other => { return true; },
     };
-    if p is PackTerm::TupleIndex {
-        return mentionsIndex(base, extra, (p as PackTerm::TupleIndex).target, index);
-    };
-    return false;
 };
 fn addFreeNames(penv: &ProgramEnv, extra: &List<AstNode>, env: &SplitEnv, id: Int, found: List<String>) -> List<String> ~ {
     p = splitTermView(&penv.baseArena, extra, id);
@@ -203,6 +212,8 @@ fn indexedRead(penv: &ProgramEnv, env: &SplitEnv, extra: &List<AstNode>, id: Int
     if !read.primitive.eqStr("Get") || size(&read.args) != 2 { return bad; };
     sequence = get(&read.args, 0);
     at = get(&read.args, 1);
+    // The receiver is evaluated outside the binder, where the index may name an outer variable.
+    if mentionsIndex(base, extra, sequence, index) { return bad; };
     if boundAt(base, extra, at, index) { return IndexedRead { sequence: sequence, offset: -1 }; };
     sum = binaryProof(penv, env, extra, at, allowModelSliceGet, isGeneric);
     if !sum.primitive.eqStr("Plus") || size(&sum.args) != 2 { return bad; };
@@ -241,6 +252,30 @@ fn rangeBounds(penv: &ProgramEnv, env: &SplitEnv, extra: &List<AstNode>, guards:
     };
     if lo < 0 || hi < 0 { return bad; };
     return RangeBounds { ok: true, lo: lo, hi: hi, excluded: excluded, excl: excl };
+};
+
+fn literalIntValue(base: &List<AstNode>, extra: &List<AstNode>, id: Int) -> Option<Int> ~ {
+    term = splitTermView(base, extra, id);
+    if !(term is PackTerm::Constant) { return Option::None; };
+    val = (term as PackTerm::Constant).v;
+    if val < 0 || val >= size(base) + size(extra) { return Option::None; };
+    node = splitNodeRef(base, extra, val);
+    if !((*node) is AstNode::Value) || !(((*node) as AstNode::Value).value is AstValue::VInt) { return Option::None; };
+    text = splitNameValue(base, extra, (((*node) as AstNode::Value).value as AstValue::VInt).n);
+    return parseInt(&text).out;
+};
+
+// Where the excluded index lies in the range: 1 inside, 0 outside (so the guard
+// excludes nothing), -1 unknown. Splitting `lo..hi` around it is sound only
+// inside, and is decided here only for integer literals.
+fn excludedPlacement(base: &List<AstNode>, extra: &List<AstNode>, bounds: &RangeBounds) -> Int ~ {
+    lo = literalIntValue(base, extra, bounds.lo);
+    hi = literalIntValue(base, extra, bounds.hi);
+    excl = literalIntValue(base, extra, bounds.excl);
+    if lo is Option::None || hi is Option::None || excl is Option::None { return -1; };
+    e = (excl as Option::Some).value;
+    if (lo as Option::Some).value <= e && e < (hi as Option::Some).value { return 1; };
+    return 0;
 };
 
 struct SequenceFact { pub found: Bool, pub builtinOp: ValidatorBuiltin, pub sequence: Int, pub offset: Int, pub value: Int, pub lo: Int, pub hi: Int };
@@ -285,8 +320,13 @@ fn pairSequenceFact(penv: &ProgramEnv, env: &SplitEnv, extra: &List<AstNode>, gu
     };
     bounds = rangeBounds(penv, env, extra, guards, index, allowModelSliceGet, isGeneric);
     if !bounds.ok { return bad; };
-    if bounds.excl < 0 && bounds.excluded { return bad; };
-    return PairSequenceFact { found: true, first: first, second: second, offset: offset, lo: bounds.lo, hi: bounds.hi, excl: bounds.excl };
+    excl = -1;
+    if bounds.excluded {
+        placement = excludedPlacement(&penv.baseArena, extra, &bounds);
+        if placement < 0 { return bad; };
+        if placement = 1 { excl = bounds.excl; };
+    };
+    return PairSequenceFact { found: true, first: first, second: second, offset: offset, lo: bounds.lo, hi: bounds.hi, excl: excl };
 };
 
 struct LambdaSequenceFact { pub found: Bool, pub sequence: Int, pub offset: Int, pub expr: Int, pub lo: Int, pub hi: Int };
