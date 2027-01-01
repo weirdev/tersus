@@ -1,0 +1,141 @@
+import data::codec::codec { Type, typeNamedKey };
+import data::defs::defs { DefKind, LangItem, defBaseDef, defBaseLangItem };
+import data::intrinsics::intrinsics { MirIntrinsic };
+import data::meta::meta { FnKind, LocalKind };
+
+import mir::emit::types {
+    Ctx, ListOrigin, ListScopes, declIndex, emitFnSymbolIn, hasInt, localTypeOf, refTargetOf, sequenceElem
+};
+import mir::reader::reader { Function, RefStep, Rvalue, Statement, Terminator, typeDeclDefId };
+import mir::support::cfg { localSpan, operandLocal };
+import mir::support::support { escaped };
+
+// Only plain numeric storage: neither interior mutability nor another level of indirection.
+fn numericElement(t: &Type) -> Bool {
+    return t is Type::TInt || t is Type::TByte || t is Type::TWord || t is Type::TFloat;
+};
+
+fn listParameter(cx: &Ctx, t: &Type) -> Bool ~ {
+    if !(t is Type::TNamed) { return false; };
+    i = declIndex(cx, typeNamedKey(t));
+    if i < 0 || i >= size(&cx.types) { return false; };
+    item = defBaseLangItem(&cx.defs, typeDeclDefId(get(cx.types, i)));
+    if !(item is Option::Some) || (item as Option::Some).value != LangItem::ListLiteral { return false; };
+    elem = sequenceElem(cx, t);
+    return elem.ok && numericElement(&elem.ty);
+};
+
+fn eligibleListBody(cx: &Ctx, f: &Function) -> Bool ~ {
+    if f.meta.kind != FnKind::Fn || size(f.mutBorrowed) != 1 || size(f.borrowed) < 2 { return false; };
+    id = defBaseDef(&cx.defs, f.defId);
+    if id < 0 || id >= size(&cx.defs) { return false; };
+    def = &get(cx.defs, id);
+    if (*def).kind != DefKind::Fn || (*def).pkg.eqStr("std") { return false; };
+    for a in &(*def).attrs { if a.name.eqStr("$async") || a.name.eqStr("export") { return false; }; };
+    for a in f.meta.attrs { if a.name.eqStr("$async") || a.name.eqStr("export") { return false; }; };
+    for p in f.borrowed {
+        lt = localTypeOf(f, p);
+        if !hasInt(f.params, p) || !lt.ok || !listParameter(cx, &lt.ty) { return false; };
+    };
+    for d in f.locals {
+        if hasInt(f.borrowed, d.id) || numericElement(&d.ty) || d.ty is Type::TBool { continue; };
+        if hasInt(f.params, d.id) || d.id = 0 { return false; };
+        if d.ty is Type::TRef || d.ty is Type::TMutRef {
+            if !numericElement(refTargetOf(d.ty)) { return false; };
+        } else if !(d.ty is Type::TAddr && d.kind = LocalKind::Temp) { return false; };
+    };
+    return true;
+};
+
+fn originAt(origins: &List<ListOrigin>, local: Int) -> ListOrigin {
+    if local < 0 || local >= size(origins) { return ListOrigin::Unknown; };
+    return get(origins, local);
+};
+
+fn elementOrigin(f: &Function, origins: &List<ListOrigin>, rv: &Rvalue) -> ListOrigin ~ {
+    if rv is Rvalue::Borrow {
+        b = rv as Rvalue::Borrow;
+        if size(b.steps) = 1 && get(b.steps, 0) is RefStep::Index && hasInt(f.borrowed, b.root) {
+            if hasInt(f.mutBorrowed, b.root) { return ListOrigin::MutableElement; };
+            if !b.mutable { return ListOrigin::SharedElement; };
+        };
+    } else if rv is Rvalue::Use {
+        src = originAt(origins, operandLocal((rv as Rvalue::Use).o));
+        if src != ListOrigin::SharedBase { return src; };
+    } else if rv is Rvalue::ListOp {
+        op = rv as Rvalue::ListOp;
+        if op.op = MirIntrinsic::AddrGetRef && size(op.args) = 2
+            && originAt(origins, operandLocal(get(op.args, 0))) = ListOrigin::SharedBase {
+            return ListOrigin::SharedElement;
+        };
+    };
+    return ListOrigin::Unknown;
+};
+
+fn listScope(symbol: &String, role: &String) -> String ~ {
+    return "!{!{!\"".thenString(symbol).then(role).concatStr("\", !0}}");
+};
+
+// A borrowed List owns the whole block for the call. Reject header writes, escapes and
+// joins rather than carrying an alias claim across an unknown change of storage.
+fn listScopes(cx: &Ctx, f: &Function) -> Option<Box<ListScopes>> ~ {
+    if !eligibleListBody(cx, f) { return Option::None; };
+    span = localSpan(&f.locals);
+    let origins: List<ListOrigin> = List::withCapacity(span);
+    for i in 0..span { origins.push(ListOrigin::Unknown); };
+    sharedRead = false;
+    mutableAccess = false;
+    for block in f.blocks {
+        if block.term is Terminator::Call { return Option::None; };
+        for st in block.stmts {
+            if st is Statement::Source { continue; };
+            if st is Statement::AssignRef {
+                write = st as Statement::AssignRef;
+                if size(write.steps) != 0 || !(write.rv is Rvalue::Use)
+                    || originAt(&origins, write.local) != ListOrigin::MutableElement { return Option::None; };
+                mutableAccess = true;
+                continue;
+            };
+            if !(st is Statement::Assign) { return Option::None; };
+            a = st as Statement::Assign;
+            dst = a.local;
+            if dst < 0 || dst >= size(&origins) || hasInt(f.borrowed, dst) { return Option::None; };
+            lt = localTypeOf(f, dst);
+            if !lt.ok || get(&origins, dst) != ListOrigin::Unknown { return Option::None; };
+            if lt.ty is Type::TAddr {
+                // Inlined get: only the verified List layout's sole Addr field, never an arbitrary address.
+                if !(a.rv is Rvalue::ReadField) { return Option::None; };
+                root = operandLocal((a.rv as Rvalue::ReadField).o);
+                if !hasInt(f.borrowed, root) || hasInt(f.mutBorrowed, root) { return Option::None; };
+                origins.set(dst, ListOrigin::SharedBase);
+            } else if lt.ty is Type::TRef || lt.ty is Type::TMutRef {
+                src = elementOrigin(f, &origins, &a.rv);
+                if src = ListOrigin::Unknown { return Option::None; };
+                origins.set(dst, src);
+            } else if a.rv is Rvalue::Deref {
+                src = originAt(&origins, operandLocal((a.rv as Rvalue::Deref).o));
+                if src = ListOrigin::SharedElement { sharedRead = true; }
+                else if src = ListOrigin::MutableElement { mutableAccess = true; }
+                else { return Option::None; };
+            } else if a.rv is Rvalue::ListOp {
+                op = (a.rv as Rvalue::ListOp).op;
+                if op != MirIntrinsic::WrapAdd && op != MirIntrinsic::WrapSub && op != MirIntrinsic::WrapMul { return Option::None; };
+            } else if !(a.rv is Rvalue::Use || a.rv is Rvalue::BinaryOp || a.rv is Rvalue::ReadField) { return Option::None; };
+        };
+    };
+    if !sharedRead || !mutableAccess { return Option::None; };
+    // The escaped LLVM symbol includes the bootstrap unit prefix. Shared parameters may alias each other.
+    symbol = escaped(emitFnSymbolIn(cx, f));
+    return Option::Some { value: Box::new(ListScopes {
+        origins: origins,
+        shared: listScope(&symbol, String::fromStr(".shared")),
+        exclusive: listScope(&symbol, String::fromStr(".mut")),
+    }) };
+};
+
+fn scopedAccess(scopes: &ListScopes, local: Int, text: String) -> String ~ {
+    src = originAt(&scopes.origins, local);
+    if src = ListOrigin::SharedElement { return text.concatStr(", !alias.scope ").then(scopes.shared).concatStr(", !noalias ").then(scopes.exclusive); };
+    if src = ListOrigin::MutableElement { return text.concatStr(", !alias.scope ").then(scopes.exclusive).concatStr(", !noalias ").then(scopes.shared); };
+    return text;
+};
