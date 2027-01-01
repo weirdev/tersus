@@ -19,7 +19,13 @@ import data::ast::ast {
     AstValidation,
     AstValue
 };
-import data::codec::codec { catStrS, catSStr, catStrings };
+import data::codec::codec {
+    catStrS,
+    catSStr,
+    catStrings,
+    isRegionParamName,
+    isLifetimeParamName
+};
 import data::defs::defs { fnTraitKindRank };
 import data::intrinsics::intrinsics { AstPrim };
 
@@ -31,7 +37,12 @@ import elaborate::builtins {
     primBuiltinValue
 };
 import elaborate::calls { head, scopeIsDefine, scopeLookup };
-import elaborate::check { checkItem, fnSigOf, stmtOf };
+import elaborate::check {
+    checkItem,
+    fnSigOf,
+    stmtOf,
+    indexOfByte
+};
 import elaborate::common::common { NativeFn, TyKind };
 import elaborate::core { ctorInfo, ctorInfoRef, holdsGhost, isDroppable, unrefOf };
 import elaborate::expr {
@@ -55,7 +66,14 @@ import elaborate::out {
     emitVar,
     emitPrimCall,
     emitVarS,
-    emitNameS
+    emitNameS,
+    emitStmtNode,
+    emitValNode,
+    emitBoundsEnd,
+    emitAssocEnd,
+    emitBodyNode,
+    emitOptNameNode,
+    emitSignatureNode
 };
 import elaborate::records {
     childRefs,
@@ -68,6 +86,7 @@ import elaborate::records {
     signatureOf,
     varName
 };
+import elaborate::refs { fromsOfStr };
 import elaborate::state {
     wrapTyIn,
     addTyIn,
@@ -110,7 +129,13 @@ import elaborate::state {
     typeErrorStrS,
     typeErrorSStr,
     typeErrorCat,
-    notModelledStr
+    notModelledStr,
+    normalizeTyIn,
+    lParamIn,
+    mkBound,
+    catStr2S,
+    namedTyIn,
+    fnTyIn
 };
 import elaborate::templates { emitSignature, templateReference };
 import elaborate::traitimpls { emitImplSelfType };
@@ -127,7 +152,8 @@ import elaborate::traits {
     substTraitArgs,
     substWithPlan,
     traitFnNamed,
-    traitFnOf
+    traitFnOf,
+    isDropImplFn
 };
 
 struct ClosureCap { pub name: String, pub ty: Int, pub field: Int, pub updated: Bool, pub moved: Bool, pub isLinear: Bool };
@@ -166,6 +192,32 @@ fn isClosureExpr(st: &St, e: Int) -> Bool ~ {
     ex = exprOf(st, e);
     if !(ex is AstExpression::Val) { return false; };
     return isClosureValue(st, (ex as AstExpression::Val).v);
+};
+@noinline
+fn isDirectFnArgCandidate(st: &St, e: Int) -> Bool ~ {
+    ex = exprOf(st, e);
+    if !(ex is AstExpression::Var) { return false; };
+    fnName = nameText(&st.nodes, (ex as AstExpression::Var).n);
+    fnTyId = HashMap::lookup(&st.fns, &fnName, 0 - 1);
+    if fnTyId < 0 { return false; };
+    inScopeTy = scopeLookup(st, &fnName);
+    if inScopeTy >= 0 && !(size(&st.current.bytes) = 0 && inScopeTy = fnTyId) { return false; };
+    if HashMap::contains(&st.ctors, &fnName) || isDropImplFn(st, &fnName) { return false; };
+    if st.defState.localInvMethodRole.contains(&fnName) || st.defState.localInvObsOwner.contains(&fnName) { return false; };
+    if st.fnLtRequires.contains(&fnName) || st.fnTyRequires.contains(&fnName) { return true; };
+    ft = tyAt(st, resolve(st, fnTyId));
+    if ft.kind != TyKind::Forall { return false; };
+    if size(&ft.types) > 0 { return false; };
+    hasLt = false;
+    for sp in &ft.sizes {
+        if isLifetimeParamName(&sp) { hasLt = true; }
+        else if !isRegionParamName(&sp) { return false; };
+    };
+    return hasLt;
+};
+@noinline
+fn isClosureOrDirectFnArg(st: &St, e: Int) -> Bool ~ {
+    return isClosureExpr(st, e) || isDirectFnArgCandidate(st, e);
 };
 fn closureValueOf(st: &St, e: Int) -> Int ~ {
     ex = exprOf(st, e);
@@ -627,6 +679,7 @@ fn boxedTemplateThunk(st: St, thunk: &String, captureTy: Int, wantedFn: Int, mod
         else { typeArgs.push(a); };
     };
     tmRefB = st.templates.valueRefAt(tmIdxB);
+    if size(&(*tmRefB).quantBounds) > 0 { st.ok = false; return st; };
     if size(&sizeArgs) != size(&(*tmRefB).sizes) || size(&typeArgs) != size(&(*tmRefB).types) { st.ok = false; return st; };
     signature = tyAt(&st, wantedFn);
     nSig = size(&signature.args);
@@ -657,7 +710,7 @@ fn boxedTemplateThunk(st: St, thunk: &String, captureTy: Int, wantedFn: Int, mod
     names0 = takeNames(&mut st);
     if size(&names0) = 0 { st.ok = false; return st; };
     instName = clone(get(&names0, 0));
-    st = fnTy(st, substPtys, substRty);
+    dInV = fnTyIn(&mut st, substPtys, substRty);
     st.ok = true; stu31 = [instName]; st.names = stu31;
     return st;
 };
@@ -711,6 +764,22 @@ fn closureStructValue(st: St, structName: &String, structTy: Int, structArgs: &L
 };
 
 // The impl of a minted Fn trait for a closure struct, its call delegating to the closure's body function
+fn mapParamNamesByPos(srcParams: &List<String>, dstParams: &List<String>, names: &List<String>) -> List<String> ~ {
+    out = [];
+    for nm in names {
+        dotAt = indexOfByte(&nm, 46);
+        nLen = size(&nm.bytes);
+        root = if dotAt >= 0 && dotAt <= nLen { nm.slice(0, dotAt) } else { clone(nm) };
+        at = indexIn(srcParams, &root);
+        if at >= 0 && at < size(dstParams) {
+            mapped = clone(get(dstParams, at));
+            if dotAt >= 0 && dotAt <= nLen { out.push(catStrings(mapped, nm.slice(dotAt, nLen))); }
+            else { out.push(mapped); };
+        } else { out.push(clone(nm)); };
+    };
+    return out;
+};
+
 fn makeClosureImpl(st: St, structName: &String, b: &BoundInfo, givenArgs: &List<Int>, reason: &String) -> St ~ {
     if st.impls.contains(StrPair { a: b.n.asStr(), b: structName.asStr() }) { st.ok = true; return st; };
     bodyName = catSStr(structName, "$body");
@@ -754,10 +823,13 @@ fn makeClosureImpl(st: St, structName: &String, b: &BoundInfo, givenArgs: &List<
     };
     if boundRank = 3 && closureRank < 3 {
         if HashSet::contains(&st.linearTypes, structName) {
-            return typeErrorStr(st, "a linear closure must declare self and cannot be adapted to a consuming callable");
+            st = typeErrorStr(st, "a linear closure must declare self and cannot be adapted to a consuming callable");
+            return st;
         };
-        if indexInStr(&bodyFs.froms, "self") >= 0 {
-            return typeErrorStr(st, "a closure returning a reference from self cannot be adapted to a consuming callable");
+        bodyFromsChk = fromsOfStr(&st, bodyName.asStr());
+        if indexInStr(&bodyFs.froms, "self") >= 0 || indexInStr(&bodyFromsChk.froms, "self") >= 0 {
+            st = typeErrorStr(st, "a closure that returns a reference from self cannot be adapted to a consuming callable");
+            return st;
         };
     };
     traitArgs = clone(givenArgs);
@@ -789,7 +861,8 @@ fn makeClosureImpl(st: St, structName: &String, b: &BoundInfo, givenArgs: &List<
     };
     dP4v53 = zonk(&mut st, nth(&bodyFs.ptys, 0));
     structTy = unrefOf(&st, st.ty);
-    wrapperParams = clone(callFs.params);
+    // Use bodyFs.params so rec.ins/rec.outs (written in the closure's parameter names) match fnParams positionally.
+    wrapperParams = clone(bodyFs.params);
     wrapperPtys = [];
     i = 0;
     closPlan = buildTraitSubstPlan(&st, &traitParams, &traitArgs);
@@ -799,7 +872,10 @@ fn makeClosureImpl(st: St, structName: &String, b: &BoundInfo, givenArgs: &List<
         i = i + 1;
     };
     st = substWithPlan(st, structTy, &closPlan, callFs.rty);
-    wrapperFs = FnSig { params: wrapperParams, ptys: clone(wrapperPtys), rty: st.ty, sizes: [], types: [], writes: [], froms: [] };
+    wWrites = mapParamNamesByPos(&callFs.params, &wrapperParams, &callFs.writes);
+    wFroms = mapParamNamesByPos(&callFs.params, &wrapperParams, &callFs.froms);
+    if size(&wFroms) = 0 && size(&bodyFs.froms) > 0 { wFroms = clone(bodyFs.froms); };
+    wrapperFs = FnSig { params: clone(wrapperParams), ptys: clone(wrapperPtys), rty: st.ty, sizes: clone(callFs.sizes), types: clone(callFs.types), writes: wWrites, froms: wFroms };
     // the receiver the body takes, from the one the trait gives
     bodyKind = kindOf(&st, nth(&bodyFs.ptys, 0));
     implKind = kindOf(&st, nth(&wrapperPtys, 0));
@@ -833,8 +909,8 @@ fn makeClosureImpl(st: St, structName: &String, b: &BoundInfo, givenArgs: &List<
     };
     callArgs = [recvNode];
     i = 1;
-    while i < size(callFs.params) [{ affirm i >= 1; }] shrinks size(callFs.params) - i {
-        dP4v61 = emitVar(&mut st, clone(get(callFs.params, i)));
+    while i < size(&wrapperParams) [{ affirm i >= 1; }] shrinks size(&wrapperParams) - i {
+        dP4v61 = emitVar(&mut st, clone(get(&wrapperParams, i)));
         argNode = st.nid;
         if i < size(callFs.ptys) && kindOf(&st, get(callFs.ptys, i)) = TyKind::MutRef {
             oneArg = [argNode];
@@ -846,33 +922,33 @@ fn makeClosureImpl(st: St, structName: &String, b: &BoundInfo, givenArgs: &List<
     };
     dP4v63 = emitVar(&mut st, clone(bodyName));
     pr4a64 = st.nid; dP4v65 = emitCall(&mut st, pr4a64, &callArgs);
-    ndEm9 = AstNode::Statement { value: AstStatement::Return { e: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
+    vEmStmt = AstStatement::Return { e: st.nid }; dEm9 = emitStmtNode(&mut st, vEmStmt);
     bodyStmts = [st.nid];
     dP4v66 = emitStatements(&mut st, &bodyStmts);
     bodyNode = st.nid;
     st = emitSignature(st, &wrapperFs);
     sigNode = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Body { value: AstBody::NativeFunct { sig: sigNode, term: rec.term, stmts: bodyNode } });
+    dEm9 = emitBodyNode(&mut st, AstBody::NativeFunct { sig: sigNode, term: rec.term, stmts: bodyNode });
     fnBody = st.nid;
     dP4v67 = emitNames(&mut st, &wrapperFs.params);
     fnParams = st.nid;
     noProofs = [];
     dP4v68 = emitProofs(&mut st, &noProofs);
     fnExports = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Value { value: AstValue::VFunct { ps: fnParams, ins: rec.ins, outs: rec.outs, body: fnBody, exports: fnExports } });
+    dEm9 = emitValNode(&mut st, AstValue::VFunct { ps: fnParams, ins: rec.ins, outs: rec.outs, body: fnBody, exports: fnExports });
     fnValue = st.nid;
     dP4v69 = emitVal(&mut st, fnValue);
     fnExpr = st.nid;
     dP4v70 = emitName(&mut st, implFunctionNameStr(structName, &b.n, "call"));
     fnNameNode = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::Assign { n: fnNameNode, e: fnExpr } });
+    dEm9 = emitStmtNode(&mut st, AstStatement::Assign { n: fnNameNode, e: fnExpr });
     fnStmt = st.nid;
     implFns = [fnStmt];
     dP4v71 = emitStatements(&mut st, &implFns);
     implFnsNode = st.nid;
     dP4v72 = emitName(&mut st, clone(b.n));
     traitNameNode = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::OptName { value: AstOptName::SomeName { n: traitNameNode } });
+    dEm9 = emitOptNameNode(&mut st, AstOptName::SomeName { n: traitNameNode });
     traitNode = st.nid;
     st = emitTraitArgs(st, &traitArgs);
     implArgsNode = st.nid;
@@ -880,8 +956,8 @@ fn makeClosureImpl(st: St, structName: &String, b: &BoundInfo, givenArgs: &List<
     implName = st.nid;
     dP4v74 = emitImplSelfType(&mut st, structTy, &traitArgs);
     implTy = st.nid;
-    dEm9 = emitIn(&mut st, AstNode::Bounds { value: AstBounds::End });
-    ndEm9 = AstNode::Statement { value: AstStatement::ImplDef { traitName: traitNode, args: implArgsNode, n: implName, ty: implTy, bs: st.nid, xs: implFnsNode } }; dEm9 = emitIn(&mut st, ndEm9);
+    dEm9 = emitBoundsEnd(&mut st);
+    vEmStmt = AstStatement::ImplDef { traitName: traitNode, args: implArgsNode, n: implName, ty: implTy, bs: st.nid, xs: implFnsNode }; dEm9 = emitStmtNode(&mut st, vEmStmt);
     implStmt = st.nid;
     st = closureAbsorb(st, implStmt);
     if st.status != 0 { return st; };
@@ -1076,6 +1152,16 @@ fn emitClosureStructDecl(
     };
     return st;
 };
+// A lifetime name for a slot of a closure body that neither list has taken
+fn freshClosureLtSlot(taken: &List<String>, alsoTaken: &List<String>, start: Int) -> String ~ {
+    k = start;
+    cand = catStrS("'l$", intText(k));
+    while indexIn(taken, &cand) >= 0 || indexIn(alsoTaken, &cand) >= 0 [{}] ~ {
+        k = k +| 1;
+        cand = catStrS("'l$", intText(k));
+    };
+    return cand;
+};
 fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: &List<Int>, expected: Int) -> St ~ {
     if st.trialLent { st.status = 0 - 2; return st; };
     rec = nativeFn(&st.nodes, v);
@@ -1159,7 +1245,7 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
             i = i + 1;
         };
     };
-    fs = FnSig { params: clone(fs0.params), ptys: clone(ptys), rty: rty, sizes: [], types: [], writes: [], froms: [] };
+    fs = FnSig { params: clone(fs0.params), ptys: clone(ptys), rty: rty, sizes: if hasBound { clone(callFs.sizes) } else { [] }, types: [], writes: clone(fs0.writes), froms: clone(fs0.froms) };
     // captures: the free variables of the body that are locals or parameters of the enclosing function
     bodyRoots = listItems(&st.nodes, rec.stmts);
     insRoots = listItems(&st.nodes, rec.ins);
@@ -1247,7 +1333,7 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
         if boundRank < rank {
             want = fnTraitDisplay(&st, &b.n);
             if boundRank = 0 && size(caps) > 0 {
-                rankErr = catStrings(catStrS("this closure captures ", firstText(&capNames)), catStrS(", so it cannot be given where non-capturing ", catSStr(want, " is wanted")));
+                rankErr = catStr2S("this closure captures ", firstText(&capNames), catStrS(", so it cannot be given where non-capturing ", catSStr(want, " is wanted")));
             } else {
                 ckw = closureKindWord(rank);
                 rankErr = if size(reason.bytes) > 0 {
@@ -1299,7 +1385,7 @@ fn synthesizeClosure(st: St, v: Int, hasBound: Bool, b: BoundInfo, traitArgTys: 
     st = emitClosureStructDecl(st, &structName, structTy, &genericParams, &caps, &invIds, anyLinear);
     if st.status != 0 { return st; };
     st.outs = outerOuts; st.te = outerTe; st.tes = outerTes; st.current = outerCurrent; st.names = outerNames;
-    return emitClosureBodyAndValue(st, &rec, &fs, &ptys, rty, rtyFromBody, &structName, structTy, &structArgs, &genericParams, &caps, &bodyRoots, &restIns, &outsRoots, rank, expected, hasBound);
+    return emitClosureBodyAndValue(st, &rec, &fs, &ptys, rty, rtyFromBody, &structName, structTy, &structArgs, &genericParams, &caps, &bodyRoots, &restIns, &outsRoots, rank, expected, hasBound, &callFs);
 };
 fn emitClosureBodyAndValue(
     st: St,
@@ -1318,7 +1404,8 @@ fn emitClosureBodyAndValue(
     outsRoots: &List<Int>,
     rank: Int,
     expected: Int,
-    hasBound: Bool
+    hasBound: Bool,
+    callFs: &FnSig
 ) -> St ~ {
     // the body function: self and the closure's parameters, the captures as fields of self
     if rank <= 1 { dW1 = wrapTyIn(&mut st, TyKind::Ref, structTy); } else if rank = 2 { dW2 = wrapTyIn(&mut st, TyKind::MutRef, structTy); } else { st = withTy(st, structTy); };
@@ -1330,7 +1417,36 @@ fn emitClosureBodyAndValue(
     sizeParams = [];
     typeParams = [];
     for p in genericParams { if indexIn(&st.sizeScope, p) >= 0 { sizeParams.push(clone(p)); } else { typeParams.push(clone(p)); }; };
-    bodyFs = FnSig { params: bodyParams, ptys: bodyPtys, rty: rty, sizes: sizeParams, types: typeParams, writes: [], froms: [] };
+    if hasBound {
+        let freshFromLts: List<String> = [];
+        let freshToLts: List<Int> = [];
+        let freshNoTyNames: List<String> = [];
+        let freshNoTyIds: List<Int> = [];
+        for cs in &callFs.sizes {
+            if isLifetimeParamName(&cs) && indexIn(&sizeParams, &cs) >= 0 {
+                candLt = freshClosureLtSlot(&sizeParams, &callFs.sizes, size(&sizeParams));
+                freshFromLts.push(clone(cs));
+                freshToLts.push(lParamIn(&mut st, clone(candLt)));
+                sizeParams.push(candLt);
+            } else if indexIn(&sizeParams, &cs) < 0 {
+                sizeParams.push(clone(cs));
+            };
+        };
+        if size(&freshFromLts) > 0 {
+            let newBodyPtys: List<Int> = [receiverTy];
+            for ptFr in ptys {
+                newBodyPtys.push(substituteIn(&mut st, ptFr, &freshFromLts, &freshToLts, &freshNoTyNames, &freshNoTyIds));
+            };
+            bodyPtys = newBodyPtys;
+            rty = substituteIn(&mut st, rty, &freshFromLts, &freshToLts, &freshNoTyNames, &freshNoTyIds);
+        };
+        for ct in &callFs.types {
+            if indexIn(&typeParams, &ct) < 0 { typeParams.push(clone(ct)); };
+        };
+    };
+    bodyWrites = if size(&fs.writes) > 0 { clone(fs.writes) } else if hasBound && size(&callFs.writes) > 0 { mapParamNamesByPos(&callFs.params, &bodyParams, &callFs.writes) } else { [] };
+    bodyFroms = if size(&fs.froms) > 0 { clone(fs.froms) } else if hasBound && size(&callFs.froms) > 0 { mapParamNamesByPos(&callFs.params, &bodyParams, &callFs.froms) } else { [] };
+    bodyFs = FnSig { params: bodyParams, ptys: bodyPtys, rty: rty, sizes: sizeParams, types: typeParams, writes: bodyWrites, froms: bodyFroms };
     rewriteRoots = clone(bodyRoots);
     for r in restIns { rewriteRoots.push(r); };
     for r in outsRoots { rewriteRoots.push(r); };
@@ -1464,7 +1580,7 @@ fn synthesizeClosureArgs(st: St, tm: &Template, sizeVars: &List<Int>, typeVars: 
             dP4v121 = zonk(&mut st, nth(&pts, i));
             pt = st.ty;
             inner = unrefOf(&st, pt);
-            found = BoundInfo { p: String::new(), n: String::new(), ts: [], fnKind: Option::None };
+            found = mkBound(String::new(), String::new(), [], Option::None);
             hasB = false;
             if i < size(tm.ptys) {
                 tmInner = unrefOf(&st, nth(&tm.ptys, i));

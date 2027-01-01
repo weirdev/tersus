@@ -56,6 +56,7 @@ import elaborate::out {
     emitVar,
     emitPrimCall
 };
+import elaborate::quantproof { QuantOutcome, proveQuantBoundWith, quantOutcomeErr };
 import elaborate::records {
     listIsEmpty,
     codecTypeAt,
@@ -164,9 +165,15 @@ import elaborate::state {
     typeErrorSStr,
     typeErrorCat,
     notModelledStr,
-    rParamS
+    rParamS,
+    QuantBoundInfo,
+    genericSubstKeys,
+    setImplQuantBounds,
+    takeQuantBoundsOut,
+    paramTyIn
 };
 import elaborate::templates { findProjTyByKey, mentionsTypeOrSizeParameter };
+import elaborate::traitimplassoc { restoreDefEnvSnap, saveDefEnvSnap };
 import elaborate::traitresolve { checkConstEqs, displayImplOwner, traitArgumentsMatching };
 import elaborate::traits {
     TraitSubstPlan,
@@ -193,7 +200,15 @@ import elaborate::traits {
     substWithPlan,
     traitSpecOf,
     whereNodeHasOutlives,
-    wherePredsOf
+    wherePredsOf,
+    collectFreeLtsInList,
+    expandImpliedQuantBound,
+    quantSubjKey,
+    substQuantWithPlan,
+    substSuperQuant,
+    wherePredsWithQuantOf,
+    pairKey,
+    recordImplSpec
 };
 
 // The check of `impl Clone for T { };` and `impl Copy for T { };` (checkMarkerImpl)
@@ -1516,7 +1531,7 @@ fn verifyTraitMatch(st: St, trName: String, subjTy: Int, wantArgs: &List<Int>, e
     st.ok = ok;
     return st;
 };
-fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &String, selfType: Int, bounds: &List<BoundInfo>, projEqs: &List<ProjEq>) -> St ~ {
+fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &String, selfType: Int, bounds: &List<BoundInfo>, projEqs: &List<ProjEq>, quantBounds: &List<QuantBoundInfo>) -> St ~ {
     tsIdxV = st.traitSupers.lookupIndex(tname);
     hasSupersV = tsIdxV >= 0 && size(st.traitSupers.valueRefAt(tsIdxV)) > 0;
     whNode = HashMap::lookup(&st.traitWhere, tname, 0 - 1);
@@ -1526,7 +1541,7 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
     if !hasSupersV && whNode < 0 && !hasNormTParams { return st; };
     supers = if tsIdxV >= 0 { clone(*st.traitSupers.valueRefAt(tsIdxV)) } else { [] };
     visPlan = buildTraitSubstPlan(&st, &tparams, traitArgs);
-    hasBoundsV = size(bounds) > 0;
+    hasBoundsV = size(bounds) > 0 || size(quantBounds) > 0;
     savedImpls = if hasBoundsV { clone(st.impls) } else { HashSet::new() };
     savedImplArgs = if hasBoundsV { clone(st.implArgs) } else { HashMap::new() };
     savedImplSpecs = if hasBoundsV { clone(st.implSpecs) } else { HashMap::new() };
@@ -1545,19 +1560,52 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
     savedEqScopeId = st.eqScopeId;
     savedScopedCtors = if hasBoundsV { cloneScopedCtors(&st.scopedCtors) } else { HashMap::new() };
     savedScopedInsts = if hasBoundsV { cloneScopedInsts(&st.scopedInsts) } else { HashSet::new() };
+    savedAQ = if hasBoundsV { clone(st.defState.activeQuantBounds) } else { [] };
     if hasBoundsV {
-        nextEq = if size(projEqs) > 0 || size(&st.constEqs) > 0 { st.eqScopeId +| 1 } else { st.eqScopeId };
+        nextEq = if size(projEqs) > 0 || size(&st.constEqs) > 0 || size(quantBounds) > 0 { st.eqScopeId +| 1 } else { st.eqScopeId };
         st.defChecking = true; stu82 = clone(bounds); st.activeBounds = stu82; stu83 = clone(projEqs); st.projEqs = stu83; st.eqScopeId = nextEq;
+        st.defState.activeQuantBounds = [];
         st = expandBoundsAndImpliedEqs(st, bounds, false);
+        let visQ: HashSet<String> = HashSet::new();
+        for qb in quantBounds {
+            if st.status = 0 { st = expandImpliedQuantBound(st, qb, &mut visQ, 16); };
+        };
+        if st.status != 0 {
+            st.defState.boundCalls = savedBoundCalls;
+            st.impls = savedImpls; st.implArgs = savedImplArgs; st.implSpecs = savedImplSpecs; st.assoc = savedAssoc; st.fns = savedFns; st.boundStubs = savedBoundStubs; st.boundStubSigs = savedBoundStubSigs; st.refResultNames = savedRefNames; st.refResultParams = savedRefParams; st.refResultFroms = savedRefFroms; st.defChecking = savedDefChecking; st.activeBounds = savedActiveBounds; st.projEqs = savedProjEqs; st.constEqs = savedConstEqs; st.eqScopeId = savedEqScopeId; st.scopedCtors = savedScopedCtors; st.scopedInsts = savedScopedInsts;
+            st.defState.activeQuantBounds = savedAQ;
+            return st;
+        };
     };
+    let noSNv: List<String> = [];
+    let visTNs: List<String> = [];
+    let visSNs: List<String> = [];
+    let visRNs: List<String> = [];
+    let visLNs: List<String> = [];
+    (visTNs, visSNs, visRNs, visLNs) = collectParamNamesInTy(&st, selfType, visTNs, visSNs, visRNs, visLNs);
+    for taV0 in traitArgs {
+        (visTNs, visSNs, visRNs, visLNs) = collectParamNamesInTy(&st, taV0, visTNs, visSNs, visRNs, visLNs);
+    };
+    savedVisTS = clone(st.typeScope);
+    savedVisLS = clone(st.lifetimeScope);
+    let visParamTys: List<Int> = [];
+    for vtn in &visTNs {
+        if indexIn(&st.typeScope, vtn) < 0 { st.typeScope.push(clone(vtn)); };
+        dAt9 = paramTyIn(&mut st, clone(vtn));
+        visParamTys.push(st.ty);
+    };
+    for vln in &visLNs { if indexIn(&st.lifetimeScope, vln) < 0 { st.lifetimeScope.push(clone(vln)); }; };
+    visAvoidLts = collectFreeLtsInList(&st, selfType, traitArgs);
+    (visQK, visQV) = genericSubstKeys(&st, &visTNs, &visParamTys);
     errMsg = String::new();
     for sup in &supers {
-        if size(&errMsg.bytes) = 0 {
-            if size(&sup.lts) > 0 {
-                errMsg = cat3S(catStrS("impl ", tname), " for ", catSStr(typeName, ": higher-ranked lifetime supertraits are not yet supported"));
+        if size(&errMsg.bytes) = 0 && size(&sup.lts) > 0 {
+            (st, qSup) = substSuperQuant(st, selfType, typeName, &visPlan, sup, &noSNv, &visAvoidLts);
+            voS = proveQuantBoundWith(&mut st, &qSup, &visQK, &visQV);
+            if !(voS is QuantOutcome::Proved) {
+                errMsg = implSuperErr(tname, typeName, quantOutcomeErr(&voS));
             };
-        };
-        if size(&errMsg.bytes) = 0 {
+        } else if size(&errMsg.bytes) = 0 {
             st = argListOf(st, sup.argsNode);
             rawSupArgs = takeTeTypes(&mut st);
             wantArgs = [];
@@ -1686,24 +1734,45 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
         let wConstEqs: List<ConstEq> = [];
         if whNode >= 0 {
             outerWAB = clone(st.activeBounds);
+            savedWhLS = clone(st.lifetimeScope);
             trWAB = clone(outerWAB);
             trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(tname), ts: clone(traitArgs), fnKind: fnTraitKindOf(&st, tname) });
             for sup in &supers {
-                st = argListOf(st, sup.argsNode);
-                sAs = [];
-                for sa in takeTeTypes(&mut st) {
-                    st = substWithPlan(st, selfType, &visPlan, sa);
-                    sAs.push(st.ty);
+                if size(&sup.lts) = 0 {
+                    st = argListOf(st, sup.argsNode);
+                    sAs = [];
+                    for sa in takeTeTypes(&mut st) {
+                        st = substWithPlan(st, selfType, &visPlan, sa);
+                        sAs.push(st.ty);
+                    };
+                    trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(sup.name), ts: sAs, fnKind: fnTraitKindOf(&st, &sup.name) });
                 };
-                trWAB.push(BoundInfo { p: String::fromStr("Self"), n: clone(sup.name), ts: sAs, fnKind: fnTraitKindOf(&st, &sup.name) });
             };
             st.activeBounds = trWAB;
-            st = wherePredsOf(st, whNode);
+            st.lifetimeScope = [];
+            st = wherePredsWithQuantOf(st, whNode);
             st.activeBounds = outerWAB;
+            st.lifetimeScope = savedWhLS;
             if !takeErrMsg(&mut st, &mut errMsg) {
                 rawWBounds = takeBoundsOut(&mut st);
                 wEqs = takeProjEqsOut(&mut st);
                 wConstEqs = takeConstEqsOut(&mut st);
+                wQuantV = takeQuantBoundsOut(&mut st);
+                for wqb in &wQuantV {
+                    if size(&errMsg.bytes) = 0 {
+                        st = resolveWhereSubjTy(st, &wqb.p, &tparams, traitArgs, selfType);
+                        qSubjV = st.ty;
+                        if st.hasProjections { st = normalizeTy(st, qSubjV); if !takeErrMsg(&mut st, &mut errMsg) { qSubjV = st.ty; }; };
+                        if size(&errMsg.bytes) = 0 {
+                            (st, effWLtsV, qTsV, qPesV) = substQuantWithPlan(st, selfType, &visPlan, &wqb.lts, &wqb.ts, &wqb.projEqs, &visAvoidLts);
+                            qW = QuantBoundInfo { lts: effWLtsV, p: quantSubjKey(&st, qSubjV), subjTy: qSubjV, n: clone(wqb.n), ts: qTsV, projEqs: qPesV, fnKind: wqb.fnKind };
+                            voW = proveQuantBoundWith(&mut st, &qW, &visQK, &visQV);
+                            if !(voW is QuantOutcome::Proved) {
+                                errMsg = implSuperErr(tname, typeName, quantOutcomeErr(&voW));
+                            };
+                        };
+                    };
+                };
             };
         };
         if size(&errMsg.bytes) = 0 {
@@ -1785,9 +1854,12 @@ fn verifyImplSupers(st: St, tname: &String, traitArgs: &List<Int>, typeName: &St
             };
         };
     };
+    st.typeScope = savedVisTS;
+    st.lifetimeScope = savedVisLS;
     if hasBoundsV {
         st.defState.boundCalls = savedBoundCalls;
         st.impls = savedImpls; st.implArgs = savedImplArgs; st.implSpecs = savedImplSpecs; st.assoc = savedAssoc; st.fns = savedFns; st.boundStubs = savedBoundStubs; st.boundStubSigs = savedBoundStubSigs; st.refResultNames = savedRefNames; st.refResultParams = savedRefParams; st.refResultFroms = savedRefFroms; st.defChecking = savedDefChecking; st.activeBounds = savedActiveBounds; st.projEqs = savedProjEqs; st.constEqs = savedConstEqs; st.eqScopeId = savedEqScopeId; st.scopedCtors = savedScopedCtors; st.scopedInsts = savedScopedInsts;
+        st.defState.activeQuantBounds = savedAQ;
     };
     if size(&errMsg.bytes) > 0 { return typeError(st, errMsg); };
     return st;
@@ -1860,4 +1932,18 @@ fn boundsListNode(st: St, parts: List<List<Int>>) -> St ~ {
         ndEm9 = AstNode::Bounds { value: AstBounds::Cons { head: get(ids, i), tail: st.nid } }; dEm9 = emitIn(&mut st, ndEm9);
     };
     return st;
+};
+
+// An impl with bounds of a trait recorded and checked against the trait, with the functions that make those checks
+@noinline
+fn saveImplFields(st: St, tname: &String, traitSpec: &String, typeName: &String, selfInput: Int, selfType: Int, traitArgs: &List<Int>, tyNode: Int, argsNode: Int, bounds: &List<BoundInfo>, boundsNode: Int, projEqs: &List<ProjEq>, quantBounds: &List<QuantBoundInfo>) -> St ~ {
+    key = pairKey(traitSpec, typeName);
+    st.impls.insertBorrowed(&key);
+    st.implArgs.insert(clone(key), ImplArgs { ty: selfInput, selfTy: selfType, args: clone(*traitArgs), tyNode: tyNode, argsNode: argsNode });
+    if size(bounds) > 0 { st.implBounds.insert(clone(key), clone(*bounds)); };
+    st.implBoundsNodes.insert(clone(key), boundsNode);
+    if size(projEqs) > 0 { st.implProjEqs.insert(clone(key), clone(*projEqs)); };
+    if size(&st.constEqs) > 0 { st.defState.implConstEqs.insert(clone(key), clone(st.constEqs)); };
+    if size(quantBounds) > 0 { dIq = setImplQuantBounds(&mut st, clone(key), clone(*quantBounds)); };
+    return recordImplSpec(st, tname, traitSpec, typeName);
 };

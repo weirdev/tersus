@@ -31,6 +31,7 @@ import elaborate::closures { synthesizeClosureArgs };
 import elaborate::common::common { TyKind };
 import elaborate::core { hasFunction, holdsGhost, isDroppable, tupleType, unrefOf };
 import elaborate::dyn { tyMayHoldMutDyn };
+import elaborate::expplace { resolveDeferredNonClosures };
 import elaborate::expr {
     inferExpr,
     isAllowedInLocalOpen,
@@ -51,13 +52,15 @@ import elaborate::out {
     emitVar,
     emitPrimCall
 };
+import elaborate::quantproof { inferQuantBounds, inferQuantCallEqs };
 import elaborate::records { isVar, namesText, signatureOf, varName };
 import elaborate::refs {
     checkDynMutWrites,
     checkCallWrites,
     copyExpressionOrigins,
     putRefResult,
-    refResultIndex
+    refResultIndex,
+    putRefResultIn
 };
 import elaborate::state {
     simpleTyIn,
@@ -134,7 +137,10 @@ import elaborate::state {
     typeErrorSStr,
     typeErrorCat,
     failStr,
-    expectStr
+    expectStr,
+    settleLifetimeProjs,
+    catStr2S,
+    fnTyIn
 };
 import elaborate::traitresolve {
     checkBound,
@@ -422,7 +428,7 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
         if packAt < 0 || packAt >= size(tm.params) || packAt >= size(tm.ptys) { return typeError(st, cat3S(name, " has no pack: ", catSStr(st.pack, " is forwarded only to the pack parameter of a variadic function"))); };
         before = size(tm.params) -| realSizeCount(&tm.sizes) -| 1;
         if forwardAt < before {
-            return typeError(st, catStrings(cat3S(catStrings(catSStr(name, " takes "), intText(before)), " arguments before its pack, and ", catSStr(st.pack, " comes after ")), catSStr(intText(forwardAt), ": a forwarded pack fills only the pack")));
+            return typeError(st, catStrings(cat3S(cat3S(name, " takes ", intText(before)), " arguments before its pack, and ", catSStr(st.pack, " comes after ")), catSStr(intText(forwardAt), ": a forwarded pack fills only the pack")));
         };
         calleePackParam = clone(get(tm.params, packAt));
         calleeLent = kindOf(&st, get(tm.ptys, packAt)) = TyKind::Ref;
@@ -435,7 +441,7 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
     if packAt >= 0 {
         fixed = size(tm.params) -| realSizeCount(&tm.sizes) -| 1;
         if size(inferred) < fixed {
-            return typeError3S(st, catStrings(catSStr(name, " takes at least "), intText(fixed)), " arguments, got ", intText(size(inferred)));
+            return typeError3S(st, cat3S(name, " takes at least ", intText(fixed)), " arguments, got ", intText(size(inferred)));
         };
         PackedTemplate { st: packedSt, tm: packedTm } = packTemplate(st, &tm, packAt, size(inferred) -| fixed, forwardAt >= 0);
         if packedSt.status != 0 { return packedSt; };
@@ -443,7 +449,7 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
         tm = packedTm;
     };
     st.packCallOffset = packAt;
-    st = fnTy(st, clone(tm.ptys), tm.rty);
+    dInV = fnTyIn(&mut st, clone(tm.ptys), tm.rty);
     st = instantiateGenerics(st, &tm.sizes, &tm.types, st.ty);
     instantiated = st.ty;
     vars = takeTeTypes(&mut st);
@@ -482,6 +488,10 @@ fn templateCallSeeded(st: St, name: String, tm0: Template, inferred: &List<TE>, 
         return typeError3S(st, catStrings(catSStr(name, " takes "), intText(size(pts) -| nRealTmSz)), " arguments, got ", intText(size(inferred)));
     };
     st = wrapFnArgs(st, &tm, &pts, inferred);
+    if st.status != 0 { return st; };
+    givenArgs = takeTes(&mut st);
+    // Any deferred direct-fn argument that was not adapted to an Fn$ bound must still undergo normal inference.
+    st = resolveDeferredNonClosures(st, &givenArgs);
     if st.status != 0 { return st; };
     givenArgs = takeTes(&mut st);
     st = templateArguments(st, &name, &pts, &givenArgs);
@@ -1119,9 +1129,6 @@ fn callUnknowns(st: &St, sizeVars: &List<Int>, typeVars: &List<Int>) -> Int ~ {
     return size(&vars);
 };
 fn templateBounds(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, typeVars: &List<Int>, resolvedSpecs: &mut HashMap<String, String>) -> St ~ {
-    if size(&(*tm).quantBounds) > 0 {
-        return typeErrorStrS(st, "call to ", catSStr(clone(*name), ": higher-ranked lifetime bounds are not yet supported"));
-    };
     pending = clone(tm.bounds);
     // (while an equality may still decide a bound's arguments, one that would choose between impls is held; when nothing
     // else goes on, the first held is let choose)
@@ -1131,6 +1138,10 @@ fn templateBounds(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, ty
         if st.status != 0 { return st; };
         st = templateReadyProjEqs(st, tm, sizeVars, typeVars);
         if st.status != 0 { return st; };
+        if size(&(*tm).quantBounds) > 0 {
+            st = inferQuantCallEqs(st, tm, sizeVars, typeVars);
+            if st.status != 0 { return st; };
+        };
         left = [];
         held = false;
         for b in &pending {
@@ -1193,7 +1204,7 @@ fn templateBounds(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, ty
             if !settled && size(left) > 0 {
                 firstLeft = get(left, 0);
                 if isProjOwnerKey(&firstLeft.p) {
-                    return typeErrorCat(st, catStrings(catStrS("cannot resolve projection bound ", firstLeft.p), catStrS(": ", firstLeft.n)), catStrS(" in call to ", name));
+                    return typeErrorCat(st, catStr2S("cannot resolve projection bound ", firstLeft.p, catStrS(": ", firstLeft.n)), catStrS(" in call to ", name));
                 };
                 return typeErrorSStr(st, cat3S(catStrS("the type ", firstLeft.p), " of ", name), " cannot be worked out from its arguments");
             };
@@ -1214,9 +1225,14 @@ fn templateBounds(st: St, name: &String, tm: &Template, sizeVars: &List<Int>, ty
         st = checkWhereOutlives(st, catStrS("call to ", name), tm.whereNode, &tm.sizes, sizeVars, &tm.types, typeVars);
         if st.status != 0 { return st; };
     };
+    if size(&(*tm).quantBounds) > 0 {
+        st = inferQuantBounds(st, name, tm, sizeVars, typeVars);
+        if st.status != 0 { return st; };
+    };
     // Drain any deferred pending projection equations now that type vars are bound (H1)
     st = drainPendingProjs(st);
-    return st;
+    if st.status != 0 { return st; };
+    return settleLifetimeProjs(st);
 };
 fn findProjTyByKey(st: &St, key: &String) -> Int ~ {
     for i in 0..size(&st.tys) {
@@ -1323,6 +1339,11 @@ fn boundedSizes(st: St, name: &String, tm: &Template, sizeVars: &List<Int>) -> S
         inBound = false;
         if !isRegionParamName(&n) {
             for b in &tm.bounds { for t in &b.ts { if mentionsSize(&st, t, &n) { inBound = true; }; }; };
+            for pe in &tm.projEqs { if mentionsSize(&st, pe.lhs, &n) || mentionsSize(&st, pe.rhs, &n) { inBound = true; }; };
+            for q in &tm.quantBounds {
+                for t in &q.ts { if mentionsSize(&st, t, &n) { inBound = true; }; };
+                for pe in &q.projEqs { if mentionsSize(&st, pe.lhs, &n) || mentionsSize(&st, pe.rhs, &n) { inBound = true; }; };
+            };
         };
         if inBound {
             sz = resolve(&st, get(sizeVars, i));

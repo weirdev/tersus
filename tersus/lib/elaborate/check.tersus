@@ -79,7 +79,8 @@ import elaborate::checkdecls {
     inferWhileGuard,
     loopNeedsRefFixpoint,
     notSize,
-    stmtListHaveDecl
+    stmtListHaveDecl,
+    declareBoundedFn
 };
 pub import elaborate::checkfn {
     bindOldParams,
@@ -135,7 +136,17 @@ import elaborate::expr {
     listBuilt,
     packIndexFolds
 };
-import elaborate::out { emitIn, emitName, emitNames, emitStatements, emitType, emitTypes, emitVal };
+import elaborate::out {
+    emitIn,
+    emitName,
+    emitNames,
+    emitStatements,
+    emitType,
+    emitTypes,
+    emitVal,
+    emitStmtNode,
+    emitBoundsEnd
+};
 import elaborate::patterns {
     checkLetElseStatement,
     checkLetPatternStatement,
@@ -243,7 +254,10 @@ import elaborate::state {
     cat3S,
     typeError3S,
     typeErrorSStr,
-    failStr
+    failStr,
+    mkBound,
+    takeQuantBoundsOut,
+    settleLifetimeProjs
 };
 import elaborate::traits {
     asyncSpecPredSpec,
@@ -266,7 +280,9 @@ import elaborate::traits {
     recordNonDropAttrs,
     repeatedName,
     templateOf,
-    wherePredsOf
+    wherePredsOf,
+    wherePredsWithQuantOf,
+    boundsWithQuantOf
 };
 
 fn paramGhostInvariantInRelaxed(st: &St, t: Int, relaxed: &List<String>, depth: Int) -> Bool ~ {
@@ -442,7 +458,7 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
                     if st.status != 0 { return st; };
                     if size(&afs.sizes) > 0 || size(&afs.types) > 0 {
                         // Polymorphic generic async fn: register as a Template lowered polymorphically in F0.
-                        dEm9 = emitIn(&mut st, AstNode::Bounds { value: AstBounds::End });
+                        dEm9 = emitBoundsEnd(&mut st);
                         emptyBs = st.nid;
                         noBs = [];
                         tm = templateOf(st, av, &noBs, emptyBs, &afs, 0 - 1);
@@ -466,7 +482,7 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             outs = clone(st.outs);
             if size(&outs) > 0 {
                 firstOut = get(&outs, 0);
-                dEm9 = emitIn(&mut st, AstNode::Statement { value: AstStatement::AttrDef { attrs: ad.attrs, s: firstOut } });
+                dEm9 = emitStmtNode(&mut st, AstStatement::AttrDef { attrs: ad.attrs, s: firstOut });
                 outs.set(0, st.nid);
                 if isAsync && asyncStructNode >= 0 {
                     withStruct = [asyncStructNode];
@@ -533,11 +549,6 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             return checkTrait(st, nameText(&st.nodes, td.n), namesText(&st.nodes, td.ps), supRefsW, listItems(&st.nodes, td.fs), listItems(&st.nodes, td.items), td.fnKind, wd.wh);
         };
         if inner is AstStatement::StructDef || inner is AstStatement::EnumDef || inner is AstStatement::GenericEnumDef {
-            st = wherePredsOf(st, wd.wh);
-            if st.status != 0 { return st; };
-            wBounds = takeBoundsOut(&mut st);
-            wEqs = takeProjEqsOut(&mut st);
-            wConstEqs = mem::replace(&mut st.boundsRes.constEqs, []);
             gName = String::new();
             let gParams: List<String> = [];
             if inner is AstStatement::StructDef {
@@ -551,16 +562,36 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             } else if inner is AstStatement::EnumDef {
                 gName = nameText(&st.nodes, (inner as AstStatement::EnumDef).n);
             };
+            savedGWhLS = clone(st.lifetimeScope);
+            for gpL in &gParams {
+                if isLifetimeParamName(gpL) && indexIn(&st.lifetimeScope, gpL) < 0 { st.lifetimeScope.push(clone(gpL)); };
+            };
+            st = wherePredsWithQuantOf(st, wd.wh);
+            st.lifetimeScope = savedGWhLS;
+            if st.status != 0 { return st; };
+            wBounds = takeBoundsOut(&mut st);
+            wEqs = takeProjEqsOut(&mut st);
+            wQuants = takeQuantBoundsOut(&mut st);
+            wConstEqs = mem::replace(&mut st.boundsRes.constEqs, []);
             (normWBounds, gRelaxed) = normalizeRelaxedDropBounds(&mut st, &gParams, &wBounds, false, catStrS(" of ", clone(gName)));
             if st.status != 0 { return st; };
             for wb in &normWBounds {
                 if !isProjOwnerKey(&wb.p) && indexIn(&gParams, &wb.p) < 0 {
-                    return typeError3S(st, catStrings(catSStr(wb.p, " is bounded by "), wb.n), " but is not a type parameter of ", gName);
+                    return typeError3S(st, cat3S(wb.p, " is bounded by ", wb.n), " but is not a type parameter of ", gName);
                 };
                 st = checkBoundTrait(st, wb, String::new(), catStrS(" of ", gName), catStrS(" of ", gName));
                 if st.status != 0 { return st; };
             };
+            for wqb in &wQuants {
+                if isProjOwnerKey(&wqb.p) || indexIn(&gParams, &wqb.p) < 0 {
+                    return typeError3S(st, cat3S(wqb.p, " is bounded by ", wqb.n), " but is not a type parameter of ", gName);
+                };
+                qOrdG = mkBound(clone(wqb.p), clone(wqb.n), clone(wqb.ts), wqb.fnKind);
+                st = checkBoundTrait(st, &qOrdG, String::new(), catStrS(" of ", gName), catStrS(" of ", gName));
+                if st.status != 0 { return st; };
+            };
             outerAB = clone(st.activeBounds);
+            outerAQ = clone(st.defState.activeQuantBounds);
             outerPE = clone(st.projEqs);
             outerCE = cloneConstEqs(&st.constEqs);
             outerEqScope = st.eqScopeId;
@@ -569,12 +600,12 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             outerLtOut = clone(st.lifetimeOutlives);
             outerTyOut = clone(st.typeOutlives);
             outerRelaxedG = clone(st.relaxedDropParams);
-            stu8 = clone(normWBounds); st.activeBounds = stu8; stu9 = clone(wEqs); st.projEqs = stu9; st.constEqs = wConstEqs; st.relaxedDropParams = gRelaxed;
-            nextWhereEqScope = if size(&st.projEqs) > 0 || size(&st.constEqs) > 0 { st.eqScopeId +| 1 } else { st.eqScopeId };
+            stu8 = clone(normWBounds); st.activeBounds = stu8; st.defState.activeQuantBounds = clone(wQuants); stu9 = clone(wEqs); st.projEqs = stu9; st.constEqs = wConstEqs; st.relaxedDropParams = gRelaxed;
+            nextWhereEqScope = if size(&st.projEqs) > 0 || size(&st.constEqs) > 0 || size(&wQuants) > 0 { st.eqScopeId +| 1 } else { st.eqScopeId };
             st.eqScopeId = nextWhereEqScope;
             st = loadOutlivesFromWhere(st, wd.wh);
             st = checkStatement(st, top, wd.s);
-            st.activeBounds = outerAB; st.projEqs = outerPE; st.constEqs = outerCE; st.eqScopeId = outerEqScope; st.scopedCtors = outerScopedCtors; st.scopedInsts = outerScopedInsts; st.lifetimeOutlives = outerLtOut; st.typeOutlives = outerTyOut; st.relaxedDropParams = outerRelaxedG;
+            st.activeBounds = outerAB; st.defState.activeQuantBounds = outerAQ; st.projEqs = outerPE; st.constEqs = outerCE; st.eqScopeId = outerEqScope; st.scopedCtors = outerScopedCtors; st.scopedInsts = outerScopedInsts; st.lifetimeOutlives = outerLtOut; st.typeOutlives = outerTyOut; st.relaxedDropParams = outerRelaxedG;
             if st.status != 0 { return st; };
             if size(&gParams) > 0 {
                 gIdx = st.generics.lookupIndex(&gName);
@@ -582,6 +613,7 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
                     slot = st.generics.valueMutAt(gIdx);
                     (*slot).bounds = normWBounds;
                     (*slot).projEqs = wEqs;
+                    (*slot).quantBounds = wQuants;
                     (*slot).whereNode = wd.wh;
                 };
             };
@@ -594,63 +626,13 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
             if inner2 is AstStatement::Assign {
                 a = inner2 as AstStatement::Assign;
                 v = functionValue(st, a.e);
-                if v >= 0 {
-                    st = boundsWithEqsOf(st, bd.bs);
-                    if st.status != 0 { return st; };
-                    bounds = takeBoundsOut(&mut st);
-                    eqs = takeProjEqsOut(&mut st);
-                    ceqs = mem::replace(&mut st.boundsRes.constEqs, []);
-                    outerAB = clone(st.activeBounds);
-                    stu10 = clone(bounds); st.activeBounds = stu10;
-                    st = wherePredsOf(st, wd.wh);
-                    st.activeBounds = outerAB;
-                    if st.status != 0 { return st; };
-                    wBounds = takeBoundsOut(&mut st);
-                    wEqs = takeProjEqsOut(&mut st);
-                    for wb in &wBounds { bounds.push(clone(wb)); };
-                    for we in &wEqs { eqs.push(clone(we)); };
-                    for wc in &st.boundsRes.constEqs { ceqs.push(clone(wc)); };
-                    st = boundsNodeFromInfos(st, bd.bs, &wBounds);
-                    mergedBs = st.nid;
-                    value = nativeFn(&st.nodes, v);
-                    fnNameWb = nameText(&st.nodes, a.n);
-                    fs = if isAsyncDecl(&st, &fnNameWb) { fnSigOfSystemRegion(&mut st, value.ps, value.sig) } else { fnSigOf(&mut st, value.ps, value.sig) };
-                    outerLtW1 = clone(st.lifetimeOutlives);
-                    outerTyW1 = clone(st.typeOutlives);
-                    st = loadOutlivesFromWhere(st, wd.wh);
-                    tm = templateOf(st, v, &bounds, mergedBs, &fs, 0 - 1);
-                    tm.projEqs = eqs; tm.constEqs = ceqs; tm.whereNode = wd.wh;
-                    st = declareTemplate(st, fnNameWb, bounds, tm);
-                    st.lifetimeOutlives = outerLtW1; st.typeOutlives = outerTyW1;
-                    stu11 = []; st.outs = stu11; stu12 = TE { node: 0 - 1, types: [] }; st.te = stu12;
-                    return st;
-                };
+                if v >= 0 { return declareBoundedFn(st, v, a.n, bd.bs, wd.wh); };
             };
         };
         if inner is AstStatement::Assign {
             a = inner as AstStatement::Assign;
             v = functionValue(st, a.e);
-            if v >= 0 {
-                st = wherePredsOf(st, wd.wh);
-                if st.status != 0 { return st; };
-                wBounds = takeBoundsOut(&mut st);
-                wEqs = takeProjEqsOut(&mut st);
-                wConstEqsA = mem::replace(&mut st.boundsRes.constEqs, []);
-                st = boundsNodeFromInfos(st, 0 - 1, &wBounds);
-                mergedBs = st.nid;
-                value = nativeFn(&st.nodes, v);
-                fnNameWa = nameText(&st.nodes, a.n);
-                fs = if isAsyncDecl(&st, &fnNameWa) { fnSigOfSystemRegion(&mut st, value.ps, value.sig) } else { fnSigOf(&mut st, value.ps, value.sig) };
-                outerLtW2 = clone(st.lifetimeOutlives);
-                outerTyW2 = clone(st.typeOutlives);
-                st = loadOutlivesFromWhere(st, wd.wh);
-                tm = templateOf(st, v, &wBounds, mergedBs, &fs, 0 - 1);
-                tm.projEqs = wEqs; tm.constEqs = wConstEqsA; tm.whereNode = wd.wh;
-                st = declareTemplate(st, fnNameWa, wBounds, tm);
-                st.lifetimeOutlives = outerLtW2; st.typeOutlives = outerTyW2;
-                stu13 = []; st.outs = stu13; stu14 = TE { node: 0 - 1, types: [] }; st.te = stu14;
-                return st;
-            };
+            if v >= 0 { return declareBoundedFn(st, v, a.n, 0 - 1, wd.wh); };
         };
         return failStr(st, "Type error: where clauses are only supported on functions, traits, impls, structs, and enums");
     };
@@ -686,17 +668,18 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
                     st = rParam(st, bdRegName);
                     p9v4 = st.ty; st.currentRegion = p9v4;
                 };
-                st = boundsWithEqsOf(st, bd.bs);
+                st = boundsWithQuantOf(st, bd.bs);
                 st.currentRegion = outerBdReg;
                 if st.status != 0 { return st; };
                 bounds = takeBoundsOut(&mut st);
                 eqs = takeProjEqsOut(&mut st);
                 ceqs = mem::replace(&mut st.boundsRes.constEqs, []);
+                quantsBd = takeQuantBoundsOut(&mut st);
                 // Top-level generic functions whose only bounds are ?Drop/Drop relaxations have no
                 // trait dispatch, so check them as ordinary polymorphic functions with $nondrop
                 // attrs rather than templates (allowing ordinary generic functions and ?Drop impls
                 // to call them with their own type parameters).
-                onlyDropSyntax = size(&bounds) > 0 && size(&eqs) = 0 && size(&ceqs) = 0 && !isAsyncDecl(&st, &fnNameBd);
+                onlyDropSyntax = size(&bounds) > 0 && size(&eqs) = 0 && size(&ceqs) = 0 && size(&quantsBd) = 0 && !isAsyncDecl(&st, &fnNameBd);
                 hasRelaxedSyntax = false;
                 if onlyDropSyntax {
                     for b in &bounds {
@@ -756,11 +739,7 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
                     p9vBd = [st.te.node]; st.outs = p9vBd;
                     return st;
                 };
-                tm = templateOf(st, v, &bounds, bd.bs, &fs, 0 - 1);
-                tm.projEqs = eqs; tm.constEqs = ceqs;
-                st = declareTemplate(st, fnNameBd, bounds, tm);
-                stu15 = []; st.outs = stu15; stu16 = TE { node: 0 - 1, types: [] }; st.te = stu16;
-                return st;
+                return declareBoundedFn(st, v, a.n, bd.bs, 0 - 1);
             };
         };
         return failStr(st, "Type error: only a function can have bounds on its types");
@@ -779,7 +758,7 @@ fn checkItem(st: St, top: Bool, s: Int) -> St ~ {
                     if st.status != 0 { return st; };
                     if size(&afsA.types) > 0 {
                         st.fns.remove(&anameA);
-                        dEm9 = emitIn(&mut st, AstNode::Bounds { value: AstBounds::End });
+                        dEm9 = emitBoundsEnd(&mut st);
                         emptyBsA = st.nid;
                         noBsA = [];
                         tmA = templateOf(st, avA, &noBsA, emptyBsA, &afsA, 0 - 1);
@@ -1765,6 +1744,8 @@ fn checkFunctionBody(
     if st.status != 0 { return st; };
     bodyTE = takeTE(&mut st);
     st = drainPendingBoundCalls(st, pendingStart);
+    if st.status != 0 { return st; };
+    st = settleLifetimeProjs(st);
     if st.status != 0 { return st; };
     st = drainPendingOutlives(st);
     if st.status != 0 { return st; };

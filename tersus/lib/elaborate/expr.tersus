@@ -68,7 +68,8 @@ import elaborate::calls {
     teHead,
     valueType,
     withResultType,
-    primType
+    primType,
+    promoteScopedFromResult
 };
 import elaborate::check {
     checkStatements,
@@ -86,6 +87,7 @@ import elaborate::check {
     prepareFlatSubject,
     stabilizeFlatSubject
 };
+import elaborate::closures { isClosureOrDirectFnArg };
 import elaborate::common::common { TyKind };
 import elaborate::core {
     arrayOk,
@@ -231,7 +233,9 @@ import elaborate::expplace {
     typeHasLocalInvObsAttr,
     unwrapBoxForAssign,
     unwrapCloneBaseExpr,
-    validateRebindTarget
+    validateRebindTarget,
+    inferTraitCallArgsDeferred,
+    resolveDeferredNonClosures
 };
 import elaborate::exprmethods { autoBorrowMethodReceiver, inferDotArgs, inferMethodCall };
 import elaborate::exprnumeric { inferCheckedArith, inferIntOp, inferNotOp, inferOrdering };
@@ -247,7 +251,8 @@ import elaborate::out {
     emitPrimCall,
     emitRelCall,
     emitBuiltinIndexCall,
-    emitVarS
+    emitVarS,
+    emitValNode
 };
 import elaborate::patterns { inferRichMatchExpr, isFlatMatchArms, isFlatPatternNode };
 import elaborate::records {
@@ -1540,7 +1545,7 @@ fn inferVariantCall<'a>(st: St, funct: Int, key: Str<'a>, arg: Int) -> St ~ {
             unwrappedS = unwrapVariantOwnerTy(&st, argTy);
             uxS = tyAt(st, unwrappedS);
             if uxS.kind != TyKind::Named || uxS.name != vname {
-                return typeError(st, cat3S(catStrS("expected ", vname), ", got ", render(st, unwrappedS)));
+                return typeError3S(st, catStrS("expected ", vname), ", got ", render(st, unwrappedS));
             };
             st = ensureInstance(st, unwrappedS);
             if st.status != 0 { return st; };
@@ -1581,7 +1586,8 @@ fn inferVariantCall<'a>(st: St, funct: Int, key: Str<'a>, arg: Int) -> St ~ {
             if st.status != 0 { return st; };
             functT = takeTE(&mut st);
             inferred = [preArgTE];
-            st = dispatchOrdinary(st, funct, functT, teHead(&functT), &inferred);
+            let noRawD0: List<Int> = [];
+            st = dispatchOrdinary(st, funct, functT, teHead(&functT), &inferred, &noRawD0);
             return refResultKnown(st, funct);
         };
         argList = [arg];
@@ -1603,7 +1609,7 @@ fn inferVariantCall<'a>(st: St, funct: Int, key: Str<'a>, arg: Int) -> St ~ {
     unwrapped = unwrapVariantOwnerTy(&st, st.ty);
     ux = tyAt(st, unwrapped);
     if ux.kind != TyKind::Named || !base.sameString(&ux.name) || size(ux.args) = 0 {
-        return typeError(st, cat3S(catStrS("expected ", owner), ", got ", render(st, unwrapped)));
+        return typeError3S(st, catStrS("expected ", owner), ", got ", render(st, unwrapped));
     };
     st = ensureInstance(st, unwrapped);
     if st.status != 0 { return st; };
@@ -3093,7 +3099,8 @@ fn inferEquality(st: St, funct: Int, negated: Bool, args: &List<Int>) -> St ~ {
         st = inferExpr(st, funct);
         if st.status != 0 { return st; };
         functT = takeTE(&mut st);
-        return ordinaryBuiltin(st, funct, functT, head(&functT.types), &operands);
+        let noRawO: List<Int> = [];
+        return ordinaryBuiltin(st, funct, functT, head(&functT.types), &operands, &noRawO);
     };
     compared = [t];
     st = comparing(st, funct, &compared);
@@ -3204,8 +3211,9 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
     p5i7 = st.traitFns.lookupIndex(&path);
     if p5i7 >= 0 {
         fns = clone(*st.traitFns.valueRefAt(p5i7));
-        st = inferAll(st, args);
+        st = inferTraitCallArgsDeferred(st, args);
         if st.status != 0 { return st; };
+        hasDefTr = st.ok;
         inferred = takeTes(&mut st);
         st = primitiveTraitCall(st, &path, &fns, &function, &inferred);
         if st.status != 0 || st.ok { return st; };
@@ -3214,6 +3222,11 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
         owner = firstText(&st.names);
         spec = secondTextOr(&st.names, &path);
         implFn = implFunctionName(&owner, &spec, &function);
+        if hasDefTr && !HashMap::contains(&st.templates, &implFn) && size(lookupInheritedDefault(&st, &implFn).bytes) = 0 {
+            st = resolveDeferredNonClosures(st, &inferred);
+            if st.status != 0 { return st; };
+            inferred = takeTes(&mut st);
+        };
         if isLocalAllocatorOp(&st, &implFn) {
             raw0 = if size(args) > 0 { nth(args, 0) } else { 0 - 1 };
             return callLocalAllocatorScoped(st, implFn, raw0, &inferred);
@@ -3222,11 +3235,11 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
     };
     if HashMap::contains(&st.types, &path) || HashMap::contains(&st.generics, &path) || isPrimitiveTypeName(&path) {
         hasClosure = false;
-        for a in args { if isClosureExpr(&st, a) { hasClosure = true; }; };
+        for a in args { if isClosureOrDirectFnArg(&st, a) { hasClosure = true; }; };
         assocFn = String::new();
         inferred = [];
         if hasClosure {
-            if size(args) > 0 && !isClosureExpr(&st, nth(args, 0)) {
+            if size(args) > 0 && !isClosureOrDirectFnArg(&st, nth(args, 0)) {
                 st = inferExpr(st, nth(args, 0));
                 if st.status != 0 { return st; };
                 arg0 = takeTE(&mut st);
@@ -3239,7 +3252,7 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
                 ai = 1;
                 while ai < size(args) [{ affirm ai >= 1; }] ~ {
                     a = get(args, ai);
-                    if deferCl && isClosureExpr(&st, a) {
+                    if deferCl && isClosureOrDirectFnArg(&st, a) {
                         inferred.push(TE { node: a, types: [] });
                     } else {
                         st = inferExpr(st, a);
@@ -3254,7 +3267,7 @@ fn traitCall(st: St, funct: Int, path: String, function: String, args: &List<Int
                 assocFn = firstText(&st.names);
                 if HashMap::contains(&st.templates, &assocFn) || size(lookupInheritedDefault(&st, &assocFn).bytes) > 0 {
                     for a in args {
-                        if isClosureExpr(&st, a) { inferred.push(TE { node: a, types: [] }); }
+                        if isClosureOrDirectFnArg(&st, a) { inferred.push(TE { node: a, types: [] }); }
                         else {
                             st = inferExpr(st, a);
                             if st.status != 0 { return st; };
@@ -3406,7 +3419,7 @@ fn general(st: St, funct: Int, args: &List<Int>) -> St ~ {
             // (a closure argument is checked after the others, against the shape its bound gives)
             inferred = [];
             for a in args {
-                if isClosureExpr(&st, a) { inferred.push(TE { node: a, types: [] }); }
+                if isClosureOrDirectFnArg(&st, a) { inferred.push(TE { node: a, types: [] }); }
                 else {
                     st = inferExpr(st, a);
                     if st.status != 0 { return st; };
@@ -3569,12 +3582,12 @@ fn ordinary(st: St, funct: Int, functT: TE, ft: Int, args: &List<Int>) -> St ~ {
     st = inferArgs(st, ft, args, &noBinders, funct);
     if st.status != 0 { return st; };
     inferred0 = takeTes(&mut st);
-    return dispatchOrdinary(st, funct, functT, ft, &inferred0);
+    return dispatchOrdinary(st, funct, functT, ft, &inferred0, args);
 };
 
 // A call of a builtin or a function of the program, its arguments inferred: a sequence builtin on a value of a struct
 // or a type parameter is the function of its impl or bound
-fn dispatchOrdinary(st: St, funct: Int, functT: TE, ft: Int, inferred: &List<TE>) -> St ~ {
+fn dispatchOrdinary(st: St, funct: Int, functT: TE, ft: Int, inferred: &List<TE>, rawArgs: &List<Int>) -> St ~ {
     inferred0 = clone(inferred);
     b = builtinHead(st, funct);
     if b >= 0 && size(inferred0) > 0 {
@@ -3611,9 +3624,9 @@ fn dispatchOrdinary(st: St, funct: Int, functT: TE, ft: Int, inferred: &List<TE>
             };
         };
     };
-    return ordinaryBuiltin(st, funct, functT, ft, &inferred0);
+    return ordinaryBuiltin(st, funct, functT, ft, &inferred0, rawArgs);
 };
-fn ordinaryBuiltin(st: St, funct: Int, functT: TE, ft: Int, inferred0: &List<TE>) -> St ~ {
+fn ordinaryBuiltin(st: St, funct: Int, functT: TE, ft: Int, inferred0: &List<TE>, rawArgs: &List<Int>) -> St ~ {
     hbOpt = builtinAt(&st, builtinHead(&st, funct));
     hasPrim = false;
     primOp = AstPrim::Size;
@@ -3658,7 +3671,9 @@ fn ordinaryBuiltin(st: St, funct: Int, functT: TE, ft: Int, inferred0: &List<TE>
     ats = typesHeads(&inferred);
     st = checkBuiltinCall(st, hbOpt, describe(st, funct), ft, &ats);
     if st.status != 0 { return st; };
-    resultT = st.ty;
+    origAtsL = typesHeads(&looked);
+    calleeNmL = describe(&st, funct);
+    resultT = promoteScopedFromResult(&mut st, &calleeNmL, st.ty, &origAtsL, rawArgs);
     if hasPrim && (primOp is AstPrim::ListPush || primOp is AstPrim::Push) && size(&ats) >= 2 {
         st = noGhostInS(st, "a list", get(&ats, 1));
         if st.status != 0 { return st; };

@@ -85,7 +85,7 @@ import elaborate::records {
     sigData,
     codecLifetime
 };
-import elaborate::refs { copyExpressionOrigins };
+import elaborate::refs { copyExpressionOrigins, fromsOfStr };
 import elaborate::state {
     simpleTyIn,
     namedTyIn,
@@ -151,7 +151,9 @@ import elaborate::state {
     typeErrorSStr,
     typeErrorCat,
     failStr,
-    notModelledStr
+    notModelledStr,
+    fnTyIn,
+    indexIn
 };
 import elaborate::traits { boxedTemplateThunk, implFunctionNameStr, implementsNoRef, isFnTrait };
 import elaborate::transfer { TransferNeed, TransferVerdict, evaluateTransfer };
@@ -562,6 +564,51 @@ fn headPrim(st: &St, funct: Int) -> Option<AstPrim> ~ {
 };
 
 // Checks a call of a function of a type with arguments of types (checkCall)
+fn scopeTopIndex(st: &St, name: &String) -> Int ~ {
+    i = size(st.scopes.names) - 1;
+    while i >= 0 [{ affirm i < size(st.scopes.names); }] shrinks i + 1 {
+        if get(st.scopes.names, i) = name { return i; };
+        i = i - 1;
+    };
+    return 0 - 1;
+};
+@noinline
+fn promoteScopedFromResult(st: &mut St, name: &String, resultTy: Int, ats: &List<Int>, argNodes: &List<Int>) -> Int writes(st) ~ {
+    // Only promote top-level resolved functions (never local/param function values shadowing a global) returning an outer-scoped shared &T.
+    fnTyId = HashMap::lookup(&st.fns, name, 0 - 1);
+    if fnTyId < 0 { return resultTy; };
+    topFn = scopeTopIndex(st, name);
+    if topFn >= 0 && topFn < size(&st.scopes.types) && get(&st.scopes.types, topFn) != fnTyId { return resultTy; };
+    rRes = resolve(st, resultTy);
+    if kindOf(st, rRes) != TyKind::Ref { return resultTy; };
+    rLt = refLifetimeOf(st, rRes);
+    if rLt >= 0 && kindOf(st, rLt) != TyKind::LifetimeScoped { return resultTy; };
+    fr = fromsOfStr(st, name.asStr());
+    if !fr.ok || size(&fr.froms) != 1 { return resultTy; };
+    frFirst = get(&fr.froms, 0);
+    fi = indexIn(&fr.params, &frFirst);
+    if fi < 0 || fi >= size(ats) { return resultTy; };
+    argT = resolve(st, get(ats, fi));
+    aLt = refLifetimeOf(st, argT);
+    if (aLt < 0 || kindOf(st, aLt) != TyKind::LifetimeParam) && fi < size(argNodes) {
+        an = exprOf(st, get(argNodes, fi));
+        if an is AstExpression::Var {
+            vNm = nameText(&st.nodes, (an as AstExpression::Var).n);
+            // Consult st.paramLifetimes only when vNm is still the unshadowed, immutable &T parameter binding.
+            topIdx = scopeTopIndex(st, &vNm);
+            if topIdx >= 0 && topIdx < size(&st.params) && indexIn(&st.readOnly, &vNm) >= 0 {
+                pLtIdx = st.paramLifetimes.lookupIndex(&vNm);
+                if pLtIdx >= 0 { aLt = resolve(st, *st.paramLifetimes.valueRefAt(pLtIdx)); };
+            };
+        };
+    };
+    if aLt >= 0 && kindOf(st, aLt) = TyKind::LifetimeParam {
+        rInner = argAt(st, rRes, 0);
+        return addTyIn(st, Ty { kind: TyKind::Ref, name: String::new(), args: [rInner, aLt], n: 0, flag: false, sizes: [], types: [] });
+    };
+    return resultTy;
+};
+
 fn checkCall(st: St, name: &String, ft: Int, ats: &List<Int>) -> St ~ {
     if st.status != 0 { return st; };
     dP4v1 = zonk(&mut st, ft);
@@ -580,7 +627,7 @@ fn checkCall(st: St, name: &String, ft: Int, ats: &List<Int>) -> St ~ {
     if x.kind = TyKind::Fn {
         pts = argsOfFn(&x);
         if size(pts) != size(ats) {
-            return typeError3S(st, catStrings(catSStr(name, " takes "), intText(size(pts))), " arguments, got ", intText(size(ats)));
+            return typeError3S(st, cat3S(name, " takes ", intText(size(pts))), " arguments, got ", intText(size(ats)));
         };
         let callLtCs: List<OuterLtConstraint> = [];
         i = 0;
@@ -591,18 +638,20 @@ fn checkCall(st: St, name: &String, ft: Int, ats: &List<Int>) -> St ~ {
         };
         st = solveCallOuterLifetimes(st, &callLtCs);
         if st.status != 0 { return st; };
-        st.ty = nth(&x.args, size(x.args) - 1);
+        resTy0 = nth(&x.args, size(x.args) - 1);
+        let noArgNodesP: List<Int> = [];
+        st.ty = promoteScopedFromResult(&mut st, name, resTy0, ats, &noArgNodesP);
         return st;
     };
     if x.kind = TyKind::Var {
         st = freshVar(st);
         rty = st.ty;
-        st = fnTy(st, clone(ats), rty);
+        dInV = fnTyIn(&mut st, clone(ats), rty);
         st = expect(st, catStrS("call of ", name), f, st.ty);
         st.ty = rty;
         return st;
     };
-    return typeError(st, cat3S(name, " is not a function, it is ", render(st, f)));
+    return typeError3S(st, name, " is not a function, it is ", render(st, f));
 };
 fn argsOfFn(x: &Ty) -> List<Int> ~ {
     out = [];

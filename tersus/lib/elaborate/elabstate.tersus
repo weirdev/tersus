@@ -2,7 +2,13 @@ import std::core::convert { ToOwned };
 import std::core::storage { listPopValue };
 import std::core::types { Option };
 
-import data::ast::ast { AstNode, AstWherePred, AstWherePreds };
+import data::ast::ast {
+    AstNode,
+    AstWherePred,
+    AstWherePreds,
+    pushCanonContractNode,
+    AstBounds
+};
 import data::codec::codec {
     ClosureMode,
     closureModeTag,
@@ -34,7 +40,11 @@ import data::codec::codec {
     floatKindName,
     floatKindTag,
     floatKindFromTag,
-    isDeclaredLifetimeParamName
+    isDeclaredLifetimeParamName,
+    paramKindAt,
+    typeToTokens,
+    Type,
+    pushIntDigits
 };
 import data::defs::defs { DefEntry, FnTraitKind, ModelKind, modelKindFromWord };
 import data::meta::meta { Span, mirModelAttr };
@@ -42,6 +52,7 @@ import data::reader::reader { OwnershipFacts };
 
 import elaborate::calls { teHead };
 import elaborate::common::common {
+    nameText,
     BoundCallTable,
     copyBoundCallTable,
     emptyBoundCallTable,
@@ -49,7 +60,12 @@ import elaborate::common::common {
     boundCallPos,
     fnTraitKindTag,
     fnTraitKindFromTag,
-    BoundCallInfo
+    BoundCallInfo,
+    codecTypeAt,
+    listItems,
+    namesText,
+    nodeIn,
+    signatureOf
 };
 pub import elaborate::common::common {
     DeclAttr,
@@ -63,6 +79,7 @@ pub import elaborate::common::common {
     wrapped
 };
 import elaborate::out { typeTokenText };
+import elaborate::records { codecTypesAt };
 
 fn isSizeKind(k: TyKind) -> Bool [{}] [{}] {
     match k {
@@ -418,6 +435,8 @@ struct DefState {
     pub activeQuantBounds: List<QuantBoundInfo>,
     // How many universal proofs are open: rigid lifetimes exist only while this is above zero.
     pub rigidScope: Int,
+    pub importedFnIdx: HashMap<String, Int>,
+    pub importedFnPool: List<Int>,
 };
 fn emptyDefState() -> DefState ~ {
     return DefState {
@@ -450,6 +469,8 @@ fn emptyDefState() -> DefState ~ {
         hasDefine: false,
         activeQuantBounds: [],
         rigidScope: 0,
+        importedFnIdx: HashMap::new(),
+        importedFnPool: [],
     };
 };
 fn copyDefState(ds: &DefState) -> DefState ~ {
@@ -483,6 +504,8 @@ fn copyDefState(ds: &DefState) -> DefState ~ {
         hasDefine: ds.hasDefine,
         activeQuantBounds: clone(ds.activeQuantBounds),
         rigidScope: ds.rigidScope,
+        importedFnIdx: clone(ds.importedFnIdx),
+        importedFnPool: clone(ds.importedFnPool),
     };
 };
 
@@ -871,14 +894,122 @@ fn pushSizeParams(st: &mut St, params: &List<String>) -> Int writes(st) ~ {
 fn takeQuantBoundsOut(st: &mut St) -> List<QuantBoundInfo> writes(st) ~ {
     return mem::replace(&mut st.defState.quantBoundsOut, []);
 };
-fn traitHasQuantSuper(st: &St, trName: &String) -> Bool ~ {
+fn boundsListHasQuant(nodes: &List<AstNode>, bs: Int) -> Bool ~ {
+    cur = bs;
+    while cur >= 0 && cur < size(nodes) [{}] ~ {
+        nod = &get(*nodes, cur);
+        if !(*nod is AstNode::Bounds) { return false; };
+        match ((*nod) as AstNode::Bounds).value {
+            AstBounds::End => { return false; },
+            AstBounds::Cons { head: bid, tail: t } => {
+                if bid >= 0 && bid < size(nodes) && get(*nodes, bid) is AstNode::QuantBound { return true; };
+                cur = t;
+            },
+        };
+    };
+    return false;
+};
+fn stateWhereHasQuant(nodes: &List<AstNode>, wh: Int) -> Bool ~ {
+    cur = wh;
+    while cur >= 0 && cur < size(nodes) [{}] ~ {
+        nod = &get(*nodes, cur);
+        if !(*nod is AstNode::WherePreds) { return false; };
+        match ((*nod) as AstNode::WherePreds).value {
+            AstWherePreds::End => { return false; },
+            AstWherePreds::Cons { head: pid, tail: t } => {
+                if pid >= 0 && pid < size(nodes) && get(*nodes, pid) is AstNode::WherePred {
+                    wp = (get(*nodes, pid) as AstNode::WherePred).value;
+                    if wp is AstWherePred::QuantTypeBound { return true; };
+                    if wp is AstWherePred::TypeBound && boundsListHasQuant(nodes, (wp as AstWherePred::TypeBound).bs) { return true; };
+                };
+                cur = t;
+            },
+        };
+    };
+    return false;
+};
+fn traitHasQuantSuperGo(st: &St, trName: &String, seen: &mut HashSet<String>) -> Bool writes(seen) ~ {
+    if seen.contains(trName) { return false; };
+    seen.insert(clone(*trName));
+    wIdx = st.traitWhere.lookupIndex(trName);
+    if wIdx >= 0 && stateWhereHasQuant(&st.nodes, *st.traitWhere.valueRefAt(wIdx)) { return true; };
     sIdx = st.traitSupers.lookupIndex(trName);
     if sIdx < 0 { return false; };
     sups = st.traitSupers.valueRefAt(sIdx);
     for i in 0..size(sups) {
-        if i < size(sups) && size(&get(*sups, i).lts) > 0 { return true; };
+        if i < size(sups) {
+            sr = &get(*sups, i);
+            if size(&(*sr).lts) > 0 || traitHasQuantSuperGo(st, &(*sr).name, seen) { return true; };
+        };
     };
     return false;
+};
+fn traitHasQuantSuper(st: &St, trName: &String) -> Bool ~ {
+    let seen: HashSet<String> = HashSet::new();
+    return traitHasQuantSuperGo(st, trName, &mut seen);
+};
+fn pushTyCanonLts(st: &St, out: &mut String, t: Int, lts: &List<String>, depth: Int) -> Int writes(out) ~ {
+    if t < 0 { d0 = out.pushStrView("?"); return 0; };
+    if depth <= 0 { d0 = out.pushStrView("..."); return 0; };
+    r = resolve(st, t);
+    xr = tyRef(st, r);
+    if !(xr is Option::Some) { d0 = out.pushStrView("?"); return 0; };
+    x = (xr as Option::Some).value;
+    if (*x).kind = TyKind::LifetimeParam {
+        idxL = indexIn(lts, &(*x).name);
+        if idxL >= 0 { d0 = out.pushStrView("'$q"); d1 = pushIntDigits(out, idxL); return 0; };
+        d0 = out.pushStr(&(*x).name);
+        return 0;
+    };
+    if size(&(*x).args) = 0 {
+        rn = render(st, r);
+        d0 = out.pushStr(&rn);
+        return 0;
+    };
+    if (*x).kind = TyKind::Ref { d0 = out.pushStrView("&"); }
+    else if (*x).kind = TyKind::MutRef { d0 = out.pushStrView("&m"); }
+    else if (*x).kind = TyKind::Proj { d0 = out.pushStrView("P:"); }
+    else if (*x).kind = TyKind::Tuple { d0 = out.pushStrView("T:"); }
+    else if (*x).kind = TyKind::Array { d0 = out.pushStrView("A:"); }
+    else if (*x).kind = TyKind::Fn { d0 = out.pushStrView("F:"); }
+    else { d0 = out.pushStrView("N:"); };
+    d0 = out.pushStr(&(*x).name);
+    if (*x).n != 0 { d0 = out.pushStrView(":"); d1 = pushIntDigits(out, (*x).n); };
+    if (*x).flag { d0 = out.pushStrView("!"); };
+    for tn in &(*x).types { d0 = out.pushStrView("/"); d1 = out.pushStr(tn); };
+    for sn in &(*x).sizes { d0 = out.pushStrView("#"); d1 = out.pushStr(sn); };
+    d0 = out.pushStrView("(");
+    for i in 0..size(&(*x).args) {
+        if i > 0 { d0 = out.pushStrView(","); };
+        if i < size(&(*x).args) { d1 = pushTyCanonLts(st, out, get(&(*x).args, i), lts, depth -| 1); };
+    };
+    d0 = out.pushStrView(")");
+    return 0;
+};
+fn quantBoundCanonKey(st: &St, qb: &QuantBoundInfo) -> String ~ {
+    out = String::fromStr("Q:");
+    d0 = out.pushStr(&(*qb).p);
+    d0 = out.pushStrView("|");
+    d0 = out.pushStr(&(*qb).n);
+    d0 = out.pushStrView("|");
+    d0 = pushIntDigits(&mut out, size(&(*qb).lts));
+    d0 = out.pushStrView("<");
+    for i in 0..size(&(*qb).ts) {
+        if i > 0 { d0 = out.pushStrView(","); };
+        if i < size(&(*qb).ts) { d1 = pushTyCanonLts(st, &mut out, get(&(*qb).ts, i), &(*qb).lts, 32); };
+    };
+    d0 = out.pushStrView(">[");
+    for j in 0..size(&(*qb).projEqs) {
+        if j > 0 { d0 = out.pushStrView(";"); };
+        if j < size(&(*qb).projEqs) {
+            pe = &get((*qb).projEqs, j);
+            d1 = pushTyCanonLts(st, &mut out, (*pe).lhs, &(*qb).lts, 32);
+            d0 = out.pushStrView("=");
+            d1 = pushTyCanonLts(st, &mut out, (*pe).rhs, &(*qb).lts, 32);
+        };
+    };
+    d0 = out.pushStrView("]");
+    return out;
 };
 fn validateQuantBinderListInScope(st: &St, lts: &List<String>) -> String ~ {
     baseErr = validateQuantBinderList(lts);
@@ -1210,6 +1341,15 @@ fn typeErrorStrS<'a>(st: St, a: Str<'a>, b: &String) -> St ~ { return typeError(
 fn typeErrorSStr<'a>(st: St, a: &String, b: Str<'a>) -> St ~ { return typeError(st, catSStr(a, b)); };
 @noinline
 fn typeErrorCat(st: St, a: &String, b: &String) -> St ~ { return typeError(st, catStrings(a, b)); };
+
+@noinline
+fn mkBound(p: String, n: String, ts: List<Int>, fnKind: Option<FnTraitKind>) -> BoundInfo ~ { return BoundInfo { p: p, n: n, ts: ts, fnKind: fnKind }; };
+@noinline
+fn mkBoundSelf(n: String, ts: List<Int>, fnKind: Option<FnTraitKind>) -> BoundInfo ~ { return mkBound(String::fromStr("Self"), n, ts, fnKind); };
+@noinline
+fn addTySimple(st: &mut St, kind: TyKind, name: String) -> Int writes(st) ~ { return addTyIn(st, Ty { kind: kind, name: name, args: [], n: 0, flag: false, sizes: [], types: [] }); };
+@noinline
+fn paramTyIn(st: &mut St, name: String) -> Int writes(st) ~ { return addTySimple(st, TyKind::Param, name); };
 
 enum TraitLookup { NotFound, Found { name: String }, Ambiguous };
 impl Clone for TraitLookup { };
@@ -2568,4 +2708,85 @@ fn indexOfByteIn(text: &String, b: Int) -> Int ~ {
 // What a contract, a validation statement or a define that forwards the pack is told
 fn forwardInProofText(pack: &String) -> String ~ {
     return catStrings(catSStr(catStrS("forwarding ", clone(pack)), " in a contract or a validation statement is not supported yet: a contract uses size("), catStrings(catSStr(clone(pack), ") and get("), catSStr(clone(pack), ", i)")));
+};
+
+// Canonical structural key for a minted Fn$ trait (node-ID independent, alpha-normalized over trait params).
+fn pushCanonNameList(xs: &List<String>, out: &mut String) -> Int writes(out) ~ {
+    d0 = out.pushStrView("[");
+    for x in xs { d1 = pushIntDigits(out, size(&x.bytes)); d2 = out.pushStrView(":"); d3 = out.pushStr(x); d4 = out.pushStrView(","); };
+    d5 = out.pushStrView("]");
+    return 0;
+};
+fn pushCanonFnType(t: Type, params: &List<String>, out: &mut String) -> Int writes(out) ~ {
+    toks = typeToTokens(&t);
+    i = 0;
+    while i < size(&toks) [{ affirm i >= 0; affirm i <= size(toks); }] shrinks size(toks) - i {
+        tok = get(&toks, i);
+        if !tok.quoted && tok.text.eqStr("param") && i + 1 < size(&toks) {
+            tok1 = get(&toks, i + 1);
+            pname = &tok1.text;
+            at = indexIn(params, pname);
+            d0 = out.pushStrView("P");
+            if at >= 0 { d1 = pushIntDigits(out, at); } else { d1 = out.pushStr(pname); };
+            d2 = out.pushStrView(" ");
+            if i + 2 < size(&toks) {
+                kp = paramKindAt(&toks, i + 2);
+                if kp.out is Option::Some { i = kp.pos; } else { i = i + 2; };
+            } else { i = i + 2; };
+        } else {
+            if tok.quoted { d0 = out.pushStrView("Q:"); } else { d0 = out.pushStrView("W:"); };
+            d1 = out.pushStr(&tok.text);
+            d2 = out.pushStrView(" ");
+            i = i + 1;
+        };
+    };
+    return 0;
+};
+fn fnTraitCanonKey(nodes: &List<AstNode>, params: &List<String>, fns: &List<Int>, includeFrom: Bool) -> String ~ {
+    out = String::fromStr("FN(");
+    d0 = pushIntDigits(&mut out, size(params));
+    d1 = out.pushStrView("|");
+    for fid in fns {
+        fnd = nodeIn(nodes, fid);
+        if fnd is AstNode::TraitFn {
+            tf = (fnd as AstNode::TraitFn).value;
+            fnm = nameText(nodes, tf.n);
+            d2 = out.pushStr(&fnm);
+            tfPsN = namesText(nodes, tf.ps);
+            d3 = pushCanonNameList(&tfPsN, &mut out);
+            sig = signatureOf(nodes, tf.sig);
+            d4 = out.pushStrView("(");
+            tcs = codecTypesAt(nodes, sig.ts);
+            for tc in &tcs {
+                d5 = pushCanonFnType(clone(tc), params, &mut out);
+                d6 = out.pushStrView(",");
+            };
+            d7 = out.pushStrView(")->");
+            d8 = pushCanonFnType(codecTypeAt(nodes, sig.ret), params, &mut out);
+            ssN = namesText(nodes, sig.ss); d9 = pushCanonNameList(&ssN, &mut out);
+            psN = namesText(nodes, sig.ps); d10 = pushCanonNameList(&psN, &mut out);
+            wsN = namesText(nodes, sig.ws); d11 = pushCanonNameList(&wsN, &mut out);
+            if includeFrom { fsN = namesText(nodes, sig.fs); d12 = pushCanonNameList(&fsN, &mut out); };
+            d13 = out.pushStrView("IN[");
+            for iid in listItems(nodes, tf.ins) { if !pushCanonContractNode(nodes, iid, &mut out, 0) { return String::new(); }; d15 = out.pushStrView(";"); };
+            d16 = out.pushStrView("]OUT[");
+            for oid in listItems(nodes, tf.outs) { if !pushCanonContractNode(nodes, oid, &mut out, 0) { return String::new(); }; d18 = out.pushStrView(";"); };
+            d19 = out.pushStrView("];");
+        };
+    };
+    d20 = out.pushStrView(")");
+    return out;
+};
+@noinline
+fn fnTraitConflicts(st: &St, name: &String, impNodes: &List<AstNode>, impParams: &List<String>, impFns: &List<Int>) -> Bool ~ {
+    exFi = st.traitFns.lookupIndex(name);
+    if exFi < 0 { return false; };
+    exFns = clone(*st.traitFns.valueRefAt(exFi));
+    exTi = st.traitParams.lookupIndex(name);
+    exParams = if exTi >= 0 { clone(*st.traitParams.valueRefAt(exTi)) } else { [] };
+    incF = name.contains("$f_");
+    k1 = fnTraitCanonKey(&st.nodes, &exParams, &exFns, incF);
+    k2 = fnTraitCanonKey(impNodes, impParams, impFns, incF);
+    if size(&k1.bytes) = 0 || size(&k2.bytes) = 0 { return true; };
+    return k1 != k2;
 };
