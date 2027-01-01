@@ -14,13 +14,31 @@ import data::ast::ast {
     AstValue,
     pushNode
 };
-import data::codec::codec { Size, Type, pushIntDigits, wordKindWire };
+import data::codec::codec {
+    GenericArg,
+    Lifetime,
+    Region,
+    Size,
+    Type,
+    floatKindWire,
+    pushIntDigits,
+    wordKindWire
+};
 
 import mir::abi::nativecalls {
-    NativeMode, NativePass, NativeSupportEdge, NativeSupportLinkage, NativeSupportReceiver,
-    NativeSupportRole, isSystemListIntType
+    BoundaryStruct,
+    LifetimeOutlives,
+    NativeCallShape,
+    NativeMode,
+    NativePass,
+    NativeSupportEdge,
+    NativeSupportLinkage,
+    NativeSupportReceiver,
+    NativeSupportRole,
+    WriteTarget,
+    isSystemListIntTypeFor
 };
-import mir::abi::selected { SelectedImport, SelectedParam, SelectedParamBinding };
+import mir::abi::selected { SelectedBinding, SelectedImport, SelectedParam, SelectedParamBinding };
 
 fn atom<'a>(out: &mut String, text: Str<'a>) -> () writes(out) ~ {
     d0 = pushIntDigits(out, text.bytes.len);
@@ -78,12 +96,21 @@ fn sha256HexString(data: &String) -> String ~ {
     return out;
 };
 
+fn cloneMode(m: &NativeMode) -> NativeMode ~ {
+    if (*m) is NativeMode::Update { return NativeMode::Update; };
+    if (*m) is NativeMode::Shared { return NativeMode::Shared; };
+    return NativeMode::Owned;
+};
+
 struct CheckedInterface {
     pub declaration: String,
+    pub lifetimeParams: List<String>,
+    pub outlives: List<LifetimeOutlives>,
+    pub structs: List<BoundaryStruct>,
     pub params: List<SelectedParam>,
     pub result: Type,
     pub from: List<Int>,
-    pub writes: List<Int>,
+    pub writes: List<WriteTarget>,
     pub bindings: List<SelectedParamBinding>,
     pub arena: List<AstNode>,
     pub requiresNode: Int,
@@ -93,20 +120,66 @@ struct CheckedInterface {
     pub readsInput: Bool,
 };
 
+struct NativeInterface {
+    pub declaration: String,
+    pub symbol: String,
+    pub runtime: String,
+    pub shape: NativeCallShape,
+    pub support: List<NativeSupportEdge>
+};
+
 struct ImportExpectation {
     pub declaration: String,
     pub contractFingerprint: String,
     pub nativeFingerprint: String
 };
 
-fn toSelectedImport(c: &CheckedInterface) -> SelectedImport ~ {
-    return SelectedImport {
+fn toSelectedBinding(c: &CheckedInterface) -> SelectedBinding ~ {
+    let ps: List<SelectedParam> = [];
+    for p in &c.params {
+        ps.push(SelectedParam { local: p.local, name: clone(p.name), ty: clone(p.ty), mode: cloneMode(&p.mode), lt: clone(p.lt) });
+    };
+    let bs: List<SelectedParamBinding> = [];
+    for b in &c.bindings {
+        bs.push(SelectedParamBinding { name: clone(b.name), param: b.param });
+    };
+    return SelectedBinding {
         declaration: clone(c.declaration),
-        params: clone(c.params),
+        lifetimeParams: clone(c.lifetimeParams),
+        outlives: clone(c.outlives),
+        structs: clone(c.structs),
+        params: ps,
         result: clone(c.result),
         from: clone(c.from),
         writes: clone(c.writes),
-        bindings: clone(c.bindings),
+        bindings: bs,
+        requiresNode: c.requiresNode,
+        ensuresNode: c.ensuresNode,
+        terminationNode: c.terminationNode,
+        readsWorld: c.readsWorld,
+        readsInput: c.readsInput
+    };
+};
+
+fn toSelectedImport(c: &CheckedInterface) -> SelectedImport ~ {
+    let ps: List<SelectedParam> = [];
+    for p in &c.params {
+        ps.push(SelectedParam { local: p.local, name: clone(p.name), ty: clone(p.ty), mode: cloneMode(&p.mode), lt: clone(p.lt) });
+    };
+    let bs: List<SelectedParamBinding> = [];
+    for b in &c.bindings {
+        bs.push(SelectedParamBinding { name: clone(b.name), param: b.param });
+    };
+    return SelectedImport {
+        declaration: clone(c.declaration),
+        lifetimeParams: clone(c.lifetimeParams),
+        outlives: clone(c.outlives),
+        structs: clone(c.structs),
+        params: ps,
+        result: clone(c.result),
+        from: clone(c.from),
+        writes: clone(c.writes),
+        bindings: bs,
         arena: clone(c.arena),
         requiresNode: c.requiresNode,
         ensuresNode: c.ensuresNode,
@@ -117,7 +190,7 @@ fn toSelectedImport(c: &CheckedInterface) -> SelectedImport ~ {
 };
 
 fn recordContractErr<T>(msg: Str<'static>) -> Result<T, String> ~ {
-    return Result::Err { error: "native contract: ".toString().concatStr(msg) };
+    return Result::Err { error: "native interface: ".toString().concatStr(msg) };
 };
 
 fn strictBlockClauses(arena: &List<AstNode>, root: Int) -> Result<List<Int>, String> ~ {
@@ -137,7 +210,7 @@ fn strictBlockClauses(arena: &List<AstNode>, root: Int) -> Result<List<Int>, Str
         stmts = (node as AstNode::Statements).value;
         if stmts is AstStatements::End { return Result::Ok { value: out }; };
         cell = stmts as AstStatements::Cons;
-        if size(&out) >= 128 { return recordContractErr("contract clause count exceeds limit"); };
+        if size(&out) >= 256 { return recordContractErr("contract clause count exceeds limit"); };
         if cell.head < 0 || cell.head >= size(arena) { return recordContractErr("contract statement index out of range"); };
         stmtNode = get(arena, cell.head);
         if !(stmtNode is AstNode::Statement) || !((stmtNode as AstNode::Statement).value is AstStatement::ValidationStatement) {
@@ -218,7 +291,18 @@ fn writeMachinePass(out: &mut String, pass: &NativePass) -> () writes(out) ~ {
     return ();
 };
 
-fn writeBoundaryType(out: &mut String, ty: &Type) -> () writes(out) ~ {
+fn writeLifetime(out: &mut String, lt: &Lifetime) -> () writes(out) ~ {
+    if (*lt) is Lifetime::LStatic { atom(out, "lstatic"); return (); };
+    if (*lt) is Lifetime::LParam {
+        atom(out, "lparam");
+        atom(out, ((*lt) as Lifetime::LParam).name.asStr());
+        return ();
+    };
+    atom(out, "lscoped");
+    return ();
+};
+
+fn writeBoundaryType(out: &mut String, ty: &Type, listDecl: &String) -> () writes(out) ~ {
     if (*ty) is Type::TInt { atom(out, "int"); return (); };
     if (*ty) is Type::TBool { atom(out, "bool"); return (); };
     if (*ty) is Type::TByte { atom(out, "byte"); return (); };
@@ -227,16 +311,45 @@ fn writeBoundaryType(out: &mut String, ty: &Type) -> () writes(out) ~ {
         atom(out, wordKindWire(((*ty) as Type::TWord).kind));
         return ();
     };
+    if (*ty) is Type::TFloat {
+        atom(out, "float");
+        atom(out, floatKindWire(((*ty) as Type::TFloat).kind));
+        return ();
+    };
     if (*ty) is Type::TAddr {
         atom(out, "addr");
-        writeBoundaryType(out, Box::unbox(((*ty) as Type::TAddr).inner));
+        writeBoundaryType(out, Box::unbox(((*ty) as Type::TAddr).inner), listDecl);
+        return ();
+    };
+    if (*ty) is Type::TBlock {
+        b = (*ty) as Type::TBlock;
+        if b.region is Region::RSystem {
+            atom(out, "block-system");
+            writeBoundaryType(out, Box::unbox(b.inner), listDecl);
+            return ();
+        };
+        atom(out, "unsupported");
+        return ();
+    };
+    if (*ty) is Type::TRef {
+        r = (*ty) as Type::TRef;
+        atom(out, "ref");
+        writeLifetime(out, &r.lt);
+        writeBoundaryType(out, Box::unbox(r.inner), listDecl);
+        return ();
+    };
+    if (*ty) is Type::TMutRef {
+        r = (*ty) as Type::TMutRef;
+        atom(out, "mutref");
+        writeLifetime(out, &r.lt);
+        writeBoundaryType(out, Box::unbox(r.inner), listDecl);
         return ();
     };
     if (*ty) is Type::TTuple {
         es = &((*ty) as Type::TTuple).elems;
         atom(out, "tuple");
         integer(out, size(es));
-        for i in 0..size(es) { writeBoundaryType(out, &get(*es, i)); };
+        for i in 0..size(es) { writeBoundaryType(out, &get(*es, i), listDecl); };
         return ();
     };
     if (*ty) is Type::TArray {
@@ -244,30 +357,54 @@ fn writeBoundaryType(out: &mut String, ty: &Type) -> () writes(out) ~ {
         n = if arr.size is Size::SConst { (arr.size as Size::SConst).n } else { 0 - 1 };
         atom(out, "array");
         integer(out, n);
-        writeBoundaryType(out, Box::unbox(arr.elem));
+        writeBoundaryType(out, Box::unbox(arr.elem), listDecl);
         return ();
     };
-    if isSystemListIntType(ty) {
+    if isSystemListIntTypeFor(listDecl, ty) {
         atom(out, "list-int-system");
+        return ();
+    };
+    if (*ty) is Type::TNamed {
+        nt = (*ty) as Type::TNamed;
+        atom(out, "struct");
+        atom(out, nt.base.asStr());
+        integer(out, size(&nt.args));
+        for arg in &nt.args {
+            if arg is GenericArg::LifetimeArg {
+                writeLifetime(out, &(arg as GenericArg::LifetimeArg).lt);
+            } else {
+                atom(out, "unsupported");
+            };
+        };
         return ();
     };
     atom(out, "unsupported");
     return ();
 };
 
-fn writeResultType(out: &mut String, ty: &Type) -> () writes(out) ~ {
-    if (*ty) is Type::TRef {
-        atom(out, "ref");
-        writeBoundaryType(out, Box::unbox(((*ty) as Type::TRef).inner));
-        return ();
+fn writeBoundaryStructs(out: &mut String, structs: &List<BoundaryStruct>, listDecl: &String) -> () writes(out) ~ {
+    integer(out, size(structs));
+    for s in structs {
+        atom(out, s.name.asStr());
+        atom(out, s.displayName.asStr());
+        atom(out, s.pkg.asStr());
+        atom(out, s.modu.asStr());
+        atom(out, s.fileStem.asStr());
+        integer(out, if s.isCopy { 1 } else { 0 });
+        integer(out, size(&s.lifetimeParams));
+        for lp in &s.lifetimeParams { atom(out, lp.asStr()); };
+        integer(out, size(&s.outlives));
+        for ol in &s.outlives {
+            writeLifetime(out, &ol.lhs);
+            writeLifetime(out, &ol.rhs);
+        };
+        integer(out, size(&s.fields));
+        for f in &s.fields {
+            atom(out, f.name.asStr());
+            integer(out, if f.isPub { 1 } else { 0 });
+            writeBoundaryType(out, &f.ty, listDecl);
+        };
     };
-    if (*ty) is Type::TMutRef {
-        atom(out, "mutref");
-        writeBoundaryType(out, Box::unbox(((*ty) as Type::TMutRef).inner));
-        return ();
-    };
-    atom(out, "owned");
-    writeBoundaryType(out, ty);
     return ();
 };
 
@@ -288,49 +425,54 @@ fn writeSupportEdge(out: &mut String, edge: &NativeSupportEdge) -> () writes(out
     return ();
 };
 
-fn serializeSupportEdges(edges: &List<NativeSupportEdge>) -> String ~ {
-    out = String { bytes: List::withCapacity(128) };
-    integer(&mut out, size(edges));
-    for edge in edges {
-        writeSupportEdge(&mut out, edge);
-    };
-    return out;
-};
-
 fn serializeNativeModeTag(m: &NativeMode) -> Str<'static> ~ {
     if (*m) is NativeMode::Shared { return "shared"; };
     if (*m) is NativeMode::Update { return "update"; };
     return "owned";
 };
 
+
 fn serializeCheckedExportFields(
     c: &CheckedInterface,
     symbol: &String,
     contractFp: &String,
     nativeFp: &String,
-    support: &List<NativeSupportEdge>
+    support: &List<NativeSupportEdge>,
+    listDecl: &String
 ) -> String ~ {
     out = String { bytes: List::withCapacity(1024) };
-    atom(&mut out, "tersus-checked-export-v2");
+    atom(&mut out, "tersus-checked-export-v3");
     atom(&mut out, (*c).declaration.asStr());
     atom(&mut out, (*symbol).asStr());
     atom(&mut out, (*contractFp).asStr());
     atom(&mut out, (*nativeFp).asStr());
     integer(&mut out, if (*c).readsWorld { 1 } else { 0 });
     integer(&mut out, if (*c).readsInput { 1 } else { 0 });
+    integer(&mut out, size(&(*c).lifetimeParams));
+    for lp in &(*c).lifetimeParams { atom(&mut out, lp.asStr()); };
+    integer(&mut out, size(&(*c).outlives));
+    for ol in &(*c).outlives {
+        writeLifetime(&mut out, &ol.lhs);
+        writeLifetime(&mut out, &ol.rhs);
+    };
+    writeBoundaryStructs(&mut out, &(*c).structs, listDecl);
     integer(&mut out, size(&(*c).params));
     for p in &(*c).params {
         integer(&mut out, p.local);
         atom(&mut out, p.name.asStr());
-        writeBoundaryType(&mut out, &p.ty);
+        writeBoundaryType(&mut out, &p.ty, listDecl);
         mTag = serializeNativeModeTag(&p.mode);
         atom(&mut out, mTag);
+        writeLifetime(&mut out, &p.lt);
     };
-    writeResultType(&mut out, &(*c).result);
+    writeBoundaryType(&mut out, &(*c).result, listDecl);
     integer(&mut out, size(&(*c).from));
     for f in &(*c).from { integer(&mut out, f); };
     integer(&mut out, size(&(*c).writes));
-    for w in &(*c).writes { integer(&mut out, w); };
+    for w in &(*c).writes {
+        integer(&mut out, w.param);
+        atom(&mut out, w.field.asStr());
+    };
     integer(&mut out, size(&(*c).bindings));
     for b in &(*c).bindings {
         atom(&mut out, b.name.asStr());

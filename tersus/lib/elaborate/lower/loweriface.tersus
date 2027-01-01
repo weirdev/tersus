@@ -2,8 +2,19 @@ import std::arc { Arc };
 import std::core::types { Option };
 
 import data::arena::arena { remapNode };
-import data::ast::ast { AstAttrArg, AstEntry, AstNode, AstProgram, AstStatement };
+import data::ast::ast {
+    AstAttrArg,
+    AstBounds,
+    AstEntry,
+    AstNames,
+    AstNode,
+    AstProgram,
+    AstStatement,
+    AstWherePred
+};
 import data::codec::codec {
+    ParamKind,
+    Type,
     isRegionParamName,
     isUpperName,
     isLifetimeParamName,
@@ -11,7 +22,7 @@ import data::codec::codec {
     pushIntDigits,
     pushQuotedBytes
 };
-import data::defs::defs { ModelKind, modelKindFromWord, modelKindIsFn };
+import data::defs::defs { DefKind, ModelKind, defKindTag, modelKindFromWord, modelKindIsFn };
 import data::meta::meta {
     LocalKind,
     FnKind,
@@ -25,12 +36,14 @@ import data::meta::meta {
 import data::reader::reader { nodeConsPair, nodeRefs };
 
 import elaborate::common::common {
+    codecTypeAt,
     listIsEmpty,
     isSpecPredHoldsFnName,
     listItems,
     nameStr,
     nameText,
     nodeIn,
+    signatureOf,
     validationsMentionFutureSpecOfReturn
 };
 import elaborate::lower::lower {
@@ -217,7 +230,7 @@ fn seedInterfaceFromNodes(ls: LowSt, ifaceNodes: &List<AstNode>, ifaceRoot: Int,
         ls = seedMarks(ls, ifaceNodes, v.copies, v.linearTypes, v.drops, ownTypes);
         ls = emptyBlockPayload(ls);
         emptyPay = ls.id;
-        ls = seedStubs(ls, ifaceNodes, v.functions, v.templates, namesOf(ifaceNodes, v.externs), v.spans, v.attrs, ownFns, emptyPay);
+        ls = seedStubs(ls, ifaceNodes, v.functions, v.templates, namesOf(ifaceNodes, v.externs), v.spans, v.attrs, v.defs, ownFns, emptyPay);
     };
     return ls;
 };
@@ -515,25 +528,30 @@ fn readMirAttrs(src: &List<AstNode>, attrsNode: Int) -> List<MirAttr> ~ {
     };
     return out;
 };
-fn seedStubs(ls: LowSt, src: &List<AstNode>, functions: Int, templates: Int, externs: List<String>, spansNode: Int, attrsNode: Int, own: &HashSet<String>, emptyPay: Int) -> LowSt ~ {
+fn astBoundsEmpty(src: &List<AstNode>, id: Int) -> Bool ~ {
+    nd = nodeIn(src, id);
+    return nd is AstNode::Bounds && ((nd as AstNode::Bounds).value is AstBounds::End);
+};
+fn astNamesEmpty(src: &List<AstNode>, id: Int) -> Bool ~ {
+    nd = nodeIn(src, id);
+    return nd is AstNode::Names && ((nd as AstNode::Names).value is AstNames::End);
+};
+fn seedStubs(ls: LowSt, src: &List<AstNode>, functions: Int, templates: Int, externs: List<String>, spansNode: Int, attrsNode: Int, defsNode: Int, own: &HashSet<String>, emptyPay: Int) -> LowSt ~ {
     let ifaceSpans: HashMap<String, Span> = HashMap::new();
-    curSp = spansNode;
-    while curSp >= 0 && curSp < size(src) [{}] ~ {
-        (e, nxtSp) = nodeConsPair(&get(*src, curSp));
-        if e < 0 { curSp = 0 - 1; } else {
+    if spansNode >= 0 {
+        for e in listItems(src, spansNode) {
             entry = entryAt(src, e);
             if entry is AstEntry::SpanEntry {
                 se = entry as AstEntry::SpanEntry;
                 ifaceSpans.insert(nameText(src, se.n), Span { line: se.line, col: se.col });
             };
-            curSp = nxtSp;
         };
     };
+    let nonPlainFns: HashSet<String> = HashSet::new();
+    nonPlainBuilt = false;
     let ifaceAttrs: HashMap<String, List<MirAttr>> = HashMap::new();
-    curAt = attrsNode;
-    while curAt >= 0 && curAt < size(src) [{}] ~ {
-        (e, nxtAt) = nodeConsPair(&get(*src, curAt));
-        if e < 0 { curAt = 0 - 1; } else {
+    if attrsNode >= 0 {
+        for e in listItems(src, attrsNode) {
             entry = entryAt(src, e);
             if entry is AstEntry::AttrsEntry {
                 ae = entry as AstEntry::AttrsEntry;
@@ -549,73 +567,134 @@ fn seedStubs(ls: LowSt, src: &List<AstNode>, functions: Int, templates: Int, ext
                 };
                 ifaceAttrs.insert(an, ma);
             };
-            curAt = nxtAt;
         };
     };
-    curFn = functions;
-    while curFn >= 0 && curFn < size(src) && ls.ok [{}] ~ {
-        (e, nxtFn) = nodeConsPair(&get(*src, curFn));
-        if e < 0 { curFn = 0 - 1; } else {
-            entry = entryAt(src, e);
-            if entry is AstEntry::FunctionEntry {
-                fe = entry as AstEntry::FunctionEntry;
-                name = nameText(src, fe.n);
-                if !HashSet::contains(own, &name) {
-                    isExt = hasText(&externs, &name);
-                    kind = FnKind::Fn;
-                    hasExt = false;
-                    extSym = String::new();
-                    if isExt {
-                        kind = FnKind::ExternFn;
-                        hasExt = true;
-                        extSym = localExternSymbol(&name);
-                    };
-                    spIdx = ifaceSpans.lookupIndex(&name);
-                    sp = if spIdx >= 0 { *ifaceSpans.valueRefAt(spIdx) } else { Span { line: 0, col: 0 } };
-                    atIdx = ifaceAttrs.lookupIndex(&name);
-                    at = if atIdx >= 0 { clone(*ifaceAttrs.valueRefAt(atIdx)) } else { [] };
-                    meta = defaultFnMeta(kind); meta.spanLine = sp.line; meta.spanCol = sp.col; meta.hasExtern = hasExt; meta.externSymbol = extSym; meta.attrs = at;
-                    ls = stubFunctionWithEmpty(ls, src, clone(name), meta, fe.ps, fe.sig, fe.ins, emptyPay);
-                    stubTy = ls.ty;
-                    ls = setGlobalTy(ls, clone(name), stubTy);
-                    ls.globals.insert(clone(name), clone(name));
-                    ls.stubs.insertBorrowed(&name);
-                    ls.names.insert(name);
+    for e in listItems(src, functions) {
+        entry = entryAt(src, e);
+        if entry is AstEntry::FunctionEntry && ls.ok {
+            fe = entry as AstEntry::FunctionEntry;
+            name = nameText(src, fe.n);
+            if !HashSet::contains(own, &name) {
+                mirName = clone(name);
+                isExt = hasText(&externs, &name);
+                kind = FnKind::Fn;
+                hasExt = false;
+                extSym = String::new();
+                if isExt {
+                    kind = FnKind::ExternFn;
+                    hasExt = true;
+                    extSym = localExternSymbol(&name);
                 };
+                spIdx = ifaceSpans.lookupIndex(&name);
+                sp = if spIdx >= 0 { *ifaceSpans.valueRefAt(spIdx) } else { Span { line: 0, col: 0 } };
+                atIdx = ifaceAttrs.lookupIndex(&name);
+                at = if atIdx >= 0 { clone(*ifaceAttrs.valueRefAt(atIdx)) } else { [] };
+                meta = defaultFnMeta(kind); meta.spanLine = sp.line; meta.spanCol = sp.col; meta.hasExtern = hasExt; meta.externSymbol = extSym; meta.attrs = at;
+                ls = stubFunctionWithEmpty(ls, src, clone(mirName), meta, fe.ps, fe.sig, fe.ins, emptyPay);
+                stubTy = ls.ty;
+                ls = setGlobalTy(ls, clone(name), stubTy);
+                ls.globals.insert(name, clone(mirName));
+                ls.stubs.insertBorrowed(&mirName);
+                ls.names.insert(mirName);
             };
-            curFn = nxtFn;
         };
     };
-    curTm = templates;
-    while curTm >= 0 && curTm < size(src) && ls.ok [{}] ~ {
-        (e, nxtTm) = nodeConsPair(&get(*src, curTm));
-        if e < 0 { curTm = 0 - 1; } else {
-            entry = entryAt(src, e);
-            if entry is AstEntry::TemplateEntry {
-                te = entry as AstEntry::TemplateEntry;
-                name = nameText(src, te.n);
-                if name.endsWith("::spec") && !HashSet::contains(own, &name) {
-                    ls.importedSpecFns.insertBorrowed(&name);
+    for e in listItems(src, templates) {
+        entry = entryAt(src, e);
+        if entry is AstEntry::TemplateEntry && ls.ok {
+            te = entry as AstEntry::TemplateEntry;
+            name = nameText(src, te.n);
+            if name.endsWith("::spec") && !HashSet::contains(own, &name) {
+                ls.importedSpecFns.insertBorrowed(&name);
+            };
+            atIdx2 = ifaceAttrs.lookupIndex(&name);
+            mt = if atIdx2 >= 0 { mirModelAttr(ifaceAttrs.valueRefAt(atIdx2)) } else { String::new() };
+            if !HashSet::contains(own, &name) && !HashSet::contains(&ls.names, &name) {
+                isLtOnly = false;
+                if size(&mt.bytes) = 0 && astBoundsEmpty(src, te.bs) {
+                    teSig = signatureOf(src, te.sig);
+                    if astNamesEmpty(src, teSig.ps) && !astNamesEmpty(src, teSig.ss) {
+                        isLtOnly = true;
+                        if atIdx2 >= 0 {
+                            for ma in ifaceAttrs.valueRefAt(atIdx2) {
+                                if ma.name.eqStr("$async") { isLtOnly = false; };
+                            };
+                        };
+                        if isLtOnly {
+                            if !nonPlainBuilt {
+                                nonPlainBuilt = true;
+                                if defsNode >= 0 {
+                                    kTraitImpl = defKindTag(DefKind::TraitImpl);
+                                    kTraitCheck = defKindTag(DefKind::TraitCheck);
+                                    kTraitStub = defKindTag(DefKind::TraitStub);
+                                    kTraitMethod = defKindTag(DefKind::TraitMethod);
+                                    for deId in listItems(src, defsNode) {
+                                        dEntry = entryAt(src, deId);
+                                        if dEntry is AstEntry::DefEntryNode {
+                                            de = dEntry as AstEntry::DefEntryNode;
+                                            if de.kind = kTraitImpl || de.kind = kTraitCheck || de.kind = kTraitStub || de.kind = kTraitMethod {
+                                                nonPlainFns.insert(nameText(src, de.canonical));
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                            if HashSet::contains(&nonPlainFns, &name) { isLtOnly = false; };
+                        };
+                        if isLtOnly {
+                            teSs = namesOf(src, teSig.ss);
+                            for ssNm in &teSs {
+                                if !isLifetimeParamName(ssNm) { isLtOnly = false; };
+                            };
+                        };
+                        if isLtOnly {
+                            for wpId in listItems(src, te.wh) {
+                                wn = nodeIn(src, wpId);
+                                if !(wn is AstNode::WherePred) {
+                                    isLtOnly = false;
+                                } else {
+                                    wp = (wn as AstNode::WherePred).value;
+                                    if !(wp is AstWherePred::LifetimeOutlives) && !(wp is AstWherePred::TypeOutlives) {
+                                        isLtOnly = false;
+                                    };
+                                };
+                            };
+                        };
+                        if isLtOnly {
+                            for tId in listItems(src, teSig.ts) {
+                                tc = codecTypeAt(src, tId);
+                                if isPackCodecType(&tc) { isLtOnly = false; };
+                            };
+                        };
+                    };
                 };
-                atIdx2 = ifaceAttrs.lookupIndex(&name);
-                mt = if atIdx2 >= 0 { mirModelAttr(ifaceAttrs.valueRefAt(atIdx2)) } else { String::new() };
-                if size(&mt.bytes) > 0 && !HashSet::contains(own, &name) && !HashSet::contains(&ls.names, &name) {
+                if size(&mt.bytes) > 0 || isLtOnly {
+                    mirName = clone(name);
                     spIdx2 = ifaceSpans.lookupIndex(&name);
                     sp = if spIdx2 >= 0 { *ifaceSpans.valueRefAt(spIdx2) } else { Span { line: 0, col: 0 } };
                     at = if atIdx2 >= 0 { clone(*ifaceAttrs.valueRefAt(atIdx2)) } else { [] };
                     meta = defaultFnMeta(FnKind::Fn); meta.spanLine = sp.line; meta.spanCol = sp.col; meta.attrs = at;
-                    ls = stubFunctionWithEmpty(ls, src, clone(name), meta, te.ps, te.sig, te.ins, emptyPay);
+                    ls = stubFunctionWithEmpty(ls, src, clone(mirName), meta, te.ps, te.sig, te.ins, emptyPay);
                     stubTy = ls.ty;
                     ls = setGlobalTy(ls, clone(name), stubTy);
-                    ls.globals.insert(clone(name), clone(name));
-                    ls.stubs.insertBorrowed(&name);
-                    ls.names.insert(name);
+                    ls.globals.insert(name, clone(mirName));
+                    ls.stubs.insertBorrowed(&mirName);
+                    ls.names.insert(mirName);
                 };
             };
-            curTm = nxtTm;
         };
     };
     return ls;
+};
+
+fn isPackCodecType(t: &Type) -> Bool ~ {
+    if (*t) is Type::TRef { return isPackCodecType(Box::unbox(((*t) as Type::TRef).inner)); };
+    if (*t) is Type::TMutRef { return isPackCodecType(Box::unbox(((*t) as Type::TMutRef).inner)); };
+    if (*t) is Type::TParam {
+        k = ((*t) as Type::TParam).kind;
+        return k is ParamKind::PackParam || k is ParamKind::PackIndexed || k is ParamKind::PackDynamic;
+    };
+    return false;
 };
 
 // An imported function stub: signature, parameters, and borrow metadata only.

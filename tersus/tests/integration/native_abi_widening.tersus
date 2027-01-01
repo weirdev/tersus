@@ -9,7 +9,8 @@ import std::set::set { HashSet };
 import std::sys::exit { rtEntryFinish };
 
 import compiler::elf { auditElfPath };
-import compiler::nativeabi::interfaces { NativeInterface, nativeFingerprint };
+import compiler::nativeabi::store { parseCheckedExportRaw };
+import compiler::nativeabi::verify { checkedDigestFor, parseAndVerifyCheckedExportFor };
 import compiler::os {
     ExecOut,
     ensureDir,
@@ -24,7 +25,9 @@ import compiler::os {
     sha256String,
     writeFileMode
 };
+import data::ast::ast { AstNode, AstStatement, AstStatements };
 import data::codec::codec { Type };
+import data::codec::codec { Lifetime };
 import mir::abi::nativecalls {
     NativeCallShape,
     NativeMode,
@@ -35,12 +38,21 @@ import mir::abi::nativecalls {
     NativeSupportReceiver,
     NativeSupportRole,
     boundaryTypesWithSystemList,
-    canonicalSystemListIntType,
+    canonicalSystemListIntTypeFor,
+    isSystemListIntTypeFor,
     nativeCallShape,
     resolveBoundaryTypeDefIds,
     supportEdgesForBoundary,
     validNativeSupportEdge
 };
+import mir::abi::selected { SelectedParam, SelectedParamBinding };
+import mir::nativeabi::interfaces {
+    CheckedInterface,
+    NativeInterface,
+    collectNamedTypesFromType,
+    nativeFingerprint
+};
+import mir::nativeabi::records { serializeCheckedExportFields };
 import mir::reader::reader {
     Constant,
     MirBlock,
@@ -610,13 +622,14 @@ fn testAll() -> Int ~ {
         return fail("Test 3b: DropInPlace classified as SharedRefPtr was not refused");
     };
 
-    shapeTypes = boundaryTypesWithSystemList([]);
-    baseListTy = canonicalSystemListIntType();
+    stdListDecl = String::fromStr("std$core$types$List");
+    shapeTypes = boundaryTypesWithSystemList([], &stdListDecl);
+    baseListTy = canonicalSystemListIntTypeFor(&stdListDecl);
     listTy = resolveBoundaryTypeDefIds(&shapeTypes, &baseListTy);
     mkParams = [NativeParam { ty: Type::TInt, mode: NativeMode::Owned }];
     mkRetOpt = Option::Some { value: clone(listTy) };
     mkShapeRes = nativeCallShape(&shapeTypes, &mkParams, clone(mkRetOpt));
-    mkSupRes = supportEdgesForBoundary(&shapeTypes, &mkParams, &mkRetOpt);
+    mkSupRes = supportEdgesForBoundary(&shapeTypes, &mkParams, &mkRetOpt, &stdListDecl);
     if mkShapeRes is Result::Err || mkSupRes is Result::Err {
         dRm = removeTree(&work, 8);
         return fail("Test 3b: could not compute native shape/support for mkList");
@@ -683,10 +696,11 @@ fn testAll() -> Int ~ {
     // (two loads: load TRef ptr from %l.2, then load Addr value from that ptr before the call).
     derefMir = String::fromStr("pass emit lib-export \"listpkg$api$readAddrList\" \"__tersus_native_v1_listpkg_dapi_dreadAddrList\" lib-export \"listpkg$api$callFromRef\" \"__tersus_native_v1_listpkg_dapi_dcallFromRef\"\n")
         .concatStr("tersus-mir 1\n")
-        .concatStr("defs 3\n")
+        .concatStr("defs 4\n")
         .concatStr("def 0 fn \"listpkg$api$readAddrList\" \"readAddrList\" \"listpkg\" \"api\" \"\" 1 1 -1 -1 -1 \"\" 0 0 0 0\n")
         .concatStr("def 1 fn \"listpkg$api$callFromRef\" \"callFromRef\" \"listpkg\" \"api\" \"\" 2 1 -1 -1 -1 \"\" 0 0 0 0\n")
         .concatStr("def 2 entry \"main\" \"main\" \"\" \"\" \"\" 3 1 -1 -1 -1 \"\" 0 0 0 0\n")
+        .concatStr("def 3 struct \"std$core$types$List\" \"List\" \"std\" \"core\" \"types\" 0 0 -1 -1 -1 \"\" 0 0 0 0 lang list_literal\n")
         .concatStr("function \"listpkg$api$readAddrList\" params 1 1 returns some int sizeparams 0 typeparams 0 borrowed 0\n")
         .concatStr("fnmeta kind fn span 1 1 extern none flags 0 0 attrs 0 def 0\n")
         .concatStr("local 0 return none int\n")
@@ -768,6 +782,97 @@ fn testAll() -> Int ~ {
     if !sawRefLoad || !sawDerefLoad || !sawCallWithDeref {
         dRm = removeTree(&work, 8);
         return failDetail("Test 3b: callBoundary did not auto-deref TRef(TAddr(erased List<Int>)) via double load before calling readAddrList", &outDerefEm);
+    };
+
+    // 3d: Discriminating test for renamed @lang("list_literal") declaration identity (zero hardcoded List names)
+    customListDecl = String::fromStr("custom$seq$MyVec");
+    emptyListDecl = String::new();
+    customListTy = canonicalSystemListIntTypeFor(&customListDecl);
+    if !isSystemListIntTypeFor(&customListDecl, &customListTy)
+        || isSystemListIntTypeFor(&customListDecl, &baseListTy)
+        || isSystemListIntTypeFor(&emptyListDecl, &baseListTy) {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3d: isSystemListIntTypeFor must match only the registered @lang(\"list_literal\") declaration");
+    };
+    let customCollected: List<String> = [];
+    dC1 = collectNamedTypesFromType(&customListTy, &customListDecl, &mut customCollected, 0);
+    if size(&customCollected) != 0 {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3d: collectNamedTypesFromType must not treat renamed @lang(\"list_literal\") as a BoundaryStruct");
+    };
+    let foreignCollected: List<String> = [];
+    dC2 = collectNamedTypesFromType(&baseListTy, &customListDecl, &mut foreignCollected, 0);
+    if size(&foreignCollected) != 1 || !get(&foreignCollected, 0).eqStr("std$core$types$List") {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3d: unrelated struct named std$core$types$List must remain a named struct when list_literal is renamed");
+    };
+    customTypes = boundaryTypesWithSystemList([], &customListDecl);
+    customResolved = resolveBoundaryTypeDefIds(&customTypes, &customListTy);
+    customRetOpt = Option::Some { value: customResolved };
+    customSupRes = supportEdgesForBoundary(&customTypes, &mkParams, &customRetOpt, &customListDecl);
+    if customSupRes is Result::Err {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3d: supportEdgesForBoundary failed for renamed @lang(\"list_literal\")");
+    };
+    customSup = (customSupRes as Result::Ok).value;
+    if size(&customSup) != 2 || !get(&customSup, 0).ownerType.eqStr("custom$seq$MyVec<Int>") || !get(&customSup, 1).ownerType.eqStr("custom$seq$MyVec<Int>") {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3d: supportEdgesForBoundary did not emit renamed list ownerType");
+    };
+    let ca: List<AstNode> = [
+        AstNode::Statements { value: AstStatements::End },
+        AstNode::Statement { value: AstStatement::Block { xs: 0 } }
+    ];
+    customChk = CheckedInterface {
+        declaration: String::fromStr("custom$api$mkVec"),
+        lifetimeParams: [],
+        outlives: [],
+        structs: [],
+        params: [SelectedParam { local: 1, name: String::fromStr("n"), ty: Type::TInt, mode: NativeMode::Owned, lt: Lifetime::LScoped }],
+        result: clone(customListTy),
+        from: [],
+        writes: [],
+        bindings: [SelectedParamBinding { name: String::fromStr("n"), param: 0 }],
+        arena: ca,
+        requiresNode: 1,
+        ensuresNode: 1,
+        terminationNode: 0 - 1,
+        readsWorld: false,
+        readsInput: false
+    };
+    customDigOk = checkedDigestFor(&customChk, &customListDecl);
+    if customDigOk is Result::Err {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3d: checkedDigestFor rejected renamed @lang(\"list_literal\") export");
+    };
+    if checkedDigestFor(&customChk, &stdListDecl) is Result::Ok || checkedDigestFor(&customChk, &emptyListDecl) is Result::Ok {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3d: checkedDigestFor must reject renamed list when listDecl disagrees or is empty");
+    };
+    cSym = String::fromStr("__tersus_native_v1_custom_dapi_dmkVec");
+    cRt = String::fromStr("0000000000000000000000000000000000000000000000000000000000000000");
+    cShapeRes = nativeCallShape(&customTypes, &mkParams, customRetOpt);
+    if cShapeRes is Result::Err {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3d: nativeCallShape failed for renamed @lang(\"list_literal\")");
+    };
+    cNat = NativeInterface {
+        declaration: String::fromStr("custom$api$mkVec"),
+        symbol: clone(cSym),
+        runtime: clone(cRt),
+        shape: (cShapeRes as Result::Ok).value,
+        support: clone(customSup)
+    };
+    cNfp = nativeFingerprint(&cNat);
+    cEncoded = serializeCheckedExportFields(&customChk, &cSym, &(customDigOk as Result::Ok).value, &cNfp, &customSup, &customListDecl);
+    if parseCheckedExportRaw(&cEncoded, &cRt, &emptyListDecl) is Result::Ok {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3d: parseCheckedExportRaw must fail closed on list-int-system without @lang(\"list_literal\")");
+    };
+    cRoundTrip = parseAndVerifyCheckedExportFor(&cEncoded, &cRt, &customListDecl);
+    if cRoundTrip is Result::Err {
+        dRm = removeTree(&work, 8);
+        return fail("Test 3d: parseAndVerifyCheckedExportFor failed for renamed @lang(\"list_literal\")");
     };
 
     // 3c: Manifest refusal when ONLY the support convention changes (same export signature & object.o!)

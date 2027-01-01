@@ -8,27 +8,47 @@ import std::process { id };
 import std::set::set { HashSet };
 
 import data::ast::ast { AstNode };
-import data::codec::codec { Lifetime, Size, Type, pushIntDigits, wordKindFromWire };
+import data::codec::codec {
+    GenericArg,
+    Lifetime,
+    Region,
+    Size,
+    Type,
+    floatKindFromWire,
+    pushIntDigits,
+    wordKindFromWire
+};
 import data::defs::defs { canonicalModulePath };
 import data::reader::reader { nodeAt, tokenizeStrict };
 import mir::abi::nativecalls {
+    BoundaryField,
+    BoundaryStruct,
+    LifetimeOutlives,
+    NativeCallShape,
     NativeMode,
     NativePass,
     NativeSupportEdge,
     NativeSupportLinkage,
     NativeSupportReceiver,
     NativeSupportRole,
-    canonicalSystemListIntType,
+    NativeValueShape,
+    WriteTarget,
+    canonicalSystemListIntTypeFor,
+    isSupportedFloatKind,
+    sameBoundaryStruct,
+    sameNativeSupportList,
     validNativeSupportEdge
 };
 import mir::abi::selected { SelectedParam, SelectedParamBinding };
 import mir::nativeabi::records {
     CheckedInterface,
     ImportExpectation,
+    NativeInterface,
     atom,
     integer,
-    serializeSupportEdges
+    serializeCheckedExportFields
 };
+import mir::support::support { Layout };
 
 import compiler::elf::reloc {
     RelocAuditResult,
@@ -359,6 +379,16 @@ fn publishLibraryArtifact(
         return publishErr(String::fromStr("publish refused: object bytes do not match audited object SHA-256/size"));
     };
     manifestText = renderArtifactManifest(inp);
+    if size(&manifestText.bytes) > 16777216 {
+        return publishErr(String::fromStr("publish refused: rendered manifest exceeds 16 MiB reader limit"));
+    };
+    listDecl = findLangItemCanonical(&inp.contributions.langItems, "list_literal");
+    for chkEncoded in &inp.exportCheckedLines {
+        rtRes = parseCheckedExportRaw(chkEncoded, &inp.runtimeSha, &listDecl);
+        if rtRes is Result::Err {
+            return publishErr("publish refused: checked export failed reader round-trip verification: ".concatString(&(rtRes as Result::Err).error));
+        };
+    };
     artifactKey = sha256String(&manifestText);
     if size(&artifactKey.bytes) != 64 {
         return publishErr(String::fromStr("publish refused: could not compute artifact key digest"));
@@ -844,9 +874,15 @@ fn parseAssumptionsPayload(data: &String) -> Result<List<AttributedAssumption>, 
 
 struct LoadedNativeExport {
     pub checked: CheckedInterface,
-    pub symbol: String,
-    pub supportEncoded: String,
+    pub native: NativeInterface,
     pub expectation: ImportExpectation
+};
+
+fn findLangItemCanonical<'a>(items: &List<GlobalLangItem>, attr: Str<'a>) -> String ~ {
+    for li in items {
+        if li.attr.eqStr(attr) { return clone(li.canonicalName); };
+    };
+    return String::new();
 };
 
 struct LoadedNativePackage {
@@ -859,17 +895,254 @@ struct LoadedNativePackage {
     pub contributions: GlobalContributions,
     pub assumptions: List<AttributedAssumption>,
     pub obligations: ObligationSummary,
-    pub exports: List<LoadedNativeExport>
+    pub exports: List<LoadedNativeExport>,
+    pub listDecl: String
 };
 
-fn readCheckedExportParams(r: &mut RecordReader, data: &String, decl: &String) -> List<SelectedParam> writes(r) ~ {
+fn readLifetime(r: &mut RecordReader, data: &String, decl: &String) -> Lifetime writes(r) ~ {
+    tag = readAtom(r, data, 32);
+    if !(*r).ok { return Lifetime::LScoped; };
+    if tag.eqStr("lscoped") { return Lifetime::LScoped; };
+    if tag.eqStr("lstatic") { return Lifetime::LStatic; };
+    if tag.eqStr("lparam") {
+        nm = readAtom(r, data, 128);
+        return Lifetime::LParam { name: nm };
+    };
+    d = rrFailStr(r, "native package reader: invalid lifetime tag in ".concatString(decl));
+    return Lifetime::LScoped;
+};
+
+fn readBoundaryType(r: &mut RecordReader, data: &String, decl: &String, listDecl: &String, depth: Int) -> Type writes(r) ~ {
+    if !(*r).ok { return Type::TInt; };
+    if depth > 32 {
+        d = rrFailStr(r, "native package reader: boundary type nesting limit exceeded in ".concatString(decl));
+        return Type::TInt;
+    };
+    tag = readAtom(r, data, 64);
+    if !(*r).ok { return Type::TInt; };
+    if tag.eqStr("int") { return Type::TInt; };
+    if tag.eqStr("bool") { return Type::TBool; };
+    if tag.eqStr("byte") { return Type::TByte; };
+    if tag.eqStr("word") {
+        wVal = readAtom(r, data, 32);
+        if !(*r).ok { return Type::TInt; };
+        wk = wordKindFromWire(&wVal);
+        if wk is Option::None {
+            d = rrFailStr(r, "native package reader: invalid word kind in ".concatString(decl));
+            return Type::TInt;
+        };
+        return Type::TWord { kind: (wk as Option::Some).value };
+    };
+    if tag.eqStr("float") {
+        fVal = readAtom(r, data, 32);
+        if !(*r).ok { return Type::TInt; };
+        fk = floatKindFromWire(&fVal);
+        if fk is Option::None || !isSupportedFloatKind((fk as Option::Some).value) {
+            d = rrFailStr(r, "native package reader: invalid float kind in ".concatString(decl));
+            return Type::TInt;
+        };
+        return Type::TFloat { kind: (fk as Option::Some).value };
+    };
+    if tag.eqStr("addr") {
+        inTy = readBoundaryType(r, data, decl, listDecl, depth +| 1);
+        return Type::TAddr { inner: Box::new(inTy) };
+    };
+    if tag.eqStr("block-system") {
+        inTy = readBoundaryType(r, data, decl, listDecl, depth +| 1);
+        return Type::TBlock { inner: Box::new(inTy), region: Region::RSystem };
+    };
+    if tag.eqStr("ref") {
+        lt = readLifetime(r, data, decl);
+        inTy = readBoundaryType(r, data, decl, listDecl, depth +| 1);
+        return Type::TRef { inner: Box::new(inTy), lt: lt };
+    };
+    if tag.eqStr("mutref") {
+        lt = readLifetime(r, data, decl);
+        inTy = readBoundaryType(r, data, decl, listDecl, depth +| 1);
+        return Type::TMutRef { inner: Box::new(inTy), lt: lt };
+    };
+    if tag.eqStr("tuple") {
+        n = readBoundedCount(r, data, 64);
+        let elems: List<Type> = List::withCapacity(n);
+        for i in 0..n {
+            if !(*r).ok { return Type::TTuple { elems: elems }; };
+            elems.push(readBoundaryType(r, data, decl, listDecl, depth +| 1));
+        };
+        return Type::TTuple { elems: elems };
+    };
+    if tag.eqStr("array") {
+        lenVal = readIntAtom(r, data);
+        if !(*r).ok { return Type::TInt; };
+        if lenVal < 0 {
+            d = rrFailStr(r, "native package reader: negative array length in ".concatString(decl));
+            return Type::TInt;
+        };
+        elTy = readBoundaryType(r, data, decl, listDecl, depth +| 1);
+        return Type::TArray { elem: Box::new(elTy), size: Size::SConst { n: lenVal } };
+    };
+    if tag.eqStr("list-int-system") {
+        if size(&listDecl.bytes) = 0 {
+            d = rrFailStr(r, "native package reader: list-int-system requires @lang(\"list_literal\") contribution in ".concatString(decl));
+            return Type::TInt;
+        };
+        return canonicalSystemListIntTypeFor(listDecl);
+    };
+    if tag.eqStr("struct") {
+        base = readAtom(r, data, 512);
+        n = readBoundedCount(r, data, 64);
+        let args: List<GenericArg<Type>> = List::withCapacity(n);
+        for i in 0..n {
+            if !(*r).ok { return Type::TInt; };
+            lt = readLifetime(r, data, decl);
+            args.push(GenericArg::LifetimeArg { lt: lt });
+        };
+        return Type::TNamed { defId: 0 - 1, base: base, args: args };
+    };
+    d = rrFailStr(r, "native package reader: unsupported boundary type tag in ".concatString(decl));
+    return Type::TInt;
+};
+
+fn readOutlivesList(r: &mut RecordReader, data: &String, decl: &String) -> List<LifetimeOutlives> writes(r) ~ {
+    n = readBoundedCount(r, data, 256);
+    let out: List<LifetimeOutlives> = List::withCapacity(n);
+    for i in 0..n {
+        if !(*r).ok { return out; };
+        lhs = readLifetime(r, data, decl);
+        rhs = readLifetime(r, data, decl);
+        out.push(LifetimeOutlives { lhs: lhs, rhs: rhs });
+    };
+    return out;
+};
+
+fn readBoundaryStructs(r: &mut RecordReader, data: &String, decl: &String, listDecl: &String) -> List<BoundaryStruct> writes(r) ~ {
+    n = readBoundedCount(r, data, 256);
+    let out: List<BoundaryStruct> = List::withCapacity(n);
+    for i in 0..n {
+        if !(*r).ok { return out; };
+        nm = readAtom(r, data, 512);
+        dn = readAtom(r, data, 256);
+        pk = readAtom(r, data, 256);
+        md = readAtom(r, data, 512);
+        fs = readAtom(r, data, 256);
+        cpInt = readIntAtom(r, data);
+        if (*r).ok && cpInt != 0 && cpInt != 1 {
+            d = rrFailStr(r, "native package reader: invalid struct copy flag in ".concatString(decl));
+            return out;
+        };
+        lps = readAtomList(r, data, 64, 128);
+        ols = readOutlivesList(r, data, decl);
+        nf = readBoundedCount(r, data, 256);
+        let fields: List<BoundaryField> = List::withCapacity(nf);
+        for fi in 0..nf {
+            if !(*r).ok { return out; };
+            fnm = readAtom(r, data, 256);
+            pbInt = readIntAtom(r, data);
+            if (*r).ok && pbInt != 0 && pbInt != 1 {
+                d = rrFailStr(r, "native package reader: invalid field pub flag in ".concatString(decl));
+                return out;
+            };
+            fty = readBoundaryType(r, data, decl, listDecl, 0);
+            fields.push(BoundaryField { name: fnm, ty: fty, isPub: pbInt = 1 });
+        };
+        out.push(BoundaryStruct {
+            name: nm,
+            displayName: dn,
+            pkg: pk,
+            modu: md,
+            fileStem: fs,
+            lifetimeParams: lps,
+            outlives: ols,
+            fields: fields,
+            isCopy: cpInt = 1
+        });
+    };
+    return out;
+};
+
+fn readWriteTargets(r: &mut RecordReader, data: &String) -> List<WriteTarget> writes(r) ~ {
+    n = readBoundedCount(r, data, 256);
+    let out: List<WriteTarget> = List::withCapacity(n);
+    for i in 0..n {
+        if !(*r).ok { return out; };
+        pSlot = readIntAtom(r, data);
+        fld = readAtom(r, data, 256);
+        out.push(WriteTarget { param: pSlot, field: fld });
+    };
+    return out;
+};
+
+fn readNativePass(r: &mut RecordReader, data: &String, decl: &String) -> NativePass writes(r) ~ {
+    tag = readAtom(r, data, 32);
+    if !(*r).ok { return NativePass::Indirect; };
+    if tag.eqStr("direct") {
+        lVal = readAtom(r, data, 128);
+        return NativePass::Direct { llvm: lVal };
+    };
+    if tag.eqStr("indirect") { return NativePass::Indirect; };
+    if tag.eqStr("shared") { return NativePass::Shared; };
+    if tag.eqStr("update") { return NativePass::Update; };
+    d = rrFailStr(r, "native package reader: invalid native pass tag in ".concatString(decl));
+    return NativePass::Indirect;
+};
+
+fn readSupportEdges(r: &mut RecordReader, data: &String, decl: &String) -> List<NativeSupportEdge> writes(r) ~ {
+    n = readBoundedCount(r, data, 256);
+    let out: List<NativeSupportEdge> = List::withCapacity(n);
+    for i in 0..n {
+        if !(*r).ok { return out; };
+        owner = readAtom(r, data, 512);
+        roleStr = readAtom(r, data, 64);
+        role = NativeSupportRole::DropInPlace;
+        if roleStr.eqStr("drop-in-place") { role = NativeSupportRole::DropInPlace; }
+        else if roleStr.eqStr("clone-call") { role = NativeSupportRole::CloneCall; }
+        else if roleStr.eqStr("deref-call") { role = NativeSupportRole::DerefCall; }
+        else {
+            d = rrFailStr(r, "native package reader: invalid support role in ".concatString(decl));
+            return out;
+        };
+        recStr = readAtom(r, data, 64);
+        recv = NativeSupportReceiver::InPlaceOwnedPtr;
+        if recStr.eqStr("in-place-owned-ptr") { recv = NativeSupportReceiver::InPlaceOwnedPtr; }
+        else if recStr.eqStr("shared-ref-ptr") { recv = NativeSupportReceiver::SharedRefPtr; }
+        else if recStr.eqStr("direct") {
+            dl = readAtom(r, data, 128);
+            recv = NativeSupportReceiver::DirectValue { llvm: dl };
+        } else {
+            d = rrFailStr(r, "native package reader: invalid support receiver in ".concatString(decl));
+            return out;
+        };
+        rp = readNativePass(r, data, decl);
+        linkStr = readAtom(r, data, 64);
+        if !(*r).ok { return out; };
+        if !linkStr.eqStr("co-located-internal") {
+            d = rrFailStr(r, "native package reader: unsupported cross-object support linkage in ".concatString(decl));
+            return out;
+        };
+        edge = NativeSupportEdge {
+            ownerType: owner,
+            role: role,
+            receiver: recv,
+            resultPass: rp,
+            linkage: NativeSupportLinkage::CoLocatedInternal
+        };
+        vEdge = validNativeSupportEdge(&edge);
+        if vEdge is Result::Err {
+            d = rrFailStr(r, (vEdge as Result::Err).error);
+            return out;
+        };
+        out.push(edge);
+    };
+    return out;
+};
+
+fn readCheckedExportParams(r: &mut RecordReader, data: &String, decl: &String, listDecl: &String) -> List<SelectedParam> writes(r) ~ {
     nParams = readBoundedCount(r, data, 256);
     let params: List<SelectedParam> = List::withCapacity(nParams);
     for pi in 0..nParams {
         if !(*r).ok { return params; };
         loc = readIntAtom(r, data);
         pn = readAtom(r, data, 256);
-        pTy = readBoundaryType(r, data, decl, 0);
+        pTy = readBoundaryType(r, data, decl, listDecl, 0);
         pmStr = readAtom(r, data, 32);
         if !(*r).ok { return params; };
         mOpt = parseNativeModeTag(&pmStr);
@@ -878,7 +1151,8 @@ fn readCheckedExportParams(r: &mut RecordReader, data: &String, decl: &String) -
             return params;
         };
         pMode = (mOpt as Option::Some).value;
-        params.push(SelectedParam { local: loc, name: pn, ty: pTy, mode: pMode });
+        pLt = readLifetime(r, data, decl);
+        params.push(SelectedParam { local: loc, name: pn, ty: pTy, mode: pMode, lt: pLt });
     };
     return params;
 };
@@ -928,10 +1202,83 @@ fn readCheckedExportArena(r: &mut RecordReader, data: &String, decl: &String) ->
     return arena;
 };
 
-fn parseAndVerifyCheckedExport(data: &String, expectedRuntimeSha: &String) -> Result<Box<LoadedNativeExport>, String> ~ {
+fn readNativeValueShape(r: &mut RecordReader, data: &String, decl: &String) -> NativeValueShape writes(r) ~ {
+    sz = readIntAtom(r, data);
+    al = readIntAtom(r, data);
+    ps = readNativePass(r, data, decl);
+    return NativeValueShape { ty: Type::TInt, layout: Layout { size: sz, align: al }, pass: ps };
+};
+
+fn readSupportEdgesMachine(r: &mut RecordReader, data: &String, decl: &String) -> List<NativeSupportEdge> writes(r) ~ {
+    n = readBoundedCount(r, data, 256);
+    let out: List<NativeSupportEdge> = List::withCapacity(n);
+    for i in 0..n {
+        if !(*r).ok { return out; };
+        owner = readAtom(r, data, 512);
+        roleStr = readAtom(r, data, 64);
+        role = NativeSupportRole::DropInPlace;
+        if roleStr.eqStr("drop-in-place") { role = NativeSupportRole::DropInPlace; }
+        else if roleStr.eqStr("clone-call") { role = NativeSupportRole::CloneCall; }
+        else if roleStr.eqStr("deref-call") { role = NativeSupportRole::DerefCall; }
+        else {
+            d = rrFailStr(r, "native package reader: invalid support role in ".concatString(decl));
+            return out;
+        };
+        recStr = readAtom(r, data, 64);
+        recv = NativeSupportReceiver::InPlaceOwnedPtr;
+        if recStr.eqStr("in-place-owned-ptr") { recv = NativeSupportReceiver::InPlaceOwnedPtr; }
+        else if recStr.eqStr("shared-ref-ptr") { recv = NativeSupportReceiver::SharedRefPtr; }
+        else if recStr.eqStr("direct-receiver") || recStr.eqStr("direct") {
+            dl = readAtom(r, data, 128);
+            recv = NativeSupportReceiver::DirectValue { llvm: dl };
+        } else {
+            d = rrFailStr(r, "native package reader: invalid support receiver in ".concatString(decl));
+            return out;
+        };
+        rp = readNativePass(r, data, decl);
+        linkStr = readAtom(r, data, 64);
+        if !(*r).ok { return out; };
+        if !linkStr.eqStr("co-located-internal") {
+            d = rrFailStr(r, "native package reader: unsupported cross-object support linkage in ".concatString(decl));
+            return out;
+        };
+        out.push(NativeSupportEdge {
+            ownerType: owner,
+            role: role,
+            receiver: recv,
+            resultPass: rp,
+            linkage: NativeSupportLinkage::CoLocatedInternal
+        });
+    };
+    return out;
+};
+
+struct ParsedShapeSupport {
+    pub shape: NativeCallShape,
+    pub support: List<NativeSupportEdge>
+};
+
+fn parseShapeSupportWire(wire: &String, decl: &String) -> Result<ParsedShapeSupport, String> ~ {
+    r = newRecordReader(4096);
+    nParams = readBoundedCount(&mut r, wire, 256);
+    let params: List<NativeValueShape> = List::withCapacity(nParams);
+    for i in 0..nParams {
+        if r.ok { params.push(readNativeValueShape(&mut r, wire, decl)); };
+    };
+    hasRes = readIntAtom(&mut r, wire);
+    resOpt = Option::None;
+    if r.ok && hasRes = 1 {
+        resOpt = Option::Some { value: readNativeValueShape(&mut r, wire, decl) };
+    };
+    sup = readSupportEdgesMachine(&mut r, wire, decl);
+    if !r.ok { return Result::Err { error: r.error }; };
+    return Result::Ok { value: ParsedShapeSupport { shape: NativeCallShape { params: params, result: resOpt }, support: sup } };
+};
+
+fn parseCheckedExportRaw(data: &String, expectedRuntimeSha: &String, listDecl: &String) -> Result<Box<LoadedNativeExport>, String> ~ {
     r = newRecordReader(65536);
     tag = readAtom(&mut r, data, 64);
-    if r.ok && !tag.eqStr("tersus-checked-export-v2") {
+    if r.ok && !tag.eqStr("tersus-checked-export-v3") {
         d0 = rrFail(&mut r, "native package reader: unsupported checked export version");
     };
     decl = readAtom(&mut r, data, 1024);
@@ -943,10 +1290,13 @@ fn parseAndVerifyCheckedExport(data: &String, expectedRuntimeSha: &String) -> Re
     if r.ok && ((rwInt != 0 && rwInt != 1) || (riInt != 0 && riInt != 1)) {
         d = rrFail(&mut r, "native package reader: invalid reader flag");
     };
-    parsedParams = readCheckedExportParams(&mut r, data, &decl);
-    resTy = readResultType(&mut r, data, &decl);
-    fromList = readBoundedIntList(&mut r, data, 16);
-    writesList = readBoundedIntList(&mut r, data, 256);
+    ltParams = readAtomList(&mut r, data, 64, 128);
+    outlives = readOutlivesList(&mut r, data, &decl);
+    structs = readBoundaryStructs(&mut r, data, &decl, listDecl);
+    params = readCheckedExportParams(&mut r, data, &decl, listDecl);
+    resTy = readBoundaryType(&mut r, data, &decl, listDecl, 0);
+    fromList = readBoundedIntList(&mut r, data, 64);
+    writesList = readWriteTargets(&mut r, data);
     bindings = readCheckedExportBindings(&mut r, data);
     reqNode = readIntAtom(&mut r, data);
     ensNode = readIntAtom(&mut r, data);
@@ -963,8 +1313,11 @@ fn parseAndVerifyCheckedExport(data: &String, expectedRuntimeSha: &String) -> Re
 
     checked = CheckedInterface {
         declaration: clone(decl),
-        params: parsedParams,
-        result: clone(resTy),
+        lifetimeParams: ltParams,
+        outlives: outlives,
+        structs: structs,
+        params: params,
+        result: resTy,
         from: fromList,
         writes: writesList,
         bindings: bindings,
@@ -975,14 +1328,41 @@ fn parseAndVerifyCheckedExport(data: &String, expectedRuntimeSha: &String) -> Re
         readsWorld: rwInt = 1,
         readsInput: riInt = 1
     };
-
-    supportEncoded = serializeSupportEdges(&parsedSupport);
+    native = NativeInterface {
+        declaration: clone(decl),
+        symbol: sym,
+        runtime: clone(*expectedRuntimeSha),
+        shape: NativeCallShape { params: [], result: Option::None },
+        support: parsedSupport
+    };
     expectation = ImportExpectation {
         declaration: decl,
         contractFingerprint: cfp,
         nativeFingerprint: nfp
     };
-    return Result::Ok { value: Box::new(LoadedNativeExport { checked: checked, symbol: sym, supportEncoded: supportEncoded, expectation: expectation }) };
+    return Result::Ok { value: Box::new(LoadedNativeExport { checked: checked, native: native, expectation: expectation }) };
+};
+
+fn verifyLoadedExportWithE0Bytes(
+    ex: &LoadedNativeExport,
+    checkedBytes: &String,
+    nativeBytes: &String,
+    shapeSupportWire: &String
+) -> Result<NativeCallShape, String> ~ {
+    decl = &(*ex).checked.declaration;
+    if sha256String(checkedBytes) != (*ex).expectation.contractFingerprint {
+        return Result::Err { error: "native package reader: checked contract fingerprint mismatch for ".concatString(decl) };
+    };
+    ssRes = parseShapeSupportWire(shapeSupportWire, decl);
+    if ssRes is Result::Err { return Result::Err { error: (ssRes as Result::Err).error }; };
+    ss = (ssRes as Result::Ok).value;
+    if !sameNativeSupportList(&(*ex).native.support, &ss.support) {
+        return Result::Err { error: "native package reader: support convention mismatch for ".concatString(decl) };
+    };
+    if sha256String(nativeBytes) != (*ex).expectation.nativeFingerprint {
+        return Result::Err { error: "native package reader: native ABI fingerprint mismatch for ".concatString(decl) };
+    };
+    return Result::Ok { value: ss.shape };
 };
 
 struct ManifestKvReader {
@@ -1206,9 +1586,24 @@ fn parseManifestObligations(
     } };
 };
 
+fn expectedStructCanonical(pkg: &String, modu: &String, fileStem: &String, disp: &String) -> String ~ {
+    out = clone(*pkg);
+    if size(&modu.bytes) > 0 {
+        cm = canonicalModulePath(modu);
+        d0 = out.pushByte(toByte(36));
+        d1 = out.pushStr(&cm);
+    };
+    d2 = out.pushByte(toByte(36));
+    d3 = out.pushStr(fileStem);
+    d4 = out.pushByte(toByte(36));
+    d5 = out.pushStr(disp);
+    return out;
+};
+
 fn verifyManifestExports(
     expectedPkgName: &String,
     expectedRuntimeSha: &String,
+    listDecl: &String,
     exportSummaries: &List<String>,
     exportCheckedRaws: &List<String>,
     allowedPkgDecls: &HashSet<String>
@@ -1217,18 +1612,39 @@ fn verifyManifestExports(
     let exports: List<LoadedNativeExport> = [];
     let seenDecls: HashSet<String> = HashSet::new();
     let expectedSymSet: HashSet<String> = HashSet::new();
+    let seenStructIdx: HashMap<String, Int> = HashMap::new();
+    let seenStructs: List<BoundaryStruct> = [];
     nExp = size(exportCheckedRaws);
     for ei in 0..nExp {
         if ei < size(exportSummaries) {
-            exRes = parseAndVerifyCheckedExport(&get(*exportCheckedRaws, ei), expectedRuntimeSha);
+            exRes = parseCheckedExportRaw(&get(*exportCheckedRaws, ei), expectedRuntimeSha, listDecl);
             if exRes is Result::Err { return Result::Err { error: (exRes as Result::Err).error }; };
             ex = Box::unbox((exRes as Result::Ok).value);
             if !ex.checked.declaration.startsWith(pkgPrefix.asStr()) || !allowedPkgDecls.contains(&ex.checked.declaration) {
                 return Result::Err { error: "native package manifest export declaration does not belong to package ".concatString(expectedPkgName).concatStr(": ").concat(&ex.checked.declaration) };
             };
+            for bs in &ex.checked.structs {
+                if bs.pkg != *expectedPkgName {
+                    return Result::Err { error: "native package manifest boundary struct does not belong to package ".concatString(expectedPkgName).concatStr(": ").concat(&bs.name) };
+                };
+                wantName = expectedStructCanonical(&bs.pkg, &bs.modu, &bs.fileStem, &bs.displayName);
+                if bs.name != wantName || !allowedPkgDecls.contains(&bs.name) {
+                    return Result::Err { error: "native package manifest boundary struct provenance does not match resolver for ".concatString(expectedPkgName).concatStr(": ").concat(&bs.name) };
+                };
+                prevIdx = seenStructIdx.lookupIndex(&bs.name);
+                if prevIdx >= 0 {
+                    si = *seenStructIdx.valueRefAt(prevIdx);
+                    if si >= 0 && si < size(&seenStructs) && !sameBoundaryStruct(&get(seenStructs, si), &bs, listDecl) {
+                        return Result::Err { error: "native package manifest conflicting boundary struct definitions for ".concatString(&bs.name) };
+                    };
+                } else {
+                    seenStructIdx.insert(clone(bs.name), size(&seenStructs));
+                    seenStructs.push(clone(bs));
+                };
+            };
             expectedSum = clone(ex.expectation.declaration)
                 .concatStr(" ")
-                .concat(&ex.symbol)
+                .concat(&ex.native.symbol)
                 .concatStr(" ")
                 .concat(&ex.expectation.contractFingerprint)
                 .concatStr(" ")
@@ -1243,8 +1659,8 @@ fn verifyManifestExports(
             if !seenDecls.insert(clone(ex.expectation.declaration)) {
                 return Result::Err { error: "native package manifest duplicate export declaration: ".concatString(&ex.expectation.declaration) };
             };
-            if !expectedSymSet.insert(clone(ex.symbol)) {
-                return Result::Err { error: "native package manifest duplicate export symbol: ".concatString(&ex.symbol) };
+            if !expectedSymSet.insert(clone(ex.native.symbol)) {
+                return Result::Err { error: "native package manifest duplicate export symbol: ".concatString(&ex.native.symbol) };
             };
             exports.push(ex);
         };
@@ -1326,7 +1742,8 @@ fn loadAndVerifyNativePackageBoxed(
     if obRes is Result::Err { return Result::Err { error: (obRes as Result::Err).error }; };
     obligations = (obRes as Result::Ok).value;
 
-    expOut = verifyManifestExports(expectedPkgName, expectedRuntimeSha, &pm.exportSummaries, &pm.exportCheckedRaws, &allowedPkgDecls);
+    listDecl = findLangItemCanonical(&contributions.langItems, "list_literal");
+    expOut = verifyManifestExports(expectedPkgName, expectedRuntimeSha, &listDecl, &pm.exportSummaries, &pm.exportCheckedRaws, &allowedPkgDecls);
     if expOut is Result::Err { return Result::Err { error: (expOut as Result::Err).error }; };
     (exports, expectedSymSet) = (expOut as Result::Ok).value;
 
@@ -1353,7 +1770,8 @@ fn loadAndVerifyNativePackageBoxed(
         contributions: contributions,
         assumptions: assumptions,
         obligations: obligations,
-        exports: exports
+        exports: exports,
+        listDecl: listDecl
     }) };
 };
 

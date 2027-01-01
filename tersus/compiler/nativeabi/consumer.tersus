@@ -11,14 +11,41 @@ import std::set::set { HashSet };
 
 import data::arena::arena { intAtOr, remapNode, reorderArena };
 import data::ast::ast {
-    AstAttrs, AstEntries, AstEntry, AstInterface, AstName, AstNames, AstNode, AstOptName,
-    AstOptTermination, AstProgram, AstProofs, AstSignature, AstStatement, AstStatements, AstTermination,
-    AstTypes, AstValidations, pushAst
+    AstAttrs,
+    AstBounds,
+    AstEntries,
+    AstEntry,
+    AstField,
+    AstFields,
+    AstInterface,
+    AstName,
+    AstNames,
+    AstNode,
+    AstOptName,
+    AstOptTermination,
+    AstOptType,
+    AstProgram,
+    AstProofs,
+    AstSignature,
+    AstStatement,
+    AstStatements,
+    AstTermination,
+    AstTypes,
+    AstValidations,
+    AstWherePred,
+    AstWherePreds,
+    pushAst
 };
 import data::codec::codec { Lifetime, Token, Type, pushIntDigits };
-import data::defs::defs { DefKind, canonicalModulePath, defKindTag, langItemAttrName };
+import data::defs::defs {
+    DefKind,
+    canonicalModulePath,
+    defFlagsPackFull,
+    defKindTag,
+    langItemAttrName
+};
 import data::reader::reader { parseAstStr, tokenizeMir };
-import mir::abi::nativecalls { NativeMode };
+import mir::abi::nativecalls { BoundaryField, BoundaryStruct, LifetimeOutlives, NativeMode };
 import mir::abi::selected { SelectedImport };
 import mir::full::full { FullProgram };
 import mir::full::tokens { textAt, tokenLine };
@@ -124,6 +151,34 @@ fn emitValidationsList(nodes: &mut List<AstNode>, valIds: &List<Int>, shift: &Li
     return cur;
 };
 
+fn emitAstFields(nodes: &mut List<AstNode>, fields: &List<BoundaryField>) -> Int writes(nodes) ~ {
+    cur = emitAstNode(nodes, AstNode::Fields { value: AstFields::End });
+    i = size(fields);
+    while i > 0 [{ affirm i >= 0; affirm i <= size(fields); }] shrinks i {
+        i = i - 1;
+        f = &get(*fields, i);
+        fnId = emitAstName(nodes, &(*f).name);
+        ftId = emitAstNode(nodes, AstNode::Type { value: clone((*f).ty) });
+        fNd = emitAstNode(nodes, AstNode::Field { value: AstField { n: fnId, ty: ftId, isPub: (*f).isPub } });
+        cur = emitAstNode(nodes, AstNode::Fields { value: AstFields::Cons { head: fNd, tail: cur } });
+    };
+    return cur;
+};
+
+fn emitAstOutlives(nodes: &mut List<AstNode>, outlives: &List<LifetimeOutlives>) -> Int writes(nodes) ~ {
+    cur = emitAstNode(nodes, AstNode::WherePreds { value: AstWherePreds::End });
+    i = size(outlives);
+    while i > 0 [{ affirm i >= 0; affirm i <= size(outlives); }] shrinks i {
+        i = i - 1;
+        ol = &get(*outlives, i);
+        lId = emitAstNode(nodes, AstNode::Lifetime { value: clone((*ol).lhs) });
+        rId = emitAstNode(nodes, AstNode::Lifetime { value: clone((*ol).rhs) });
+        pId = emitAstNode(nodes, AstNode::WherePred { value: AstWherePred::LifetimeOutlives { lhs: lId, rhs: rId } });
+        cur = emitAstNode(nodes, AstNode::WherePreds { value: AstWherePreds::Cons { head: pId, tail: cur } });
+    };
+    return cur;
+};
+
 struct ModuleExportRef {
     pub fileStem: String,
     pub localName: String,
@@ -141,11 +196,110 @@ fn buildNativeModuleInterface(
     refs: &List<ModuleExportRef>
 ) -> Result<AstProgram, String> ~ {
     let nodes: List<AstNode> = [];
+    let typeEntryIds: List<Int> = [];
+    let ctorEntryIds: List<Int> = [];
+    let genericEntryIds: List<Int> = [];
+    let genBoundsEntryIds: List<Int> = [];
+    let ownEntryIds: List<Int> = [];
+    let copyNames: List<String> = [];
     let fnEntryIds: List<Int> = [];
+    let templateEntryIds: List<Int> = [];
     let defEntryIds: List<Int> = [];
     defKindFn = defKindTag(DefKind::Fn);
+    defKindStruct = defKindTag(DefKind::Struct);
+    nextDefId = 0;
 
-    // Sort refs by canonical declaration name so AstInterface.functions satisfies entriesAscending.
+    modMatch = if hasMod { clone(*modu) } else { String::new() };
+    let structByName: HashMap<String, BoundaryStruct> = HashMap::new();
+    let structNames: List<String> = [];
+    for ei in 0..size(exports) {
+        cEx = &get(*exports, ei).checked;
+        for bs in &(*cEx).structs {
+            if bs.pkg = *pkgName && bs.modu = modMatch && !structByName.contains(&bs.name) {
+                structByName.insert(clone(bs.name), clone(bs));
+                structNames.push(clone(bs.name));
+            };
+        };
+    };
+    dSortStructs = sortStringsInPlace(&mut structNames);
+
+    for sni in 0..size(&structNames) {
+        sn = &get(structNames, sni);
+        sIdx = structByName.lookupIndex(sn);
+        if sIdx >= 0 {
+            bs = structByName.valueRefAt(sIdx);
+            fsId = emitAstFields(&mut nodes, &(*bs).fields);
+            isGenS = size(&(*bs).lifetimeParams) > 0;
+            if !isGenS {
+                sNameId = emitAstName(&mut nodes, &(*bs).name);
+                oneList = [clone((*bs).name)];
+                nsId = emitAstNames(&mut nodes, &oneList);
+                tEnt = emitAstNode(&mut nodes, AstNode::Entry { value: AstEntry::NamesEntry { n: sNameId, ns: nsId } });
+                typeEntryIds.push(tEnt);
+                cNameId = emitAstName(&mut nodes, &(*bs).name);
+                cOwnId = emitAstName(&mut nodes, &(*bs).name);
+                cEnt = emitAstNode(&mut nodes, AstNode::Entry { value: AstEntry::CtorEntry { n: cNameId, owner: cOwnId, fs: fsId } });
+                ctorEntryIds.push(cEnt);
+            } else {
+                gNameId = emitAstName(&mut nodes, &(*bs).name);
+                gPsId = emitAstNames(&mut nodes, &(*bs).lifetimeParams);
+                gEnt = emitAstNode(&mut nodes, AstNode::Entry { value: AstEntry::GenericEntry { n: gNameId, ps: gPsId, fs: fsId } });
+                genericEntryIds.push(gEnt);
+                if size(&(*bs).outlives) > 0 {
+                    gbNameId = emitAstName(&mut nodes, &(*bs).name);
+                    gbWhId = emitAstOutlives(&mut nodes, &(*bs).outlives);
+                    gbEnt = emitAstNode(&mut nodes, AstNode::Entry { value: AstEntry::GenericBoundsEntry { n: gbNameId, wh: gbWhId } });
+                    genBoundsEntryIds.push(gbEnt);
+                };
+            };
+            oNameId = emitAstName(&mut nodes, &(*bs).name);
+            oFacts = [
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ];
+            oFactsId = emitAstNames(&mut nodes, &oFacts);
+            oEnt = emitAstNode(&mut nodes, AstNode::Entry { value: AstEntry::NamesEntry { n: oNameId, ns: oFactsId } });
+            ownEntryIds.push(oEnt);
+            if (*bs).isCopy { copyNames.push(clone((*bs).name)); };
+
+            sdCanonId = emitAstName(&mut nodes, &(*bs).name);
+            sdDispId = emitAstName(&mut nodes, &(*bs).displayName);
+            sdPkgId = emitAstName(&mut nodes, pkgName);
+            sdModId = emitAstName(&mut nodes, &modMatch);
+            sdStemId = emitAstName(&mut nodes, &(*bs).fileStem);
+            sdExtId = emitAstName(&mut nodes, String::new());
+            sdAttrsId = emitAstNode(&mut nodes, AstNode::Attrs { value: AstAttrs::End });
+            sdFlags = defFlagsPackFull(false, isGenS, false, Option::None, Option::None);
+            sdEnt = emitAstNode(&mut nodes, AstNode::Entry {
+                value: AstEntry::DefEntryNode {
+                    id: nextDefId,
+                    kind: defKindStruct,
+                    canonical: sdCanonId,
+                    display: sdDispId,
+                    pkg: sdPkgId,
+                    modu: sdModId,
+                    fileStem: sdStemId,
+                    line: 1,
+                    col: 1,
+                    owner: 0 - 1,
+                    traitDef: 0 - 1,
+                    targetDef: 0 - 1,
+                    externSym: sdExtId,
+                    attrs: sdAttrsId,
+                    flags: sdFlags
+                }
+            });
+            defEntryIds.push(sdEnt);
+            nextDefId = nextDefId +| 1;
+        };
+    };
+
+    // Sort refs by canonical declaration name so AstInterface.functions / templates satisfy entriesAscending.
     let sortedDecls: List<String> = [];
     let refByDecl: HashMap<String, Int> = HashMap::new();
     for ri0 in 0..size(refs) {
@@ -200,17 +354,22 @@ fn buildNativeModuleInterface(
         for p in &(*c).params {
             pNames.push(clone(p.name));
             if p.mode is NativeMode::Shared {
-                pTypes.push(Type::TRef { inner: Box::new(clone(p.ty)), lt: Lifetime::LScoped });
+                pTypes.push(Type::TRef { inner: Box::new(clone(p.ty)), lt: clone(p.lt) });
             } else if p.mode is NativeMode::Update {
-                pTypes.push(Type::TMutRef { inner: Box::new(clone(p.ty)), lt: Lifetime::LScoped });
+                pTypes.push(Type::TMutRef { inner: Box::new(clone(p.ty)), lt: clone(p.lt) });
             } else {
                 pTypes.push(clone(p.ty));
             };
         };
         let wNames: List<String> = [];
-        for wSlot in &(*c).writes {
-            if wSlot >= 0 && wSlot < size(&(*c).params) {
-                wNames.push(clone(get(&(*c).params, wSlot).name));
+        for w in &(*c).writes {
+            if w.param >= 0 && w.param < size(&(*c).params) {
+                baseW = clone(get(&(*c).params, w.param).name);
+                if size(&w.field.bytes) > 0 {
+                    wNames.push(baseW.concatStr(".").concat(&w.field));
+                } else {
+                    wNames.push(baseW);
+                };
             };
         };
         let fNames: List<String> = [];
@@ -224,32 +383,48 @@ fn buildNativeModuleInterface(
         psId = emitAstNames(&mut nodes, &pNames);
         tsId = emitAstTypes(&mut nodes, &pTypes);
         retId = emitAstNode(&mut nodes, AstNode::Type { value: clone((*c).result) });
-        ssId = emitAstNames(&mut nodes, []);
+        ssId = emitAstNames(&mut nodes, &(*c).lifetimeParams);
         tpsId = emitAstNames(&mut nodes, []);
         wsId = emitAstNames(&mut nodes, &wNames);
         fsId = emitAstNames(&mut nodes, &fNames);
         sigId = emitAstNode(&mut nodes, AstNode::Signature {
             value: AstSignature { ts: tsId, ret: retId, ss: ssId, ps: tpsId, ws: wsId, fs: fsId }
         });
-        expId = emitAstNode(&mut nodes, AstNode::Proofs { value: AstProofs::End });
-        feId = emitAstNode(&mut nodes, AstNode::Entry {
-            value: AstEntry::FunctionEntry {
-                n: fnNameId, ps: psId, sig: sigId, ins: insId, outs: outsId, term: termId, exports: expId
-            }
-        });
-        fnEntryIds.push(feId);
+        hasOutlives = size(&(*c).outlives) > 0;
+        if hasOutlives {
+            bsId = emitAstNode(&mut nodes, AstNode::Bounds { value: AstBounds::End });
+            whId = emitAstOutlives(&mut nodes, &(*c).outlives);
+            emptyFnsId = emitAstEntries(&mut nodes, []);
+            noRetOptId = emitAstNode(&mut nodes, AstNode::OptType { value: AstOptType::NoType });
+            emptyBodyId = emitAstNode(&mut nodes, AstNode::Statements { value: AstStatements::End });
+            teId = emitAstNode(&mut nodes, AstNode::Entry {
+                value: AstEntry::TemplateEntry {
+                    n: fnNameId, bs: bsId, wh: whId, fns: emptyFnsId, ret: noRetOptId,
+                    ps: psId, sig: sigId, ins: insId, outs: outsId, term: termId, body: emptyBodyId
+                }
+            });
+            templateEntryIds.push(teId);
+        } else {
+            expId = emitAstNode(&mut nodes, AstNode::Proofs { value: AstProofs::End });
+            feId = emitAstNode(&mut nodes, AstNode::Entry {
+                value: AstEntry::FunctionEntry {
+                    n: fnNameId, ps: psId, sig: sigId, ins: insId, outs: outsId, term: termId, exports: expId
+                }
+            });
+            fnEntryIds.push(feId);
+        };
 
         dCanonId = emitAstName(&mut nodes, &(*c).declaration);
         dDispId = emitAstName(&mut nodes, &(*r).localName);
         dPkgId = emitAstName(&mut nodes, pkgName);
-        dModStr = if hasMod { clone(*modu) } else { String::new() };
-        dModId = emitAstName(&mut nodes, &dModStr);
+        dModId = emitAstName(&mut nodes, &modMatch);
         dStemId = emitAstName(&mut nodes, &(*r).fileStem);
         dExtId = emitAstName(&mut nodes, String::new());
         dAttrsId = emitAstNode(&mut nodes, AstNode::Attrs { value: AstAttrs::End });
+        fnFlags = defFlagsPackFull(false, hasOutlives || size(&(*c).lifetimeParams) > 0, false, Option::None, Option::None);
         deId = emitAstNode(&mut nodes, AstNode::Entry {
             value: AstEntry::DefEntryNode {
-                id: sri,
+                id: nextDefId,
                 kind: defKindFn,
                 canonical: dCanonId,
                 display: dDispId,
@@ -263,10 +438,11 @@ fn buildNativeModuleInterface(
                 targetDef: 0 - 1,
                 externSym: dExtId,
                 attrs: dAttrsId,
-                flags: 0
+                flags: fnFlags
             }
         });
         defEntryIds.push(deId);
+        nextDefId = nextDefId +| 1;
     };
 
     pkgId = emitAstName(&mut nodes, pkgName);
@@ -277,9 +453,9 @@ fn buildNativeModuleInterface(
     } else {
         moduId = emitAstNode(&mut nodes, AstNode::OptName { value: AstOptName::NoName });
     };
-    typesId = emitAstEntries(&mut nodes, []);
-    ctorsId = emitAstEntries(&mut nodes, []);
-    genericsId = emitAstEntries(&mut nodes, []);
+    typesId = emitAstEntries(&mut nodes, &typeEntryIds);
+    ctorsId = emitAstEntries(&mut nodes, &ctorEntryIds);
+    genericsId = emitAstEntries(&mut nodes, &genericEntryIds);
     invariantsId = emitAstEntries(&mut nodes, []);
     traitsId = emitAstEntries(&mut nodes, []);
     traitParamsId = emitAstEntries(&mut nodes, []);
@@ -288,13 +464,13 @@ fn buildNativeModuleInterface(
     assocId = emitAstEntries(&mut nodes, []);
     implArgsId = emitAstEntries(&mut nodes, []);
     implBoundsId = emitAstEntries(&mut nodes, []);
-    copiesId = emitAstNames(&mut nodes, []);
+    copiesId = emitAstNames(&mut nodes, &copyNames);
     linearId = emitAstNames(&mut nodes, []);
     dropsId = emitAstNames(&mut nodes, []);
     axiomsId = emitAstNode(&mut nodes, AstNode::Statements { value: AstStatements::End });
     proofsId = emitAstNode(&mut nodes, AstNode::Statements { value: AstStatements::End });
     externsId = emitAstNames(&mut nodes, []);
-    templatesId = emitAstEntries(&mut nodes, []);
+    templatesId = emitAstEntries(&mut nodes, &templateEntryIds);
     companionsId = emitAstEntries(&mut nodes, []);
     ghostTypesId = emitAstNames(&mut nodes, []);
     ghostFnsId = emitAstNames(&mut nodes, []);
@@ -302,7 +478,7 @@ fn buildNativeModuleInterface(
     spansId = emitAstEntries(&mut nodes, []);
     defsId = emitAstEntries(&mut nodes, &defEntryIds);
     implAssocId = emitAstEntries(&mut nodes, []);
-    genBoundsId = emitAstEntries(&mut nodes, []);
+    genBoundsId = emitAstEntries(&mut nodes, &genBoundsEntryIds);
     constsId = emitAstEntries(&mut nodes, []);
     implHeadersId = emitAstEntries(&mut nodes, []);
 
@@ -319,7 +495,7 @@ fn buildNativeModuleInterface(
         }
     });
     protoId = emitAstEntries(&mut nodes, []);
-    ownId = emitAstEntries(&mut nodes, []);
+    ownId = emitAstEntries(&mut nodes, &ownEntryIds);
     rootId = emitAstNode(&mut nodes, AstNode::OwnershipInterface {
         protocols: protoId, ownership: ownId, base: baseIfaceId
     });
@@ -351,6 +527,7 @@ fn appendNativeFileWire(
     rm: &ResolverModule,
     rf: &ResolverFile,
     exportIdxByDecl: &HashMap<String, Int>,
+    exportedStructs: &HashSet<String>,
     modExportRefs: &mut List<ModuleExportRef>
 ) -> Int writes(out, modExportRefs) ~ {
     let exportedDecls: List<String> = [];
@@ -360,13 +537,15 @@ fn appendNativeFileWire(
         if eIdx >= 0 {
             exportedDecls.push(clone(dn));
             modExportRefs.push(ModuleExportRef { fileStem: clone(rf.stem), localName: clone(dn), exportIdx: eIdx });
+        } else if exportedStructs.contains(&canon) {
+            exportedDecls.push(clone(dn));
         };
     };
     let exportedReexports: List<ResolverReexport> = [];
     for re in &rf.reexports {
         if re.originPkg = *pkgName {
             origCanon = canonicalDeclName(&re.originPkg, re.hasOriginMod, &re.originMod, &re.originFile, &re.originName);
-            if exportIdxByDecl.contains(&origCanon) {
+            if exportIdxByDecl.contains(&origCanon) || exportedStructs.contains(&origCanon) {
                 exportedReexports.push(clone(re));
             };
         };
@@ -404,7 +583,8 @@ fn appendNativeModWire(
     pkg: &LoadedNativePackage,
     rp: &ResolverPkg,
     rm: &ResolverModule,
-    exportIdxByDecl: &HashMap<String, Int>
+    exportIdxByDecl: &HashMap<String, Int>,
+    exportedStructs: &HashSet<String>
 ) -> Result<(), String> writes(out) ~ {
     dM0 = out.pushStrView("native-mod ");
     if rm.hasMod {
@@ -426,7 +606,7 @@ fn appendNativeModWire(
     for fi in 0..size(&rm.files) {
         if fi < size(&rm.files) {
             rf = &get(rm.files, fi);
-            dAf = appendNativeFileWire(out, &rp.name, rm, rf, exportIdxByDecl, &mut modExportRefs);
+            dAf = appendNativeFileWire(out, &rp.name, rm, rf, exportIdxByDecl, exportedStructs, &mut modExportRefs);
         };
     };
 
@@ -455,10 +635,14 @@ fn appendNativePkgWire(out: &mut String, pkg: &LoadedNativePackage) -> Result<()
     rp = (rpOpt as Option::Some).value;
 
     let exportIdxByDecl: HashMap<String, Int> = HashMap::new();
+    let exportedStructs: HashSet<String> = HashSet::new();
     for ei in 0..size(&pkg.exports) {
         if ei < size(&pkg.exports) {
             ex = &get(pkg.exports, ei);
             exportIdxByDecl.insert(clone((*ex).checked.declaration), ei);
+            for bs in &(*ex).checked.structs {
+                exportedStructs.insert(clone(bs.name));
+            };
         };
     };
 
@@ -475,7 +659,7 @@ fn appendNativePkgWire(out: &mut String, pkg: &LoadedNativePackage) -> Result<()
     for mi in 0..size(&(*rp).modules) {
         if mi < size(&(*rp).modules) {
             rm = &get((*rp).modules, mi);
-            mRes = appendNativeModWire(out, pkg, rp, rm, &exportIdxByDecl);
+            mRes = appendNativeModWire(out, pkg, rp, rm, &exportIdxByDecl, &exportedStructs);
             if mRes is Result::Err { return mRes; };
         };
     };
@@ -846,7 +1030,7 @@ fn collectConsumerNativeSelection(pkgs: &List<LoadedNativePackage>) -> Result<Co
         for ei in 0..size(&(*pkg).exports) {
             ex = &get((*pkg).exports, ei);
             decl = &(*ex).checked.declaration;
-            sym = &(*ex).symbol;
+            sym = &(*ex).native.symbol;
             if declToPkg.contains(decl) {
                 return Result::Err { error: "duplicate native export declaration across selected packages: ".concatString(decl) };
             };

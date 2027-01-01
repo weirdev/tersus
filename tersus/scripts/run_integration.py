@@ -146,6 +146,7 @@ def manifest(compiler):
             Lane(2, [
                 native('d2a_partition_stripe', mir, expect_marker='D2A_PARTITION_STRIPE_OK'),
                 *both('native_threads'),
+                native('native_rich_contracts', mir, checked=False, entry_finish=True),
             ]),
         ]),
         Bucket('integration-patterns-b1', [

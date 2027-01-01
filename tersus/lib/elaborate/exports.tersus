@@ -143,6 +143,7 @@ import elaborate::state {
     notModelledStr,
     rParamS
 };
+import elaborate::templates { isLifetimeOnlyTemplate };
 import elaborate::traits { implFunctionName, optName, sortTexts };
 
 // What a module of a package brings to its own checking: its declarations predeclared, so that a definition can name a
@@ -1112,7 +1113,7 @@ fn nameSections(st: St, sc: &Scope, elaborated: &List<Int>) -> St ~ {
     st = emitSortedNames(st, &drops); out.push(st.nid);
     st = statementSections(st, elaborated);
     for n in &st.outs { out.push(n); };
-    st = templatesSection(st, sc); out.push(st.nid);
+    st = templatesSection(st, sc, elaborated); out.push(st.nid);
     st = companionsSection(st, sc); out.push(st.nid);
     ghostTypeNames = [];
     for i in 0..st.ghostTypes.size() { n = st.ghostTypes.elementRef(i); if typeVisible(sc, n) { ghostTypeNames.push(clone(*n)); };
@@ -1619,7 +1620,7 @@ fn functionsSection(st: St, sc: &Scope, elaborated: &List<Int>) -> St ~ {
             asg = stmt as AstStatement::Assign;
             name = nameText(&st.nodes, asg.n);
             v = functionValue(st, asg.e);
-            if v >= 0 && indexIn(&sc.declaredFns, &name) >= 0 {
+            if v >= 0 && indexIn(&sc.declaredFns, &name) >= 0 && !HashMap::contains(&st.templates, &name) {
                 value = nativeFn(&st.nodes, v);
                 if value.ok {
                     fnSigNode = value.sig;
@@ -1868,9 +1869,21 @@ fn implBoundsSection(st: St, sc: &Scope) -> St ~ {
     return emitEntries(st, &implBounds);
 };
 fn templateKept(sc: &Scope, name: &String) -> Bool ~ { return indexIn(&sc.declaredFns, name) >= 0; };
-fn templatesSection(st: St, sc: &Scope) -> St ~ {
+fn templatesSection(st: St, sc: &Scope, elaborated: &List<Int>) -> St ~ {
     let traitStubOuts: HashMap<String, Int> = HashMap::new();
     let futureSpecOuts: HashMap<String, Int> = HashMap::new();
+    let checkedByName: HashMap<String, Int> = HashMap::new();
+    for s in elaborated {
+        stmtE = stmtOf(&st, s);
+        if stmtE is AstStatement::AttrDef { stmtE = stmtOf(&st, (stmtE as AstStatement::AttrDef).s); };
+        if stmtE is AstStatement::Assign {
+            asgE = stmtE as AstStatement::Assign;
+            vE = functionValue(&st, asgE.e);
+            if vE >= 0 {
+                checkedByName.insert(nameText(&st.nodes, asgE.n), vE);
+            };
+        };
+    };
     futureProtoT = protocolName(&st, "Future");
     for gi in 0..size(&st.genericOut) {
         gst = stmtOf(&st, get(&st.genericOut, gi));
@@ -1884,9 +1897,12 @@ fn templatesSection(st: St, sc: &Scope) -> St ~ {
         if gst is AstStatement::Assign {
             asg = gst as AstStatement::Assign;
             gname = nameText(&st.nodes, asg.n);
+            gv = functionValue(&st, asg.e);
+            if gv >= 0 {
+                checkedByName.insert(clone(gname), gv);
+            };
             isAsyncStub = HashSet::contains(&st.defState.traitStubs, &gname) && HashMap::contains(&st.defState.asyncStubOutTys, &gname);
             if isAsyncStub || (size(&futureProtoT.bytes) > 0 && templateKept(sc, &gname)) {
-                gv = functionValue(&st, asg.e);
                 if gv >= 0 {
                     gfn = nativeFn(&st.nodes, gv);
                     if gfn.ok && !listIsEmpty(&st.nodes, gfn.outs) {
@@ -1920,8 +1936,22 @@ fn templatesSection(st: St, sc: &Scope) -> St ~ {
                 sigNode = (*e).value.sigNode;
                 retNode = (*e).value.retNode;
                 insNodeE = (*e).value.ins;
+                termNodeE = 0 - 1;
                 checkedFrom = clone((*e).value.from);
-                st = templateEntry(st, &tname, boundsNode, whereNode, paramsNode, sigNode, retNode, insNodeE, outsNodeE, &checkedFrom);
+                if isLifetimeOnlyTemplate(&st, &tname, &(*e).value) {
+                    vIdx = checkedByName.lookup(&tname, 0 - 1);
+                    if vIdx >= 0 {
+                        nf = nativeFn(&st.nodes, vIdx);
+                        if nf.ok {
+                            paramsNode = nf.ps;
+                            sigNode = nf.sig;
+                            insNodeE = nf.ins;
+                            outsNodeE = nf.outs;
+                            termNodeE = nf.term;
+                        };
+                    };
+                };
+                st = templateEntry(st, &tname, boundsNode, whereNode, paramsNode, sigNode, retNode, insNodeE, outsNodeE, termNodeE, &checkedFrom);
                 templates.push(Keyed { a: tname, b: String::new(), node: st.nid });
             };
         };
@@ -1947,7 +1977,7 @@ fn replaceKeyed(xs: List<Keyed>, k: Keyed) -> List<Keyed> ~ {
 
 // A template as an interface writes it: its name, bounds, signature and parameters, which a call of it is checked against
 // (the functions it saw, its contracts and its body are written empty, except template ins and elaborated async TraitStub outs)
-fn templateEntry(st: St, name: &String, boundsNode: Int, whereNode0: Int, paramsNode: Int, sigNode0: Int, retNode0: Int, insNode0: Int, outsNode0: Int, checkedFrom: &List<String>) -> St ~ {
+fn templateEntry(st: St, name: &String, boundsNode: Int, whereNode0: Int, paramsNode: Int, sigNode0: Int, retNode0: Int, insNode0: Int, outsNode0: Int, termNode0: Int, checkedFrom: &List<String>) -> St ~ {
     // (the checked parameters a reference result is from, which an importer would otherwise re-derive without the bounds)
     sigNode = sigNode0;
     sig = signatureOf(&st.nodes, sigNode0);
@@ -1971,8 +2001,11 @@ fn templateEntry(st: St, name: &String, boundsNode: Int, whereNode0: Int, params
         dP4v59 = emitValidations(&mut st, &noValidations);
         outsNode = st.nid;
     };
-    dEm9 = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
-    termNode = st.nid;
+    termNode = termNode0;
+    if termNode < 0 {
+        dEm9 = emitIn(&mut st, AstNode::OptTermination { value: AstOptTermination::NoTermination });
+        termNode = st.nid;
+    };
     noStatements = [];
     dP4v60 = emitStatements(&mut st, &noStatements);
     bodyNode = st.nid;
