@@ -116,6 +116,14 @@ def manifest(compiler):
                 python('clone_elision'),
                 python('owned_row_keys'),
                 python('worker_wire'),
+                Suite('unit-data', [
+                    'env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler, '--freestanding-checked', 'test', '--unit',
+                    'lib/data/validator/verdict.tersus',
+                    'lib/data/validator/decimal.tersus',
+                    'lib/data/pathnames/pathnames.tersus',
+                    'lib/data/patternkeys/patternkeys.tersus',
+                    'lib/data/meta/meta.tersus',
+                ]),
             ]),
             # Part C inherits four workers for setup, then runs D3 with two.
             Lane(4, [patterns('c')]),
@@ -175,6 +183,17 @@ def manifest(compiler):
                 python('source_fixtures'),
                 python('protected_payloads'),
                 native('protected_payload_units', ('data', 'mir'), entry_finish=True),
+                Suite('unit-parser-fmt', [
+                    'env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler,
+                    '--package-root', f'data={ROOT / "lib/data"}',
+                    '--freestanding-checked', 'test', '--unit',
+                    'lib/parser/format/conditionals.tersus',
+                    'lib/parser/format/contracts.tersus',
+                    'lib/parser/format/headers.tersus',
+                    'lib/parser/format/imports.tersus',
+                    'lib/parser/format/lists.tersus',
+                    'lib/parser/format/marker.tersus',
+                ]),
             ]),
         ]),
         Bucket('integration-runtime-a', [
@@ -191,6 +210,15 @@ def manifest(compiler):
                 Suite('test_weights', ['python3', 'tests/integration/test_weights.py']),
                 Suite('test_integration_worker', ['python3', '-B', 'scripts/test_integration_worker.py']),
                 python('layout_offsets_step1'),
+                Suite('unit-parser-core', [
+                    'env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler,
+                    '--package-root', f'data={ROOT / "lib/data"}',
+                    '--freestanding-checked', 'test', '--unit',
+                    'lib/parser/lexer/lexer.tersus',
+                    'lib/parser/marker/marker.tersus',
+                    'lib/parser/format/source.tersus',
+                    'lib/parser/format/formatter.tersus',
+                ]),
             ]),
         ]),
         Bucket('integration-runtime-b', [

@@ -84,10 +84,6 @@ class ManifestTest(unittest.TestCase):
             'hrtb_elaborate_pr1.tersus',  # check-hrtb-pr1.sh --with-elaborate (compiles full lib/elaborate)
             'hrtb_proof_engine_pr2.tersus',  # check-hrtb-pr2.sh --with-elaborate (compiles full lib/elaborate)
             'handoff_spawn_failure.py',  # strace/prlimit on an already-built MIR fixture
-            # check-formatter-integration.sh (offline unit fixtures; CI keeps formatter_cli.py)
-            'formatter_trivia.tersus', 'formatter_imports.tersus', 'formatter_contracts.tersus',
-            'formatter_headers.tersus', 'formatter_lists.tersus', 'formatter_conditionals.tersus',
-            'formatter_marker.tersus', 'formatter_source.tersus',
         }
         delegated -= manual
         files = {p.name for p in (runner.ROOT / 'tests/integration').iterdir() if p.is_file()}
@@ -135,7 +131,7 @@ class ManifestTest(unittest.TestCase):
         ])
         self.assertEqual([s.name for s in proof_helper.lanes[1].suites], [
             'proof_entry_provenance', 'proof_helper', 'elf_audit_test:checked',
-            'direct_loop_guards', 'clone_elision', 'owned_row_keys', 'worker_wire',
+            'direct_loop_guards', 'clone_elision', 'owned_row_keys', 'worker_wire', 'unit-data',
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in proof_cache.lanes], [
             ['proof_program_cache', 'ghost_validation_modes', 'validation_state_local_laws',
@@ -152,7 +148,8 @@ class ManifestTest(unittest.TestCase):
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b2.lanes], [
             ['flat-patterns-b2b', 'native_build_options'],
-            ['check_max_flow_certificate', 'source_fixtures', 'protected_payloads', 'protected_payload_units:checked'],
+            ['check_max_flow_certificate', 'source_fixtures', 'protected_payloads', 'protected_payload_units:checked',
+             'unit-parser-fmt'],
         ])
         self.assertEqual(patterns_b2.lanes[0].suites[-1].argv, [
             'env', 'TERSUS_THINLTO_JOBS=2', 'python3', 'tests/integration/native_build_options.py', './tersus',
@@ -160,7 +157,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual([[s.name for s in lane.suites] for lane in runtime_a.lanes], [
             ['worker_pack_origins:checked', 'raw-task-source', 'test_supervisor'],
             ['cache_and_seed_refusal:checked', 'failure_stages', 'test_reports', 'test_schedule:checked',
-             'test_weights', 'test_integration_worker', 'layout_offsets_step1'],
+             'test_weights', 'test_integration_worker', 'layout_offsets_step1', 'unit-parser-core'],
         ])
         self.assertEqual(runtime_a.lanes[0].suites[1].argv[1:], ['scripts/update_raw_task_source.py', '--check'])
         self.assertEqual([s.name for s in runtime_b.lanes[0].suites[-2:]],
@@ -255,7 +252,7 @@ class ManifestTest(unittest.TestCase):
     def test_unit_and_testing_commands_use_requested_compiler(self):
         compiler = '/tmp/alternate compiler'
         names = ['unit', 'test_ir_coverage', 'test_mutations', 'mutation_baselines',
-                 'differential_backends', 'differential_codec']
+                 'differential_backends', 'differential_codec', 'unit-data']
         bucket, = runner.select(runner.manifest(compiler), 'integration-proof-helper', names)
         self.assertEqual([s.argv for lane in bucket.lanes for s in lane.suites], [
             ['env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler, '--freestanding-checked', 'test', '--unit'],
@@ -264,7 +261,35 @@ class ManifestTest(unittest.TestCase):
             ['python3', '-B', 'scripts/testing/mutations.py', '--compiler', compiler, '--baseline', 'cli_flags'],
             ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'backends'],
             ['python3', '-B', 'scripts/testing/differential.py', compiler, '--suite', 'codec'],
+            ['env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler, '--freestanding-checked', 'test', '--unit',
+             'lib/data/validator/verdict.tersus',
+             'lib/data/validator/decimal.tersus',
+             'lib/data/pathnames/pathnames.tersus',
+             'lib/data/patternkeys/patternkeys.tersus',
+             'lib/data/meta/meta.tersus'],
         ])
+        core_bucket, = runner.select(runner.manifest(compiler), 'integration-runtime-a', ['unit-parser-core'])
+        self.assertEqual([s.argv for lane in core_bucket.lanes for s in lane.suites], [[
+            'env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler,
+            '--package-root', f'data={runner.ROOT}/lib/data',
+            '--freestanding-checked', 'test', '--unit',
+            'lib/parser/lexer/lexer.tersus',
+            'lib/parser/marker/marker.tersus',
+            'lib/parser/format/source.tersus',
+            'lib/parser/format/formatter.tersus',
+        ]])
+        fmt_bucket, = runner.select(runner.manifest(compiler), 'integration-patterns-b2', ['unit-parser-fmt'])
+        self.assertEqual([s.argv for lane in fmt_bucket.lanes for s in lane.suites], [[
+            'env', 'TERSUS_INTEGRATION_WORKER_ACTIVE=1', compiler,
+            '--package-root', f'data={runner.ROOT}/lib/data',
+            '--freestanding-checked', 'test', '--unit',
+            'lib/parser/format/conditionals.tersus',
+            'lib/parser/format/contracts.tersus',
+            'lib/parser/format/headers.tersus',
+            'lib/parser/format/imports.tersus',
+            'lib/parser/format/lists.tersus',
+            'lib/parser/format/marker.tersus',
+        ]])
 
     def test_checked_and_fast_variants(self):
         native = [s for s in self.suites if s.argv[0] == './tersus']
@@ -317,7 +342,8 @@ class ManifestTest(unittest.TestCase):
             ('validation_sites', '1', False), ('proof_entry_provenance', '1', False),
             ('proof_helper', '1', False), ('-O1', '1', False),
             ('direct_loop_guards', '1', False), ('clone_elision', '1', False),
-            ('owned_row_keys', '1', False), ('worker_wire', '1', False), ('--part=c', '4', False),
+            ('owned_row_keys', '1', False), ('worker_wire', '1', False),
+            ('TERSUS_INTEGRATION_WORKER_ACTIVE=1', '1', False), ('--part=c', '4', False),
         ])
         self.assertLess(log.index(b'FAILED: validation_sites'), log.index(b'proof_entry_provenance'))
         self.assertLess(log.index(b'proof_helper'), log.index(b'--part=c'))

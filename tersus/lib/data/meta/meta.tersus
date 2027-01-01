@@ -668,3 +668,140 @@ fn localKindFromTokens(ts: &List<Token>) -> LocalKind [{}] [{}] {
     if k is Option::Some { return (k as Option::Some).value; };
     return LocalKind::Temp;
 };
+
+test "localKindWord and localKindFromWord form a complete bijection" {
+    kinds = [
+        LocalKind::User,
+        LocalKind::Return,
+        LocalKind::Temp,
+        LocalKind::ForLoopSource,
+        LocalKind::ForLoopIndex,
+        LocalKind::ForLoopBound,
+        LocalKind::MatchScrutinee,
+        LocalKind::Destructure,
+        LocalKind::PackElement,
+        LocalKind::OldSnapshot,
+        LocalKind::Ghost,
+    ];
+    for i in 0..size(&kinds) {
+        k = get(&kinds, i);
+        w = localKindWord(k).toString();
+        back = localKindFromWord(&w);
+        let Option::Some { value: got } = back else { return 1; };
+        if got != k { return 2; };
+        for j in 0..size(&kinds) {
+            if i != j && localKindWord(get(&kinds, j)).same(w.asStr()) { return 3; };
+        };
+    };
+    unknownWord = String::fromStr("unknown");
+    if !(localKindFromWord(&unknownWord) is Option::None) { return 4; };
+    emptyWord = String::new();
+    if !(localKindFromWord(&emptyWord) is Option::None) { return 5; };
+
+    fnKinds = [
+        FnKind::Entry,
+        FnKind::Fn,
+        FnKind::ExternFn,
+        FnKind::BuiltinWrapper,
+        FnKind::TraitImpl,
+        FnKind::TraitCheck,
+        FnKind::TraitStub,
+        FnKind::ClosureThunk,
+        FnKind::PackContract,
+    ];
+    for fk in &fnKinds {
+        fw = fnKindWord(fk).toString();
+        let Option::Some { value: got } = fnKindFromWord(&fw) else { return 6; };
+        if got != fk { return 7; };
+    };
+    bogusWord = String::fromStr("bogus");
+    if !(fnKindFromWord(&bogusWord) is Option::None) { return 8; };
+};
+
+test "synthetic local decoding strips nested scopes and classifies all tags" {
+    plainRaw = String::fromStr("value");
+    plain = decodeLocalName(&plainRaw);
+    if plain.scoped || plain.tag != SyntheticLocalTag::Ordinary || plain.kind != LocalKind::User
+        || !plain.payload.eqStr("value") {
+        return 1;
+    };
+
+    nestedRaw = String::fromStr("$local 1 $local 2 $element item");
+    nested = decodeLocalName(&nestedRaw);
+    if !nested.scoped || nested.tag != SyntheticLocalTag::Element
+        || nested.kind != LocalKind::PackElement || !nested.payload.eqStr("item") {
+        return 2;
+    };
+    scoped0 = String::fromStr("$local 0 x");
+    unspaced = String::fromStr("$local nospace");
+    elemScoped = String::fromStr("$local 3 $element e");
+    oldScoped = String::fromStr("$local 3 $old e");
+    if !isScopedLocalName(&scoped0)
+        || isScopedLocalName(&unspaced)
+        || !isPackElementLocalName(&elemScoped)
+        || isPackElementLocalName(&oldScoped) {
+        return 3;
+    };
+
+    cases = [
+        ("$match", SyntheticLocalTag::Match, LocalKind::MatchScrutinee, ""),
+        ("$list xs", SyntheticLocalTag::List, LocalKind::ForLoopSource, "xs"),
+        ("$index i", SyntheticLocalTag::Index, LocalKind::ForLoopIndex, "i"),
+        ("$lo 0", SyntheticLocalTag::Lo, LocalKind::ForLoopBound, "0"),
+        ("$hi n", SyntheticLocalTag::Hi, LocalKind::ForLoopBound, "n"),
+        ("$tuple p", SyntheticLocalTag::Tuple, LocalKind::Destructure, "p"),
+        ("$struct s", SyntheticLocalTag::Struct, LocalKind::Destructure, "s"),
+        ("$element el", SyntheticLocalTag::Element, LocalKind::PackElement, "el"),
+        ("$old x", SyntheticLocalTag::Old, LocalKind::OldSnapshot, "x"),
+    ];
+    for c in &cases {
+        raw = String::fromStr(c.0);
+        dec = decodeLocalName(&raw);
+        if dec.scoped || dec.tag != c.1 || dec.kind != c.2 || !dec.payload.eqStr(c.3) { return 4; };
+        if classifyLocalName(true, &raw) != c.2 { return 5; };
+    };
+    matchRaw = String::fromStr("$match");
+    if classifyLocalName(false, &matchRaw) != LocalKind::Temp { return 6; };
+    mangledSym = String::fromStr("pkg$mod$file$c_sym");
+    if !localExternSymbol(&mangledSym).eqStr("c_sym") { return 7; };
+    plainSym = String::fromStr("plain_sym");
+    if !localExternSymbol(&plainSym).eqStr("plain_sym") { return 8; };
+};
+
+test "fnMetaTokens and fnMetaAt round-trip full metadata" {
+    meta = defaultFnMeta(FnKind::ExternFn);
+    meta.defId = 42;
+    meta.spanLine = 17;
+    meta.spanCol = 3;
+    meta.hasExtern = true;
+    meta.externSymbol = String::fromStr("c_puts");
+    meta.isGeneric = true;
+    meta.isCovered = true;
+    meta.isCopy = true;
+    meta.isMono = true;
+    meta.attrs.push(MirAttr {
+        name: String::fromStr("export"),
+        hasArg: true,
+        arg: String::fromStr("my_export"),
+        isStr: true,
+    });
+    meta.opaqueLocals = [1, 4];
+    meta.exactEqLocals = [2];
+    meta.hasDispatch = true;
+    meta.dispatchTargets = [String::fromStr("implA"), String::fromStr("implB")];
+    toks = fnMetaTokens(&meta);
+    parsed = fnMetaAt(&toks);
+    let Option::Some { value: back } = parsed.out else { return 1; };
+    if !sameFnMeta(&meta, &back) || back.defId != 42 { return 2; };
+};
+
+proof test "stripLocalPrefixStart and syntheticLocalPrefixLen preserve bounds" (
+    name: String,
+    tag: SyntheticLocalTag
+) {
+    pos = stripLocalPrefixStart(&name);
+    plen = syntheticLocalPrefixLen(tag);
+    affirm pos >= 0;
+    affirm pos <= size(name.bytes);
+    affirm plen >= 0;
+};
