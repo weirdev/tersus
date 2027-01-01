@@ -88,6 +88,7 @@ def manifest(compiler):
                 python('protected_payloads'),
                 native('protected_payload_units', ('data', 'mir'), entry_finish=True),
                 native('selected_imports', mir, checked=False, entry_finish=True),
+                native('native_consumer', mir, checked=False, entry_finish=True),
             ]),
         ]),
         Bucket('integration-heavy-b2', [

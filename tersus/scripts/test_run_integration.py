@@ -122,7 +122,7 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual([s.name for s in heavy_b1.lanes[0].suites],
                          ['native_declarations'])
         self.assertEqual([s.name for s in heavy_b1.lanes[1].suites],
-                         ['protected_payloads', 'protected_payload_units:checked', 'selected_imports:fast'])
+                         ['protected_payloads', 'protected_payload_units:checked', 'selected_imports:fast', 'native_consumer:fast'])
         self.assertEqual([[s.name for s in lane.suites] for lane in heavy_b2.lanes], [
             ['mir_passes_cli_subproc:checked'],
         ])
@@ -269,10 +269,10 @@ class ManifestTest(unittest.TestCase):
             'process_freestanding', 'timers_freestanding', 'env_time_freestanding',
             'os_threads', 'io_pool_teardown_posix', 'native_threads',
         })
-        self.assertEqual(fast - checked, {'native_interfaces', 'selected_imports', 'native_lib_build', 'os_threads_posix'})
+        self.assertEqual(fast - checked, {'native_interfaces', 'selected_imports', 'native_lib_build', 'native_consumer', 'os_threads_posix'})
         for suite in native:
             self.assertEqual('-O1' in suite.argv,
-                             suite.name.endswith(':checked') or suite.name in ('native_interfaces:fast', 'selected_imports:fast', 'native_lib_build:fast'))
+                             suite.name.endswith(':checked') or suite.name in ('native_interfaces:fast', 'selected_imports:fast', 'native_lib_build:fast', 'native_consumer:fast'))
 
     def test_result_contract_matches_each_fixture_entry(self):
         for suite in self.suites:

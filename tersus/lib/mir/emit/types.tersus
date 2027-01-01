@@ -22,6 +22,8 @@ import mir::abi::layout {
     pointerRegAggregateText
 };
 pub import mir::abi::layout { isRegLayout, llvmType };
+import mir::abi::nativecalls { NativeMode, NativeParam, NativePass, nativeCallShape };
+import mir::abi::selected { SelectedBinding };
 import mir::reader::reader {
     Field,
     TypeDecl,
@@ -48,6 +50,7 @@ import mir::support::support {
     noStrings,
     escaped,
     pushEscaped,
+    joinWith,
     renderType,
     declName,
     canonical,
@@ -233,6 +236,13 @@ fn functionSymbolIn(cx: &Ctx, name: &String) -> String [{}] [{}] {
             if size(&(*nx).bytes) > 0 {
                 return formatExportSymbol(nx);
             };
+        };
+    };
+    niIdx = cx.nativeImports.lookupIndex(name);
+    if niIdx >= 0 {
+        ni = cx.nativeImports.valueRefAt(niIdx);
+        if size(&(*ni).bytes) > 0 {
+            return formatExportSymbol(ni);
         };
     };
     exIdx = cx.exportSyms.lookupIndex(name);
@@ -460,7 +470,7 @@ fn printVariantLabel(st: &Storage, ownerName: &String, vName: &String, enumKind:
     return clone(vName);
 };
 
-struct Ctx { pub symbolPrefix: String, pub internalizeExports: Bool, pub libraryMode: Bool, pub nativeExports: HashMap<String, String>, pub defs: List<DefEntry>, pub fnDefIds: HashMap<String, Int>, pub typeDefIds: HashMap<String, Int>, pub storage: Storage, pub types: List<TypeDecl>, pub sigs: List<Sig>, pub sigIndexMap: HashMap<String, Int>, pub nameIndex: HashMap<String, Int>, pub drops: List<Bool>, pub dropFns: HashSet<String>, pub typeHasInteriorMut: List<Bool>, pub layouts: FrameLayouts, pub ctors: List<Ctor>, pub ctorIndexMap: HashMap<String, Int>, pub clones: List<String>, pub cloneTys: List<String>, pub externNames: List<String>, pub externSyms: List<String>, pub exportSyms: HashMap<String, String>, pub allocators: HashSet<String>, pub dropKinds: HashMap<String, List<String>>, pub cloneImplKinds: HashMap<String, List<String>>, pub fnRegKinds: HashMap<String, List<String>> };
+struct Ctx { pub symbolPrefix: String, pub internalizeExports: Bool, pub libraryMode: Bool, pub nativeExports: HashMap<String, String>, pub nativeImports: HashMap<String, String>, pub defs: List<DefEntry>, pub fnDefIds: HashMap<String, Int>, pub typeDefIds: HashMap<String, Int>, pub storage: Storage, pub types: List<TypeDecl>, pub sigs: List<Sig>, pub sigIndexMap: HashMap<String, Int>, pub nameIndex: HashMap<String, Int>, pub drops: List<Bool>, pub dropFns: HashSet<String>, pub typeHasInteriorMut: List<Bool>, pub layouts: FrameLayouts, pub ctors: List<Ctor>, pub ctorIndexMap: HashMap<String, Int>, pub clones: List<String>, pub cloneTys: List<String>, pub externNames: List<String>, pub externSyms: List<String>, pub exportSyms: HashMap<String, String>, pub allocators: HashSet<String>, pub dropKinds: HashMap<String, List<String>>, pub cloneImplKinds: HashMap<String, List<String>>, pub fnRegKinds: HashMap<String, List<String>> };
 
 struct LT { pub ok: Bool, pub ty: Type };
 
@@ -818,7 +828,7 @@ fn contextOfWithNativeExports(program: &Program, symbolPrefix: &String, internal
     };
     typeDefIds = defTypeIndexMap(&program.defs);
     typeHasInteriorMutFlags = computeTypeHasInteriorMut(program, &typeDefIds, &nameIndex, &ctors, &ctorIndexMap);
-    cx0 = Ctx { symbolPrefix: clone(symbolPrefix), internalizeExports: internalizeExports, libraryMode: libraryMode, nativeExports: nativeExports, defs: clone(program.defs), fnDefIds: defFnIndexMap(&program.defs), typeDefIds: typeDefIds, storage: storage, types: clone(program.types), sigs: sigs, sigIndexMap: sigIndexMap, nameIndex: nameIndex, drops: drops, dropFns: dropFns, typeHasInteriorMut: typeHasInteriorMutFlags, layouts: layouts, ctors: ctors, ctorIndexMap: ctorIndexMap, clones: clones, cloneTys: cloneTys, externNames: externNames, externSyms: externSyms, exportSyms: exportSyms, allocators: clone(program.meta.allocators), dropKinds: dropKinds, cloneImplKinds: cloneImplKinds, fnRegKinds: fnRegKinds };
+    cx0 = Ctx { symbolPrefix: clone(symbolPrefix), internalizeExports: internalizeExports, libraryMode: libraryMode, nativeExports: nativeExports, nativeImports: HashMap::new(), defs: clone(program.defs), fnDefIds: defFnIndexMap(&program.defs), typeDefIds: typeDefIds, storage: storage, types: clone(program.types), sigs: sigs, sigIndexMap: sigIndexMap, nameIndex: nameIndex, drops: drops, dropFns: dropFns, typeHasInteriorMut: typeHasInteriorMutFlags, layouts: layouts, ctors: ctors, ctorIndexMap: ctorIndexMap, clones: clones, cloneTys: cloneTys, externNames: externNames, externSyms: externSyms, exportSyms: exportSyms, allocators: clone(program.meta.allocators), dropKinds: dropKinds, cloneImplKinds: cloneImplKinds, fnRegKinds: fnRegKinds };
     // Precompute fieldOffsets once per Ctor so fieldOffset() is O(1) during IR emission.
     // A constructor whose owner failed layout keeps none, so fieldOffset() reports the failure.
     let filledCtors: List<Ctor> = [];
@@ -932,6 +942,84 @@ fn contextOfWithOpts(program: &Program, symbolPrefix: &String, internalizeExport
 };
 fn contextOf(program: &Program) -> Ctx ~ {
     return contextOfWithOpts(program, String::new(), false);
+};
+
+// Register verified scalar SelectedBindings into Ctx using D1's erased NativeCallShape and
+// return their external LLVM `declare` lines (never minting extern fn or @runtimeProvided).
+fn addNativeImportSigs(
+    cx: &mut Ctx,
+    selected: &List<SelectedBinding>,
+    usedDecls: &HashSet<String>,
+    importSyms: &HashMap<String, String>
+) -> Result<List<String>, String> writes(cx) ~ {
+    let declLines: List<String> = noStrings();
+    for si in 0..size(selected) {
+        sb = &get(*selected, si);
+        if HashSet::contains(usedDecls, &(*sb).declaration) {
+            symIdx = importSyms.lookupIndex(&(*sb).declaration);
+            if symIdx < 0 {
+                return Result::Err { error: "native consumer emit: missing native symbol for selected import ".thenString(&(*sb).declaration) };
+            };
+            sym = clone(*importSyms.valueRefAt(symIdx));
+            if size(&sym.bytes) = 0 {
+                return Result::Err { error: "native consumer emit: empty native symbol for selected import ".thenString(&(*sb).declaration) };
+            };
+            if (*cx).sigIndexMap.lookupIndex(&(*sb).declaration) >= 0 {
+                return Result::Err { error: "native consumer emit: selected import collides with owned function ".thenString(&(*sb).declaration) };
+            };
+            let nParams: List<NativeParam> = [];
+            let pTys: List<Type> = noTypes();
+            for pi in 0..size(&(*sb).params) {
+                sp = &get((*sb).params, pi);
+                nParams.push(NativeParam { ty: clone((*sp).ty), mode: clone((*sp).mode) });
+                pTys.push(clone((*sp).ty));
+            };
+            shaped = nativeCallShape([], &nParams, Option::Some { value: clone((*sb).result) });
+            if shaped is Result::Err {
+                return Result::Err { error: "native consumer emit: call shape failed for ".thenString(&(*sb).declaration).concatStr(": ").then(&(shaped as Result::Err).error) };
+            };
+            shape = (shaped as Result::Ok).value;
+            let pPtrs: List<Bool> = noBools();
+            let pLlvm: List<String> = noStrings();
+            for pi in 0..size(&shape.params) {
+                vs = &get(shape.params, pi);
+                if (*vs).pass is NativePass::Direct {
+                    pPtrs.push(false);
+                    pLlvm.push(clone(((*vs).pass as NativePass::Direct).llvm));
+                } else if (*vs).pass is NativePass::Shared || (*vs).pass is NativePass::Update {
+                    pPtrs.push(true);
+                    pLlvm.push(String::fromStr("ptr"));
+                } else {
+                    return Result::Err { error: "native consumer emit: indirect parameter not supported in Phase 1 D4a: ".thenString(&(*sb).declaration) };
+                };
+            };
+            if shape.result is Option::None {
+                return Result::Err { error: "native consumer emit: void result not supported for ".thenString(&(*sb).declaration) };
+            };
+            rv = (shape.result as Option::Some).value;
+            if !(rv.pass is NativePass::Direct) {
+                return Result::Err { error: "native consumer emit: indirect result not supported in Phase 1 D4a: ".thenString(&(*sb).declaration) };
+            };
+            retLlvm = clone((rv.pass as NativePass::Direct).llvm);
+            sigPos = size(&(*cx).sigs);
+            (*cx).sigs.push(Sig {
+                defId: 0 - 1,
+                name: clone((*sb).declaration),
+                params: pTys,
+                ptrs: pPtrs,
+                sharedReceiver: false,
+                paramsOk: true,
+                hasReturn: true,
+                returns: clone((*sb).result)
+            });
+            (*cx).sigIndexMap.insert(clone((*sb).declaration), sigPos);
+            (*cx).nativeImports.insert(clone((*sb).declaration), clone(sym));
+            llvmSym = formatExportSymbol(&sym);
+            declLine = "declare ".thenString(&retLlvm).concatStr(" ").then(&llvmSym).concatStr("(").then(joinWith(", ", pLlvm)).concatStr(") nounwind");
+            declLines.push(declLine);
+        };
+    };
+    return Result::Ok { value: declLines };
 };
 
 // The index of the declaration of a struct or an enum, or -1 (O(1) via Ctx.nameIndex)
