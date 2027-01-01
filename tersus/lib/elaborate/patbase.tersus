@@ -274,10 +274,12 @@ struct SlotResolve {
     pub peeledMut: Bool,
 };
 
-// Slot enclosure mode: 0 = owned (direct or owned Deref indirection), 1 = shared (&T), 2 = mutable (&mut T).
+// Slot enclosure mode: 0 = owned (direct or owned Deref indirection), 1 = shared (&T),
+// 2 = nested mutable (&mut T), 3 = root `&mut` parameter slot.
 fn childSlotMode(parentMode: Int, peeledShared: Bool, peeledMut: Bool) -> Int [{}] [{}] {
     if peeledShared { return 1; };
     if peeledMut { return if parentMode = 1 { 1 } else { 2 }; };
+    if parentMode = 3 { return 2; };
     return parentMode;
 };
 
@@ -1246,6 +1248,34 @@ fn elaborateConstRangePat(
     return st;
 };
 
+fn isSlotEnumVariantPat(st: St, spelling: &String, rawSlotTy: Int) -> (St, Bool) ~ {
+    parts = splitVariantName(spelling);
+    if size(&parts) != 2 { return (st, false); };
+    owner0 = firstText(&parts);
+    ownerGuess = if owner0.eqStr("Self") && size(&st.currentImplOwner.bytes) > 0 {
+        clone(st.currentImplOwner)
+    } else { owner0 };
+    targetBase = baseNameOf(&ownerGuess).toString();
+    sr = resolveSlotType(st, rawSlotTy, 0, &targetBase);
+    st = sr.st;
+    if st.status != 0 { return (st, false); };
+    if kindOf(&st, sr.ty) != TyKind::Named { return (st, false); };
+    base = tyAt(&st, sr.ty).name;
+    if ownerGuess != base && targetBase != base { return (st, false); };
+    st = ensureInstance(st, sr.ty);
+    if st.status != 0 { return (st, false); };
+    family = instanceName(&st, sr.ty);
+    fi = st.types.lookupIndex(&family);
+    if fi < 0 { return (st, false); };
+    declared = st.types.valueRefAt(fi);
+    can = if ownerGuess = base {
+        cat3S(family, "::", get(&parts, 1))
+    } else {
+        cat3S(ownerGuess, "::", get(&parts, 1))
+    };
+    return (st, indexIn(declared, &can) >= 0);
+};
+
 fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotGhost: Bool, slotMode: Int, rootElemModes: &List<Int>, inGhostFn: Bool, seenBinders: &mut HashSet<String>) -> St ~ {
     nd = nodeIn(&st.nodes, patId);
     if nd is AstNode::PatWild {
@@ -1264,6 +1294,10 @@ fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotG
             if cRes.found {
                 st.curLine = oldLine; st.curCol = oldCol;
                 return elaborateConstValPat(st, pool, &fullName, cRes.ty, cRes.valNode, rawSlotTy, slotGhost, inGhostFn, pb.line, pb.col);
+            };
+            if st.implHeaders.packageOrder && size(&st.currentImplOwner.bytes) > 0 {
+                dErr = typeErrorIn(&mut st, catSStr(catStrS("constant '", fullName), "' is not yet defined before this pattern (package impls are checked before own-module const definitions; use an associated const or import it from another module)"));
+                return st;
             };
             dErr = typeErrorIn(&mut st, catSStr(catStrS("constant '", fullName), "' is not yet defined before this pattern (declare the const earlier or in an imported module)"));
             return st;
@@ -1333,20 +1367,24 @@ fn elaboratePat(st: St, pool: &mut List<TPat>, patId: Int, rawSlotTy: Int, slotG
             pfs = patFields(&st.nodes, pc.fields);
             if !pc.hasRest && size(&pfs) = 0 && isConstPatCtorCandidate(&st, pc.ctor) {
                 sp = nameText(&st.nodes, pc.ctor);
-                (st, cRes) = resolveConstPat(st, &sp);
+                (st, isVarPat) = isSlotEnumVariantPat(st, &sp, rawSlotTy);
                 if st.status != 0 { return st; };
-                if cRes.ambiguous {
-                    st.curLine = pc.line; st.curCol = pc.col;
-                    dErr = typeErrorIn(&mut st, catStrS("ambiguous associated constant ", sp));
-                    return st;
-                };
-                if cRes.isGenericParam {
-                    st.curLine = pc.line; st.curCol = pc.col;
-                    dErr = typeErrorIn(&mut st, catSStr(catStrS("generic associated constant '", sp), "' cannot be used as a pattern"));
-                    return st;
-                };
-                if cRes.found {
-                    return elaborateConstValPat(st, pool, &sp, cRes.ty, cRes.valNode, rawSlotTy, slotGhost, inGhostFn, pc.line, pc.col);
+                if !isVarPat {
+                    (st, cRes) = resolveConstPat(st, &sp);
+                    if st.status != 0 { return st; };
+                    if cRes.ambiguous {
+                        st.curLine = pc.line; st.curCol = pc.col;
+                        dErr = typeErrorIn(&mut st, catStrS("ambiguous associated constant ", sp));
+                        return st;
+                    };
+                    if cRes.isGenericParam {
+                        st.curLine = pc.line; st.curCol = pc.col;
+                        dErr = typeErrorIn(&mut st, catSStr(catStrS("generic associated constant '", sp), "' cannot be used as a pattern"));
+                        return st;
+                    };
+                    if cRes.found {
+                        return elaborateConstValPat(st, pool, &sp, cRes.ty, cRes.valNode, rawSlotTy, slotGhost, inGhostFn, pc.line, pc.col);
+                    };
                 };
             };
         };
@@ -1396,13 +1434,13 @@ fn elaborateAtPat(
     // Unified fail-closed ownership/borrowing rule: owned non-Copy and `&mut T` slots
     // (including nested `@` under `&mut T` or owned `Box`/`Rc`/`Arc` deref)
     // require all inner binders to be Copy (emitted strictly before binding `name`).
+    rk = kindOf(&st, resolvedTy);
+    isDirectMutRef = rk = TyKind::MutRef;
+    isMut = isDirectMutRef || ((slotMode = 2 || slotMode = 3) && rk != TyKind::Ref);
+    isShared = rk = TyKind::Ref || (slotMode = 1 && !isDirectMutRef);
     let innerIds: List<Int> = [];
     dIB = collectPatBinderIds(pool, innerId, &mut innerIds);
     if size(&innerIds) > 0 {
-        rk = kindOf(&st, resolvedTy);
-        isDirectMutRef = rk = TyKind::MutRef;
-        isMut = isDirectMutRef || (slotMode = 2 && rk != TyKind::Ref);
-        isShared = rk = TyKind::Ref || (slotMode = 1 && !isDirectMutRef);
         if isMut {
             for ibi in 0..size(&innerIds) {
                 ib = patBinderInfo(pool, get(&innerIds, ibi));
@@ -1443,6 +1481,16 @@ fn elaborateAtPat(
                     };
                 };
             };
+        };
+    };
+    if slotMode = 3 && !isDirectMutRef && rk != TyKind::Ref {
+        st = implementsMarkerStr(st, "Copy", resolvedTy);
+        if st.status != 0 { return st; };
+        if !st.ok {
+            st.curLine = pa.line; st.curCol = pa.col;
+            msg = catSStr(catStrS("cannot bind non-Copy '&mut' value to '", rawName), "' by value; match '&mut ...' to bind a '&mut' reference or use 'clone(...)'");
+            dErr = typeErrorIn(&mut st, msg);
+            return st;
         };
     };
     st.curLine = oldLine; st.curCol = oldCol;
