@@ -16,8 +16,8 @@ Canonical roadmap in repo: `tersus/NUMERIC_TYPES.md`.
 | **MT-226** (PR #819) | Combined Phase 7a+7b: retire `Int`/`Byte` -> `I64`/`U8` and migrate sequence/memory indexing to `USize` | `handoff/mt/MT-226-numeric-types-phase7` | `2714ede40843c96ff329ae2be43836e26626f5dc` | `83777cdcb95a` | Latest WIP; 0 type errors, 36/41+ submodules validated, final T1 bootstrap pass running |
 | **Bridge V5** | Transitional compiler accepting both Phase 7a+7b source and building from `master` | `handoff/work/78e1a571/mt226-bridge-v5` | `780ca640f4fe048e3d9a304152fab4354740894c` | `4a18dca300b2` | Built & verified; includes fallback validation failure diagnostic when note worker returns empty |
 | **MT-546** | Phase 7a-only split (retire `Int`/`Byte` -> `I64`/`U8`, pre-7b) | `handoff/mt/MT-546-numeric-types-phase7a` | `57d1f0af334c174f47eef596b679f447c8a42a9b` | — | Redundant once combined `MT-226` lands (withdraw after `MT-226` merges) |
-| **MT-227** | Phase 8a: freestanding `sys` / ELF `USize`/`U8` cleanup | `handoff/mt/MT-227-numeric-types-phase8-sys-elf` | `see numeric-types-followup-sys-elf` | `f75c464cc037` | Blocked on `MT-226`; rebase & recertify after `MT-226` lands |
-| **MT-228** | Phase 8b: compiler `USize`/`U8` cleanup | `handoff/mt/MT-228-numeric-types-phase8-compiler` | `see numeric-types-followup-compiler` | — | Blocked on `MT-226` & `MT-227`; rebase & recertify after `MT-227` lands |
+| **MT-227** | Phase 8a: freestanding `sys` / ELF `USize`/`U8` cleanup | `handoff/mt/MT-227-numeric-types-phase8-sys-elf` | `1ff15eb38adf71298708924b535a7af66a1ae06c` | `f75c464cc037` | Blocked on `MT-226`; rebase & recertify after `MT-226` lands |
+| **MT-228** | Phase 8b: compiler `USize`/`U8` cleanup | `handoff/mt/MT-228-numeric-types-phase8-compiler` | `529f054a1142c820100b95d3604e9740022ee018` | — | Blocked on `MT-226` & `MT-227`; rebase & recertify after `MT-227` lands |
 
 ## MT-226 Certification Details & Architecture Notes
 
