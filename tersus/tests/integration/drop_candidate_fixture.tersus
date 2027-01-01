@@ -1,0 +1,108 @@
+import elaborate::common::common { TyKind };
+import elaborate::state {
+    ConstEq,
+    RequirementSet,
+    St,
+    StrPair,
+    implRequirementSet,
+    indexIn,
+    kindOf,
+    protocolIs,
+    sameTy,
+    templateRequirementSet,
+    tyAt
+};
+import elaborate::traitresolve { whereNodeHasConstEq };
+import elaborate::traits {
+    DropDomain,
+    classifyDropDomain,
+    computeRelaxedDropParams,
+    hasNonDropAttr,
+    isDropImplFn
+};
+
+// Fixture-only assertions over a deliberately modified interface. Verifying the imported
+// witnesses does not recheck the producer's body under the new bounds or authorize Drop.
+struct DropCandidate { pub owner: String, pub provider: String, pub hook: String, pub slots: List<Int> };
+
+fn importedDomain(st: &mut St, owner: &String, receiver: Int, req: &RequirementSet) -> DropDomain writes(st) ~ {
+    if size(&req.quantBounds) != 0 { return DropDomain::Invalid { message: String::fromStr("unexpected quantified fixture") }; };
+    let emptyConsts: List<ConstEq> = [];
+    let projections: List<Int> = [];
+    return classifyDropDomain(st, owner, receiver, &req.bounds, &req.projEqs, &req.constEqs, req.whereNode, &emptyConsts, &projections);
+};
+
+fn matchesFixture(domain: DropDomain, strengthened: Bool) -> Bool ~ {
+    if !strengthened { return domain is DropDomain::Unconditional; };
+    return domain is DropDomain::Conditional && (domain as DropDomain::Conditional).slots = [1];
+};
+
+fn checkImportedSides(st: &mut St, owner: &String, implSide: Bool, templateSide: Bool) -> Bool writes(st) ~ {
+    wi = st.wireOwnership.lookupIndex(owner);
+    if wi < 0 { return false; };
+    role = clone((*st.wireOwnership.valueRefAt(wi)).dropFact);
+    key = StrPair { a: role.provider.asStr(), b: owner.asStr() };
+    ai = st.implArgs.lookupIndex(&key);
+    ti = st.templates.lookupIndex(&role.callee);
+    if ai < 0 || ti < 0 || st.implBounds.lookupIndex(&key) < 0 { return false; };
+    receiver = (*st.implArgs.valueRefAt(ai)).ty;
+    tm = st.templates.valueRefAt(ti);
+    if size(&(*tm).ptys) != 1 || !sameTy(st, receiver, get(&(*tm).ptys, 0)) { return false; };
+    // Y is first on the method, but second on the aggregate: only declaration slot 1 is correct.
+    selfTy = tyAt(st, receiver);
+    if size(&(*tm).types) != 3 || !get(&(*tm).types, 0).eqStr("Y") || size(&selfTy.args) != 3 { return false; };
+    if !tyAt(st, get(&selfTy.args, 1)).name.eqStr("Y") { return false; };
+    head = implRequirementSet(st, &key);
+    signature = templateRequirementSet(tm);
+    headDomain = importedDomain(st, owner, receiver, &head);
+    methodDomain = importedDomain(st, owner, receiver, &signature);
+    return st.status = 0 && matchesFixture(headDomain, implSide) && matchesFixture(methodDomain, templateSide);
+};
+
+fn recoverDropCandidate(st: &mut St, owner: &String) -> Option<DropCandidate> writes(st) ~ {
+    if st.status != 0 || st.drops.contains(owner) || st.linearTypes.contains(owner) || st.ghostTypes.contains(owner) { return Option::None; };
+    gi = st.generics.lookupIndex(owner);
+    wi = st.wireOwnership.lookupIndex(owner);
+    if gi < 0 || wi < 0 { return Option::None; };
+    g = st.generics.valueRefAt(gi);
+    // These requirements need the declaring equality scope; never read them as an empty list.
+    if size(&(*g).quantBounds) != 0 || whereNodeHasConstEq(&st.nodes, (*g).whereNode) { return Option::None; };
+    facts = st.wireOwnership.valueRefAt(wi);
+    if size(&(*facts).copyProvider.bytes) > 0 { return Option::None; };
+    role = clone((*facts).dropFact);
+    if !protocolIs(st, "Drop", &role.provider) || !isDropImplFn(st, &role.callee) || st.ghostFns.contains(&role.callee) { return Option::None; };
+    key = StrPair { a: role.provider.asStr(), b: owner.asStr() };
+    ai = st.implArgs.lookupIndex(&key);
+    ti = st.templates.lookupIndex(&role.callee);
+    if ai < 0 || ti < 0 || !st.impls.contains(&key) || st.implBounds.lookupIndex(&key) < 0 { return Option::None; };
+    args = st.implArgs.valueRefAt(ai);
+    if size(&(*args).args) != 0 { return Option::None; };
+    receiver = (*args).ty;
+    headSeen = false;
+    methodSeen = false;
+    for h in &st.implHeaders.records {
+        if h.owner = *owner && h.traitSpec = role.provider {
+            if !sameTy(st, h.pattern.ty, receiver) || size(&h.pattern.args) > 0 { return Option::None; };
+            if h.method.isEmpty() {
+                if headSeen || !h.target.isEmpty() { return Option::None; };
+                headSeen = true;
+            } else {
+                if methodSeen || !h.method.eqStr("drop") || h.target != role.callee { return Option::None; };
+                methodSeen = true;
+            };
+        };
+    };
+    if !headSeen || !methodSeen { return Option::None; };
+    tm = st.templates.valueRefAt(ti);
+    if size(&(*tm).ptys) != 1 || !sameTy(st, get(&(*tm).ptys, 0), receiver) || kindOf(st, (*tm).rty) != TyKind::Int { return Option::None; };
+    head = implRequirementSet(st, &key);
+    signature = templateRequirementSet(tm);
+    relaxed = computeRelaxedDropParams(st, &(*tm).types, &signature.bounds, false);
+    for name in &(*tm).types {
+        if hasNonDropAttr(st, &role.callee, name) != (indexIn(&relaxed, name) >= 0) { return Option::None; };
+    };
+    let DropDomain::Conditional { slots } = importedDomain(st, owner, receiver, &head) else { return Option::None; };
+    let DropDomain::Conditional { slots: methodSlots } = importedDomain(st, owner, receiver, &signature) else { return Option::None; };
+    if st.status != 0 || slots != methodSlots { return Option::None; };
+    return Option::Some { value: DropCandidate { owner: clone(*owner), provider: role.provider, hook: role.callee, slots: slots } };
+};

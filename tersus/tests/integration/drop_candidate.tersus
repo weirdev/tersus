@@ -1,0 +1,139 @@
+import std::arc { Arc };
+import std::core::ownership { Deref };
+
+import data::arena::arena { reorderArena };
+import data::ast::ast {
+    AstAttrArg,
+    AstAttrs,
+    AstEntry,
+    AstName,
+    AstNames,
+    AstNode,
+    AstProgram,
+    pushAst
+};
+import data::reader::reader { parseAstStr };
+import elaborate::dropcandidate { checkImportedSides, recoverDropCandidate };
+import elaborate::implheaderfixture { loadProducer, producer };
+import elaborate::libraries { entryOf };
+import elaborate::records { listItems, nameText, nodeIn };
+import elaborate::state { St, newState };
+import elaborate::traits { hasNonDropAttr };
+
+enum Mutation { Both, OnlyImpl, OnlyTemplate, StaleMark, StaleAttr, MissingRelaxedAttr, Ordinary };
+
+// Change the second binder from relaxed to positive, without touching the aggregate declaration.
+fn strengthen(iface: &mut AstProgram, bs: Int, provider: &String) -> Bool writes(iface) ~ {
+    for bid in listItems(&(*iface).nodes, bs) {
+        let AstNode::Bound { value: b } = nodeIn(&(*iface).nodes, bid) else { return false; };
+        if nameText(&(*iface).nodes, b.p).eqStr("Y") {
+            if nameText(&(*iface).nodes, b.n) != "?".concatString(provider) { return false; };
+            let AstNode::Name { value: AstName::Part { tail, .. } } = nodeIn(&(*iface).nodes, b.n) else { return false; };
+            if b.n < 0 || b.n >= size(&(*iface).nodes) { return false; };
+            (*iface).nodes.set(b.n, AstNode::Name { value: AstName::Part { text: clone(*provider), tail: tail } });
+            return true;
+        };
+    };
+    return false;
+};
+
+fn conditionalFixture(iface: AstProgram, implSide: Bool, templateSide: Bool, change: &Mutation) -> Option<AstProgram> ~ {
+    let AstNode::OwnershipInterface { base, .. } = nodeIn(&iface.nodes, iface.root) else { return Option::None; };
+    let AstNode::Interface { value: v } = nodeIn(&iface.nodes, base) else { return Option::None; };
+    ib = listItems(&iface.nodes, v.implBounds);
+    tm = listItems(&iface.nodes, v.templates);
+    if size(&ib) != 1 || size(&tm) != 1 { return Option::None; };
+    let AstEntry::ImplBoundsEntry { a, bs: implBs, .. } = entryOf(&iface.nodes, get(&ib, 0)) else { return Option::None; };
+    let AstEntry::TemplateEntry { bs: templateBs, .. } = entryOf(&iface.nodes, get(&tm, 0)) else { return Option::None; };
+    provider = nameText(&iface.nodes, a);
+    if implSide && !strengthen(&mut iface, implBs, &provider) { return Option::None; };
+    if templateSide && !strengthen(&mut iface, templateBs, &provider) { return Option::None; };
+    if !(*change is Mutation::StaleMark) && !(*change is Mutation::Ordinary) {
+        if v.drops < 0 || v.drops >= size(&iface.nodes) { return Option::None; };
+        iface.nodes.set(v.drops, AstNode::Names { value: AstNames::End });
+    };
+    if templateSide && !(*change is Mutation::StaleAttr) {
+        for i in 0..size(&iface.nodes) {
+            if let AstNode::Attrs { value: AstAttrs::Cons { head, tail } } = nodeIn(&iface.nodes, i) {
+                let AstNode::Attr { value: at } = nodeIn(&iface.nodes, head) else { return Option::None; };
+                if nameText(&iface.nodes, at.n).eqStr("$nondrop") && i < size(&iface.nodes) {
+                    let AstAttrArg::StrArg { v: arg } = at.arg else { return Option::None; };
+                    binder = nameText(&iface.nodes, arg);
+                    if binder.eqStr("Y") || (*change is Mutation::MissingRelaxedAttr && binder.eqStr("Z")) {
+                        replacement = nodeIn(&iface.nodes, tail);
+                        iface.nodes.set(i, replacement);
+                    };
+                };
+            };
+        };
+    };
+    ordered = reorderArena(&iface.nodes, iface.root, String::fromStr("interface"));
+    text = String::new();
+    d = pushAst(&mut text, &ordered);
+    return parseAstStr(text.asStr()).out;
+};
+
+fn missingRecords(st: &mut St, owner: &String, hook: &String) -> Bool writes(st) ~ {
+    headers = clone(st.implHeaders.records);
+    if size(&headers) != 2 || get(&headers, 0).method.isEmpty() = get(&headers, 1).method.isEmpty() { return false; };
+    for h in &headers {
+        only = [clone(h)];
+        st.implHeaders.records = only;
+        if recoverDropCandidate(st, owner) is Option::Some || st.status != 0 { return false; };
+    };
+    st.implHeaders.records = headers;
+    if recoverDropCandidate(st, owner) is Option::None { return false; };
+    st.templates.remove(hook);
+    return recoverDropCandidate(st, owner) is Option::None && st.status = 0;
+};
+
+// An ordinary Drop-only impl uses checkImpl. It has no bounded evidence to strengthen.
+fn testDropOnly(owner: &String) -> Int ~ {
+    source = String::fromStr("@lang(\"drop\") trait Dispose { fn drop(self: Self) -> Int [{ }] [{ }]; }; struct Shell<A: ?Dispose> { n: Int }; impl<X: ?Dispose> Dispose for Shell<X> { fn drop(self: Self) -> Int { return 0; }; };");
+    ordinary = producer(source, String::fromStr("caps"));
+    if ordinary.status != 0 { d = ordinary.msg.print(); return 20; };
+    iface = ordinary.iface.deref();
+    let AstNode::OwnershipInterface { base, .. } = nodeIn(&(*iface).nodes, (*iface).root) else { return 21; };
+    let AstNode::Interface { value: v } = nodeIn(&(*iface).nodes, base) else { return 22; };
+    if size(listItems(&(*iface).nodes, v.implBounds)) != 0 || size(listItems(&(*iface).nodes, v.templates)) != 0 { return 23; };
+    for direct in [true, false] {
+        st = loadProducer(newState(), &ordinary.iface, direct);
+        if st.status != 0 || !st.drops.contains(owner) || size(&st.implHeaders.records) != 2 { return 24; };
+        if recoverDropCandidate(&mut st, owner) is Option::Some { return 25; };
+        st.drops.remove(owner);
+        if recoverDropCandidate(&mut st, owner) is Option::Some { return 26; };
+    };
+    return 0;
+};
+
+fn testImportedCandidate() -> Int ~ {
+    a = producer(String::fromStr("@lang(\"drop\") trait Dispose { fn drop(self: Self) -> Int [{ }] [{ }]; }; trait Mark { fn tag(self: &Self) -> Int; }; struct Shell<A: Mark, B: ?Dispose, C: ?Dispose> { n: Int }; impl<Y: ?Dispose, X: Mark, Z: ?Dispose> Dispose for Shell<X, Y, Z> { fn drop(self: Self) -> Int { return 0; }; };"), String::fromStr("caps"));
+    if a.status != 0 { d = a.msg.print(); return 1; };
+    owner = String::fromStr("app$caps$types$Shell");
+    hook = String::fromStr("<app$caps$types$Shell as app$caps$types$Dispose>::drop");
+    for change in [Mutation::Both, Mutation::OnlyImpl, Mutation::OnlyTemplate, Mutation::StaleMark, Mutation::StaleAttr, Mutation::MissingRelaxedAttr, Mutation::Ordinary] {
+        implSide = !(change is Mutation::OnlyTemplate) && !(change is Mutation::Ordinary);
+        templateSide = !(change is Mutation::OnlyImpl) && !(change is Mutation::Ordinary);
+        let Option::Some { value: wire } = conditionalFixture(clone(*a.iface.deref()), implSide, templateSide, &change) else { return 2; };
+        input = Arc::new(wire);
+        for direct in [true, false] {
+            st = loadProducer(newState(), &input, direct);
+            if st.status != 0 { d = st.msg.print(); return 3; };
+            if !checkImportedSides(&mut st, &owner, implSide, templateSide) { return if direct { 10 } else { 11 }; };
+            if hasNonDropAttr(&st, &hook, String::fromStr("Z")) = (change is Mutation::MissingRelaxedAttr) { return 12; };
+            if hasNonDropAttr(&st, &hook, String::fromStr("Y")) != (change is Mutation::OnlyImpl || change is Mutation::StaleAttr || change is Mutation::Ordinary) { return 13; };
+            result = recoverDropCandidate(&mut st, &owner);
+            if change is Mutation::Both {
+                let Option::Some { value: c } = result else { return if direct { 4 } else { 5 }; };
+                if c.owner != owner || !c.provider.eqStr("app$caps$types$Dispose") || c.hook != hook || c.slots != [1] { return 6; };
+                if !missingRecords(&mut st, &owner, &hook) { return 7; };
+            } else if result is Option::Some {
+                if change is Mutation::OnlyImpl { return 14; };
+                if change is Mutation::MissingRelaxedAttr { return 15; };
+                return if direct { 8 } else { 9 };
+            };
+        };
+    };
+    return testDropOnly(&owner);
+};
+return testImportedCandidate();

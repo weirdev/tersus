@@ -5,6 +5,7 @@ with_fixture=
 case ${1:-} in
     --with-context) with_fixture=impl_header_context; shift ;;
     --with-drop-domain) with_fixture=drop_domain; shift ;;
+    --with-drop-candidate) with_fixture=drop_candidate; shift ;;
 esac
 compiler=$(realpath "${1:-./tersus}")
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/tersus-headers.XXXXXX")
@@ -23,6 +24,9 @@ if [[ -n $with_fixture ]]; then
     cp -R lib/elaborate "$tmp/elaborate"
     sed '/^if argCount() < 0 /d; /^if runElaborator() != 0 /d' lib/elaborate/elaborate.tersus > "$tmp/elaborate/elaborate.tersus"
     cp tests/integration/impl_header_fixture.tersus "$tmp/elaborate/implheaderfixture.tersus"
+    if [[ $with_fixture == drop_candidate ]]; then
+        cp tests/integration/drop_candidate_fixture.tersus "$tmp/elaborate/dropcandidate.tersus"
+    fi
     cp "tests/integration/$with_fixture.tersus" "$tmp/elaborate/main.tersus"
     check_zero "${base[@]}" --package-root parser="$PWD/lib/parser" --package-root elaborate="$tmp/elaborate" run "$tmp/elaborate/main.tersus"
 fi
