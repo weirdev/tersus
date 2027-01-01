@@ -14,8 +14,8 @@ Key finalized architectural choices (v6):
 | Unit | Status | GitHub Branch | Commit SHA | Notes |
 |---|---|---|---|---|
 | **1a** | Complete, 2/2 PASS, queued as `MT-566` | `handoff/mt/MT-566-unit-1a-baseline` | `d99f8fad752e8edaee93383a8fc5f28a571bb5f3` | 25 baseline behavior control tests across `tests/corpus/{traits,convert,subtraits,trait_objects}.tests` (562/562 pass). |
-| **1b** | Complete, 2/2 PASS, Stage A certified (6/10 integration buckets passed so far; remaining 4 in flight) | `handoff/work/90af1a8e/unit-1b-assoc-owner` | `d79b2e67675c6ace3c1fb3dcd202b92fe912fe56` | Reproduces and fixes order-dependent inherited associated-type owner resolution across `lib/elaborate/{core,dynbase,dynref,state,statenorm,traitimplhead,traitresolve,traits}.tersus`, plus 40+ regression tests and pinned `bootstrap/tersus.sha256`. |
-| **2** | Not yet started | — | — | Next unit in Phase 1 (see Next Steps below). |
+| **1b** | Complete, 2/2 PASS, 100% Stage A certified (10/10 integration buckets passed) | `handoff/work/90af1a8e/unit-1b-assoc-owner` | `d79b2e67675c6ace3c1fb3dcd202b92fe912fe56` | Reproduces and fixes order-dependent inherited associated-type owner resolution across `lib/elaborate/{core,dynbase,dynref,state,statenorm,traitimplhead,traitresolve,traits}.tersus`, plus 40+ regression tests and pinned `bootstrap/tersus.sha256`. |
+| **2** | In progress (stacked on Unit 1b `d79b2e67`) | `handoff/work/90af1a8e/unit-2-override-roots` (pending first commit) | — | Parse `fn override`, separate `MethodRoot` identity from equalities, codec/equality/merge round-trip. |
 
 ## Unit 1b Verification Summary (`d79b2e67675c6ace3c1fb3dcd202b92fe912fe56`)
 
@@ -28,7 +28,7 @@ Key finalized architectural choices (v6):
   - Full corpus (`tests/corpus -j 16`): **9,289 passed, 0 failed, 0 skipped**.
   - Guide doctests: **137 passed, 0 failed**.
   - Unit tests (`--freestanding-checked test --unit`): **8 passed, 0 failed**.
-  - Integration buckets (`scripts/run_integration.py`): 6/10 passed (`integration-heavy-a`, `integration-heavy-b1`, `integration-heavy-b2`, `integration-proof-helper`, `integration-patterns-a`, `integration-patterns-b1`); remaining 4 (`integration-proof-cache`, `integration-patterns-b2`, `integration-runtime-a`, `integration-runtime-b`) running at handoff time (will update this file when they finish).
+  - Integration buckets (`scripts/run_integration.py`): **10/10 passed, 0 failed** (`integration-heavy-a`, `integration-heavy-b1`, `integration-heavy-b2`, `integration-proof-helper`, `integration-proof-cache`, `integration-patterns-a`, `integration-patterns-b1`, `integration-patterns-b2`, `integration-runtime-a`, `integration-runtime-b`).
 - **Independent reviews:** 2/2 cross-family diff-only adversarial reviews returned **PASS** on `d79b2e67`.
 - **Important note on rebuilding Unit 1b on a fresh machine:** `bootstrap/tersus.sha256` is pinned to `ce46c46f60c84d5b640344a50c065fd9a6bc59dba0b62c9d365f9b30b58ef615`. Re-emit `tersus.ll` from `master` (`e3795542b`) seeds using `./tersus bootstrap --parallel --emit-seed` (or rebase onto newer `master` and re-pin `T1 == T2`).
 
@@ -40,7 +40,6 @@ Key finalized architectural choices (v6):
 
 ## Next Steps (Resuming Phase 1 -> Unit 2)
 
-1. Confirm remaining 4 Unit 1b integration buckets (`integration-proof-cache`, `integration-patterns-b2`, `integration-runtime-a`, `integration-runtime-b`) pass (or re-run on the new machine after rebasing onto latest `master`).
 2. Land **Unit 1a** (`d99f8fad`) and **Unit 1b** (`d79b2e67`) onto `master`.
 3. Implement **Unit 2 (`Parse overrides and identify roots`)** per `trait-contract-refinement-plan-v6.md`:
    - Files: `lib/parser/syntax/decls.tersus`, `lib/parser/format/headers.tersus`, `lib/data/{ast/ast,arena/arena,reader/reader}.tersus`, `lib/elaborate/{rewrite,traits,exports,lower/loweriface}.tersus`, `lib/mir/full/{equality,records,write}.tersus`, `lib/mir/link/merge.tersus`, `tests/integration/{hrtb_ast_codec,native_interfaces}.tersus`, `AST_DATA.md`.
