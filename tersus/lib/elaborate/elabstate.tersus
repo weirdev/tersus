@@ -88,6 +88,107 @@ fn isInterfaceKind(k: TyKind) -> Bool [{}] [{}] {
         _ => { return false; },
     };
 };
+fn activeIndexInt(xs: &List<Int>, target: Int) -> Int
+    [{}]
+    [{
+        affirm return >= -1;
+        affirm return < size(xs);
+        affirm return >= 0 => get(xs, return) = target;
+        affirm forall j in 0..size(xs): return < 0 => get(xs, j) != target;
+    }]
+{
+    i = 0;
+    n = size(xs);
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(xs);
+            affirm forall j in 0..i: get(xs, j) != target;
+        }]
+        shrinks n - i
+    {
+        if get(xs, i) = target { return i; };
+        i = i + 1;
+    };
+    return -1;
+};
+fn activePopInt(xs: &mut List<Int>) -> Int
+    writes(xs)
+    [{}]
+    [{
+        affirm size(old(xs)) > 0 => size(xs) = size(old(xs)) - 1;
+        affirm size(old(xs)) = 0 => size(xs) = 0;
+    }]
+{
+    if size(xs) > 0 { dropped = xs.pop(); };
+    return 0;
+};
+fn activePopStr(xs: &mut List<String>) -> Int
+    writes(xs)
+    [{}]
+    [{
+        affirm size(old(xs)) > 0 => size(xs) = size(old(xs)) - 1;
+        affirm size(old(xs)) = 0 => size(xs) = 0;
+    }]
+{
+    if size(xs) > 0 { dropped = xs.pop(); };
+    return 0;
+};
+fn activeHasPair(xs: &List<Int>, ys: &List<Int>, a: Int, b: Int) -> Bool
+    [{ affirm size(xs) = size(ys); }]
+    [{
+        affirm size(xs) = 0 => return === false;
+    }]
+{
+    i = 0;
+    n = size(xs);
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(xs);
+            affirm n = size(ys);
+        }]
+        shrinks n - i
+    {
+        if get(xs, i) = a && get(ys, i) = b { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+ghost fn lemmaActiveIntDagRestore(before: &List<Int>, pushed: &List<Int>, after: &List<Int>, x: Int, q: Int) -> Int
+    [{
+        affirm size(pushed) = size(before) + 1;
+        affirm forall j in 0..size(before): get(pushed, j) = get(before, j);
+        affirm get(pushed, size(before)) = x;
+        affirm size(after) = size(before);
+        affirm forall j in 0..size(before): get(after, j) = get(pushed, j);
+    }]
+    [{
+        affirm activeIndexInt(pushed, x) >= 0;
+        affirm activeIndexInt(before, q) >= 0 => activeIndexInt(after, q) >= 0;
+        affirm activeIndexInt(after, q) >= 0 => activeIndexInt(before, q) >= 0;
+    }]
+{
+    idxP = activeIndexInt(pushed, x);
+    if idxP < 0 {
+        affirm get(pushed, size(before)) != x;
+    };
+    idxB = activeIndexInt(before, q);
+    idxA = activeIndexInt(after, q);
+    if idxB >= 0 && idxA < 0 {
+        affirm get(after, idxB) = get(pushed, idxB);
+        affirm get(pushed, idxB) = get(before, idxB);
+        affirm get(after, idxB) != q;
+    };
+    if idxA >= 0 && idxB < 0 {
+        affirm get(after, idxA) = get(pushed, idxA);
+        affirm get(pushed, idxA) = get(before, idxA);
+        affirm get(before, idxA) != q;
+    };
+    return 0;
+};
 
 // A function of an impl, as the checks against its trait read it
 struct Defined { pub name: String, pub params: List<String>, pub ptys: List<Int>, pub rty: Int, pub sizes: Int, pub term: Int, pub sigNode: Int, pub outsNode: Int };
@@ -387,6 +488,18 @@ struct PendingBoundCall {
 };
 impl Clone for PendingBoundCall { };
 
+struct TryMark {
+    pub undoLen: Int,
+    pub sizeUndoLen: Int,
+    pub regionUndoLen: Int,
+    pub lifetimeUndoLen: Int,
+    pub pendProjLen: Int,
+    pub pendLtLen: Int,
+    pub pendTyLen: Int
+};
+impl Clone for TryMark { };
+impl Copy for TryMark { };
+
 struct DefState {
     pub unitPkg: String,
     pub unitModu: String,
@@ -408,6 +521,7 @@ struct DefState {
     pub pendingBoundCalls: List<PendingBoundCall>,
     pub allowDeferBoundCalls: Bool,
     pub tryPendingBoundCallsLens: List<Int>,
+    pub tryMarks: List<TryMark>,
     pub forallBinderTys: HashMap<String, Int>,
     pub asyncStubOutTys: HashMap<String, Int>,
     pub implConstEqs: HashMap<(String, String), List<ConstEq>>,
@@ -441,6 +555,7 @@ fn emptyDefState() -> DefState ~ {
         pendingBoundCalls: [],
         allowDeferBoundCalls: true,
         tryPendingBoundCallsLens: [],
+        tryMarks: [],
         forallBinderTys: HashMap::new(),
         asyncStubOutTys: HashMap::new(),
         implConstEqs: HashMap::new(),
@@ -474,6 +589,7 @@ fn copyDefState(ds: &DefState) -> DefState ~ {
         pendingBoundCalls: clone(ds.pendingBoundCalls),
         allowDeferBoundCalls: ds.allowDeferBoundCalls,
         tryPendingBoundCallsLens: clone(ds.tryPendingBoundCallsLens),
+        tryMarks: clone(ds.tryMarks),
         forallBinderTys: clone(ds.forallBinderTys),
         asyncStubOutTys: clone(ds.asyncStubOutTys),
         implConstEqs: cloneImplConstEqs(&ds.implConstEqs),
@@ -998,9 +1114,8 @@ fn pushUniqueName(out: &mut List<String>, nm: &String) -> Int writes(out) ~ {
     if indexIn(out, nm) < 0 { out.push(clone(*nm)); };
     return 0;
 };
-fn collectFreeDepsInTyGo(st: &St, t: Int, boundLts: &List<String>, boundSizes: &List<String>, boundRegs: &List<String>, boundTypes: &List<String>, sizesOut: &mut List<String>, typesOut: &mut List<String>, regionsOut: &mut List<String>, lifetimesOut: &mut List<String>, depth: Int) -> Bool writes(sizesOut, typesOut, regionsOut, lifetimesOut) ~ {
+fn collectFreeDepsInTySeen(st: &St, t: Int, boundLts: &List<String>, boundSizes: &List<String>, boundRegs: &List<String>, boundTypes: &List<String>, sizesOut: &mut List<String>, typesOut: &mut List<String>, regionsOut: &mut List<String>, lifetimesOut: &mut List<String>, seen: &mut List<Int>) -> Bool writes(sizesOut, typesOut, regionsOut, lifetimesOut, seen) ~ {
     if t < 0 { return true; };
-    if depth <= 0 { return false; };
     r = resolve(st, t);
     xr = tyRef(st, r);
     if !(xr is Option::Some) { return true; };
@@ -1027,6 +1142,10 @@ fn collectFreeDepsInTyGo(st: &St, t: Int, boundLts: &List<String>, boundSizes: &
         if indexIn(boundLts, &(*x).name) < 0 { d = pushUniqueName(lifetimesOut, &(*x).name); };
         return true;
     };
+    if size(&(*x).args) = 0 { return true; };
+    if activeIndexInt(seen, r) >= 0 { return false; };
+    seen.push(r);
+    ok = true;
     if k = TyKind::Forall {
         nextSizes = clone(*boundSizes);
         nextRegs = clone(*boundRegs);
@@ -1039,40 +1158,45 @@ fn collectFreeDepsInTyGo(st: &St, t: Int, boundLts: &List<String>, boundSizes: &
         };
         for tp in &(*x).types { nextTypes.push(clone(tp)); };
         for i in 0..size(&(*x).args) {
-            if i < size(&(*x).args) {
-                if !collectFreeDepsInTyGo(st, get(&(*x).args, i), &nextLts, &nextSizes, &nextRegs, &nextTypes, sizesOut, typesOut, regionsOut, lifetimesOut, depth -| 1) { return false; };
+            if ok && i < size(&(*x).args) {
+                if !collectFreeDepsInTySeen(st, get(&(*x).args, i), &nextLts, &nextSizes, &nextRegs, &nextTypes, sizesOut, typesOut, regionsOut, lifetimesOut, seen) { ok = false; };
             };
         };
-        return true;
-    };
-    for i in 0..size(&(*x).args) {
-        if i < size(&(*x).args) {
-            if !collectFreeDepsInTyGo(st, get(&(*x).args, i), boundLts, boundSizes, boundRegs, boundTypes, sizesOut, typesOut, regionsOut, lifetimesOut, depth -| 1) { return false; };
+    } else {
+        for i in 0..size(&(*x).args) {
+            if ok && i < size(&(*x).args) {
+                if !collectFreeDepsInTySeen(st, get(&(*x).args, i), boundLts, boundSizes, boundRegs, boundTypes, sizesOut, typesOut, regionsOut, lifetimesOut, seen) { ok = false; };
+            };
         };
     };
-    return true;
+    dPop = activePopInt(seen);
+    return ok;
+};
+fn collectFreeDepsInTyGo(st: &St, t: Int, boundLts: &List<String>, boundSizes: &List<String>, boundRegs: &List<String>, boundTypes: &List<String>, sizesOut: &mut List<String>, typesOut: &mut List<String>, regionsOut: &mut List<String>, lifetimesOut: &mut List<String>, depth: Int) -> Bool writes(sizesOut, typesOut, regionsOut, lifetimesOut) ~ {
+    let seen: List<Int> = [];
+    return collectFreeDepsInTySeen(st, t, boundLts, boundSizes, boundRegs, boundTypes, sizesOut, typesOut, regionsOut, lifetimesOut, &mut seen);
 };
 fn collectFreeDepsInQuantBound(st: &St, qb: &QuantBoundInfo, sizesOut: &mut List<String>, typesOut: &mut List<String>, regionsOut: &mut List<String>, lifetimesOut: &mut List<String>) -> Bool writes(sizesOut, typesOut, regionsOut, lifetimesOut) ~ {
     let noS: List<String> = [];
     let noR: List<String> = [];
     let noT: List<String> = [];
-    if !collectFreeDepsInTyGo(st, (*qb).subjTy, &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, 64) { return false; };
+    let seen: List<Int> = [];
+    if !collectFreeDepsInTySeen(st, (*qb).subjTy, &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, &mut seen) { return false; };
     for i in 0..size(&(*qb).ts) {
         if i < size(&(*qb).ts) {
-            if !collectFreeDepsInTyGo(st, get(&(*qb).ts, i), &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, 64) { return false; };
+            if !collectFreeDepsInTySeen(st, get(&(*qb).ts, i), &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, &mut seen) { return false; };
         };
     };
     for i in 0..size(&(*qb).projEqs) {
         if i < size(&(*qb).projEqs) {
             pe = &get((*qb).projEqs, i);
-            if !collectFreeDepsInTyGo(st, (*pe).lhs, &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, 64) { return false; };
-            if !collectFreeDepsInTyGo(st, (*pe).rhs, &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, 64) { return false; };
+            if !collectFreeDepsInTySeen(st, (*pe).lhs, &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, &mut seen) { return false; };
+            if !collectFreeDepsInTySeen(st, (*pe).rhs, &(*qb).lts, &noS, &noR, &noT, sizesOut, typesOut, regionsOut, lifetimesOut, &mut seen) { return false; };
         };
     };
     return true;
 };
-fn sameTyAlphaLtsGo(st: &St, a: Int, b: Int, ltsA: &List<String>, ltsB: &List<String>, depth: Int) -> Bool ~ {
-    if depth <= 0 { return false; };
+fn sameTyAlphaLtsGo(st: &St, a: Int, b: Int, ltsA: &List<String>, ltsB: &List<String>, seenA: &mut List<Int>, seenB: &mut List<Int>) -> Bool writes(seenA, seenB) ~ {
     ra = resolve(st, a);
     rb = resolve(st, b);
     xar = tyRef(st, ra);
@@ -1088,6 +1212,11 @@ fn sameTyAlphaLtsGo(st: &St, a: Int, b: Int, ltsA: &List<String>, ltsB: &List<St
     };
     if (*xa).kind != (*xb).kind || (*xa).n != (*xb).n || (*xa).flag != (*xb).flag || (*xa).name != (*xb).name { return false; };
     if (*xa).sizes != (*xb).sizes || (*xa).types != (*xb).types { return false; };
+    if size(&(*xa).args) = 0 && size(&(*xb).args) = 0 { return true; };
+    if size(seenA) = size(seenB) && activeHasPair(seenA, seenB, ra, rb) { return false; };
+    seenA.push(ra);
+    seenB.push(rb);
+    ok = true;
     if (*xa).kind = TyKind::Forall {
         let nextA: List<String> = [];
         let nextB: List<String> = [];
@@ -1101,49 +1230,59 @@ fn sameTyAlphaLtsGo(st: &St, a: Int, b: Int, ltsA: &List<String>, ltsB: &List<St
         };
         naF = size(&(*xa).args);
         nbF = size(&(*xb).args);
-        if naF != nbF { return false; };
-        for i in 0..naF {
-            if i < nbF && !sameTyAlphaLtsGo(st, get(&(*xa).args, i), get(&(*xb).args, i), &nextA, &nextB, depth -| 1) { return false; };
+        if naF != nbF { ok = false; }
+        else {
+            for i in 0..naF {
+                if ok && i < nbF && !sameTyAlphaLtsGo(st, get(&(*xa).args, i), get(&(*xb).args, i), &nextA, &nextB, seenA, seenB) { ok = false; };
+            };
         };
-        return true;
-    };
-    if (*xa).kind = TyKind::Ref || (*xa).kind = TyKind::MutRef {
+    } else if (*xa).kind = TyKind::Ref || (*xa).kind = TyKind::MutRef {
         na = size(&(*xa).args);
         nb = size(&(*xb).args);
-        if na = 0 || nb = 0 { return na = nb; };
-        if !sameTyAlphaLtsGo(st, get(&(*xa).args, 0), get(&(*xb).args, 0), ltsA, ltsB, depth -| 1) { return false; };
-        hasLa = na >= 2;
-        hasLb = nb >= 2;
-        if hasLa && hasLb {
-            return sameTyAlphaLtsGo(st, get(&(*xa).args, 1), get(&(*xb).args, 1), ltsA, ltsB, depth -| 1);
+        if na = 0 || nb = 0 { ok = (na = nb); }
+        else if !sameTyAlphaLtsGo(st, get(&(*xa).args, 0), get(&(*xb).args, 0), ltsA, ltsB, seenA, seenB) { ok = false; }
+        else {
+            hasLa = na >= 2;
+            hasLb = nb >= 2;
+            if hasLa && hasLb {
+                ok = sameTyAlphaLtsGo(st, get(&(*xa).args, 1), get(&(*xb).args, 1), ltsA, ltsB, seenA, seenB);
+            } else if hasLa {
+                ok = kindOf(st, resolve(st, get(&(*xa).args, 1))) = TyKind::LifetimeScoped;
+            } else if hasLb {
+                ok = kindOf(st, resolve(st, get(&(*xb).args, 1))) = TyKind::LifetimeScoped;
+            };
         };
-        if hasLa { return kindOf(st, resolve(st, get(&(*xa).args, 1))) = TyKind::LifetimeScoped; };
-        if hasLb { return kindOf(st, resolve(st, get(&(*xb).args, 1))) = TyKind::LifetimeScoped; };
-        return true;
+    } else {
+        na2 = size(&(*xa).args);
+        nb2 = size(&(*xb).args);
+        if na2 != nb2 { ok = false; }
+        else {
+            for i in 0..na2 {
+                if ok && i < nb2 && !sameTyAlphaLtsGo(st, get(&(*xa).args, i), get(&(*xb).args, i), ltsA, ltsB, seenA, seenB) { ok = false; };
+            };
+        };
     };
-    na2 = size(&(*xa).args);
-    nb2 = size(&(*xb).args);
-    if na2 != nb2 { return false; };
-    for i in 0..na2 {
-        if i < nb2 && !sameTyAlphaLtsGo(st, get(&(*xa).args, i), get(&(*xb).args, i), ltsA, ltsB, depth -| 1) { return false; };
-    };
-    return true;
+    dPopA = activePopInt(seenA);
+    dPopB = activePopInt(seenB);
+    return ok;
 };
 fn sameQuantBoundAlpha(st: &St, a: &QuantBoundInfo, b: &QuantBoundInfo) -> Bool ~ {
     if size(&(*a).lts) != size(&(*b).lts) { return false; };
     if (*a).n != (*b).n || (*a).fnKind != (*b).fnKind { return false; };
     if size(&(*a).ts) != size(&(*b).ts) { return false; };
     if size(&(*a).projEqs) != size(&(*b).projEqs) { return false; };
-    if !sameTyAlphaLtsGo(st, (*a).subjTy, (*b).subjTy, &(*a).lts, &(*b).lts, 64) { return false; };
+    let seenA: List<Int> = [];
+    let seenB: List<Int> = [];
+    if !sameTyAlphaLtsGo(st, (*a).subjTy, (*b).subjTy, &(*a).lts, &(*b).lts, &mut seenA, &mut seenB) { return false; };
     for i in 0..size(&(*a).ts) {
-        if i < size(&(*b).ts) && !sameTyAlphaLtsGo(st, get(&(*a).ts, i), get(&(*b).ts, i), &(*a).lts, &(*b).lts, 64) { return false; };
+        if i < size(&(*b).ts) && !sameTyAlphaLtsGo(st, get(&(*a).ts, i), get(&(*b).ts, i), &(*a).lts, &(*b).lts, &mut seenA, &mut seenB) { return false; };
     };
     for i in 0..size(&(*a).projEqs) {
         if i < size(&(*b).projEqs) {
             pa = &get((*a).projEqs, i);
             pb = &get((*b).projEqs, i);
-            if !sameTyAlphaLtsGo(st, (*pa).lhs, (*pb).lhs, &(*a).lts, &(*b).lts, 64) { return false; };
-            if !sameTyAlphaLtsGo(st, (*pa).rhs, (*pb).rhs, &(*a).lts, &(*b).lts, 64) { return false; };
+            if !sameTyAlphaLtsGo(st, (*pa).lhs, (*pb).lhs, &(*a).lts, &(*b).lts, &mut seenA, &mut seenB) { return false; };
+            if !sameTyAlphaLtsGo(st, (*pa).rhs, (*pb).rhs, &(*a).lts, &(*b).lts, &mut seenA, &mut seenB) { return false; };
         };
     };
     return true;
@@ -1213,10 +1352,19 @@ fn typeErrorCat(st: St, a: &String, b: &String) -> St ~ { return typeError(st, c
 
 enum TraitLookup { NotFound, Found { name: String }, Ambiguous };
 impl Clone for TraitLookup { };
-fn traitLookupMerge(cur: TraitLookup, next: TraitLookup) -> TraitLookup ~ {
-    if cur is TraitLookup::Ambiguous || next is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
+fn traitLookupMerge(cur: TraitLookup, next: TraitLookup) -> TraitLookup
+    [{}]
+    [{
+        affirm cur is TraitLookup::Ambiguous => return is TraitLookup::Ambiguous;
+        affirm next is TraitLookup::Ambiguous => return is TraitLookup::Ambiguous;
+        affirm cur is TraitLookup::NotFound => return === next;
+        affirm !(cur is TraitLookup::NotFound) => next is TraitLookup::NotFound => return === cur;
+        affirm cur is TraitLookup::NotFound => next is TraitLookup::NotFound => return is TraitLookup::NotFound;
+    }]
+{
     if cur is TraitLookup::NotFound { return next; };
     if next is TraitLookup::NotFound { return cur; };
+    if cur is TraitLookup::Ambiguous || next is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
     if cur is TraitLookup::Found && next is TraitLookup::Found {
         cName = (cur as TraitLookup::Found).name;
         nName = (next as TraitLookup::Found).name;
@@ -1834,12 +1982,11 @@ fn refLifetimeOf(st: &St, t: Int) -> Int ~ {
     if ((*x).kind = TyKind::Ref || (*x).kind = TyKind::MutRef) && size(&(*x).args) >= 2 { return resolve(st, get(&(*x).args, 1)); };
     return 0 - 1;
 };
-// `active` holds the named types on the current path, so a recursive one ends the walk; the depth cap answers "may".
-// `throughFns` also looks into function, generic function and closure signatures, whose references a value never holds
-// but whose types are checked.
-fn fieldMayHoldRefOrNamedGo(st: &St, t: Int, active: &mut List<String>, depth: Int, throughFns: Bool) -> Bool writes(active) ~ {
+// `active` holds the named types on the current path and `seenTys` holds active resolved type ids, popped on exit so
+// DAG sharing is never falsely truncated. `throughFns` also looks into function, generic function and closure signatures,
+// whose references a value never holds but whose types are checked.
+fn fieldMayHoldRefOrNamedGo(st: &St, t: Int, active: &mut List<String>, seenTys: &mut List<Int>, throughFns: Bool) -> Bool writes(active, seenTys) ~ {
     if t < 0 { return false; };
-    if depth > 64 { return true; };
     r = resolve(st, t);
     if r < 0 || r >= size(&st.tys) { return false; };
     match get(&st.tys, r).kind {
@@ -1855,26 +2002,30 @@ fn fieldMayHoldRefOrNamedGo(st: &St, t: Int, active: &mut List<String>, depth: I
         },
         _ => { },
     };
+    if activeIndexInt(seenTys, r) >= 0 { return false; };
+    seenTys.push(r);
     x = tyAt(st, r);
+    found = false;
     for a in &x.args {
-        if isLifetime(st, a) { return true; };
-        if !isNonTypeKind(kindOf(st, a)) && fieldMayHoldRefOrNamedGo(st, a, active, depth +| 1, throughFns) { return true; };
+        if !found {
+            if isLifetime(st, a) { found = true; }
+            else if !isNonTypeKind(kindOf(st, a)) && fieldMayHoldRefOrNamedGo(st, a, active, seenTys, throughFns) { found = true; };
+        };
     };
-    if x.kind = TyKind::Named && size(&x.name.bytes) > 0 && indexIn(active, &x.name) < 0 {
+    if !found && x.kind = TyKind::Named && size(&x.name.bytes) > 0 && indexIn(active, &x.name) < 0 {
         active.push(clone(x.name));
-        found = false;
         gIdx = st.generics.lookupIndex(&x.name);
         if gIdx >= 0 {
             gRef = st.generics.valueRefAt(gIdx);
             if (*gRef).isEnum {
                 for vfts in &(*gRef).variantFieldTypes {
                     for ft in vfts {
-                        if !found && fieldMayHoldRefOrNamedGo(st, ft, active, depth +| 1, throughFns) { found = true; };
+                        if !found && fieldMayHoldRefOrNamedGo(st, ft, active, seenTys, throughFns) { found = true; };
                     };
                 };
             } else {
                 for ft in &(*gRef).types {
-                    if !found && fieldMayHoldRefOrNamedGo(st, ft, active, depth +| 1, throughFns) { found = true; };
+                    if !found && fieldMayHoldRefOrNamedGo(st, ft, active, seenTys, throughFns) { found = true; };
                 };
             };
         } else {
@@ -1882,27 +2033,28 @@ fn fieldMayHoldRefOrNamedGo(st: &St, t: Int, active: &mut List<String>, depth: I
             if tIdx >= 0 {
                 ctors = st.types.valueRefAt(tIdx);
                 for ciIdx in 0..size(ctors) {
-                    if ciIdx < size(ctors) {
+                    if !found && ciIdx < size(ctors) {
                         cIdx = st.ctors.lookupIndex(&get(*ctors, ciIdx));
                         if cIdx >= 0 {
                             ci = st.ctors.valueRefAt(cIdx);
                             for fi in 0..size(&(*ci).types) {
-                                if !found && fi < size(&(*ci).types) && fieldMayHoldRefOrNamedGo(st, get(&(*ci).types, fi), active, depth +| 1, throughFns) { found = true; };
+                                if !found && fi < size(&(*ci).types) && fieldMayHoldRefOrNamedGo(st, get(&(*ci).types, fi), active, seenTys, throughFns) { found = true; };
                             };
                         };
                     };
                 };
             };
         };
-        if size(active) > 0 { dPop = active.pop(); };
-        if found { return true; };
+        dPop = activePopStr(active);
     };
-    return false;
+    dPopT = activePopInt(seenTys);
+    return found;
 };
 
 fn fieldMayHoldRefOrNamed(st: &St, t: Int, skipName: &String, depth: Int) -> Bool ~ {
     let active: List<String> = [clone(*skipName)];
-    return fieldMayHoldRefOrNamedGo(st, t, &mut active, depth, false);
+    let seenTys: List<Int> = [];
+    return fieldMayHoldRefOrNamedGo(st, t, &mut active, &mut seenTys, false);
 };
 
 fn genericFieldsMayHoldRefIn(st: &mut St, gName: &String) -> Bool ~ {
@@ -1946,7 +2098,8 @@ fn genericFieldsReachRefIn(st: &mut St, gName: &String) -> Bool ~ {
     };
     for ft in &fieldTys {
         let active: List<String> = [clone(*gName)];
-        if fieldMayHoldRefOrNamedGo(st, ft, &mut active, 0, true) { return true; };
+        let seenTys: List<Int> = [];
+        if fieldMayHoldRefOrNamedGo(st, ft, &mut active, &mut seenTys, true) { return true; };
     };
     return false;
 };

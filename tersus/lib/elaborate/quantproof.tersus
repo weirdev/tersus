@@ -44,6 +44,9 @@ import elaborate::state {
     TraitLookup,
     Ty,
     TypeOutlivesBound,
+    activeIndexInt,
+    activePopInt,
+    activePopStr,
     addTyIn,
     argAt,
     argsLen,
@@ -208,7 +211,26 @@ fn prettyQuantWhy(why: &String, labels: &List<(String, String)>) -> String ~ {
     };
     return out;
 };
-fn rigidNameByte(c: Int) -> Bool ~ { return c = 36 || c = 46 || (c >= 48 && c <= 57) || (c >= 97 && c <= 122); };
+fn rigidNameByte(c: Int) -> Bool
+    [{}]
+    [{
+        affirm c = 36 => return === true;
+        affirm c = 46 => return === true;
+        affirm c >= 48 => c <= 57 => return === true;
+        affirm c >= 97 => c <= 122 => return === true;
+        affirm c < 36 => return === false;
+        affirm c > 122 => return === false;
+    }]
+{
+    if c < 36 { return false; };
+    if c > 122 { return false; };
+    if c = 36 { return true; };
+    if c = 46 { return true; };
+    if c < 48 { return false; };
+    if c <= 57 { return true; };
+    if c < 97 { return false; };
+    return true;
+};
 
 // Where the state's lists stood: a proof only appends to them, so its additions are what is past the marks
 struct QuantMark {
@@ -318,14 +340,31 @@ fn closeQuantTrial(st: &mut St, trial: QuantTrial) -> Bool writes(st) ~ {
     return clean;
 };
 
-// Whether a type names one of the parameters `binders` lists (a region's with its `@`)
+// Whether a type mentions free any of the parameters `binders` lists (a region's with its `@`), respecting Forall shadowing.
 fn quantMentionsBinder(st: &St, t: Int, binders: &List<String>) -> Bool ~ {
+    if size(binders) = 0 { return false; };
     r = resolve(st, t);
     k = kindOf(st, r);
-    if k = TyKind::Param || k = TyKind::SizeParam || k = TyKind::LifetimeParam || k = TyKind::RegionParam {
+    if k = TyKind::Param || k = TyKind::SizeParam || k = TyKind::LifetimeParam || k = TyKind::RegionParam || k = TyKind::IfaceParam {
         nm = nameOf(st, r);
         if k = TyKind::RegionParam { at = catStrS("@", clone(nm)); if indexIn(binders, &at) >= 0 { return true; }; };
+        if k = TyKind::IfaceParam { hat = catStrS("^", clone(nm)); if indexIn(binders, &hat) >= 0 { return true; }; };
         return indexIn(binders, &nm) >= 0;
+    };
+    if k = TyKind::Forall {
+        x = tyAt(st, r);
+        let inner: List<String> = [];
+        for b in binders {
+            shadowed = indexIn(&x.types, &b) >= 0 || indexIn(&x.sizes, &b) >= 0;
+            if !shadowed && isRegionParamName(&b) {
+                rb = regionParamBase(&b);
+                if indexIn(&x.sizes, &rb) >= 0 { shadowed = true; };
+            };
+            if !shadowed { inner.push(clone(b)); };
+        };
+        if size(&inner) = 0 { return false; };
+        for a in &x.args { if quantMentionsBinder(st, a, &inner) { return true; }; };
+        return false;
     };
     for i in 0..argsLen(st, r) { if quantMentionsBinder(st, argAt(st, r, i), binders) { return true; }; };
     return false;
@@ -334,6 +373,28 @@ fn quantBinderKey(p: &String) -> String ~ {
     if isLifetimeParamName(p) { return patBindKey(TyKind::LifetimeParam, p); };
     if isRegionParamName(p) { base = regionParamBase(p); return patBindKey(TyKind::RegionParam, &base); };
     return patBindKey(TyKind::SizeParam, p);
+};
+fn quantKeyOccursFreeInArgs(st: &St, args: &List<Int>, key: &String) -> Bool ~ {
+    for a in args { if quantKeyOccursFree(st, a, key) { return true; }; };
+    return false;
+};
+fn quantKeyOccursFree(st: &St, t: Int, key: &String) -> Bool ~ {
+    r = resolve(st, t);
+    k = kindOf(st, r);
+    if k = TyKind::Param || k = TyKind::SizeParam || k = TyKind::LifetimeParam || k = TyKind::RegionParam || k = TyKind::IfaceParam {
+        nm = nameOf(st, r);
+        bk = patBindKey(k, &nm);
+        return bk = *key || nm = *key;
+    };
+    if k = TyKind::Named && tyNameStr(st, r).same("Self") { return (*key).eqStr("Self"); };
+    if k = TyKind::Forall {
+        xf = tyAt(st, r);
+        for tp in &xf.types { if tp = *key { return false; }; };
+        for sp in &xf.sizes { if quantBinderKey(&sp) = *key || sp = *key { return false; }; };
+        return quantKeyOccursFreeInArgs(st, &xf.args, key);
+    };
+    for i in 0..argsLen(st, r) { if quantKeyOccursFree(st, argAt(st, r, i), key) { return true; }; };
+    return false;
 };
 // The type with every parameter in `names` (patBindKey) replaced at once, the first of a name taken, so that a binder
 // put in front hides an outer parameter of its name. -1 when a value would be captured by a `forall` inside the type.
@@ -361,8 +422,8 @@ fn openQuantTy(st: &mut St, t: Int, names: &List<String>, vals: &List<Int>) -> I
             if i < size(names) {
                 nm = &get(*names, i);
                 v = nth(vals, i);
-                if indexIn(&keys, nm) < 0 {
-                    if quantMentionsBinder(st, v, &binders) { return 0 - 1; };
+                if indexIn(&keys, nm) < 0 && indexIn(&inNames, nm) < 0 {
+                    if quantKeyOccursFreeInArgs(st, &x.args, nm) && quantMentionsBinder(st, v, &binders) { return 0 - 1; };
                     inNames.push(clone(*nm));
                     inVals.push(v);
                 };
@@ -1148,14 +1209,44 @@ fn substFlexRhs(st: &mut St, rhs: Int, flexIds: &List<Int>, ks: &List<Int>, vs: 
     x.args = newArgs;
     return addTyIn(st, x);
 };
-fn indexInInt(xs: &List<Int>, target: Int) -> Int ~ {
-    for i in 0..size(xs) { if nth(xs, i) = target { return i; }; };
-    return 0 - 1;
+fn indexInInt(xs: &List<Int>, target: Int) -> Int
+    [{}]
+    [{
+        affirm return >= -1;
+        affirm return < size(xs);
+        affirm return >= 0 => get(xs, return) = target;
+        affirm forall j in 0..size(xs): return < 0 => get(xs, j) != target;
+    }]
+{
+    i = 0;
+    n = size(xs);
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(xs);
+            affirm forall j in 0..i: get(xs, j) != target;
+        }]
+        shrinks n - i
+    {
+        if get(xs, i) = target { return i; };
+        i = i + 1;
+    };
+    return -1;
 };
-fn mergeTraitLookup(cur: TraitLookup, next: TraitLookup) -> TraitLookup ~ {
-    if cur is TraitLookup::Ambiguous || next is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
+fn mergeTraitLookup(cur: TraitLookup, next: TraitLookup) -> TraitLookup
+    [{}]
+    [{
+        affirm cur is TraitLookup::Ambiguous => return is TraitLookup::Ambiguous;
+        affirm next is TraitLookup::Ambiguous => return is TraitLookup::Ambiguous;
+        affirm cur is TraitLookup::NotFound => return === next;
+        affirm !(cur is TraitLookup::NotFound) => next is TraitLookup::NotFound => return === cur;
+        affirm cur is TraitLookup::NotFound => next is TraitLookup::NotFound => return is TraitLookup::NotFound;
+    }]
+{
     if cur is TraitLookup::NotFound { return next; };
     if next is TraitLookup::NotFound { return cur; };
+    if cur is TraitLookup::Ambiguous || next is TraitLookup::Ambiguous { return TraitLookup::Ambiguous; };
     if cur is TraitLookup::Found && next is TraitLookup::Found {
         a = (cur as TraitLookup::Found).name;
         b = (next as TraitLookup::Found).name;
@@ -1622,7 +1713,8 @@ fn quantBuiltinGoal(st: &mut St, ctx: &mut QuantCtx, trName: &String, subj: Int,
     if size(args) != 0 { return 0; };
     if isNoRefTrait(st, trName) {
         let seen: List<String> = [];
-        if quantNoRef(st, ctx, trName, subj, &mut seen, depth) { return 1; };
+        let seenTys: List<Int> = [];
+        if quantNoRef(st, ctx, trName, subj, &mut seen, &mut seenTys) { return 1; };
         if !ctx.exhausted { d = quantFailLt(ctx, catSStr(render(st, subj), " may hold a reference")); };
         return 0 - 1;
     };
@@ -1651,18 +1743,11 @@ fn quantBuiltinGoal(st: &mut St, ctx: &mut QuantCtx, trName: &String, subj: Int,
     };
     return 0;
 };
-fn quantNoRef(st: &mut St, ctx: &mut QuantCtx, trName: &String, t: Int, seen: &mut List<String>, depth: Int) -> Bool writes(st, ctx, seen) ~ {
-    if depth <= 0 { return quantLimit(ctx); };
+fn quantNoRef(st: &mut St, ctx: &mut QuantCtx, trName: &String, t: Int, seen: &mut List<String>, seenTys: &mut List<Int>) -> Bool writes(st, ctx, seen, seenTys) ~ {
     r = resolve(st, t);
     x = tyAt(st, r);
     match x.kind {
         TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word | TyKind::Float | TyKind::Addr | TyKind::Forall | TyKind::Fn | TyKind::Closure => { return true; },
-        TyKind::Ref => { return isStaticRefTy(st, r) && quantNoRef(st, ctx, trName, nth(&x.args, 0), seen, depth - 1); },
-        TyKind::Array | TyKind::Block | TyKind::Uninit => { return quantNoRef(st, ctx, trName, nth(&x.args, 0), seen, depth - 1); },
-        TyKind::Tuple => {
-            for a in &x.args { if !quantNoRef(st, ctx, trName, a, seen, depth - 1) { return false; }; };
-            return true;
-        },
         TyKind::Param | TyKind::Proj => {
             let noNoRefArgs: List<Int> = [];
             if quantAssumed(st, ctx, trName, r, &noNoRefArgs) { ctx.exhausted = false; return true; };
@@ -1671,19 +1756,40 @@ fn quantNoRef(st: &mut St, ctx: &mut QuantCtx, trName: &String, t: Int, seen: &m
             owner = if x.kind = TyKind::Param { parameterOwner(&key) } else { key };
             return st.defChecking && st.impls.contains(StrPair { a: (*trName).asStr(), b: owner.asStr() });
         },
-        TyKind::Named => {
-            if isStorageTy(st, r) { return quantNoRef(st, ctx, trName, nth(&x.args, 0), seen, depth - 1); };
-            if x.name.eqStr("Self") || protocolIs(st, "DynSharedWitness", &x.name) || protocolIs(st, "DynExclusiveWitness", &x.name) { return false; };
-            inst = render(st, r);
-            if indexIn(seen, &inst) >= 0 { return true; };
-            seen.push(inst);
-            (ok, fields) = transferFields(st, r, &x.name);
-            if !ok { return false; };
-            for f in &fields { if !quantNoRef(st, ctx, trName, f, seen, depth - 1) { return false; }; };
-            return true;
-        },
-        _ => { return false; },
+        _ => { },
     };
+    if activeIndexInt(seenTys, r) >= 0 { return true; };
+    seenTys.push(r);
+    ok = false;
+    match x.kind {
+        TyKind::Ref => { ok = isStaticRefTy(st, r) && quantNoRef(st, ctx, trName, nth(&x.args, 0), seen, seenTys); },
+        TyKind::Array | TyKind::Block | TyKind::Uninit => { ok = quantNoRef(st, ctx, trName, nth(&x.args, 0), seen, seenTys); },
+        TyKind::Tuple => {
+            ok = true;
+            for a in &x.args { if ok && !quantNoRef(st, ctx, trName, a, seen, seenTys) { ok = false; }; };
+        },
+        TyKind::Named => {
+            if isStorageTy(st, r) {
+                ok = quantNoRef(st, ctx, trName, nth(&x.args, 0), seen, seenTys);
+            } else if !(x.name.eqStr("Self") || protocolIs(st, "DynSharedWitness", &x.name) || protocolIs(st, "DynExclusiveWitness", &x.name)) {
+                inst = render(st, r);
+                if indexIn(seen, &inst) >= 0 {
+                    ok = true;
+                } else {
+                    seen.push(inst);
+                    (fOk, fields) = transferFields(st, r, &x.name);
+                    ok = fOk;
+                    if ok {
+                        for f in &fields { if ok && !quantNoRef(st, ctx, trName, f, seen, seenTys) { ok = false; }; };
+                    };
+                    dPopS = activePopStr(seen);
+                };
+            };
+        },
+        _ => { },
+    };
+    dPopT = activePopInt(seenTys);
+    return ok;
 };
 
 // Whether an assumption in scope gives the goal: a bound of the subject by the trait at these arguments, one by a trait

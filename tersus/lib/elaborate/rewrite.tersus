@@ -10,6 +10,7 @@ import data::ast::ast {
     AstExpression,
     AstName,
     AstNode,
+    AstOptExpr,
     AstOptName,
     AstOptTermination,
     AstOptType,
@@ -87,18 +88,28 @@ struct Txt { pub ok: Bool, pub changed: Bool, pub text: String };
 impl Clone for Txt { };
 fn txt(text: String, changed: Bool) -> Txt ~ { return Txt { ok: true, changed: changed, text: text }; };
 fn txtFail(msg: String) -> Txt ~ { return Txt { ok: false, changed: false, text: msg }; };
-fn nameEnd(nodes: &List<AstNode>, id: Int) -> Int ~ {
+fn nameEnd(nodes: &List<AstNode>, id: Int) -> Int
+    [{}]
+    [{
+        affirm return >= -1;
+        affirm return < size(nodes);
+    }]
+{
     at = id;
     fuel = size(nodes);
-    while fuel > 0 [{}] ~ {
-        node = nodeIn(nodes, at);
-        if !(node is AstNode::Name) { return 0 - 1; };
-        v = (node as AstNode::Name).value;
-        if v is AstName::End { return at; };
-        at = (v as AstName::Part).tail;
-        fuel = fuel -| 1;
+    while fuel > 0
+        [{ affirm fuel >= 0; affirm fuel <= size(nodes); }]
+        shrinks fuel
+    {
+        if at < 0 || at >= size(nodes) { return -1; };
+        node = &get(*nodes, at);
+        if !(*node is AstNode::Name) { return -1; };
+        v = &((*node) as AstNode::Name).value;
+        if *v is AstName::End { return at; };
+        at = ((*v) as AstName::Part).tail;
+        fuel = fuel - 1;
     };
-    return 0 - 1;
+    return -1;
 };
 fn setNameAt(rw: Rw, id: Int, text: String) -> Rw ~ {
     if id < 0 || id >= size(rw.nodes) || nameText(&rw.nodes, id) = text { return rw; };
@@ -1204,6 +1215,16 @@ fn rwStatement(rw: Rw, s: Int) -> Rw ~ {
         rw.params = savedGPs;
         return rw;
     };
+    if stmt is AstStatement::TraitConstDef {
+        tcd = stmt as AstStatement::TraitConstDef;
+        rw = rwTypeAt(rw, tcd.ty);
+        rw = rwValidations(rw, tcd.ins);
+        dn = nodeIn(&rw.nodes, tcd.defExpr);
+        if dn is AstNode::OptExpr && (dn as AstNode::OptExpr).value is AstOptExpr::SomeExpr {
+            rw = rwExpr(rw, ((dn as AstNode::OptExpr).value as AstOptExpr::SomeExpr).e);
+        };
+        return rw;
+    };
     if stmt is AstStatement::ImplTypeDef {
         itd = stmt as AstStatement::ImplTypeDef;
         savedIGPs = clone(rw.params);
@@ -1213,6 +1234,11 @@ fn rwStatement(rw: Rw, s: Int) -> Rw ~ {
         rw = rwTypeAt(rw, itd.ty);
         rw.params = savedIGPs;
         return rw;
+    };
+    if stmt is AstStatement::ImplConstDef {
+        icd = stmt as AstStatement::ImplConstDef;
+        rw = rwTypeAt(rw, icd.ty);
+        return rwExpr(rw, icd.e);
     };
     match &stmt {
         AstStatement::PredDef { .. } => { return rw; },
@@ -1264,7 +1290,7 @@ fn namedString(m: &Maps, params: &HashSet<String>, name: &String) -> Txt ~ {
     return txt(out, changed);
 };
 
-// A type written with its arguments, `T<A, B<C>>`, each named as its own type is
+// A type written with its arguments, `T<A, B<C>>` (including tuple/ref args), each named as its own type is
 fn namedArgPart(m: &Maps, params: &HashSet<String>, word: &String) -> Txt ~ {
     wv = word.asStr();
     eqAt = word.findStr(" = ", 0);
@@ -1278,6 +1304,53 @@ fn namedArgPart(m: &Maps, params: &HashSet<String>, word: &String) -> Txt ~ {
     return namedWithArgs(m, params, word);
 };
 fn namedWithArgs(m: &Maps, params: &HashSet<String>, name: &String) -> Txt ~ {
+    nAll = size(name.bytes);
+    if nAll > 5 && name.startsWith("&mut ") {
+        inner = name.slice(5, nAll);
+        ri = namedWithArgs(m, params, &inner);
+        if !ri.ok { return ri; };
+        return txt(catStrS("&mut ", ri.text), ri.changed);
+    };
+    if nAll > 1 && get(&name.bytes, 0) = toByte(38) {
+        restR = name.slice(1, nAll);
+        if size(&restR.bytes) > 0 && get(&restR.bytes, 0) = toByte(39) {
+            sp = indexOfByte(&restR, 32);
+            if sp > 0 && sp < size(&restR.bytes) - 1 && sp <= nAll - 2 {
+                ltHead = name.slice(0, sp + 2);
+                tail = restR.slice(sp + 1, size(&restR.bytes));
+                if size(&tail.bytes) > 4 && tail.startsWith("mut ") {
+                    innerM = tail.slice(4, size(&tail.bytes));
+                    riM = namedWithArgs(m, params, &innerM);
+                    if !riM.ok { return riM; };
+                    return txt(catStrings(catSStr(ltHead, "mut "), riM.text), riM.changed);
+                };
+                riL = namedWithArgs(m, params, &tail);
+                if !riL.ok { return riL; };
+                return txt(catStrings(ltHead, riL.text), riL.changed);
+            };
+        };
+        ri = namedWithArgs(m, params, &restR);
+        if !ri.ok { return ri; };
+        return txt(catStrS("&", ri.text), ri.changed);
+    };
+    if nAll >= 2 && get(&name.bytes, 0) = toByte(40) && get(&name.bytes, nAll - 1) = toByte(41) {
+        if nAll = 2 { return txt(String::fromStr("()"), false); };
+        innerT = name.slice(1, nAll - 1);
+        partsT = splitSpecArgs(&innerT);
+        outT = [];
+        changedT = false;
+        for a in &partsT {
+            if size(a.bytes) > 0 {
+                ra = namedArgPart(m, params, a);
+                if !ra.ok { return ra; };
+                if ra.changed { changedT = true; };
+                outT.push(ra.text);
+            };
+        };
+        if size(&outT) = 1 { return txt(catSStr(catStrS("(", get(&outT, 0)), ",)"), changedT); };
+        return txt(catSStr(catStrS("(", joinWith(&outT, ", ")), ")"), changedT);
+    };
+    if nAll > 0 && get(&name.bytes, 0) = toByte(39) { return txt(clone(name), false); };
     nv = name.asStr();
     at = nv.find(toByte(60), 0);
     if at >= nv.bytes.len {
@@ -1321,9 +1394,9 @@ fn namedWithArgs(m: &Maps, params: &HashSet<String>, name: &String) -> Txt ~ {
         shrinks n - 1 - i
     {
         b = rest.get(i);
-        if b = toByte(60) { depth = depth +| 1; };
-        if b = toByte(62) { depth = depth -| 1; };
-        if b = toByte(44) && depth = 0 {
+        if b = toByte(60) || b = toByte(40) { depth = depth +| 1; }
+        else if ((b = toByte(62) && (i = 0 || rest.get(i - 1) != toByte(45))) || b = toByte(41)) && depth > 0 { depth = depth -| 1; }
+        else if b = toByte(44) && depth = 0 {
             pv = rest.sub(start, i);
             pLen = pv.bytes.len;
             from = 0;
@@ -1516,6 +1589,7 @@ fn rwImpl(rw: Rw, stmt: &AstStatement) -> Rw ~ {
             ht = (hnode as AstNode::Type).value;
             if ht is Type::TForall {
                 for sp in &(ht as Type::TForall).sizes { implParams.insert(clone(sp)); };
+                for tp in &(ht as Type::TForall).types { implParams.insert(clone(tp)); };
             };
             hx = rwType(&rw.m, &rw.cn, &rw.params, true, &ht);
             if !hx.ok { rw = rwFail(rw, hx.msg); }
@@ -1872,10 +1946,6 @@ fn rwFunct(rw: Rw, v: Int) -> Rw ~ {
     params = clone(rw.params);
     rw = bindNames(rw, f.ps);
     inner = clone(rw.bound);
-    rw = rwValidations(rw, f.ins);
-    rwu6 = clone(inner); rw.bound = rwu6;
-    rw = rwValidations(rw, f.outs);
-    rw.bound = inner;
     body = nodeIn(&rw.nodes, f.body);
     if body is AstNode::Body && (body as AstNode::Body).value is AstBody::NativeFunct {
         b = (body as AstNode::Body).value as AstBody::NativeFunct;
@@ -1888,10 +1958,19 @@ fn rwFunct(rw: Rw, v: Int) -> Rw ~ {
             rw = withParams(rw, &types);
             rw = withParams(rw, &sizes);
         };
+        rw = rwValidations(rw, f.ins);
+        rwu6 = clone(inner); rw.bound = rwu6;
+        rw = rwValidations(rw, f.outs);
+        rw.bound = inner;
         rw = rwSignatureAt(rw, b.sig);
         rw = rwStatements(rw, b.stmts);
+    } else {
+        rw = rwValidations(rw, f.ins);
+        rwu6 = clone(inner); rw.bound = rwu6;
+        rw = rwValidations(rw, f.outs);
+        rw.bound = inner;
+        if body is AstNode::Body && (body as AstNode::Body).value is AstBody::BuiltinFunct { rw = rwBuiltin(rw, ((body as AstNode::Body).value as AstBody::BuiltinFunct).b); };
     };
-    if body is AstNode::Body && (body as AstNode::Body).value is AstBody::BuiltinFunct { rw = rwBuiltin(rw, ((body as AstNode::Body).value as AstBody::BuiltinFunct).b); };
     rw.bound = bound; rw.params = params;
     return rw;
 };
@@ -2240,7 +2319,13 @@ fn functionTarget(m: &Maps, bound: &HashSet<String>, name: &String) -> Txt ~ {
 };
 
 // Rewrite user-written UFCS path syntax `<Owner>::f` or `<Owner as Trait<Args>>::f` in expressions.
-fn ufcsSep(s: &String) -> Int ~ {
+fn ufcsSep(s: &String) -> Int
+    [{}]
+    [{
+        affirm return >= -1;
+        affirm return < size(s.bytes);
+    }]
+{
     n = size(s.bytes);
     depth = 0;
     i = 0;
@@ -2253,7 +2338,7 @@ fn ufcsSep(s: &String) -> Int ~ {
         };
         i = i + 1;
     };
-    return 0 - 1;
+    return -1;
 };
 fn trimSpecSpacesStr<'a>(s: Str<'a>) -> Str<'a> from s ~ {
     n = s.bytes.len;
@@ -2302,12 +2387,19 @@ fn splitSpecArgs(s: &String) -> List<String> ~ {
     };
     return out;
 };
-fn findUfcsClose(name: &String) -> Int ~ {
+fn findUfcsClose(name: &String) -> Int
+    [{}]
+    [{
+        affirm return >= -1;
+        affirm return < size(name.bytes);
+        affirm return >= 0 => get(name.bytes, return) = toByte(62);
+    }]
+{
     n = size(name.bytes);
-    if n = 0 || get(&name.bytes, 0) != toByte(60) { return 0 - 1; };
+    if n = 0 || get(&name.bytes, 0) != toByte(60) { return -1; };
     depth = 1;
     i = 1;
-    while i < n [{ affirm i >= 1; affirm i <= n; }] shrinks n - i {
+    while i < n [{ affirm i >= 1; affirm i <= n; affirm n = size(name.bytes); }] shrinks n - i {
         b = get(&name.bytes, i);
         if b = toByte(60) { depth = depth +| 1; }
         else if b = toByte(62) && get(&name.bytes, i - 1) != toByte(45) {
@@ -2316,7 +2408,7 @@ fn findUfcsClose(name: &String) -> Int ~ {
         };
         i = i + 1;
     };
-    return 0 - 1;
+    return -1;
 };
 fn rewriteTypeInSpec(m: &Maps, s: &String) -> Txt ~ {
     n = size(s.bytes);
