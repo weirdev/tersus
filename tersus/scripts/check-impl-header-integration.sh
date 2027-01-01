@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-with_context=0
-if [[ ${1:-} == "--with-context" ]]; then
-    with_context=1
-    shift
-fi
+with_fixture=
+case ${1:-} in
+    --with-context) with_fixture=impl_header_context; shift ;;
+    --with-drop-domain) with_fixture=drop_domain; shift ;;
+esac
 compiler=$(realpath "${1:-./tersus}")
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/tersus-headers.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
@@ -19,10 +19,11 @@ check_zero() {
 base=("$compiler" --package-root data="$PWD/lib/data" --freestanding-checked)
 
 # Optional full-elaborator harness (compiles lib/elaborate; run manually on hosts with >16 GiB RAM).
-if [[ $with_context -eq 1 ]]; then
+if [[ -n $with_fixture ]]; then
     cp -R lib/elaborate "$tmp/elaborate"
     sed '/^if argCount() < 0 /d; /^if runElaborator() != 0 /d' lib/elaborate/elaborate.tersus > "$tmp/elaborate/elaborate.tersus"
-    cp tests/integration/impl_header_context.tersus "$tmp/elaborate/main.tersus"
+    cp tests/integration/impl_header_fixture.tersus "$tmp/elaborate/implheaderfixture.tersus"
+    cp "tests/integration/$with_fixture.tersus" "$tmp/elaborate/main.tersus"
     check_zero "${base[@]}" --package-root parser="$PWD/lib/parser" --package-root elaborate="$tmp/elaborate" run "$tmp/elaborate/main.tersus"
 fi
 
