@@ -483,12 +483,18 @@ The response is `tersus-elaborated 1` and then `accepted`, `interface none` or
 `libraries N "NAME"...`, which the compiler links; or `refused "MESSAGE"` (the module does not check),
 `unresolved "MESSAGE"` (its names do not resolve, or the libraries it calls for
 cannot be given it; the message is whole),
-`interfaceRefused "MESSAGE"` (it checks, but the requested interface cannot be given)
-or `unmodelled "WHAT"` (the elaborator
-does not handle the program yet, which is no verdict on it).
+`unmodelled "WHAT"` (the elaborator
+does not handle the program yet, which is no verdict on it),
+`interfaceFault "MESSAGE"` (interface metadata the elaborator reads or writes is malformed: an impl header, an
+ownership transport or a checked ownership declaration) or `internal "MESSAGE"` (the elaborator's own state is
+broken). The status word is the whole classification: `refused`, `unresolved` and `unmodelled` are source refusals
+that a negative test can expect, while `interfaceFault` and `internal` are compiler faults that never satisfy one,
+whatever their message says (`St.status` 1, 4, 2, 3 and 5).
 The MIR is `mir N` and the N lines of the module's lowered unit (`tersus-mir 4`,
 MIR.md, "Version 4", its payload block included), or `mir refused "MESSAGE"` when the
-lowering refuses the module (`lib/elaborate/lower.tersus` and its siblings), which is the
+lowering refuses the module for its source (`lib/elaborate/lower.tersus` and its siblings: a type error, an integer
+literal out of range or a misused intrinsic), or `mir failed "MESSAGE"` when the lowering meets something only a
+compiler fault produces (a broken arena or a construct that should not reach it); either is the
 compiler's lowering error, in those words. The elaborator lowers each module against
 the interfaces the compiler lowers it with: for a module request, the request's
 interfaces; for a program, the libraries it selected, in the libraries' order, without
@@ -546,7 +552,8 @@ refusal (a program with no package is `notLoaded`); `program` answers one single
 clone and equality libraries it calls for, for `equality`), each library's statements as read in the libraries'
 order, then the program's; `libraries` answers each compiler library (and List and Box helper) with what it imports,
 its statements as read and its response. A load that fails answers `notLoaded "MESSAGE"` in the words the Haskell
-loader used, and a program that does not parse `unparsed "MESSAGE"`. The compiler asks through a `Loader`
+loader used (`unparsed "MESSAGE"` when a file does not parse, which the compiler reports at the parse stage, and
+`internal "MESSAGE"` when the loader's own state or a parsed arena it reads is broken, which is no verdict on the source), and a program that does not parse `unparsed "MESSAGE"`. The compiler asks through a `Loader`
 (`Pipeline.loadFromEntry`, `PackageCompile.compileModulesUsing`, `Compile.lowerSourceUsing`,
 `LibPackage.compileLibPackageWith`), F0 for its own code and the source elaborator otherwise.
 

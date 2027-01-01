@@ -4,7 +4,7 @@ import data::meta::meta { pushFnMeta };
 
 import mir::full::full { FullBlock, FullFunction, FullRecord };
 import mir::full::records { envEnd };
-import mir::full::tokens { integerAt, pushTokenLine, word, wordIs };
+import mir::full::tokens { integerAt, pushTokenLine, textAt, word, wordIs };
 
 struct ParsedMir12 { pub ok: Bool, pub error: String, pub defs: List<DefEntry>, pub hasOwnership: Bool, pub ownedRows: List<FullRecord>, pub types: List<FullRecord>, pub functions: List<FullFunction>, pub entry: FullFunction };
 impl Clone for ParsedMir12 { };
@@ -24,12 +24,24 @@ fn sortBlocksNumeric(blocks: &List<FullBlock>) -> List<FullBlock> ~ {
     d = sortByInPlace(&mut out, fn(a: &FullBlock, b: &FullBlock) -> Bool { return (*a).id < (*b).id; });
     return out;
 };
-fn sortLocalsNumeric(locals: &List<FullRecord>) -> List<FullRecord> ~ {
-    out = clone(locals);
-    d = sortByInPlace(&mut out, fn(a: &FullRecord, b: &FullRecord) -> Bool {
-        return parseInt(&(*a).name).out.unwrapOr(0) < parseInt(&(*b).name).out.unwrapOr(0);
-    });
-    return out;
+fn sortLocalsNumeric(locals: &List<FullRecord>) -> Result<List<FullRecord>, String> ~ {
+    let keyed: List<(Int, Int)> = List::withCapacity(size(locals));
+    for i in 0..size(locals) {
+        rec = &get(locals, i);
+        named = parseInt(&(*rec).name).out;
+        rowId = integerAt(&(*rec).tokens, 1);
+        if !wordIs(&(*rec).tokens, 0, "local") || named is Option::None || rowId is Option::None || (named as Option::Some).value != (rowId as Option::Some).value {
+            return Result::Err { error: "runtime wire: a local whose name is not its id: ".concatString(&(*rec).name) };
+        };
+        id = (named as Option::Some).value;
+        keyed.push((id, i));
+    };
+    d = sortByInPlace(&mut keyed, fn(a: &(Int, Int), b: &(Int, Int)) -> Bool { return (*a).0 < (*b).0; });
+    let out: List<FullRecord> = List::withCapacity(size(&keyed));
+    for k in &keyed {
+        if k.1 >= 0 && k.1 < size(locals) { out.push(clone(get(locals, k.1))); };
+    };
+    return Result::Ok { value: out };
 };
 
 fn pushRow(buf: &mut String, row: &List<Token>) -> Int writes(buf) ~ {
@@ -38,14 +50,18 @@ fn pushRow(buf: &mut String, row: &List<Token>) -> Int writes(buf) ~ {
     return 0;
 };
 
-fn pushFnMir(buf: &mut String, fun: &FullFunction, isMain: Bool, mode: Int) -> Int writes(buf) ~ {
+// Mode 1 writes each ghost row as `ghost`, or `dissolve L` for a dissolve of local L, as the eraser reads it.
+fn pushFnMir(buf: &mut String, fun: &FullFunction, isMain: Bool, mode: Int) -> Result<(), String> writes(buf) ~ {
+    let Result::Ok { value: locals } = sortLocalsNumeric(&fun.locals) else {
+        return Result::Err { error: "runtime wire: the locals of ".concatString(textAt(&fun.header, 1)).concatStr(" are not numbered") };
+    };
     hdr = clone(fun.header);
     if size(&hdr) > 0 {
         if isMain { hdr.set(0, word(String::fromStr("main"))); } else { hdr.set(0, word(String::fromStr("function"))); };
     };
     d0 = pushRow(buf, &hdr);
     d1 = pushFnMeta(buf, &fun.meta);
-    for l in sortLocalsNumeric(&fun.locals) {
+    for l in &locals {
         d2 = pushRow(buf, &l.tokens);
     };
     for b in sortBlocksNumeric(&fun.blocks) {
@@ -58,13 +74,12 @@ fn pushFnMir(buf: &mut String, fun: &FullFunction, isMain: Bool, mode: Int) -> I
                     if wordIs(row, 1, "dissolve") {
                         at = envEnd(row, 2);
                         loc = integerAt(row, at);
-                        if at >= 0 && loc is Option::Some {
-                            d4a = buf.pushStrView("dissolve ");
-                            d4b = pushIntDigits(buf, (loc as Option::Some).value);
-                            d4c = buf.pushByte(toByte(10));
-                        } else {
-                            d4 = buf.pushStrView("ghost\n");
+                        if at < 0 || at +| 1 != size(row) || loc is Option::None {
+                            return Result::Err { error: "runtime wire: a malformed dissolve row in ".concatString(textAt(&fun.header, 1)) };
                         };
+                        d4a = buf.pushStrView("dissolve ");
+                        d4b = pushIntDigits(buf, (loc as Option::Some).value);
+                        d4c = buf.pushByte(toByte(10));
                     } else {
                         d4 = buf.pushStrView("ghost\n");
                     };
@@ -75,5 +90,5 @@ fn pushFnMir(buf: &mut String, fun: &FullFunction, isMain: Bool, mode: Int) -> I
         };
     };
     dEnd = buf.pushStrView("end\n");
-    return 0;
+    return Result::Ok { value: () };
 };

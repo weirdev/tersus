@@ -90,7 +90,7 @@ struct RImp { pub imp: ps::FileImport, pub level: Int, pub target: ModId, pub ha
 impl Clone for RImp { };
 struct LS {
     pub provider: SourceProvider,
-    pub ok: Bool, pub msg: String,
+    pub ok: Bool, pub internal: Bool, pub unparsed: Bool, pub msg: String,
     pub layouts: HashMap<String, Layout>, pub parsed: HashMap<String, PMod>, pub parsing: List<String>,
     pub resolved: HashMap<String, List<RImp>>, pub order: List<ModId>, pub done: HashSet<String>, pub probes: List<String>,
     pub programs: HashMap<String, AstProgram>, pub preludeSeeded: Bool, pub preludeSeed: Decls
@@ -103,7 +103,8 @@ struct Collapsed { pub ok: Bool, pub entry: FE };
 struct Config { pub ok: Bool, pub msg: String, pub noPrelude: Bool, pub coreModules: List<String> };
 struct LayoutR { pub ok: Bool, pub msg: String, pub layout: Layout };
 struct Found { pub ok: Bool, pub text: String };
-struct PR { pub ok: Bool, pub msg: String, pub imports: List<ps::FileImport>, pub program: AstProgram, pub decls: Decls };
+// internal: the failure is a broken parsed arena, the loader's own fault, not a parse error in the source.
+struct PR { pub ok: Bool, pub internal: Bool, pub msg: String, pub imports: List<ps::FileImport>, pub program: AstProgram, pub decls: Decls };
 struct Named { pub ok: Bool, pub msg: String, pub program: AstProgram };
 struct PMR { pub ls: LS, pub pm: PMod };
 struct SeedR { pub ls: LS, pub decls: Decls };
@@ -135,6 +136,16 @@ fn idLess(a: &ModId, b: &ModId) -> Bool ~ {
 fn failed(ls: LS, msg: String) -> LS ~ {
     if !ls.ok { return ls; };
     ls.ok = false; ls.msg = msg;
+    return ls;
+};
+fn failedParse(ls: LS, msg: String) -> LS ~ {
+    if !ls.ok { return ls; };
+    ls.ok = false; ls.unparsed = true; ls.msg = msg;
+    return ls;
+};
+fn failedInternal(ls: LS, msg: String) -> LS ~ {
+    if !ls.ok { return ls; };
+    ls.ok = false; ls.internal = true; ls.msg = msg;
     return ls;
 };
 fn sourceFailure(ls: LS, fallback: String) -> LS ~ {
@@ -300,7 +311,7 @@ fn packageNoPrelude(provider: &SourceProvider, snap: &Snap, root: &String) -> Co
 // ---- the loader's state and helpers ----
 fn newLS() -> LS ~ { return newLSWithSource(wireSourceProvider()); };
 fn newLSWithSource(provider: SourceProvider) -> LS ~ {
-    return LS { provider: provider, ok: true, msg: String::new(), layouts: HashMap::new(), parsed: HashMap::new(), parsing: [], resolved: HashMap::new(), order: [],
+    return LS { provider: provider, ok: true, internal: false, unparsed: false, msg: String::new(), layouts: HashMap::new(), parsed: HashMap::new(), parsing: [], resolved: HashMap::new(), order: [],
         done: HashSet::new(), probes: [], programs: HashMap::new(), preludeSeeded: false, preludeSeed: emptyDecls() };
 };
 
@@ -350,10 +361,17 @@ fn statementsOfProgram(program: &AstProgram) -> List<Int> ~ { return listItems(&
 // A file parsed in process (Modules.FileParser)
 fn parseWith(d: &Decls, text: &String) -> PR ~ {
     r = ps::parseFileText(toParser(d), clone(text));
-    if !r.ok { return PR { ok: false, msg: r.message, imports: [], program: AstProgram { stage: String::fromStr("parsed"), nodes: [], root: 0 }, decls: emptyDecls() }; };
-    named = implBoundedNames(lowerInvariants(r.program));
-    if !named.ok { return PR { ok: false, msg: named.msg, imports: [], program: AstProgram { stage: String::fromStr("parsed"), nodes: [], root: 0 }, decls: emptyDecls() }; };
-    return PR { ok: true, msg: String::new(), imports: r.imports, program: named.program, decls: fromParser(&r.st) };
+    if !r.ok { return PR { ok: false, internal: false, msg: r.message, imports: [], program: AstProgram { stage: String::fromStr("parsed"), nodes: [], root: 0 }, decls: emptyDecls() }; };
+    return parsedFile(r.imports, lowerInvariants(r.program), fromParser(&r.st));
+};
+fn parsedFile(imports: List<ps::FileImport>, program: AstProgram, decls: Decls) -> PR ~ {
+    named = implBoundedNames(program);
+    if !named.ok { return PR { ok: false, internal: true, msg: named.msg, imports: [], program: AstProgram { stage: String::fromStr("parsed"), nodes: [], root: 0 }, decls: emptyDecls() }; };
+    return PR { ok: true, internal: false, msg: String::new(), imports: imports, program: named.program, decls: decls };
+};
+fn parseFailed(ls: LS, prefix: &String, r: &PR) -> LS ~ {
+    if r.internal { return failedInternal(ls, clone(r.msg)); };
+    return failedParse(ls, cat(prefix, &r.msg));
 };
 
 // The parser names an impl's functions <Type>::f and <Type as Trait>::f, but leaves a function with bounds of its own
@@ -580,7 +598,7 @@ fn importSeedFor(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, id: &
     read = readSource(&mut ls.provider, snap, &entry.path);
     if !read.ok { return SeedR { ls: sourceFailure(ls, catStrS("file not found: ", &entry.path)), decls: emptyDecls() }; };
     prefix = ps::importPrefixText(ps::newSt(), read.text);
-    if !prefix.ok { return SeedR { ls: failed(ls, cat(cat(catStrS("parse error in file ", &entry.path), String::fromStr(": ")), showText(&prefix.message))), decls: emptyDecls() }; };
+    if !prefix.ok { return SeedR { ls: failedParse(ls, cat(cat(catStrS("parse error in file ", &entry.path), String::fromStr(": ")), showText(&prefix.message))), decls: emptyDecls() }; };
     d = emptyDecls();
     if !layout.noPrelude {
         if ls.preludeSeeded {
@@ -846,7 +864,7 @@ fn parseModuleFiles(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, id
     d = seedDecls(entries, seeds, texts, emptyDecls());
     n = size(entries);
     results = [];
-    for i in 0..n { results.push(PR { ok: false, msg: String::new(), imports: [], program: AstProgram { stage: String::fromStr("parsed"), nodes: [], root: 0 }, decls: emptyDecls() }); };
+    for i in 0..n { results.push(PR { ok: false, internal: false, msg: String::new(), imports: [], program: AstProgram { stage: String::fromStr("parsed"), nodes: [], root: 0 }, decls: emptyDecls() }); };
     pending = [];
     for i in 0..n { pending.push(i); };
     while size(pending) > 0 ~ {
@@ -857,6 +875,8 @@ fn parseModuleFiles(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, id
                 own = declsFromStatements(emptyDecls(), &r.program.nodes, statementsOfProgram(&r.program));
                 d = withoutImported(&d, seedAt(seeds, i), clone(r.decls), &own);
                 if i >= 0 && i < size(results) { edTmp = emptyDecls(); r.decls = edTmp; results.set(i, r); };
+            } else if r.internal {
+                return FilesR { ls: failedInternal(ls, r.msg), files: [] };
             } else { remaining.push(i); };
         };
         if size(remaining) = size(pending) && size(remaining) > 0 {
@@ -867,8 +887,8 @@ fn parseModuleFiles(ls: LS, snap: &Snap, entryPath: &String, layout: &Layout, id
             plain = parseOne(&d, seeds, texts, k);
             prefix = cat(cat(cat(cat(String::fromStr("parse error in module "), modKey(id)), String::fromStr(" file ")), &path), String::fromStr(": "));
             if !layout.isPackage { prefix = cat(catStrS("parse error in file ", &path), String::fromStr(": ")); };
-            if !plain.ok { return FilesR { ls: failed(ls, cat(&prefix, &plain.msg)), files: [] }; };
-            return FilesR { ls: failed(ls, catSStr(&prefix, "could not be parsed with the declarations of its package")), files: [] };
+            if !plain.ok { return FilesR { ls: parseFailed(ls, &prefix, &plain), files: [] }; };
+            return FilesR { ls: failedParse(ls, catSStr(&prefix, "could not be parsed with the declarations of its package")), files: [] };
         };
         pending = remaining;
     };
@@ -911,8 +931,8 @@ fn parseOne(d: &Decls, seeds: &List<Decls>, texts: &List<String>, i: Int) -> PR 
 };
 fn parseDeclsWith(d: &Decls, text: &String) -> PR ~ {
     r = ps::parseFileDecls(toParser(d), clone(text));
-    if !r.ok { return PR { ok: false, msg: r.message, imports: [], program: AstProgram { stage: String::fromStr("parsed"), nodes: [], root: 0 }, decls: emptyDecls() }; };
-    return PR { ok: true, msg: String::new(), imports: r.imports, program: r.program, decls: fromParser(&r.st) };
+    if !r.ok { return PR { ok: false, internal: false, msg: r.message, imports: [], program: AstProgram { stage: String::fromStr("parsed"), nodes: [], root: 0 }, decls: emptyDecls() }; };
+    return PR { ok: true, internal: false, msg: String::new(), imports: r.imports, program: r.program, decls: fromParser(&r.st) };
 };
 fn parseDeclsOne(d: &Decls, seeds: &List<Decls>, texts: &List<String>, i: Int) -> PR ~ {
     text = String::new();
@@ -1379,7 +1399,7 @@ fn visitModule(ls: LS, snap: &Snap, entryPath: &String, stack: &List<ModId>, id:
         if dlIdx >= 0 {
             depLayout = clone(*ls.layouts.valueRefAt(dlIdx));
         } else if d.pkg != layout.name {
-            return failed(ls, cat(catStrS("internal: package ", &d.pkg), String::fromStr(" was resolved but its layout is missing")));
+            return failedInternal(ls, cat(catStrS("internal: package ", &d.pkg), String::fromStr(" was resolved but its layout is missing")));
         };
         ls = visitModule(ls, snap, entryPath, &chain, d, &depLayout);
         if !ls.ok { return ls; };

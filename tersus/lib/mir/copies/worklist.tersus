@@ -148,9 +148,9 @@ import mir::reachability::prune {
     constantRootsWith
 };
 
-struct CopyBuild { pub done: HashSet<String>, pub facts: List<FullRecord>, pub factIdx: HashMap<String, Int>, pub made: List<CopyMade>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub elideCache: HashMap<String, GhostElideInfo>, pub ngCache: HashSet<String>, pub error: String };
+struct CopyBuild { pub done: HashSet<String>, pub facts: List<FullRecord>, pub factIdx: HashMap<String, Int>, pub made: List<CopyMade>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub elideCache: HashMap<String, GhostElideInfo>, pub ngCache: HashSet<String>, pub refused: Bool, pub error: String };
 struct RecordableOwner { pub owner: String, pub needs: List<CopyNeed> };
-struct CopyStep { pub facts: List<FullRecord>, pub made: CopyMade, pub needs: List<CopyNeed>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub error: String };
+struct CopyStep { pub facts: List<FullRecord>, pub made: CopyMade, pub needs: List<CopyNeed>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub refused: Bool, pub error: String };
 fn sortedCopyNames(names: &List<String>) -> List<String> ~ {
     out = clone(names);
     d = sortStringsInPlace(&mut out);
@@ -646,8 +646,8 @@ fn liftedSuffixView(generic: &String, lifted: &String) -> Str from lifted ~ {
     };
     return lifted.sub(liftedAt, end);
 };
-fn failedCopyStep(program: &FullProgram, error: String) -> CopyStep ~ {
-    return CopyStep { facts: [], made: CopyMade { generic: String::new(), implCopyName: String::new(), fun: clone(program.entry), lifted: [], liftedOrigNames: [] }, needs: [], dispatch: [], arena: [], error: error };
+fn failedCopyStep(program: &FullProgram, refused: Bool, error: String) -> CopyStep ~ {
+    return CopyStep { facts: [], made: CopyMade { generic: String::new(), implCopyName: String::new(), fun: clone(program.entry), lifted: [], liftedOrigNames: [] }, needs: [], dispatch: [], arena: [], refused: refused, error: error };
 };
 fn invTransitiveGenerics(program: &FullProgram, sources: &CopySources, instMap: &HashMap<String, Int>, arena: &List<AstNode>, invByGeneric: &HashMap<String, FullRecord>) -> HashSet<String> ~ {
     let out: HashSet<String> = HashSet::new();
@@ -718,9 +718,9 @@ fn finishGhostElided(
     resolved: ResolvedGhostCalls
 ) -> CopyStep ~ {
     copied = transformGhostContractFunction(program, cx, generic, hdrRef, arena, resolved);
-    if !copied.error.eqStr("") { return failedCopyStep(program, copied.error); };
-    ferr = frameRefusal(program, &key.function, &cx.copy, generic, &copied.fun);
-    if !ferr.eqStr("") { return failedCopyStep(program, ferr); };
+    if !copied.error.eqStr("") { return failedCopyStep(program, copied.refused, copied.error); };
+    (frameRefused, ferr) = frameRefusal(program, &key.function, &cx.copy, generic, &copied.fun);
+    if !ferr.eqStr("") { return failedCopyStep(program, frameRefused, ferr); };
     needs = copied.needs;
     companion = companionCheckOf(&sources.checkForImpl, &key.function);
     if companion is Option::Some {
@@ -742,9 +742,9 @@ fn finishGhostElided(
         };
     };
     facts = copyBodyFacts(program, sources, cx, key, lifted, needs);
-    if !facts.error.eqStr("") { return failedCopyStep(program, facts.error); };
+    if !facts.error.eqStr("") { return failedCopyStep(program, false, facts.error); };
     factRows = appendExtraFacts(program, cx, &elideInfo.extraFacts, facts.rows);
-    return CopyStep { facts: factRows, made: CopyMade { generic: clone(key.function), implCopyName: implCopyName, fun: copied.fun, lifted: [], liftedOrigNames: [] }, needs: facts.needs, dispatch: copied.dispatch, arena: copied.arena, error: String::new() };
+    return CopyStep { facts: factRows, made: CopyMade { generic: clone(key.function), implCopyName: implCopyName, fun: copied.fun, lifted: [], liftedOrigNames: [] }, needs: facts.needs, dispatch: copied.dispatch, arena: copied.arena, refused: false, error: String::new() };
 };
 fn copyOneElidedWithCx(
     program: &FullProgram,
@@ -819,12 +819,12 @@ fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySourc
     key = clone(need.key); f = &key.function; copy = nameOf(named, &key);
     gi = HashMap::lookup(&sources.functions, f, -1); bi = HashMap::lookup(&sources.bounded, f, -1);
     if gi < 0 || gi >= size(program.functions) || bi < 0 || bi >= size(program.bounded) {
-        return failedCopyStep(program, "internal compiler error: the copy ".concatString(&copy).concatStr(" is of ").concat(f).concatStr(", which is not a function with bounds of the program"));
+        return failedCopyStep(program, false, "internal compiler error: the copy ".concatString(&copy).concatStr(" is of ").concat(f).concatStr(", which is not a function with bounds of the program"));
     };
     generic = get(&program.functions, gi); bounded = get(&program.bounded, bi);
     bigness = 0; for t in &key.types { bigness = bigness +| typeBigness(t); };
     error = copyGrowthError(&key, &need.chain, bigness);
-    if !error.eqStr("") { return failedCopyStep(program, error); };
+    if !error.eqStr("") { return failedCopyStep(program, true, error); };
     params = copyTypeParams(generic); rawPacks = []; fixed = [];
     for p in &params {
         if p.startsWith("..") { rawPacks.push(clone(p)); } else { fixed.push(clone(p)); };
@@ -833,7 +833,7 @@ fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySourc
     sizes = copyNamesAt(&bounded.tokens, 2);
     nt = size(key.types); ns = size(key.sizes);
     if (size(packs) = 0 && nt != size(params)) || (size(packs) != 0 && (nt < size(fixed) || (nt -| size(fixed)) % size(packs) != 0)) || ns != size(sizes) {
-        return failedCopyStep(program, "internal compiler error: ".concatString(&copy).concatStr(" gives ").concat(f).concatStr(" ").concat(String::fromInt(nt)).concatStr(" types and ").concat(String::fromInt(ns)).concatStr(" sizes, and it has ").concat(String::fromInt(size(params))).concatStr(" and ").concat(String::fromInt(size(sizes))));
+        return failedCopyStep(program, false, "internal compiler error: ".concatString(&copy).concatStr(" gives ").concat(f).concatStr(" ").concat(String::fromInt(nt)).concatStr(" types and ").concat(String::fromInt(ns)).concatStr(" sizes, and it has ").concat(String::fromInt(size(params))).concatStr(" and ").concat(String::fromInt(size(sizes))));
     };
     lifted = boundedLifted(bounded);
     sizeArgs = [];
@@ -858,7 +858,7 @@ fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySourc
     } else {
         plainCopyBody(&sources.regArity, clone(generic), &params, &key, arena)
     };
-    if !body.error.eqStr("") { return failedCopyStep(program, body.error); };
+    if !body.error.eqStr("") { return failedCopyStep(program, body.refused, body.error); };
     liftedNames = HashMap::new();
     for n in &lifted {
         lsuf = liftedSuffixView(f, n);
@@ -896,7 +896,7 @@ fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySourc
     cx = CopyCx { sh: &expSh, types: body.types, sizes: sizeArgs, lifted: liftedNames, copy: copy, chain: chain, blockTypes: body.blocks, localTypes: body.locals };
     return transformCopyFamily(program, program, sources, &cx, &key, &lifted, body.fun, body.arena);
 };
-struct LiftedCopies { pub funs: List<FullFunction>, pub originals: List<Int>, pub needs: List<CopyNeed>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub error: String };
+struct LiftedCopies { pub funs: List<FullFunction>, pub originals: List<Int>, pub needs: List<CopyNeed>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub refused: Bool, pub error: String };
 fn transformLiftedCopies(program: &FullProgram, expanded: &FullProgram, sources: &CopySources, cx: &CopyCx, generic: &String, lifted: &List<String>, arena: List<AstNode>, needs: List<CopyNeed>) -> LiftedCopies
     [{}]
     [{
@@ -916,28 +916,28 @@ fn transformLiftedCopies(program: &FullProgram, expanded: &FullProgram, sources:
         i = HashMap::lookup(&sources.functions, n, -1);
         if i < 0 || i >= size(program.functions) {
             error = "internal compiler error: ".concatString(generic).concatStr(" lifts ").concat(n).concatStr(", which the program does not have");
-            return LiftedCopies { funs: funs, originals: originals, needs: needs, dispatch: dispatch, arena: arena, error: error };
+            return LiftedCopies { funs: funs, originals: originals, needs: needs, dispatch: dispatch, arena: arena, refused: false, error: error };
         };
         result = transformFunction(expanded, cx, clone(get(&program.functions, i)), arena);
         arena = result.arena;
-        if !result.error.eqStr("") { return LiftedCopies { funs: funs, originals: originals, needs: needs, dispatch: dispatch, arena: arena, error: result.error }; };
+        if !result.error.eqStr("") { return LiftedCopies { funs: funs, originals: originals, needs: needs, dispatch: dispatch, arena: arena, refused: result.refused, error: result.error }; };
         originals.push(i); funs.push(result.fun);
         needs = appendCopyNeeds(needs, &result.needs);
         dispatch = appendDispatch(dispatch, &result.dispatch);
     };
-    return LiftedCopies { funs: funs, originals: originals, needs: needs, dispatch: dispatch, arena: arena, error: String::new() };
+    return LiftedCopies { funs: funs, originals: originals, needs: needs, dispatch: dispatch, arena: arena, refused: false, error: String::new() };
 };
 fn transformCopyFamily(program: &FullProgram, expanded: &FullProgram, sources: &CopySources, cx: &CopyCx, key: &CopyKey, lifted: &List<String>, body: FullFunction, arena: List<AstNode>) -> CopyStep ~ {
     origLocals = clone(body.locals);
     result = transformFunction(expanded, cx, body, arena);
-    if !result.error.eqStr("") { return failedCopyStep(program, result.error); };
+    if !result.error.eqStr("") { return failedCopyStep(program, result.refused, result.error); };
     liftedDone = transformLiftedCopies(program, expanded, sources, cx, &key.function, lifted, result.arena, result.needs);
-    if !liftedDone.error.eqStr("") { return failedCopyStep(program, liftedDone.error); };
-    error = frameRefusalLocals(program, &key.function, &cx.copy, &origLocals, &result.fun);
-    if !error.eqStr("") { return failedCopyStep(program, error); };
+    if !liftedDone.error.eqStr("") { return failedCopyStep(program, liftedDone.refused, liftedDone.error); };
+    (frameRefused, error) = frameRefusalLocals(program, &key.function, &cx.copy, &origLocals, &result.fun);
+    if !error.eqStr("") { return failedCopyStep(program, frameRefused, error); };
     for i in 0..size(liftedDone.funs) {
-        error = frameRefusal(program, &key.function, &cx.copy, get(&program.functions, get(&liftedDone.originals, i)), get(&liftedDone.funs, i));
-        if !error.eqStr("") { return failedCopyStep(program, error); };
+        (liftedRefused, liftedError) = frameRefusal(program, &key.function, &cx.copy, get(&program.functions, get(&liftedDone.originals, i)), get(&liftedDone.funs, i));
+        if !liftedError.eqStr("") { return failedCopyStep(program, liftedRefused, liftedError); };
     };
     needs = liftedDone.needs; companion = companionCheckOf(&sources.checkForImpl, &key.function);
     if companion is Option::Some {
@@ -947,7 +947,7 @@ fn transformCopyFamily(program: &FullProgram, expanded: &FullProgram, sources: &
         };
     };
     facts = copyBodyFacts(program, sources, cx, key, lifted, needs);
-    if !facts.error.eqStr("") { return failedCopyStep(program, facts.error); };
+    if !facts.error.eqStr("") { return failedCopyStep(program, false, facts.error); };
     copyFun = result.fun;
     copyFun.meta.isCopy = true;
     liftedFuns = liftedDone.funs;
@@ -970,7 +970,7 @@ fn transformCopyFamily(program: &FullProgram, expanded: &FullProgram, sources: &
             };
         };
     };
-    return CopyStep { facts: facts.rows, made: CopyMade { generic: clone(key.function), implCopyName: implCopyName, fun: copyFun, lifted: liftedFuns, liftedOrigNames: clone(lifted) }, needs: facts.needs, dispatch: appendDispatch(result.dispatch, &liftedDone.dispatch), arena: liftedDone.arena, error: String::new() };
+    return CopyStep { facts: facts.rows, made: CopyMade { generic: clone(key.function), implCopyName: implCopyName, fun: copyFun, lifted: liftedFuns, liftedOrigNames: clone(lifted) }, needs: facts.needs, dispatch: appendDispatch(result.dispatch, &liftedDone.dispatch), arena: liftedDone.arena, refused: false, error: String::new() };
 };
 struct CopiedFacts { pub rows: List<FullRecord>, pub needs: List<CopyNeed>, pub error: String };
 fn appendCopyNames(names: List<String>, more: &List<String>) -> List<String> ~ {
@@ -1160,7 +1160,7 @@ fn initCopyBuild(program: &FullProgram, arena: List<AstNode>) -> CopyBuild ~ {
     facts = clone(program.ownership);
     factIdx = emptyFactIndex(); fi = 0;
     for r in &facts { factIdx.insertIfAbsentBorrowed(&r.name, fi); fi = fi +| 1; };
-    return CopyBuild { done: emptyCopyDone(), facts: facts, factIdx: factIdx, made: [], dispatch: [], arena: arena, elideCache: emptyElideCache(), ngCache: HashSet::new(), error: String::new() };
+    return CopyBuild { done: emptyCopyDone(), facts: facts, factIdx: factIdx, made: [], dispatch: [], arena: arena, elideCache: emptyElideCache(), ngCache: HashSet::new(), refused: false, error: String::new() };
 };
 fn ownedCalleeAgree(a: &String, b: &String) -> Bool ~ {
     as0 = stripImplicitRegionArgsStringCow(a, true, true);
@@ -1301,14 +1301,14 @@ fn buildCopiesMore(program: &FullProgram, library: &HashSet<String>, sources: &C
         kid = copyNeedKeyAt(&queue, i);
         if !HashSet::contains(&done, &kid) {
             result = copyOneAt(program, library, sources, named, instMap, retainedSet, invGenerics, &queue, i, arena, &mut elideCache, &mut ngCache);
-            if !result.error.eqStr("") { return CopyBuild { done: emptyCopyDone(), facts: [], factIdx: emptyFactIndex(), made: [], dispatch: [], arena: [], elideCache: emptyElideCache(), ngCache: HashSet::new(), error: result.error }; };
+            if !result.error.eqStr("") { return CopyBuild { done: emptyCopyDone(), facts: [], factIdx: emptyFactIndex(), made: [], dispatch: [], arena: [], elideCache: emptyElideCache(), ngCache: HashSet::new(), refused: result.refused, error: result.error }; };
             for row in &result.facts {
                 fAtIdx = factIdx.lookupIndex(&row.name);
                 at = if fAtIdx >= 0 { *factIdx.valueRefAt(fAtIdx) } else { 0 - 1 };
                 if at >= 0 && at < size(facts) {
                     if !checkAndMergeFactAt(&mut facts, at, row) {
                         message = "Type error: ".concatString(textAt(&result.made.fun.header, 1)).concatStr(" has a ").concat(&row.name).concatStr(" whose facts under its bounds disagree with its checked facts");
-                        return CopyBuild { done: emptyCopyDone(), facts: [], factIdx: emptyFactIndex(), made: [], dispatch: [], arena: [], elideCache: emptyElideCache(), ngCache: HashSet::new(), error: message };
+                        return CopyBuild { done: emptyCopyDone(), facts: [], factIdx: emptyFactIndex(), made: [], dispatch: [], arena: [], elideCache: emptyElideCache(), ngCache: HashSet::new(), refused: true, error: message };
                     };
                 } else {
                     factIdx.insert(clone(row.name), size(facts));
@@ -1321,7 +1321,7 @@ fn buildCopiesMore(program: &FullProgram, library: &HashSet<String>, sources: &C
         };
         i = i + 1;
     };
-    return CopyBuild { done: done, facts: facts, factIdx: factIdx, made: made, dispatch: dispatch, arena: arena, elideCache: elideCache, ngCache: ngCache, error: String::new() };
+    return CopyBuild { done: done, facts: facts, factIdx: factIdx, made: made, dispatch: dispatch, arena: arena, elideCache: elideCache, ngCache: ngCache, refused: false, error: String::new() };
 };
 struct InvMonoResult {
     pub done: HashSet<String>,
@@ -1329,7 +1329,7 @@ struct InvMonoResult {
     pub needs: List<CopyNeed>,
     pub dispatch: List<DispatchEdge>,
     pub arena: List<AstNode>,
-    pub error: String
+    pub refused: Bool, pub error: String
 };
 fn namedInFunTypes(f: &FullFunction, out: List<MonoBinding>) -> List<MonoBinding> ~ {
     out = namedInLocals(f, out);
@@ -1517,7 +1517,7 @@ fn monomorphizeInvariantsMore(
     arena: List<AstNode>
 ) -> InvMonoResult ~ {
     if HashMap::size(invByGeneric) = 0 {
-        return InvMonoResult { done: doneInvs, madeInvs: madeInvs, needs: [], dispatch: [], arena: arena, error: String::new() };
+        return InvMonoResult { done: doneInvs, madeInvs: madeInvs, needs: [], dispatch: [], arena: arena, refused: false, error: String::new() };
     };
     targets = collectConcreteStructInvTargets(program, sources, used, roots, entry, made);
     tKeys = HashMap::keys(&targets);
@@ -1557,7 +1557,7 @@ fn monomorphizeInvariantsMore(
                             invRenames = structInvRenames(program, genericByName, gRow, &invCx);
                             r = rewriteCopyPayload(program, &invCx, &invRenames, (pidOpt as Option::Some).value, arena);
                             if !r.error.eqStr("") {
-                                return InvMonoResult { done: doneInvs, madeInvs: madeInvs, needs: [], dispatch: [], arena: r.arena, error: r.error };
+                                return InvMonoResult { done: doneInvs, madeInvs: madeInvs, needs: [], dispatch: [], arena: r.arena, refused: r.refused, error: r.error };
                             };
                             arena = r.arena;
                             needs = appendCopyNeeds(needs, &r.needs);
@@ -1569,7 +1569,7 @@ fn monomorphizeInvariantsMore(
             };
         };
     };
-    return InvMonoResult { done: doneInvs, madeInvs: madeInvs, needs: needs, dispatch: dispatch, arena: arena, error: String::new() };
+    return InvMonoResult { done: doneInvs, madeInvs: madeInvs, needs: needs, dispatch: dispatch, arena: arena, refused: false, error: String::new() };
 };
 // Lightweight clone of `program` for speculative `finishCopies`: only bounded, lifted,
 // and `$contract` functions keep full bodies (other functions keep header+meta stubs so
@@ -1726,15 +1726,15 @@ fn makeCopiesWithPolicy(program: FullProgram, library: &HashSet<String>, recordi
 };
 fn makeCopiesWithPolicyAndRoots(program: FullProgram, library: &HashSet<String>, recording: Bool, extraFnRoots: &HashSet<String>) -> CopiesResult ~ {
     problem = "a boxed closure must move a capture local";
-    if !movesClosureCaptures(&program.entry) { return CopiesResult { value: program, error: problem.toString() }; };
+    if !movesClosureCaptures(&program.entry) { return CopiesResult { value: program, refused: false, error: problem.toString() }; };
     for fi in 0..size(&program.functions) {
-        if !movesClosureCaptures(&get(program.functions, fi)) { return CopiesResult { value: program, error: problem.toString() }; };
+        if !movesClosureCaptures(&get(program.functions, fi)) { return CopiesResult { value: program, refused: false, error: problem.toString() }; };
     };
-    if size(program.bounded) = 0 && size(program.instances) = 0 { return CopiesResult { value: program, error: String::new() }; };
+    if size(program.bounded) = 0 && size(program.instances) = 0 { return CopiesResult { value: program, refused: false, error: String::new() }; };
     frames = [];
     if program.checked {
         split = splitFrames(&program);
-        if !split.error.eqStr("") { return CopiesResult { value: program, error: split.error }; };
+        if !split.error.eqStr("") { return CopiesResult { value: program, refused: false, error: split.error }; };
         frames = split.frames;
         program.instances = split.instances;
     };
@@ -1764,12 +1764,12 @@ fn makeCopiesWithPolicyAndRoots(program: FullProgram, library: &HashSet<String>,
         if !HashMap::contains(&sources.bounded, n) && !HashSet::contains(&sources.lifted, n) {
             i = HashMap::lookup(&sources.functions, n, -1);
             if i < 0 || i >= size(program.functions) {
-                return CopiesResult { value: program, error: String::fromStr("internal compiler error: the copy worklist refers to a missing root ").concat(n) };
+                return CopiesResult { value: program, refused: false, error: String::fromStr("internal compiler error: the copy worklist refers to a missing root ").concat(n) };
             };
             f = &get(program.functions, i);
             if rootNeedsTransform(&program, &sources, &instMap, &arena, f) {
                 result = transformFunction(&program, &rootCx, clone(*f), arena);
-                if !result.error.eqStr("") { return CopiesResult { value: program, error: result.error }; };
+                if !result.error.eqStr("") { return CopiesResult { value: program, refused: result.refused, error: result.error }; };
                 arena = result.arena; roots.push(result.fun); needs = appendCopyNeeds(needs, &result.needs);
                 dispatch = appendDispatch(dispatch, &result.dispatch);
             } else {
@@ -1778,7 +1778,7 @@ fn makeCopiesWithPolicyAndRoots(program: FullProgram, library: &HashSet<String>,
         };
     };
     entry = transformFunction(&program, &rootCx, clone(program.entry), arena);
-    if !entry.error.eqStr("") { return CopiesResult { value: program, error: entry.error }; };
+    if !entry.error.eqStr("") { return CopiesResult { value: program, refused: entry.refused, error: entry.error }; };
     // Strip bodies of non-bounded/non-lifted/non-library/non-trait-impl root functions from
     // `program.functions` now that `roots` holds them (avoids holding 2x root bodies in `buildCopiesMore`).
     let keepFnIdx: HashSet<Int> = HashSet::withCapacity(size(&sources.traitImplFns) + 16);
@@ -1822,10 +1822,10 @@ fn makeCopiesWithPolicyAndRoots(program: FullProgram, library: &HashSet<String>,
     pendingQueue = genericCopyNeeds(&program, &sources, &instMap, &built.arena, &invRefs, &mut genRefCache, &used, needs);
     while true ~ {
         built = buildCopiesMore(&program, library, &sources, &named, &instMap, &retainedSet, &invGenerics, pendingQueue, built.done, built.facts, built.factIdx, built.made, built.dispatch, built.arena, built.elideCache, built.ngCache);
-        if !built.error.eqStr("") { return CopiesResult { value: program, error: built.error }; };
+        if !built.error.eqStr("") { return CopiesResult { value: program, refused: built.refused, error: built.error }; };
         curArena = mem::replace(&mut built.arena, []);
         invRes = monomorphizeInvariantsMore(&program, &sources, &used, &named, &instMap, &invByGeneric, &genericByName, &roots, &entry.fun, &built.made, doneInvs, madeInvs, curArena);
-        if !invRes.error.eqStr("") { return CopiesResult { value: program, error: invRes.error }; };
+        if !invRes.error.eqStr("") { return CopiesResult { value: program, refused: invRes.refused, error: invRes.error }; };
         doneInvs = invRes.done;
         madeInvs = invRes.madeInvs;
         tmpDisp = mem::replace(&mut built.dispatch, []);
@@ -1878,5 +1878,5 @@ fn makeCopiesWithPolicyAndRoots(program: FullProgram, library: &HashSet<String>,
             };
         };
     };
-    return CopiesResult { value: program, error: String::fromStr("internal compiler error: the copy worklist did not reach a fixed point") };
+    return CopiesResult { value: program, refused: false, error: String::fromStr("internal compiler error: the copy worklist did not reach a fixed point") };
 };

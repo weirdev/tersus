@@ -686,7 +686,7 @@ validator, ownership and the emitter, which are Tersus programs the host runs. F
 3. Performance (not needed): with both lowerings running, the suite took 1.22
    times and a cold bootstrap 1.03 times as long as master's.
 4. The flip (done). `Lowering.lowerAccepted` reads only the elaborator's MIR,
-   and a `mir refused` answer is the lowering error in its words. `MirLower`,
+   and a `mir refused` (source) or `mir failed` (compiler fault) answer is the lowering error in its words. `MirLower`,
    `testMirDifferential`, `Syntax.Elaborated`, `AstData`'s elaborated writer
    and reader and the response's `data` block are deleted; the unit's
    `declared`, `nested` and `assumes` replace the walks of the statements in

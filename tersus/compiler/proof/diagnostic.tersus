@@ -1,0 +1,224 @@
+import std::core::types { Option };
+import std::set::set { HashSet };
+
+// What proof assistance reads from a validator inspect document (lib/validation/inspect/driver.tersus). A document that
+// is not well-formed JSON, or that repeats a key of an object read here, parses to `ok: false` with every field empty,
+// so no caller can read a verdict from it. hasLoopSweep: the visit gave `loop_sweep` as a JSON boolean.
+struct ProofDiagnostic {
+    pub ok: Bool,
+    pub status: String,
+    pub normalCode: Option<Int>,
+    pub hasVisit: Bool,
+    pub hasLoopSweep: Bool,
+    pub loopSweep: Bool,
+    pub visitDefault: String,
+    pub deep: String,
+    pub message: String
+};
+impl Clone for ProofDiagnostic { };
+
+const DiagRoot: Int = 0;
+const DiagTop: Int = 1;
+const DiagNormal: Int = 2;
+const DiagVisit: Int = 3;
+const DiagExplanation: Int = 4;
+const DiagIgnored: Int = 5;
+
+fn emptyProofDiagnostic() -> ProofDiagnostic ~ {
+    return ProofDiagnostic {
+        ok: false,
+        status: String::new(),
+        normalCode: Option::None,
+        hasVisit: false,
+        hasLoopSweep: false,
+        loopSweep: false,
+        visitDefault: String::new(),
+        deep: String::new(),
+        message: String::new()
+    };
+};
+
+fn parseProofDiagnostic(text: &String) -> ProofDiagnostic ~ {
+    d = emptyProofDiagnostic();
+    at = 0;
+    noKey = String::new();
+    if !jsonValue(text, &mut at, DiagRoot, &noKey, &mut d) { return emptyProofDiagnostic(); };
+    if jsonSpace(text, at) != size(&text.bytes) { return emptyProofDiagnostic(); };
+    d.ok = true;
+    return d;
+};
+
+// A selected, real (not loop-sweep) visit whose ordinary verdict is `verdict`.
+fn observedVisit<'a>(doc: &ProofDiagnostic, verdict: Str<'a>) -> Bool ~ {
+    return doc.ok && doc.status.eqStr("selected") && doc.hasVisit && doc.hasLoopSweep && !doc.loopSweep && doc.visitDefault.asStr().same(verdict);
+};
+
+fn childPath(path: Int, key: &String) -> Int ~ {
+    if path = DiagRoot { return DiagTop; };
+    if path = DiagTop && key.eqStr("normal") { return DiagNormal; };
+    if path = DiagTop && key.eqStr("visit") { return DiagVisit; };
+    if path = DiagVisit && key.eqStr("explanation") { return DiagExplanation; };
+    return DiagIgnored;
+};
+
+fn jsonSpace(text: &String, from: Int) -> Int ~ {
+    i = from;
+    n = size(&text.bytes);
+    while i >= 0 && i < n ~ {
+        c = toInt(get(&text.bytes, i));
+        if c != 32 && c != 9 && c != 10 && c != 13 { return i; };
+        i = i + 1;
+    };
+    return i;
+};
+
+fn jsonLiteral<'a>(text: &String, at: Int, word: Str<'a>) -> Bool ~ {
+    n = size(&text.bytes);
+    if at < 0 || at > n || n - at < word.bytes.len { return false; };
+    return text.sub(at, at + word.bytes.len).same(word);
+};
+
+fn jsonValue(text: &String, at: &mut Int, path: Int, key: &String, d: &mut ProofDiagnostic) -> Bool writes(at, d) ~ {
+    n = size(&text.bytes);
+    i = jsonSpace(text, *at);
+    if i < 0 || i >= n { return false; };
+    c = toInt(get(&text.bytes, i));
+    if c = 123 {
+        child = childPath(path, key);
+        if child = DiagVisit { (*d).hasVisit = true; };
+        *at = i + 1;
+        return jsonObject(text, at, child, d);
+    };
+    if c = 91 {
+        *at = i + 1;
+        return jsonArray(text, at, d);
+    };
+    if c = 34 {
+        *at = i;
+        let Option::Some { value: s } = jsonString(text, at) else { return false; };
+        if path = DiagTop && key.eqStr("status") { (*d).status = s; }
+        else if path = DiagVisit && key.eqStr("default") { (*d).visitDefault = s; }
+        else if path = DiagVisit && key.eqStr("deep") { (*d).deep = s; }
+        else if path = DiagExplanation && key.eqStr("message") { (*d).message = s; };
+        return true;
+    };
+    if jsonLiteral(text, i, "true") || jsonLiteral(text, i, "false") {
+        flag = jsonLiteral(text, i, "true");
+        if path = DiagVisit && key.eqStr("loop_sweep") { (*d).hasLoopSweep = true; (*d).loopSweep = flag; };
+        *at = if flag { i +| 4 } else { i +| 5 };
+        return true;
+    };
+    if jsonLiteral(text, i, "null") {
+        *at = i +| 4;
+        return true;
+    };
+    negative = c = 45;
+    j = if negative { i + 1 } else { i };
+    start = j;
+    value = 0;
+    while j >= 0 && j < n && toInt(get(&text.bytes, j)) >= 48 && toInt(get(&text.bytes, j)) <= 57 ~ {
+        value = (value *| 10) +| (toInt(get(&text.bytes, j)) - 48);
+        j = j + 1;
+    };
+    if j = start { return false; };
+    signed = if negative { 0 -| value } else { value };
+    if path = DiagNormal && key.eqStr("code") { (*d).normalCode = Option::Some { value: signed }; };
+    *at = j;
+    return true;
+};
+
+fn jsonObject(text: &String, at: &mut Int, path: Int, d: &mut ProofDiagnostic) -> Bool writes(at, d) ~ {
+    n = size(&text.bytes);
+    i = jsonSpace(text, *at);
+    if i >= 0 && i < n && toInt(get(&text.bytes, i)) = 125 {
+        *at = i + 1;
+        return true;
+    };
+    let seen: HashSet<String> = HashSet::new();
+    while true ~ {
+        *at = jsonSpace(text, i);
+        let Option::Some { value: key } = jsonString(text, at) else { return false; };
+        if path != DiagIgnored && !seen.insertBorrowed(&key) { return false; };
+        i = jsonSpace(text, *at);
+        if i < 0 || i >= n || toInt(get(&text.bytes, i)) != 58 { return false; };
+        *at = i + 1;
+        if !jsonValue(text, at, path, &key, d) { return false; };
+        i = jsonSpace(text, *at);
+        if i < 0 || i >= n { return false; };
+        c = toInt(get(&text.bytes, i));
+        if c = 125 {
+            *at = i + 1;
+            return true;
+        };
+        if c != 44 { return false; };
+        i = i + 1;
+    };
+    return false;
+};
+
+fn jsonArray(text: &String, at: &mut Int, d: &mut ProofDiagnostic) -> Bool writes(at, d) ~ {
+    n = size(&text.bytes);
+    i = jsonSpace(text, *at);
+    if i >= 0 && i < n && toInt(get(&text.bytes, i)) = 93 {
+        *at = i + 1;
+        return true;
+    };
+    noKey = String::new();
+    while true ~ {
+        *at = i;
+        if !jsonValue(text, at, DiagIgnored, &noKey, d) { return false; };
+        i = jsonSpace(text, *at);
+        if i < 0 || i >= n { return false; };
+        c = toInt(get(&text.bytes, i));
+        if c = 93 {
+            *at = i + 1;
+            return true;
+        };
+        if c != 44 { return false; };
+        i = i + 1;
+    };
+    return false;
+};
+
+// The worker writes ASCII text, so an escape of anything wider is malformed.
+fn jsonString(text: &String, at: &mut Int) -> Option<String> writes(at) ~ {
+    n = size(&text.bytes);
+    i = *at;
+    if i < 0 || i >= n || toInt(get(&text.bytes, i)) != 34 { return Option::None; };
+    i = i + 1;
+    out = String::new();
+    while i >= 0 && i < n ~ {
+        b = get(&text.bytes, i);
+        c = toInt(b);
+        if c = 34 {
+            *at = i + 1;
+            return Option::Some { value: out };
+        };
+        if c < 32 { return Option::None; };
+        if c = 92 {
+            if i + 1 >= n { return Option::None; };
+            e = toInt(get(&text.bytes, i + 1));
+            if e = 34 || e = 92 || e = 47 { d0 = out.pushByte(toByte(e)); i = i + 2; }
+            else if e = 110 { d1 = out.pushByte(toByte(10)); i = i + 2; }
+            else if e = 116 { d2 = out.pushByte(toByte(9)); i = i + 2; }
+            else if e = 114 { d3 = out.pushByte(toByte(13)); i = i + 2; }
+            else if e = 117 {
+                if n - i < 6 { return Option::None; };
+                code = 0;
+                for k in (i + 2)..(i + 6) {
+                    h = toInt(get(&text.bytes, k));
+                    digit = if h >= 48 && h <= 57 { h - 48 } else if h >= 97 && h <= 102 { h - 87 } else if h >= 65 && h <= 70 { h - 55 } else { 0 - 1 };
+                    if digit < 0 { return Option::None; };
+                    code = (code *| 16) +| digit;
+                };
+                if code < 0 || code >= 128 { return Option::None; };
+                d4 = out.pushByte(toByte(code));
+                i = i + 6;
+            } else { return Option::None; };
+        } else {
+            d5 = out.pushByte(b);
+            i = i + 1;
+        };
+    };
+    return Option::None;
+};

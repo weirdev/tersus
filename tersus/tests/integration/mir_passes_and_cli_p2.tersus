@@ -16,6 +16,7 @@ import compiler::backend {
 import compiler::bootstrap::abi { runtimeAbiIr };
 import compiler::bootstrap::toolchain { initToolchain };
 import compiler::capture { CaptureOpts, PkgRoot, captureFileEntry, captureSourceText };
+import compiler::nativeabi::selectedfile { parseSelectedLines, splitTextLines };
 import compiler::os {
     ExecOut,
     Worker,
@@ -34,8 +35,10 @@ import compiler::os {
     splitLines,
     startWorker,
     trimAscii,
+    workerFailure,
     writeFileMode
 };
+import compiler::proof::diagnostic { observedVisit, parseProofDiagnostic };
 import compiler::proofbatch { BatchKind, evaluateValidatorExecRaw };
 import compiler::stddeps::index {
     addStdUnitToIndex,
@@ -85,7 +88,8 @@ import data::codec::codec {
     stripImplicitRegionArgs,
     stripImplicitRegionArgsStringCow,
     catStrS,
-    pushQuotedBytes
+    pushQuotedBytes,
+    Type
 };
 import data::defs::defs {
     DefEntry,
@@ -141,6 +145,7 @@ import mir::abi::layout {
     frameLayouts,
     layoutGraph
 };
+import mir::abi::selected { SelectedBinding, SelectedImport, remapSelectedBinding };
 import mir::analysis::fninfo {
     FnTable,
     buildFnTable,
@@ -202,6 +207,8 @@ import mir::erase::erase { castLayoutAt, plainName };
 import mir::full::full { FullBlock, FullFunction, FullProgram, FullRecord, fullAt };
 import mir::full::read { noFull, noFunction };
 import mir::full::records { EnvEntry };
+import mir::full::runtimewire { pushFnMir };
+import mir::full::selected { bindSelectedImports, stubbedSelectedImports };
 import mir::full::tokens { textAt, tokenLine };
 import mir::mono::mono { MonoResult, monomorphize };
 import mir::mono::tokens { monoNamedName };
@@ -2941,6 +2948,141 @@ fn testSharedLayoutCalculators() -> String ~ {
     return String::new();
 };
 
+// Worker verdicts and selected-file numbers are structured: no message text or default value stands in for them.
+fn testStructuredRefusals() -> String ~ {
+    refusal = workerFailure(2, String::fromStr("Move error: x was moved"));
+    if refusal.ok || !refusal.refused { return String::fromStr("structured refusals: worker status 2 was not a refusal"); };
+    let faults: List<(Int, String)> = [
+        (1, String::fromStr("Move error: quoted by a malformed request")),
+        (1, String::fromStr("Validation failed: Type error: quoted by a link fault")),
+        (2, String::new()),
+        (3, String::fromStr("Type error: quoted by an emitter failure"))
+    ];
+    for f in &faults {
+        status = workerFailure(f.0, clone(f.1));
+        if status.ok || status.refused { return "structured refusals: a compiler fault counted as a refusal: ".concatString(&f.1); };
+    };
+    let cases: List<(Str<'static>, Str<'static>)> = [
+        ("SEL \"d\" \"c\" \"n\" 0 0 x 1 -1 0 0 0 0 0\n", "invalid requires node"),
+        ("SEL \"d\" \"c\" \"n\" 0 0 -1 1 -1 0 0 0 0 0\n", "invalid requires node"),
+        ("SEL \"d\" \"c\" \"n\" 0 0 0 y -1 0 0 0 0 0\n", "invalid ensures node"),
+        ("SEL \"d\" \"c\" \"n\" 0 0 0 1 -2 0 0 0 0 0\n", "invalid termination node"),
+        ("SEL \"d\" \"c\" \"n\" 0 0 0 1 none 0 0 0 0 0\n", "invalid termination node"),
+        ("SEL \"d\" \"c\" \"n\" 2 0 0 1 -1 0 0 0 0 0\n", "invalid reads-world flag"),
+        ("SEL \"d\" \"c\" \"n\" 0 0 0 1 -1 -3 0 0 0 0\n", "negative count"),
+        ("SEL \"d\" \"c\" \"n\" 0 0 0 1 -1 1 0 0 0 0\nPARAM z \"a\" imm int\n", "invalid PARAM local"),
+        ("SEL \"d\" \"c\" \"n\" 0 0 0 1 -1 0 1 0 0 0\nRESULT int\nFROM q\n", "invalid FROM index"),
+        ("SEL \"d\" \"c\" \"n\" 0 0 0 1 -1 0 0 1 0 0\nRESULT int\nFROM\nWRITES -1\n", "invalid WRITES index"),
+        ("SEL \"d\" \"c\" \"n\" 0 0 0 1 -1 0 0 0 1 0\nRESULT int\nFROM\nWRITES\nBIND \"a\" w\n", "invalid BIND parameter")
+    ];
+    let noDrops: HashSet<String> = HashSet::new();
+    for c in &cases {
+        loaded = parseSelectedLines(splitTextLines(c.0.toString()), &noDrops);
+        if loaded.ok || !loaded.error.contains(c.1) {
+            return "structured refusals: selected file was not refused with ".concat(c.1).concatStr(": ").concat(&loaded.error);
+        };
+    };
+    return String::new();
+};
+
+// Inspect documents, selected bindings and the runtime wire are read structurally and refuse what they cannot read.
+fn testFailClosedWires() -> String ~ {
+    full = parseProofDiagnostic(String::fromStr("{\"version\":1,\"coverage\":\"partial\",\"status\":\"selected\",\"normal\":{\"code\":3,\"hints\":0,\"block\":1,\"step\":2},\"visit\":{\"kind\":\"step\",\"block\":1,\"step\":2,\"loop_sweep\":false,\"default\":\"proved\",\"limits\":{\"slice\":64},\"goal\":{\"relation\":\"lt\",\"left\":[1,-2]},\"explanation\":{\"kind\":\"known_integers_differ\",\"index\":null,\"left_int\":-4,\"right_int\":5,\"message\":\"The two sides are \\\"known\\\".\"},\"candidate_relations\":[],\"deep\":\"unproved\"}}\n"));
+    if !full.ok || !full.status.eqStr("selected") || !full.hasVisit || !full.hasLoopSweep || full.loopSweep || !full.visitDefault.eqStr("proved")
+        || !full.deep.eqStr("unproved") || !full.message.eqStr("The two sides are \"known\".") || !(full.normalCode is Option::Some)
+        || (full.normalCode as Option::Some).value != 3 || !observedVisit(&full, "proved") || observedVisit(&full, "unproved") {
+        return String::fromStr("fail-closed wires: inspect document fields were misread");
+    };
+    // A value that quotes another field's text is only a value.
+    quoted = parseProofDiagnostic(String::fromStr("{\"status\":\"selected\",\"normal\":null,\"visit\":{\"loop_sweep\":false,\"default\":\"unproved\",\"explanation\":{\"message\":\"\\\"default\\\":\\\"proved\\\",\\\"deep\\\":\\\"proved\\\"\"},\"deep\":\"not_requested\"}}"));
+    if !quoted.ok || !quoted.visitDefault.eqStr("unproved") || quoted.deep.eqStr("proved") || observedVisit(&quoted, "proved") || quoted.normalCode is Option::Some {
+        return String::fromStr("fail-closed wires: a quoted field was read as structure");
+    };
+    noVisit = parseProofDiagnostic(String::fromStr("{\"version\":1,\"coverage\":\"partial\",\"status\":\"malformed\",\"normal\":null,\"visit\":null}\n"));
+    if !noVisit.ok || noVisit.hasVisit || observedVisit(&noVisit, "unproved") {
+        return String::fromStr("fail-closed wires: a document without a visit was misread");
+    };
+    sweep = parseProofDiagnostic(String::fromStr("{\"status\":\"selected\",\"visit\":{\"loop_sweep\":true,\"default\":\"unproved\"}}"));
+    if !sweep.ok || observedVisit(&sweep, "unproved") { return String::fromStr("fail-closed wires: a loop-sweep visit counted as observed"); };
+    // Only an explicit `"loop_sweep":false` makes a visit observed.
+    for unswept in ["{\"status\":\"selected\",\"visit\":{\"default\":\"proved\"}}", "{\"status\":\"selected\",\"visit\":{\"loop_sweep\":null,\"default\":\"proved\"}}", "{\"status\":\"selected\",\"visit\":{\"loop_sweep\":\"false\",\"default\":\"proved\"}}"] {
+        doc = parseProofDiagnostic(unswept.toString());
+        if !doc.ok || doc.hasLoopSweep || observedVisit(&doc, "proved") {
+            return "fail-closed wires: a visit without a boolean loop_sweep counted as observed: ".concat(unswept);
+        };
+    };
+    for repeated in [
+        "{\"status\":\"failed\",\"status\":\"selected\",\"visit\":{\"loop_sweep\":false,\"default\":\"proved\"}}",
+        "{\"status\":\"selected\",\"visit\":{\"loop_sweep\":false,\"default\":\"unproved\",\"default\":\"proved\"}}",
+        "{\"status\":\"selected\",\"visit\":{\"loop_sweep\":true,\"loop_sweep\":false,\"default\":\"proved\"}}",
+        "{\"status\":\"selected\",\"visit\":null,\"visit\":{\"loop_sweep\":false,\"default\":\"proved\"}}"
+    ] {
+        doc = parseProofDiagnostic(repeated.toString());
+        if doc.ok || observedVisit(&doc, "proved") || doc.hasVisit {
+            return "fail-closed wires: an inspect document with a repeated verdict field was accepted: ".concat(repeated);
+        };
+    };
+    for bad in ["{\"status\":\"selected\",\"visit\":{\"default\":\"proved\"", "{\"status\":\"selected\"} trailing", "{\"status\":\"\\u00e9\"}", "{\"code\":1.5}"] {
+        broken = parseProofDiagnostic(bad.toString());
+        if broken.ok || observedVisit(&broken, "proved") || size(&broken.visitDefault.bytes) > 0 {
+            return "fail-closed wires: a malformed inspect document was accepted: ".concat(bad);
+        };
+    };
+
+    binding = SelectedBinding {
+        declaration: String::fromStr("provider$api$f"), params: [], result: Type::TInt, from: [], writes: [], bindings: [],
+        requiresNode: 1, ensuresNode: 2, terminationNode: 0 - 1, readsWorld: false, readsInput: false
+    };
+    map3 = [10, 11, 12];
+    map2 = [10, 11];
+    remapped = remapSelectedBinding(clone(binding), &map3);
+    if !(remapped is Option::Some) { return String::fromStr("fail-closed wires: an in-map selected binding was refused"); };
+    rb = (remapped as Option::Some).value;
+    if rb.requiresNode != 11 || rb.ensuresNode != 12 || rb.terminationNode != 0 - 1 {
+        return String::fromStr("fail-closed wires: a selected binding was remapped wrongly");
+    };
+    if remapSelectedBinding(clone(binding), &map2) is Option::Some { return String::fromStr("fail-closed wires: an out-of-map ensures node passed through"); };
+    badTerm = clone(binding);
+    badTerm.terminationNode = 0 - 2;
+    if remapSelectedBinding(badTerm, &map3) is Option::Some { return String::fromStr("fail-closed wires: a malformed termination node was remapped"); };
+
+    imp = SelectedImport {
+        declaration: String::fromStr("provider$api$f"), params: [], result: Type::TInt, from: [], writes: [], bindings: [],
+        arena: [AstNode::Statements { value: AstStatements::End }], requiresNode: 0, ensuresNode: 0, terminationNode: 0 - 1,
+        readsWorld: false, readsInput: false
+    };
+    imports = [imp];
+    emptyUnit = noFull();
+    stubbed = stubbedSelectedImports(&emptyUnit, &imports);
+    if size(&stubbed) != 0 { return String::fromStr("fail-closed wires: an unstubbed import was selected for a unit"); };
+    bound = bindSelectedImports(noFull(), &imports);
+    if bound is Result::Ok || !(bound as Result::Err).error.contains("no stub") {
+        return String::fromStr("fail-closed wires: a selected import was bound without its consumer stub");
+    };
+
+    f = noFunction();
+    f.header = mirRow("function \"f\" params 0 returns some int sizeparams 0 typeparams 0 borrowed 0");
+    f.locals = [FullRecord { name: String::fromStr("x"), defId: 0 - 1, tokens: mirRow("local 1 user some \"x\" int") }];
+    f.blocks = [FullBlock { id: 0, lines: [mirRow("ghost dissolve none 0 1"), mirRow("return")] }];
+    unnumbered = String::new();
+    if pushFnMir(&mut unnumbered, &f, false, 1) is Result::Ok { return String::fromStr("fail-closed wires: a local without a numeric id was written"); };
+    f.locals = [FullRecord { name: String::fromStr("2"), defId: 0 - 1, tokens: mirRow("local 1 user some \"x\" int") }];
+    mismatched = String::new();
+    if pushFnMir(&mut mismatched, &f, false, 1) is Result::Ok { return String::fromStr("fail-closed wires: a local whose record name is not its row id was written"); };
+    f.locals = [FullRecord { name: String::fromStr("1"), defId: 0 - 1, tokens: mirRow("local 1 user some \"x\" int") }];
+    wired = String::new();
+    if pushFnMir(&mut wired, &f, false, 1) is Result::Err || !wired.contains("dissolve 1\n") {
+        return "fail-closed wires: a well-formed dissolve row was not written: ".concatString(&wired);
+    };
+    f.blocks = [FullBlock { id: 0, lines: [mirRow("ghost dissolve none 0"), mirRow("return")] }];
+    truncated = String::new();
+    if pushFnMir(&mut truncated, &f, false, 1) is Result::Ok { return String::fromStr("fail-closed wires: a malformed dissolve row was written as a ghost"); };
+    f.blocks = [FullBlock { id: 0, lines: [mirRow("ghost dissolve none 0 1 2"), mirRow("return")] }];
+    trailing = String::new();
+    if pushFnMir(&mut trailing, &f, false, 1) is Result::Ok { return String::fromStr("fail-closed wires: a dissolve row with a trailing token was written"); };
+    return String::new();
+};
+
 fn testAll() -> Int ~ {
     sharedLayoutErr = testSharedLayoutCalculators();
     if size(&sharedLayoutErr.bytes) > 0 { return fail(&sharedLayoutErr); };
@@ -3005,6 +3147,10 @@ fn testAll() -> Int ~ {
     hasTmp = evTmp.ok && size(&evTmp.value.bytes) > 0;
     isoTmpBase = if hasTmp { clone(evTmp.value) } else { String::fromStr("/tmp") };
     workBase18 = if hasTmp { clone(evTmp.value) } else { clone(cacheDir) };
+    fcErr = testFailClosedWires();
+    if size(&fcErr.bytes) > 0 { dcFc = f0.close(); return fail(&fcErr); };
+    srErr = testStructuredRefusals();
+    if size(&srErr.bytes) > 0 { dcFs = f0.close(); return fail(&srErr); };
     gateErr = testValidatorExitGate(&isoTmpBase);
     if size(&gateErr.bytes) > 0 { dcFg = f0.close(); return fail(&gateErr); };
     rtfErr = testFailureKinds(&tc.e0Path, &repo, &cacheDir, &isoTmpBase);

@@ -511,7 +511,18 @@ compiler driver takes from the module's statements. Single-unit programs finish
 copies via `pass link copies`; multi-unit packages link and instantiate copies
 through `lib/mir/link/` (`merge-copies`). `lib/elaborate/` emits proof MIR directly
 in its frontend answer (`AST_DATA.md`). The compiler and emitter workers
-use the same proof-MIR schema for framed pass requests and receipts.
+use the same proof-MIR schema for framed pass requests and receipts. Every
+emitter pass exits 2 when it refuses the source (a move or spawn error, a
+copy-pass type error or unbounded recursion, a refused `Block::cast`, an
+ownership or verification refusal) and with any other nonzero status for a
+compiler fault (a malformed request, or 3 for a failure of LLVM emission);
+direct in-process replies carry the same verdict as `E0DirectResp.refused`.
+The validation encoder (`pass validation-encode`, `validation-mono-encode`)
+answers a construct it does not model yet with `ERR "MESSAGE"` on standard
+output and status 0, and a compiler fault (malformed selected-import metadata,
+an unfilled entry, a validation monomorphization fault) with the message on
+standard error and status 1; its direct reply is refused, code 2, for the first
+and not refused, code 1, for the second.
 
 Version 4 keeps the type, operand, constant, rvalue, statement and terminator
 words of the earlier versions. Its records come in this order, each kind by
