@@ -28,6 +28,8 @@ import data::intrinsics::intrinsics {
 
 import elaborate::builtins { builtinOfValue, builtinPrimAt };
 import elaborate::calls {
+    hasIntIn,
+    hasStrIn,
     namedCovariantInLifetimeIdx,
     scopeIsDefine,
     scopeLookup,
@@ -236,11 +238,27 @@ fn argsCountText(name: String, n: Int, args: Int) -> String ~ {
     word = if n = 1 { " argument, got " } else { " arguments, got " };
     return catStrings(catSStr(cat3S(name, " takes ", intText(n)), word), intText(args));
 };
-fn sameTypeIgnoringLifetimes(st: &St, a0: Int, b0: Int, depth: Int) -> Bool ~ {
-    if depth > 24 { return false; };
+fn hasIntPairIn(xs: &List<Int>, ys: &List<Int>, a: Int, b: Int) -> Bool {
+    i = 0;
+    n = size(xs);
+    m = size(ys);
+    lim = if n < m { n } else { m };
+    while i < lim
+        [{ affirm i >= 0; affirm i <= lim; affirm lim <= size(xs); affirm lim <= size(ys); }]
+        shrinks lim - i
+    {
+        if get(xs, i) = a && get(ys, i) = b { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+@noinline
+fn sameTypeIgnoringLifetimesIn(st: &St, a0: Int, b0: Int, seenA: &mut List<Int>, seenB: &mut List<Int>) -> Bool writes(seenA, seenB) ~ {
     a = resolve(st, a0);
     b = resolve(st, b0);
     if a = b { return true; };
+    if hasIntPairIn(seenA, seenB, a, b) { return false; };
     xa = tyAt(st, a);
     xb = tyAt(st, b);
     if xa.kind != xb.kind { return false; };
@@ -249,7 +267,11 @@ fn sameTypeIgnoringLifetimes(st: &St, a0: Int, b0: Int, depth: Int) -> Bool ~ {
         TyKind::Word | TyKind::Float => { return xa.flag = xb.flag && xa.n = xb.n; },
         TyKind::Ref | TyKind::MutRef => {
             if size(&xa.args) = 0 || size(&xb.args) = 0 { return false; };
-            return sameTypeIgnoringLifetimes(st, nth(&xa.args, 0), nth(&xb.args, 0), depth +| 1);
+            seenA.push(a); seenB.push(b);
+            okR = sameTypeIgnoringLifetimesIn(st, nth(&xa.args, 0), nth(&xb.args, 0), seenA, seenB);
+            if size(seenA) > 0 { dPa = seenA.pop(); };
+            if size(seenB) > 0 { dPb = seenB.pop(); };
+            return okR;
         },
         TyKind::RegionLocal => { return xa.name = xb.name && xa.n = xb.n; },
         TyKind::Param | TyKind::Variant | TyKind::SizeParam | TyKind::RegionSystem | TyKind::RegionParam => { return xa.name = xb.name; },
@@ -258,19 +280,30 @@ fn sameTypeIgnoringLifetimes(st: &St, a0: Int, b0: Int, depth: Int) -> Bool ~ {
     };
     if xa.name != xb.name || size(&xa.args) != size(&xb.args) { return false; };
     if xa.kind = TyKind::Proj && xa.types != xb.types { return false; };
+    if size(&xa.args) = 0 { return true; };
+    seenA.push(a); seenB.push(b);
+    ok = true;
     for i in 0..size(&xa.args) {
-        ai = get(&xa.args, i);
-        bi = get(&xb.args, i);
-        if isLifetime(st, ai) && isLifetime(st, bi) {
-            // lifetimes may differ across rebind
-        } else if !sameTypeIgnoringLifetimes(st, ai, bi, depth +| 1) {
-            return false;
+        if ok {
+            ai = get(&xa.args, i);
+            bi = get(&xb.args, i);
+            if isLifetime(st, ai) && isLifetime(st, bi) {
+                // lifetimes may differ across rebind
+            } else if !sameTypeIgnoringLifetimesIn(st, ai, bi, seenA, seenB) {
+                ok = false;
+            };
         };
     };
-    return true;
+    if size(seenA) > 0 { dPa2 = seenA.pop(); };
+    if size(seenB) > 0 { dPb2 = seenB.pop(); };
+    return ok;
 };
-fn rebindTargetCovariantOk(st: &St, a0: Int, b0: Int, depth: Int) -> Bool ~ {
-    if depth > 16 { return false; };
+fn sameTypeIgnoringLifetimes(st: &St, a0: Int, b0: Int) -> Bool ~ {
+    let seenA: List<Int> = [];
+    let seenB: List<Int> = [];
+    return sameTypeIgnoringLifetimesIn(st, a0, b0, &mut seenA, &mut seenB);
+};
+fn rebindTargetCovariantOk(st: &St, a0: Int, b0: Int) -> Bool ~ {
     a = resolve(st, a0);
     b = resolve(st, b0);
     if sameTy(st, a, b) { return true; };
@@ -283,23 +316,25 @@ fn rebindTargetCovariantOk(st: &St, a0: Int, b0: Int, depth: Int) -> Bool ~ {
         return sameTy(st, nth(&xa.args, 0), nth(&xb.args, 0));
     };
     if xa.kind = TyKind::Named {
-        if isListTy(st, b) || isBoxTy(st, b) { return false; };
+        if xa.name != xb.name || isListTy(st, b) || isBoxTy(st, b) { return false; };
         if size(&xa.args) != size(&xb.args) { return false; };
         for i in 0..size(&xa.args) {
             ai = get(&xa.args, i);
             bi = get(&xb.args, i);
             if !sameTy(st, ai, bi) {
                 if !isLifetime(st, ai) || !isLifetime(st, bi) { return false; };
-                if !namedCovariantInLifetimeIdx(st, &xb.name, i, 0) { return false; };
+                if !namedCovariantInLifetimeIdx(st, &xb.name, i) { return false; };
             };
         };
         return true;
     };
     return false;
 };
-fn tyContainsMutRef(st: &St, t0: Int, depth: Int) -> Bool ~ {
-    if depth > 16 || t0 < 0 { return true; };
+@noinline
+fn tyContainsMutRefIn(st: &St, t0: Int, seenTy: &mut List<Int>, seenNames: &mut List<String>) -> Bool writes(seenTy, seenNames) ~ {
+    if t0 < 0 { return true; };
     r = resolve(st, t0);
+    if hasIntIn(seenTy, r) { return false; };
     x = tyAt(st, r);
     match x.kind {
         TyKind::MutRef => { return true; },
@@ -310,24 +345,65 @@ fn tyContainsMutRef(st: &St, t0: Int, depth: Int) -> Bool ~ {
         | TyKind::IfaceParam | TyKind::IfaceTrait | TyKind::IfaceVar => { return false; },
         _ => { },
     };
+    seenTy.push(r);
+    found = false;
     for a in &x.args {
-        if !isNonTypeKind(kindOf(st, a)) && tyContainsMutRef(st, a, depth +| 1) { return true; };
+        if !found && !isNonTypeKind(kindOf(st, a)) && tyContainsMutRefIn(st, a, seenTy, seenNames) { found = true; };
     };
-    if x.kind = TyKind::Named && size(&x.name.bytes) > 0 {
+    if !found && x.kind = TyKind::Variant && size(&x.name.bytes) > 0 {
+        if !hasStrIn(seenNames, &x.name) {
+            seenNames.push(clone(x.name));
+            cIdxV = st.ctors.lookupIndex(&x.name);
+            if cIdxV >= 0 {
+                for ft in &(*st.ctors.valueRefAt(cIdxV)).types {
+                    if !found && tyContainsMutRefIn(st, ft, seenTy, seenNames) { found = true; };
+                };
+            };
+            if size(seenNames) > 0 { dPnV = seenNames.pop(); };
+        };
+    } else if !found && x.kind = TyKind::Named && size(&x.name.bytes) > 0 {
         rn = rawInstanceName(st, r);
-        tIdx = st.types.lookupIndex(&rn);
-        if tIdx >= 0 {
-            for cNm in st.types.valueRefAt(tIdx) {
-                cIdx = st.ctors.lookupIndex(cNm);
-                if cIdx >= 0 {
-                    for ft in &(*st.ctors.valueRefAt(cIdx)).types {
-                        if tyContainsMutRef(st, ft, depth +| 1) { return true; };
+        if !hasStrIn(seenNames, &rn) {
+            seenNames.push(clone(rn));
+            tIdx = st.types.lookupIndex(&rn);
+            if tIdx >= 0 {
+                for cNm in st.types.valueRefAt(tIdx) {
+                    if !found {
+                        cIdx = st.ctors.lookupIndex(cNm);
+                        if cIdx >= 0 {
+                            for ft in &(*st.ctors.valueRefAt(cIdx)).types {
+                                if !found && tyContainsMutRefIn(st, ft, seenTy, seenNames) { found = true; };
+                            };
+                        };
+                    };
+                };
+            } else {
+                gIdx = st.generics.lookupIndex(&x.name);
+                if gIdx >= 0 {
+                    g = st.generics.valueRefAt(gIdx);
+                    if (*g).isEnum {
+                        for vfts in &(*g).variantFieldTypes {
+                            for ft in vfts {
+                                if !found && tyContainsMutRefIn(st, ft, seenTy, seenNames) { found = true; };
+                            };
+                        };
+                    } else {
+                        for ft in &(*g).types {
+                            if !found && tyContainsMutRefIn(st, ft, seenTy, seenNames) { found = true; };
+                        };
                     };
                 };
             };
+            if size(seenNames) > 0 { dPn = seenNames.pop(); };
         };
     };
-    return false;
+    if size(seenTy) > 0 { dPt = seenTy.pop(); };
+    return found;
+};
+fn tyContainsMutRef(st: &St, t0: Int) -> Bool ~ {
+    let seenTy: List<Int> = [];
+    let seenNames: List<String> = [];
+    return tyContainsMutRefIn(st, t0, &mut seenTy, &mut seenNames);
 };
 fn resolveRebindTarget(st: St, srcTy: Int, tyNode: Int) -> St ~ {
     tc = codecTypeAt(&st.nodes, tyNode);
@@ -439,10 +515,10 @@ fn validateRebindTarget(st: &St, srcTy: Int, wanted: Int) -> String ~ {
     wantX0 = tyAt(st, resolve(st, wanted));
     isTopMutRebind = srcX0.kind = TyKind::MutRef && wantX0.kind = TyKind::MutRef && size(&srcX0.args) >= 1 && size(&wantX0.args) >= 1;
     if isTopMutRebind {
-        if tyContainsMutRef(st, nth(&srcX0.args, 0), 0) || tyContainsMutRef(st, nth(&wantX0.args, 0), 0) {
+        if tyContainsMutRef(st, nth(&srcX0.args, 0)) || tyContainsMutRef(st, nth(&wantX0.args, 0)) {
             return String::fromStr("nested mutable lifetime rebinding is not supported");
         };
-    } else if tyContainsMutRef(st, srcTy, 0) || tyContainsMutRef(st, wanted, 0) {
+    } else if tyContainsMutRef(st, srcTy) || tyContainsMutRef(st, wanted) {
         return String::fromStr("mutable lifetime rebinding inside compound types is not supported; rebind a top-level `&'a mut T` directly");
     };
     if tyHasScopedLifetime(st, wanted, 0) {
@@ -454,10 +530,10 @@ fn validateRebindTarget(st: &St, srcTy: Int, wanted: Int) -> String ~ {
             return catStrS("undeclared lifetime in lifetime rebind: ", ult);
         };
     };
-    if !sameTypeIgnoringLifetimes(st, srcTy, wanted, 0) {
+    if !sameTypeIgnoringLifetimes(st, srcTy, wanted) {
         return catStrings(catStrings(catStrS("lifetime rebind target ", render(st, wanted)), catStrS(" does not match source type ", render(st, srcTy))), String::fromStr(" (only lifetimes may change)"));
     };
-    if !rebindTargetCovariantOk(st, srcTy, wanted, 0) {
+    if !rebindTargetCovariantOk(st, srcTy, wanted) {
         return catStrS("lifetime rebind target is not covariant in its rebound lifetime(s): ", render(st, wanted));
     };
     return String::new();
@@ -1214,11 +1290,20 @@ fn pointerCallInferred(st: St, name: String, index: Int, bIdxOpt: Option<AstBuil
     dP4v85 = emitBuiltinIndexCall(&mut st, index, &argNodes);
     return typed(st, st.nid, resultT, &inferred);
 };
-fn pathOf(name: &String) -> Str from name ~ {
+fn pathOf(name: &String) -> Str from name
+    [{}]
+    [{
+        affirm size(name.bytes) < 3 => return.bytes.len = 0;
+        affirm return.bytes.len <= size(name.bytes);
+    }]
+{
     n = size(&name.bytes);
     if n < 3 { return ""; };
     i = 1;
-    while i < n - 2 [{ affirm i >= 1; affirm i <= n; affirm n = size(name.bytes); }] shrinks n - i {
+    while i < n - 2
+        [{ affirm i >= 1; affirm i <= n; affirm n = size(name.bytes); }]
+        shrinks n - i
+    {
         if get(&name.bytes, i) = toByte(58) && get(&name.bytes, i + 1) = toByte(58) { return name.sub(0, i); };
         i = i + 1;
     };
@@ -1269,10 +1354,10 @@ fn placeMutatesInvField(st: &St, placeT: &TE, startNode: Int) -> Int ~ {
     };
     return 0;
 };
-fn defineSnapshotBorrowListOk(st: &St, tys: &List<Int>, pNames: &List<String>, pArgs: &List<Int>, seen: &mut HashSet<String>, depth: Int) -> Bool ~ {
+fn defineSnapshotBorrowListOk(st: &St, tys: &List<Int>, pNames: &List<String>, pArgs: &List<Int>, seenTy: &mut List<Int>, seen: &mut List<String>) -> Bool writes(seenTy, seen) ~ {
     for i in 0..size(tys) {
         if i < size(tys) {
-            if !defineSnapshotBorrowTypeOkIn(st, get(*tys, i), pNames, pArgs, seen, depth) { return false; };
+            if !defineSnapshotBorrowTypeOkIn(st, get(*tys, i), pNames, pArgs, seenTy, seen) { return false; };
         };
     };
     return true;
@@ -1290,8 +1375,9 @@ fn defineSnapshotBorrowNamedUnsafe(st: &St, name: &String) -> Bool ~ {
     };
     return false;
 };
-fn defineSnapshotBorrowTypeOkIn(st: &St, t0: Int, pNames: &List<String>, pArgs: &List<Int>, seen: &mut HashSet<String>, depth: Int) -> Bool ~ {
-    if depth > 32 || t0 < 0 { return false; };
+@noinline
+fn defineSnapshotBorrowTypeOkIn(st: &St, t0: Int, pNames: &List<String>, pArgs: &List<Int>, seenTy: &mut List<Int>, seen: &mut List<String>) -> Bool writes(seenTy, seen) ~ {
+    if t0 < 0 { return false; };
     t = resolve(st, t0);
     xr = tyRef(st, t);
     if !(xr is Option::Some) { return false; };
@@ -1303,65 +1389,87 @@ fn defineSnapshotBorrowTypeOkIn(st: &St, t0: Int, pNames: &List<String>, pArgs: 
     if k = TyKind::Param {
         pi = indexIn(pNames, &(*x).name);
         if pi >= 0 && pi < size(pArgs) {
+            if hasIntIn(seenTy, t) { return false; };
+            seenTy.push(t);
             let emptyS: List<String> = [];
             let emptyI: List<Int> = [];
-            return defineSnapshotBorrowTypeOkIn(st, get(*pArgs, pi), &emptyS, &emptyI, seen, depth +| 1);
+            okP = defineSnapshotBorrowTypeOkIn(st, get(*pArgs, pi), &emptyS, &emptyI, seenTy, seen);
+            if size(seenTy) > 0 { dPopP = seenTy.pop(); };
+            return okP;
         };
         return false;
     };
     if k = TyKind::Addr || k = TyKind::Array {
-        return size(&(*x).args) > 0 && defineSnapshotBorrowTypeOkIn(st, nth(&(*x).args, 0), pNames, pArgs, seen, depth +| 1);
+        if size(&(*x).args) = 0 || hasIntIn(seenTy, t) { return false; };
+        seenTy.push(t);
+        okA = defineSnapshotBorrowTypeOkIn(st, nth(&(*x).args, 0), pNames, pArgs, seenTy, seen);
+        if size(seenTy) > 0 { dPopA = seenTy.pop(); };
+        return okA;
     };
     if k = TyKind::Tuple {
-        return defineSnapshotBorrowListOk(st, &(*x).args, pNames, pArgs, seen, depth +| 1);
+        if hasIntIn(seenTy, t) { return false; };
+        seenTy.push(t);
+        okT = defineSnapshotBorrowListOk(st, &(*x).args, pNames, pArgs, seenTy, seen);
+        if size(seenTy) > 0 { dPopT = seenTy.pop(); };
+        return okT;
     };
     if k = TyKind::Named {
         sh = storageShape(st, t);
         if sh.ok {
-            return defineSnapshotBorrowTypeOkIn(st, sh.elem, pNames, pArgs, seen, depth +| 1);
+            if hasIntIn(seenTy, t) { return false; };
+            seenTy.push(t);
+            okSh = defineSnapshotBorrowTypeOkIn(st, sh.elem, pNames, pArgs, seenTy, seen);
+            if size(seenTy) > 0 { dPopSh = seenTy.pop(); };
+            return okSh;
         };
         if defineSnapshotBorrowNamedUnsafe(st, &(*x).name) { return false; };
-        for ai in 0..size(&(*x).args) {
-            if ai < size(&(*x).args) {
-                a = get(&(*x).args, ai);
-                if isLifetime(st, a) { return false; };
-                if !isSize(st, a) && !isRegion(st, a) {
-                    if !defineSnapshotBorrowTypeOkIn(st, a, pNames, pArgs, seen, depth +| 1) { return false; };
-                };
-            };
-        };
         n = instanceName(st, t);
         if HashSet::contains(&st.linearTypes, &n) { return false; };
-        if HashSet::contains(seen, &n) { return true; };
-        seen.insertBorrowed(&n);
-        tIdx = st.types.lookupIndex(&n);
-        if tIdx >= 0 {
-            let emptyS: List<String> = [];
-            let emptyI: List<Int> = [];
-            ctors = st.types.valueRefAt(tIdx);
-            for ci in 0..size(ctors) {
-                if ci < size(ctors) {
-                    cIdx = st.ctors.lookupIndex(&get(*ctors, ci));
-                    if cIdx < 0 { return false; };
-                    if !defineSnapshotBorrowListOk(st, &(*st.ctors.valueRefAt(cIdx)).types, &emptyS, &emptyI, seen, depth +| 1) { return false; };
+        if hasStrIn(seen, &n) { return true; };
+        seen.push(clone(n));
+        okN = true;
+        for ai in 0..size(&(*x).args) {
+            if okN && ai < size(&(*x).args) {
+                a = get(&(*x).args, ai);
+                if isLifetime(st, a) { okN = false; }
+                else if !isSize(st, a) && !isRegion(st, a) {
+                    if !defineSnapshotBorrowTypeOkIn(st, a, pNames, pArgs, seenTy, seen) { okN = false; };
                 };
             };
-            return true;
         };
-        gIdx = st.generics.lookupIndex(&(*x).name);
-        if gIdx >= 0 {
-            g = st.generics.valueRefAt(gIdx);
-            if (*g).isEnum {
-                for vi in 0..size(&(*g).variantFieldTypes) {
-                    if vi < size(&(*g).variantFieldTypes) {
-                        if !defineSnapshotBorrowListOk(st, &get((*g).variantFieldTypes, vi), &(*g).params, &(*x).args, seen, depth +| 1) { return false; };
+        if okN {
+            tIdx = st.types.lookupIndex(&n);
+            if tIdx >= 0 {
+                let emptyS: List<String> = [];
+                let emptyI: List<Int> = [];
+                ctors = st.types.valueRefAt(tIdx);
+                for ci in 0..size(ctors) {
+                    if okN && ci < size(ctors) {
+                        cIdx = st.ctors.lookupIndex(&get(*ctors, ci));
+                        if cIdx < 0 { okN = false; }
+                        else if !defineSnapshotBorrowListOk(st, &(*st.ctors.valueRefAt(cIdx)).types, &emptyS, &emptyI, seenTy, seen) { okN = false; };
                     };
                 };
-                return true;
+            } else {
+                gIdx = st.generics.lookupIndex(&(*x).name);
+                if gIdx >= 0 {
+                    g = st.generics.valueRefAt(gIdx);
+                    if (*g).isEnum {
+                        for vi in 0..size(&(*g).variantFieldTypes) {
+                            if okN && vi < size(&(*g).variantFieldTypes) {
+                                if !defineSnapshotBorrowListOk(st, &get((*g).variantFieldTypes, vi), &(*g).params, &(*x).args, seenTy, seen) { okN = false; };
+                            };
+                        };
+                    } else {
+                        okN = defineSnapshotBorrowListOk(st, &(*g).types, &(*g).params, &(*x).args, seenTy, seen);
+                    };
+                } else {
+                    okN = false;
+                };
             };
-            return defineSnapshotBorrowListOk(st, &(*g).types, &(*g).params, &(*x).args, seen, depth +| 1);
         };
-        return false;
+        if size(seen) > 0 { dPopN = seen.pop(); };
+        return okN;
     };
     if k = TyKind::Variant {
         cIdx = st.ctors.lookupIndex(&(*x).name);
@@ -1369,19 +1477,22 @@ fn defineSnapshotBorrowTypeOkIn(st: &St, t0: Int, pNames: &List<String>, pArgs: 
         ci = st.ctors.valueRefAt(cIdx);
         ownerBase = baseNameOf(&(*ci).owner).toString();
         if defineSnapshotBorrowNamedUnsafe(st, &ownerBase) || defineSnapshotBorrowNamedUnsafe(st, &(*ci).owner) { return false; };
-        if HashSet::contains(seen, &(*x).name) { return true; };
-        seen.insertBorrowed(&(*x).name);
+        if hasStrIn(seen, &(*x).name) { return true; };
+        seen.push(clone((*x).name));
         let emptyS: List<String> = [];
         let emptyI: List<Int> = [];
-        return defineSnapshotBorrowListOk(st, &(*ci).types, &emptyS, &emptyI, seen, depth +| 1);
+        okV = defineSnapshotBorrowListOk(st, &(*ci).types, &emptyS, &emptyI, seenTy, seen);
+        if size(seen) > 0 { dPopV = seen.pop(); };
+        return okV;
     };
     return false;
 };
 fn defineSnapshotBorrowTypeOk(st: &St, t0: Int) -> Bool ~ {
-    let seen: HashSet<String> = HashSet::new();
+    let seenTy: List<Int> = [];
+    let seen: List<String> = [];
     let emptyS: List<String> = [];
     let emptyI: List<Int> = [];
-    return defineSnapshotBorrowTypeOkIn(st, t0, &emptyS, &emptyI, &mut seen, 0);
+    return defineSnapshotBorrowTypeOkIn(st, t0, &emptyS, &emptyI, &mut seenTy, &mut seen);
 };
 fn borrowTypedPlace(st: St, mutable: Bool, placeT: TE) -> St ~ {
     dP4v95 = zonk(&mut st, teHead(&placeT));
@@ -1416,11 +1527,14 @@ fn borrowTypedPlace(st: St, mutable: Bool, placeT: TE) -> St ~ {
             return typeErrorSStr(st, root, " is lent (&T) to this function and can only be read, so it cannot be borrowed for updating (&mut)");
         };
         refExpr = derefRoot(st, placeT.node);
-        if refExpr >= 0 {
+        let seenRef: List<Int> = [];
+        while refExpr >= 0 && !hasIntIn(&seenRef, refExpr) ~ {
+            seenRef.push(refExpr);
             ref = typedChild(st, &placeT, refExpr);
             if kindOf(st, resolve(st, teHead(&ref))) = TyKind::Ref {
                 return failStr(st, "Type error: an update reference (&mut) cannot be made through a read reference (&T): the read reference does not allow updating what it is to");
             };
+            refExpr = derefRoot(st, refExpr);
         };
     };
     kind = TyKind::Ref;
@@ -1550,11 +1664,17 @@ fn findImplAssocConstVal(st: &St, trRes2: &String, owner: &String, qItem: &Strin
     };
     return (false, 0, 0 - 1);
 };
-fn traitPath(name: &String) -> Bool ~ {
+fn traitPath(name: &String) -> Bool
+    [{}]
+    [{ affirm size(name.bytes) <= 3 => !return; }]
+{
     n = size(name.bytes);
     if n <= 3 { return false; };
     i = 1;
-    while i < n - 2 [{ affirm i >= 1; affirm i <= n; affirm n = size(name.bytes); }] shrinks n - i {
+    while i < n - 2
+        [{ affirm i >= 1; affirm i <= n; affirm n = size(name.bytes); }]
+        shrinks n - i
+    {
         if get(name.bytes, i) = toByte(58) && get(name.bytes, i + 1) = toByte(58) { return true; };
         i = i + 1;
     };
@@ -1826,6 +1946,9 @@ fn allocatorArgVarName(st: &St, nid: Int) -> String ~ {
     return String::new();
 };
 fn callLocalAllocatorScoped(st: St, name: String, rawArg0: Int, inferred: &List<TE>) -> St ~ {
+    if st.inLocalOpen {
+        return typeErrorStr(st, "custom allocator operations are not allowed inside a local(...) invariant block (must be non-reentrant)");
+    };
     rname = allocatorArgVarName(&st, rawArg0);
     if size(rname.bytes) = 0 {
         return failStr(st, "Type error: allocator operations on a local allocator require an active with block for that allocator");
@@ -1889,10 +2012,16 @@ fn typeHasAtomicInvObsAttr(st: &St, name: &String) -> Bool ~ {
 };
 
 // The function part of Trait::function
-fn functionOf(name: &String) -> Str from name ~ {
+fn functionOf(name: &String) -> Str from name
+    [{}]
+    [{ affirm return.bytes.len <= size(name.bytes); }]
+{
     n = size(&name.bytes);
     i = 0;
-    while i < n - 1 [{ affirm i >= 0; affirm n = size(name.bytes); }] shrinks n - i {
+    while i < n - 1
+        [{ affirm i >= 0; affirm n = size(name.bytes); }]
+        shrinks n - i
+    {
         if get(&name.bytes, i) = toByte(58) && get(&name.bytes, i + 1) = toByte(58) && i > 0 { return name.sub(i + 2, n); };
         i = i + 1;
     };

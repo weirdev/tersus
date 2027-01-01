@@ -1,7 +1,7 @@
 import data::ast::ast { AstExpression, AstNode, AstScheme, AstTypes };
 import data::codec::codec { Type, catSStr, catStrS, catStrings };
 
-import elaborate::calls { argsOfFn, head, scopeLookup, teHead };
+import elaborate::calls { argsOfFn, hasStrIn, head, scopeLookup, teHead };
 import elaborate::check { mentionsParameter };
 import elaborate::common::common { TyKind };
 import elaborate::core { baseNameOf, typeIsLocalCellElab, unrefOf };
@@ -160,7 +160,7 @@ fn forwardMethodCall(st: St, callNode: Int, method: String, allArgs: &List<Int>)
     };
     return st;
 };
-fn ctorHoldsLocalCellElab(st: &St, cName: &String, visited: &mut HashSet<String>) -> (Bool, Bool) ~ {
+fn ctorHoldsLocalCellElab(st: &St, cName: &String, visited: &mut List<String>) -> (Bool, Bool) writes(visited) ~ {
     if st.eqScopeId > 0 {
         scIdx = st.scopedCtors.lookupIndex(IntStrKey { a: st.eqScopeId, b: cName.asStr() });
         if scIdx >= 0 {
@@ -181,7 +181,7 @@ fn ctorHoldsLocalCellElab(st: &St, cName: &String, visited: &mut HashSet<String>
     };
     return (false, false);
 };
-fn variantHoldsLocalCellElab(st: &St, vName: &String, visited: &mut HashSet<String>) -> Bool ~ {
+fn variantHoldsLocalCellElab(st: &St, vName: &String, visited: &mut List<String>) -> Bool writes(visited) ~ {
     if st.eqScopeId > 0 {
         scIdx = st.scopedCtors.lookupIndex(IntStrKey { a: st.eqScopeId, b: vName.asStr() });
         if scIdx >= 0 {
@@ -205,7 +205,7 @@ fn variantHoldsLocalCellElab(st: &St, vName: &String, visited: &mut HashSet<Stri
     };
     return false;
 };
-fn isInteriorMutElabGo(st: &St, t0: Int, visited: &mut HashSet<String>) -> Bool ~ {
+fn isInteriorMutElabGo(st: &St, t0: Int, visited: &mut List<String>) -> Bool writes(visited) ~ {
     if t0 < 0 { return false; };
     t = resolve(st, t0);
     x = tyAt(st, t);
@@ -220,45 +220,55 @@ fn isInteriorMutElabGo(st: &St, t0: Int, visited: &mut HashSet<String>) -> Bool 
         return false;
     };
     if x.kind = TyKind::Variant {
-        if HashSet::contains(visited, &x.name) { return false; };
-        visited.insertBorrowed(&x.name);
-        return variantHoldsLocalCellElab(st, &x.name, visited);
+        if hasStrIn(visited, &x.name) { return false; };
+        visited.push(clone(x.name));
+        hitV = variantHoldsLocalCellElab(st, &x.name, visited);
+        if size(visited) > 0 { dPv = visited.pop(); };
+        return hitV;
     };
     if x.kind = TyKind::Named {
         if typeIsLocalCellElab(st, &x.name) { return true; };
         inst = rawInstanceName(st, t);
-        if HashSet::contains(visited, &inst) { return false; };
-        visited.insertBorrowed(&inst);
-        tIdx = st.types.lookupIndex(&inst);
-        if tIdx >= 0 {
-            cs = st.types.valueRefAt(tIdx);
-            for ci in 0..size(cs) {
-                if ci < size(cs) {
-                    (cFound, cHit) = ctorHoldsLocalCellElab(st, &get(*cs, ci), visited);
-                    if cHit { return true; };
+        if hasStrIn(visited, &inst) { return false; };
+        visited.push(clone(inst));
+        hitN = false;
+        for a in &x.args {
+            if !hitN && isInteriorMutElabGo(st, a, visited) { hitN = true; };
+        };
+        if !hitN {
+            tIdx = st.types.lookupIndex(&inst);
+            if tIdx >= 0 {
+                cs = st.types.valueRefAt(tIdx);
+                for ci in 0..size(cs) {
+                    if !hitN && ci < size(cs) {
+                        (cFound, cHit) = ctorHoldsLocalCellElab(st, &get(*cs, ci), visited);
+                        if cHit { hitN = true; };
+                    };
                 };
-            };
-        } else {
-            (instFound, instHit) = ctorHoldsLocalCellElab(st, &inst, visited);
-            if instHit { return true; };
-            if !instFound {
-                baseIdx = st.types.lookupIndex(&x.name);
-                if baseIdx >= 0 {
-                    cs = st.types.valueRefAt(baseIdx);
-                    for ci in 0..size(cs) {
-                        if ci < size(cs) {
-                            (cFound, cHit) = ctorHoldsLocalCellElab(st, &get(*cs, ci), visited);
-                            if cHit { return true; };
+            } else {
+                (instFound, instHit) = ctorHoldsLocalCellElab(st, &inst, visited);
+                if instHit { hitN = true; };
+                if !hitN && !instFound {
+                    baseIdx = st.types.lookupIndex(&x.name);
+                    if baseIdx >= 0 {
+                        cs = st.types.valueRefAt(baseIdx);
+                        for ci in 0..size(cs) {
+                            if !hitN && ci < size(cs) {
+                                (cFound, cHit) = ctorHoldsLocalCellElab(st, &get(*cs, ci), visited);
+                                if cHit { hitN = true; };
+                            };
                         };
                     };
                 };
             };
         };
+        if size(visited) > 0 { dPn = visited.pop(); };
+        return hitN;
     };
     return false;
 };
 fn isInteriorMutElab(st: &St, t0: Int) -> Bool ~ {
-    let visited: HashSet<String> = HashSet::new();
+    let visited: List<String> = [];
     return isInteriorMutElabGo(st, t0, &mut visited);
 };
 fn hasParameterizedOrigin(origins: &List<String>) -> Bool ~ {
@@ -670,6 +680,7 @@ fn cloneMethod(st: St, args: &List<Int>) -> St ~ {
     if tfIdx >= 0 && name = implFunctionNameStr(&owner, &provider, "clone") {
         fns = clone(*st.traitFns.valueRefAt(tfIdx));
         st = cloneTraitInput(st, &fns, receiver);
+        if st.status != 0 { return st; };
         input = takeTE(&mut st);
     };
     inputs = [input];

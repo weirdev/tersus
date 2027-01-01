@@ -35,8 +35,11 @@ import elaborate::calls {
     bindInner,
     bodyFunction,
     coerce,
+    hasIntIn,
     head,
     lookupVar,
+    maxInt2,
+    minInt2,
     popScope,
     pushScope,
     scopeIsDefine,
@@ -266,13 +269,15 @@ import elaborate::traits {
     recordNonDropAttrs,
     repeatedName,
     templateOf,
+    traitArguments,
     wherePredsOf
 };
 
-fn paramGhostInvariantInRelaxed(st: &St, t: Int, relaxed: &List<String>, depth: Int) -> Bool ~ {
-    if depth > 32 { return false; };
+@noinline
+fn paramGhostInvariantInRelaxedGo(st: &St, t: Int, relaxed: &List<String>, seen: &mut List<Int>) -> Bool writes(seen) ~ {
     r = resolve(st, t);
     if r < 0 || r >= size(&st.tys) { return false; };
+    if hasIntIn(seen, r) { return false; };
     x = tyAt(st, r);
     match x.kind {
         TyKind::Int
@@ -293,23 +298,39 @@ fn paramGhostInvariantInRelaxed(st: &St, t: Int, relaxed: &List<String>, depth: 
         | TyKind::LifetimeVar => { return true; },
         TyKind::Param => { return indexIn(relaxed, &x.name) < 0; },
         TyKind::Ref | TyKind::MutRef => {
-            return size(&x.args) > 0 && paramGhostInvariantInRelaxed(st, get(&x.args, 0), relaxed, depth +| 1);
+            if size(&x.args) = 0 { return false; };
+            seen.push(r);
+            okR = paramGhostInvariantInRelaxedGo(st, get(&x.args, 0), relaxed, seen);
+            if size(seen) > 0 { dPr = seen.pop(); };
+            return okR;
         },
         TyKind::Named => {
             if isModelSliceStruct(st, &x.name) { return true; };
+            if size(&x.args) = 0 { return true; };
+            seen.push(r);
+            okN = true;
             for a in &x.args {
-                if !paramGhostInvariantInRelaxed(st, a, relaxed, depth +| 1) { return false; };
+                if okN && !paramGhostInvariantInRelaxedGo(st, a, relaxed, seen) { okN = false; };
             };
-            return true;
+            if size(seen) > 0 { dPn = seen.pop(); };
+            return okN;
         },
         TyKind::Tuple | TyKind::Array => {
+            if size(&x.args) = 0 { return true; };
+            seen.push(r);
+            okT = true;
             for a in &x.args {
-                if !paramGhostInvariantInRelaxed(st, a, relaxed, depth +| 1) { return false; };
+                if okT && !paramGhostInvariantInRelaxedGo(st, a, relaxed, seen) { okT = false; };
             };
-            return true;
+            if size(seen) > 0 { dPt = seen.pop(); };
+            return okT;
         },
         _ => { return false; },
     };
+};
+fn paramGhostInvariantInRelaxed(st: &St, t: Int, relaxed: &List<String>, ignoredDepth: Int) -> Bool ~ {
+    let seen: List<Int> = [];
+    return paramGhostInvariantInRelaxedGo(st, t, relaxed, &mut seen);
 };
 
 // Statements: each gives back the statement it stands for (st.nid) and the types of its code (st.te.types)
@@ -966,10 +987,11 @@ fn checkStatementAssign(st: St, top: Bool, n: Int, e: Int) -> St ~ {
     inferred = takeTE(&mut st);
     texpr = clone(inferred);
     if existing >= 0 {
-        if st.inLocalOpen && typeMayHaveUserDrop(&st, existing, 0) {
+        if st.inLocalOpen && typeMayHaveUserDrop(&st, existing) {
             return typeErrorSStr(st, catStrS("cannot overwrite ", name), " inside a local(...) invariant block because its type has a Drop destructor (must be non-reentrant)");
         };
         st = coerce(st, existing, inferred);
+        if st.status != 0 { return st; };
         texpr = takeTE(&mut st);
         // Check that assigning into an outer variable does not escape a local `with` region
         for locReg in &st.activeLocals {
@@ -1014,6 +1036,9 @@ fn checkStatementValidationStatement(st: St, v: Int) -> St ~ {
 };
 fn checkStatementWith(st: St, target: Int, xs: Int) -> St ~ {
     name = nameText(&st.nodes, target);
+    if st.inLocalOpen && !name.eqStr("System") {
+        return typeErrorStr(st, "with blocks on custom allocators are not allowed inside a local(...) invariant block (must be non-reentrant)");
+    };
     outerRegion = st.currentRegion;
     if name.eqStr("System") {
         savedSysLtOut = clone(st.lifetimeOutlives);
@@ -1043,9 +1068,9 @@ fn checkStatementWith(st: St, target: Int, xs: Int) -> St ~ {
     allocTy = st.ty;
     allocTrait = protocolStr(&st, "Allocator");
     if allocTrait.isEmpty() { allocTrait = "Allocator"; };
-    instName = instanceName(&st, allocTy);
-    owner = baseNameOf(&instName);
-    if !st.impls.contains(StrPair { a: allocTrait, b: owner }) {
+    st = traitArguments(st, allocTrait.toString(), allocTy);
+    if st.status != 0 { return st; };
+    if !st.ok {
         return typeError(st, catSStr(cat3S(name, " has type ", render(&st, allocTy)), ", which does not implement Allocator"));
     };
     // Reject cyclic allocator kinds (an allocator carrying a region parameter of its own)
@@ -1185,6 +1210,7 @@ fn checkStatementIf(st: St, e: Int, a: Int, b: Int) -> St ~ {
     cond = takeTE(&mut st);
     dIn109 = simpleTyIn(&mut st, TyKind::Bool);
     st = expectStr(st, "condition of if", st.ty, head(&cond.types));
+    if st.status != 0 { return st; };
     beforeBranches = refsOf(&st);
     savedIfLtOut = clone(st.lifetimeOutlives);
     savedIfTyOut = clone(st.typeOutlives);
@@ -1250,6 +1276,7 @@ fn checkStatementWhile(st: St, e: Int, vs: Int, t: Int, xs: Int) -> St ~ {
     cond = takeTE(&mut st);
     dIn114 = simpleTyIn(&mut st, TyKind::Bool);
     st = expectStr(st, "condition of while", st.ty, head(&cond.types));
+    if st.status != 0 { return st; };
     // (what the invariant defines is only its own)
     savedWhLtOut = clone(st.lifetimeOutlives);
     savedWhTyOut = clone(st.typeOutlives);
@@ -1613,10 +1640,24 @@ fn prepareLoopReferencesWithPat(st: St, patNode: Int, cond: Int, xs: Int) -> St 
 
 // The node arena as it was at mark: what was added after it dropped, and what was replaced in place put back, the
 // latest replacement undone first
-fn restoreArena(nodes: List<AstNode>, mark: Int, rewrites: &List<NodeRewrite>) -> List<AstNode> ~ {
-    while size(nodes) > mark && size(nodes) > 0 shrinks size(nodes) { nodes.pop(); };
+fn restoreArena(nodes: List<AstNode>, mark: Int, rewrites: &List<NodeRewrite>) -> List<AstNode>
+    [{}]
+    [{ affirm mark >= 0 => mark <= size(nodes) => size(return) = mark; }]
+{
+    keep = maxInt2(0, minInt2(mark, size(nodes)));
+    while size(nodes) > keep
+        [{ affirm keep >= 0; affirm size(nodes) >= keep; }]
+        shrinks size(nodes)
+    { nodes.pop(); };
     i = size(rewrites);
-    while i > 0 [{ affirm i >= 0; affirm i <= size(rewrites); }] shrinks i {
+    while i > 0
+        [{
+            affirm i >= 0;
+            affirm i <= size(rewrites);
+            affirm size(nodes) = keep;
+        }]
+        shrinks i
+    {
         i = i - 1;
         at = get(rewrites, i).at;
         if at >= 0 && at < size(nodes) { nodes.set(at, clone(get(rewrites, i).was)); };
@@ -1625,8 +1666,15 @@ fn restoreArena(nodes: List<AstNode>, mark: Int, rewrites: &List<NodeRewrite>) -
 };
 
 // The type arena as it was at mark (types are only ever added to it)
-fn truncateTypes(tys: List<Ty>, mark: Int) -> List<Ty> ~ {
-    while size(tys) > mark && size(tys) > 0 shrinks size(tys) { tys.pop(); };
+fn truncateTypes(tys: List<Ty>, mark: Int) -> List<Ty>
+    [{}]
+    [{ affirm mark >= 0 => mark <= size(tys) => size(return) = mark; }]
+{
+    keep = maxInt2(0, minInt2(mark, size(tys)));
+    while size(tys) > keep
+        [{ affirm keep >= 0; affirm size(tys) >= keep; }]
+        shrinks size(tys)
+    { tys.pop(); };
     return tys;
 };
 
@@ -2049,6 +2097,7 @@ fn checkStatementPackLoop(st: St, i: Int, a: Int, p: Int, lo: Int, hi: Int, take
     dIn120 = simpleTyIn(&mut st, TyKind::Int);
     intTy = st.ty;
     st = expectStr(st, "the start of a for loop over a pack", intTy, head(&loTE.types));
+    if st.status != 0 { return st; };
     st = inferExpr(st, hi);
     if st.status != 0 { return st; };
     hiTE = takeTE(&mut st);

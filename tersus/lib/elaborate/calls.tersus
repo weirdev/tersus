@@ -51,6 +51,7 @@ import elaborate::core {
     hasColons,
     holdsRef,
     noGhostIn,
+    typeIsSharedMutableElab,
     unrefOf,
     noGhostInS
 };
@@ -111,6 +112,8 @@ import elaborate::state {
     intKindOfTy,
     intKindTy,
     intText,
+    isNonTypeKind,
+    isRegion,
     kindOf,
     lScoped,
     lifetimeOutlives,
@@ -129,6 +132,7 @@ import elaborate::state {
     simpleTy,
     storageShape,
     tyAt,
+    tyRef,
     typeError,
     unify,
     unifyLifetime,
@@ -155,6 +159,275 @@ import elaborate::state {
 };
 import elaborate::traits { boxedTemplateThunk, implFunctionNameStr, implementsNoRef, isFnTrait };
 import elaborate::transfer { TransferNeed, TransferVerdict, evaluateTransfer };
+
+ghost fn firstIntIn(xs: &List<Int>, v: Int, lo: Int) -> Int
+    [{ affirm lo >= 0; affirm lo <= size(xs); }]
+    [{
+        affirm return >= lo;
+        affirm return <= size(xs);
+        affirm lo = size(xs) => return = size(xs);
+        affirm lo < size(xs) => get(xs, lo) = v => return = lo;
+        affirm lo < size(xs) => get(xs, lo) != v => return = firstIntIn(xs, v, lo + 1);
+        affirm return < size(xs) => get(xs, return) = v;
+        affirm forall j where j >= lo, j < return: get(xs, j) != v;
+    }]
+    shrinks size(xs) - lo
+{
+    if lo >= size(xs) { return size(xs); };
+    if get(xs, lo) = v { return lo; };
+    return firstIntIn(xs, v, lo + 1);
+};
+
+fn hasIntIn(xs: &List<Int>, v: Int) -> Bool
+    [{}]
+    [{
+        affirm return = true => firstIntIn(xs, v, 0) < size(xs);
+        affirm return = false => firstIntIn(xs, v, 0) = size(xs);
+        affirm forall j where return = false, j >= 0, j < size(xs): get(xs, j) != v;
+    }]
+{
+    i = 0;
+    n = size(xs);
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(xs);
+            affirm forall j where j >= 0, j < i: get(xs, j) != v;
+            affirm firstIntIn(xs, v, 0) = firstIntIn(xs, v, i);
+        }]
+        shrinks n - i
+    {
+        if get(xs, i) = v {
+            ghost u1 = firstIntIn(xs, v, i);
+            return true;
+        };
+        ghost u2 = firstIntIn(xs, v, i);
+        i = i + 1;
+    };
+    ghost u3 = firstIntIn(xs, v, n);
+    return false;
+};
+
+fn hasStrIn(xs: &List<String>, v: &String) -> Bool {
+    i = 0;
+    n = size(xs);
+    while i < n
+        [{ affirm i >= 0; affirm i <= n; affirm n = size(xs); }]
+        shrinks n - i
+    {
+        if get(*xs, i) = *v { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+@noinline
+fn hasAnyRegionDiffIn(st: &St, p0: Int, a0: Int, seenP: &mut List<Int>, seenA: &mut List<Int>) -> Bool writes(seenP, seenA) ~ {
+    p = resolve(st, p0);
+    a = resolve(st, a0);
+    if p = a { return false; };
+    if isRegion(st, p) && isRegion(st, a) {
+        kp = kindOf(st, p);
+        ka = kindOf(st, a);
+        if kp = TyKind::RegionVar || ka = TyKind::RegionVar { return true; };
+        if kp != ka { return true; };
+        if kp = TyKind::RegionSystem { return false; };
+        prR = tyRef(st, p);
+        arR = tyRef(st, a);
+        if !(prR is Option::Some) || !(arR is Option::Some) { return true; };
+        xpR = (prR as Option::Some).value;
+        xaR = (arR as Option::Some).value;
+        return (*xpR).n != (*xaR).n || (*xpR).name != (*xaR).name;
+    };
+    prOpt = tyRef(st, p);
+    arOpt = tyRef(st, a);
+    if !(prOpt is Option::Some) || !(arOpt is Option::Some) { return false; };
+    xp = (prOpt as Option::Some).value;
+    xa = (arOpt as Option::Some).value;
+    nx = size(&(*xp).args);
+    ny = size(&(*xa).args);
+    if (*xp).kind = TyKind::Named && (*xa).kind = TyKind::Named && (*xp).name = (*xa).name {
+        if nx < ny && nx + 1 = ny && isRegion(st, get(&(*xa).args, nx)) { return true; };
+        if ny < nx && ny + 1 = nx && isRegion(st, get(&(*xp).args, ny)) { return true; };
+    };
+    if (*xp).kind != (*xa).kind || nx != ny || nx = 0 { return false; };
+    i = 0;
+    lim = minInt2(size(seenP), size(seenA));
+    while i < lim
+        [{ affirm i >= 0; affirm i <= lim; affirm lim <= size(seenP); affirm lim <= size(seenA); }]
+        shrinks lim - i
+    {
+        if get(seenP, i) = p && get(seenA, i) = a { return false; };
+        i = i + 1;
+    };
+    seenP.push(p);
+    seenA.push(a);
+    diff = false;
+    nArgs = size(&(*xp).args);
+    for j in 0..nArgs {
+        if !diff && j < size(&(*xp).args) && j < size(&(*xa).args) {
+            if hasAnyRegionDiffIn(st, get(&(*xp).args, j), get(&(*xa).args, j), seenP, seenA) { diff = true; };
+        };
+    };
+    if size(seenP) > 0 { dPp = seenP.pop(); };
+    if size(seenA) > 0 { dPa = seenA.pop(); };
+    return diff;
+};
+
+@noinline
+fn tyHasInteriorMutFastIn(st: &St, t0: Int, seenTy: &mut List<Int>, seenDecl: &mut List<Int>) -> Bool writes(seenTy, seenDecl) ~ {
+    if t0 < 0 { return false; };
+    t = resolve(st, t0);
+    if hasIntIn(seenTy, t) { return false; };
+    xOpt = tyRef(st, t);
+    if !(xOpt is Option::Some) { return false; };
+    x = (xOpt as Option::Some).value;
+    k = (*x).kind;
+    if k = TyKind::Int || k = TyKind::Byte || k = TyKind::Bool || k = TyKind::Word || k = TyKind::Float || k = TyKind::Addr || k = TyKind::Fn || k = TyKind::Closure || isNonTypeKind(k) {
+        return false;
+    };
+    if k = TyKind::Proj { return true; };
+    sh = storageShape(st, t);
+    if sh.ok {
+        seenTy.push(t);
+        resSh = tyHasInteriorMutFastIn(st, sh.elem, seenTy, seenDecl);
+        if size(seenTy) > 0 { dPs = seenTy.pop(); };
+        return resSh;
+    };
+    if k = TyKind::Ref || k = TyKind::MutRef || k = TyKind::Uninit || k = TyKind::Block {
+        if size(&(*x).args) = 0 { return false; };
+        seenTy.push(t);
+        resR = tyHasInteriorMutFastIn(st, get(&(*x).args, 0), seenTy, seenDecl);
+        if size(seenTy) > 0 { dPr = seenTy.pop(); };
+        return resR;
+    };
+    if k = TyKind::Array || k = TyKind::Tuple {
+        if size(&(*x).args) = 0 { return false; };
+        seenTy.push(t);
+        foundA = false;
+        for ai in 0..size(&(*x).args) {
+            if !foundA && ai < size(&(*x).args) {
+                a = get(&(*x).args, ai);
+                if !isNonTypeKind(kindOf(st, a)) && tyHasInteriorMutFastIn(st, a, seenTy, seenDecl) { foundA = true; };
+            };
+        };
+        if size(seenTy) > 0 { dPa = seenTy.pop(); };
+        return foundA;
+    };
+    if k = TyKind::Variant {
+        cIdx = st.ctors.lookupIndex(&(*x).name);
+        if cIdx < 0 { return false; };
+        cRef = st.ctors.valueRefAt(cIdx);
+        if typeIsSharedMutableElab(st, &(*cRef).owner) { return true; };
+        tagV = cIdx +| 1000000;
+        if hasIntIn(seenDecl, tagV) { return false; };
+        seenTy.push(t);
+        seenDecl.push(tagV);
+        foundV = false;
+        for fi in 0..size(&(*cRef).types) {
+            if !foundV && fi < size(&(*cRef).types) && tyHasInteriorMutFastIn(st, get(&(*cRef).types, fi), seenTy, seenDecl) {
+                foundV = true;
+            };
+        };
+        if size(seenDecl) > 0 { dDv = seenDecl.pop(); };
+        if size(seenTy) > 0 { dTv = seenTy.pop(); };
+        return foundV;
+    };
+    if k = TyKind::Named {
+        if typeIsSharedMutableElab(st, &(*x).name) { return true; };
+        seenTy.push(t);
+        foundN = false;
+        for ai in 0..size(&(*x).args) {
+            if !foundN && ai < size(&(*x).args) {
+                a = get(&(*x).args, ai);
+                if !isNonTypeKind(kindOf(st, a)) && tyHasInteriorMutFastIn(st, a, seenTy, seenDecl) { foundN = true; };
+            };
+        };
+        if !foundN {
+            gIdx = st.generics.lookupIndex(&(*x).name);
+            if gIdx >= 0 {
+                tagG = 0 -| (gIdx +| 1);
+                if !hasIntIn(seenDecl, tagG) {
+                    seenDecl.push(tagG);
+                    gRef = st.generics.valueRefAt(gIdx);
+                    if (*gRef).isEnum {
+                        for vi in 0..size(&(*gRef).variantFieldTypes) {
+                            if !foundN && vi < size(&(*gRef).variantFieldTypes) {
+                                vfs = &get((*gRef).variantFieldTypes, vi);
+                                for fi in 0..size(vfs) {
+                                    if !foundN && fi < size(vfs) && tyHasInteriorMutFastIn(st, get(*vfs, fi), seenTy, seenDecl) {
+                                        foundN = true;
+                                    };
+                                };
+                            };
+                        };
+                    } else {
+                        for fi in 0..size(&(*gRef).types) {
+                            if !foundN && fi < size(&(*gRef).types) && tyHasInteriorMutFastIn(st, get(&(*gRef).types, fi), seenTy, seenDecl) {
+                                foundN = true;
+                            };
+                        };
+                    };
+                    if size(seenDecl) > 0 { dDg = seenDecl.pop(); };
+                };
+            } else {
+                tIdx = st.types.lookupIndex(&(*x).name);
+                if tIdx >= 0 && !hasIntIn(seenDecl, tIdx) {
+                    seenDecl.push(tIdx);
+                    csRef = st.types.valueRefAt(tIdx);
+                    for ci in 0..size(csRef) {
+                        if !foundN && ci < size(csRef) {
+                            cIdx = st.ctors.lookupIndex(&get(*csRef, ci));
+                            if cIdx >= 0 {
+                                cRef = st.ctors.valueRefAt(cIdx);
+                                for fi in 0..size(&(*cRef).types) {
+                                    if !foundN && fi < size(&(*cRef).types) && tyHasInteriorMutFastIn(st, get(&(*cRef).types, fi), seenTy, seenDecl) {
+                                        foundN = true;
+                                    };
+                                };
+                            };
+                        };
+                    };
+                    if size(seenDecl) > 0 { dDt = seenDecl.pop(); };
+                };
+            };
+        };
+        if size(seenTy) > 0 { dTn = seenTy.pop(); };
+        return foundN;
+    };
+    return false;
+};
+
+// Region erasure across `&T` is sound only when neither pointee type has interior mutability;
+// otherwise a local-region value can be swapped out of a `RefCell`/`Cell` as `System` and UAF.
+@noinline
+fn canIgnoreRegionsRef(st: St, p0: Int, a0: Int) -> St ~ {
+    if st.ignoreRegions { st.ok = true; return st; };
+    pr = resolve(&st, p0);
+    ar = resolve(&st, a0);
+    if pr = ar { st.ok = false; return st; };
+    let seenP: List<Int> = [];
+    let seenA: List<Int> = [];
+    if !hasAnyRegionDiffIn(&st, pr, ar, &mut seenP, &mut seenA) {
+        st.ok = false;
+        return st;
+    };
+    let seenTy: List<Int> = [];
+    let seenDecl: List<Int> = [];
+    if tyHasInteriorMutFastIn(&st, ar, &mut seenTy, &mut seenDecl) {
+        st.ok = false;
+        return st;
+    };
+    let seenTy2: List<Int> = [];
+    let seenDecl2: List<Int> = [];
+    if tyHasInteriorMutFastIn(&st, pr, &mut seenTy2, &mut seenDecl2) {
+        st.ok = false;
+        return st;
+    };
+    st.ok = true;
+    return st;
+};
 
 // Variables: the scopes innermost first, then the functions every body sees, then the standard library (lookupVar)
 fn scopeLookup(st: &St, name: &String) -> Int ~ {
@@ -285,7 +558,22 @@ fn pushScope(st: St) -> St ~ {
     dPs = pushScopeIn(&mut st);
     return st;
 };
-fn withMark(scopes: Scopes) -> Scopes {
+fn withMark(scopes: Scopes) -> Scopes
+    [{}]
+    [{
+        affirm size(return.names) = size(scopes.names);
+        affirm size(return.types) = size(scopes.types);
+        affirm size(return.defines) = size(scopes.defines);
+        affirm size(return.marks) = size(scopes.marks) + 1;
+        affirm get(return.marks, size(scopes.marks)) = size(scopes.names);
+        affirm forall j where j >= 0, j
+            < size(scopes.names): get(return.names, j) === get(scopes.names, j);
+        affirm forall j where j >= 0, j < size(scopes.types): get(return.types, j)
+            = get(scopes.types, j);
+        affirm forall j where j >= 0, j < size(scopes.defines): get(return.defines, j)
+            = get(scopes.defines, j);
+    }]
+{
     mark = size(scopes.names);
     scopes.marks.push(mark);
     return scopes;
@@ -300,15 +588,133 @@ fn popScope(st: St) -> St ~ {
     return st;
 };
 
+ghost fn lemmaPopPrefixInt(orig: &List<Int>, cur: &List<Int>, after: &List<Int>, lo: Int) -> Int
+    [{
+        affirm lo >= 0;
+        affirm lo <= size(after);
+        affirm size(after) + 1 = size(cur);
+        affirm size(cur) <= size(orig);
+        affirm forall j where j >= 0, j < size(cur): get(cur, j) = get(orig, j);
+        affirm forall j where j >= 0, j < size(after): get(after, j) = get(cur, j);
+    }]
+    [{ affirm forall j where j >= lo, j < size(after): get(after, j) = get(orig, j); }]
+    shrinks size(after) - lo
+{
+    if lo >= size(after) { return 0; };
+    affirm get(after, lo) = get(cur, lo);
+    affirm get(cur, lo) = get(orig, lo);
+    return lemmaPopPrefixInt(orig, cur, after, lo + 1);
+};
+
+fn minInt2(a: Int, b: Int) -> Int
+    [{}]
+    [{
+        affirm return <= a;
+        affirm return <= b;
+        affirm a <= b => return = a;
+        affirm b <= a => return = b;
+    }]
+{
+    if a <= b { return a; };
+    return b;
+};
+
+fn maxInt2(a: Int, b: Int) -> Int
+    [{}]
+    [{
+        affirm return >= a;
+        affirm return >= b;
+        affirm a >= b => return = a;
+        affirm b >= a => return = b;
+    }]
+{
+    if a >= b { return a; };
+    return b;
+};
+
 // Popped down to the mark rather than rebuilt, so a pop costs only the bindings it drops
-fn withoutInnermost(scopes: Scopes) -> Scopes {
+fn withoutInnermost(scopes: Scopes) -> Scopes
+    [{}]
+    [{
+        affirm size(scopes.marks) = 0 => return === scopes;
+        affirm size(scopes.marks) > 0
+            => last(scopes.marks) >= 0
+            => last(scopes.marks) <= size(scopes.names)
+            => last(scopes.marks) <= size(scopes.types)
+            => last(scopes.marks) <= size(scopes.defines)
+            => size(return.marks) = size(scopes.marks) - 1;
+        affirm size(scopes.marks) > 0
+            => last(scopes.marks) >= 0
+            => last(scopes.marks) <= size(scopes.names)
+            => last(scopes.marks) <= size(scopes.types)
+            => last(scopes.marks) <= size(scopes.defines)
+            => size(return.names) = last(scopes.marks);
+        affirm size(scopes.marks) > 0
+            => last(scopes.marks) >= 0
+            => last(scopes.marks) <= size(scopes.names)
+            => last(scopes.marks) <= size(scopes.types)
+            => last(scopes.marks) <= size(scopes.defines)
+            => size(return.types) = last(scopes.marks);
+        affirm size(scopes.marks) > 0
+            => last(scopes.marks) >= 0
+            => last(scopes.marks) <= size(scopes.names)
+            => last(scopes.marks) <= size(scopes.types)
+            => last(scopes.marks) <= size(scopes.defines)
+            => size(return.defines) = last(scopes.marks);
+        affirm forall j where size(scopes.marks) > 0, last(scopes.marks) >= 0, last(scopes.marks)
+            <= size(scopes.names), last(scopes.marks) <= size(scopes.types), j >= 0, j
+            < last(scopes.marks): get(return.types, j) = get(scopes.types, j);
+    }]
+{
     if size(scopes.marks) = 0 { return scopes; };
-    keep = last(scopes.marks);
-    if size(scopes.names) < keep { keep = size(scopes.names); };
-    if size(scopes.types) < keep { keep = size(scopes.types); };
-    while size(scopes.names) > keep && size(scopes.names) > 0 shrinks size(scopes.names) { scopes.names.pop(); };
-    while size(scopes.types) > keep && size(scopes.types) > 0 shrinks size(scopes.types) { scopes.types.pop(); };
-    while size(scopes.defines) > keep && size(scopes.defines) > 0 shrinks size(scopes.defines) { scopes.defines.pop(); };
+    mark = last(scopes.marks);
+    keep1 = minInt2(mark, size(scopes.names));
+    keep2 = minInt2(keep1, size(scopes.types));
+    keep = maxInt2(0, keep2);
+    define origTypes = scopes.types;
+    define origDefines = scopes.defines;
+    define origMarks = scopes.marks;
+    while size(scopes.names) > keep
+        [{
+            affirm keep >= 0;
+            affirm size(scopes.names) >= keep;
+            affirm scopes.types === origTypes;
+            affirm scopes.defines === origDefines;
+            affirm scopes.marks === origMarks;
+        }]
+        shrinks size(scopes.names)
+    { scopes.names.pop(); };
+    define afterNames = scopes.names;
+    while size(scopes.types) > keep
+        [{
+            affirm keep >= 0;
+            affirm size(scopes.types) >= keep;
+            affirm size(scopes.types) <= size(origTypes);
+            affirm scopes.names === afterNames;
+            affirm scopes.defines === origDefines;
+            affirm scopes.marks === origMarks;
+            affirm forall j where j >= 0, j < size(scopes.types): get(scopes.types, j)
+                = get(origTypes, j);
+        }]
+        shrinks size(scopes.types)
+    {
+        define curTypes = scopes.types;
+        scopes.types.pop();
+        affirm forall j where j >= 0, j < size(scopes.types): get(scopes.types, j) = get(origTypes, j) by {
+            lemmaPopPrefixInt(&origTypes, &curTypes, &scopes.types, 0);
+        };
+    };
+    define afterTypes = scopes.types;
+    while size(scopes.defines) > keep
+        [{
+            affirm keep >= 0;
+            affirm keep <= size(origDefines) => size(scopes.defines) >= keep;
+            affirm scopes.names === afterNames;
+            affirm scopes.types === afterTypes;
+            affirm scopes.marks === origMarks;
+        }]
+        shrinks size(scopes.defines)
+    { scopes.defines.pop(); };
     if size(scopes.marks) > 0 { scopes.marks.pop(); };
     return scopes;
 };
@@ -604,10 +1010,27 @@ fn checkCall(st: St, name: &String, ft: Int, ats: &List<Int>) -> St ~ {
     };
     return typeError(st, cat3S(name, " is not a function, it is ", render(st, f)));
 };
-fn argsOfFn(x: &Ty) -> List<Int> ~ {
+fn argsOfFn(x: &Ty) -> List<Int>
+    [{}]
+    [{
+        affirm size(x.args) = 0 => size(return) = 0;
+        affirm size(x.args) > 0 => size(return) = size(x.args) - 1;
+        affirm forall j where j >= 0, j < size(return): get(return, j) = get(x.args, j);
+    }]
+{
     out = [];
     i = 0;
-    while i < size(x.args) - 1 [{ affirm i >= 0; }] shrinks size(x.args) - i {
+    n = size(x.args);
+    while i < n - 1
+        [{
+            affirm i >= 0;
+            affirm n = size(x.args);
+            affirm size(out) = i;
+            affirm n > 0 => i <= n - 1;
+            affirm forall j where j >= 0, j < i: get(out, j) = get(x.args, j);
+        }]
+        shrinks n - i
+    {
         out.push(get(x.args, i));
         i = i + 1;
     };
@@ -707,7 +1130,9 @@ fn checkArgumentCollect(st: St, name: &String, i: Int, pt: Int, at: Int, outCs: 
         prev = st.ignoreRegions;
         p0 = argAt(st, ptz, 0);
         a0 = argAt(st, atz, 0);
-        st.ignoreRegions = true;
+        st = canIgnoreRegionsRef(st, p0, a0);
+        if st.status != 0 { return st; };
+        if st.ok { st.ignoreRegions = true; };
         st = expect(st, argContext(name, i), p0, a0);
         st.ignoreRegions = prev;
         if st.status != 0 { return st; };
@@ -736,7 +1161,9 @@ fn checkArgumentCollect(st: St, name: &String, i: Int, pt: Int, at: Int, outCs: 
     if pk = TyKind::Ref {
         prev = st.ignoreRegions;
         pu = unrefOf(st, ptz);
-        st.ignoreRegions = true;
+        st = canIgnoreRegionsRef(st, pu, atz);
+        if st.status != 0 { return st; };
+        if st.ok { st.ignoreRegions = true; };
         st = expect(st, argContext(name, i), pu, atz);
         st.ignoreRegions = prev;
         if st.status != 0 { return st; };
@@ -902,11 +1329,39 @@ fn statementTypeCount(st: &St, s: Int) -> Int ~ {
     };
     return 0;
 };
-fn typeSlice(types: &List<Int>, start: Int, count: Int) -> List<Int> ~ {
+fn typeSlice(types: &List<Int>, start: Int, count: Int) -> List<Int>
+    [{}]
+    [{
+        affirm start < 0 => size(return) = 0;
+        affirm start > size(types) => size(return) = 0;
+        affirm count <= 0 => size(return) = 0;
+        affirm start >= 0 => start <= size(types) => count >= 0 => size(return) <= count;
+        affirm start >= 0
+            => start <= size(types)
+            => count >= 0
+            => size(return) <= size(types) - start;
+    }]
+{
     out = [];
-    if start < 0 || start > size(types) { return out; };
+    n = size(types);
+    if start < 0 { return out; };
+    if start > n { return out; };
+    if count <= 0 { return out; };
+    avail = n - start;
+    lim = minInt2(count, avail);
     i = 0;
-    while i < count && i < size(types) - start [{ affirm i >= 0; }] ~ {
+    while i < lim
+        [{
+            affirm i >= 0;
+            affirm i <= lim;
+            affirm lim >= 0;
+            affirm lim <= count;
+            affirm lim <= n - start;
+            affirm n = size(types);
+            affirm size(out) = i;
+        }]
+        shrinks lim - i
+    {
         out.push(get(types, start + i));
         i = i + 1;
     };
@@ -1027,66 +1482,102 @@ fn boxedThunkFits(st: &St, thunk: &String, capture: Int, wanted: Int, mode: Int)
     };
     return true;
 };
-fn mentionsLifetimeParam(st: &St, t: Int, ltName: &String, depth: Int) -> Bool ~ {
-    if depth > 16 || t < 0 { return true; };
-    x = tyAt(st, resolve(st, t));
+@noinline
+fn mentionsLifetimeParamIn(st: &St, t: Int, ltName: &String, seen: &mut List<Int>) -> Bool writes(seen) ~ {
+    if t < 0 { return true; };
+    r = resolve(st, t);
+    if hasIntIn(seen, r) { return true; };
+    x = tyAt(st, r);
     if x.kind = TyKind::LifetimeParam { return x.name = *ltName; };
+    if size(&x.args) = 0 { return false; };
+    seen.push(r);
+    found = false;
     for a in &x.args {
-        if mentionsLifetimeParam(st, a, ltName, depth +| 1) { return true; };
+        if !found && mentionsLifetimeParamIn(st, a, ltName, seen) { found = true; };
     };
-    return false;
+    if size(seen) > 0 { dPop = seen.pop(); };
+    return found;
+};
+fn mentionsLifetimeParam(st: &St, t: Int, ltName: &String) -> Bool ~ {
+    let seen: List<Int> = [];
+    return mentionsLifetimeParamIn(st, t, ltName, &mut seen);
 };
 
 // A type is structurally covariant in lifetime parameter `ltName` only when every occurrence of `ltName`
 // sits in read-only shared-reference or verified-covariant view positions (never under &mut, fn, closures,
 // or mutable/invariant containers such as List, Array, Box, or non-leading generic arguments).
-fn tyCovariantInLt(st: &St, t: Int, ltName: &String, depth: Int) -> Bool ~ {
-    if depth > 16 || t < 0 { return false; };
-    if !mentionsLifetimeParam(st, t, ltName, 0) { return true; };
-    x = tyAt(st, resolve(st, t));
+@noinline
+fn tyCovariantInLtIn(st: &St, t: Int, ltName: &String, seenTy: &mut List<Int>, seenNamed: &mut List<String>) -> Bool writes(seenTy, seenNamed) ~ {
+    if t < 0 { return false; };
+    if !mentionsLifetimeParam(st, t, ltName) { return true; };
+    r = resolve(st, t);
+    if hasIntIn(seenTy, r) { return false; };
+    x = tyAt(st, r);
     if x.kind = TyKind::Ref {
         if size(&x.args) = 0 { return false; };
-        return tyCovariantInLt(st, nth(&x.args, 0), ltName, depth +| 1);
+        seenTy.push(r);
+        okR = tyCovariantInLtIn(st, nth(&x.args, 0), ltName, seenTy, seenNamed);
+        if size(seenTy) > 0 { dPop = seenTy.pop(); };
+        return okR;
     };
     if x.kind = TyKind::Tuple {
+        seenTy.push(r);
+        okT = true;
         for a in &x.args {
-            if !tyCovariantInLt(st, a, ltName, depth +| 1) { return false; };
+            if okT && !tyCovariantInLtIn(st, a, ltName, seenTy, seenNamed) { okT = false; };
         };
-        return true;
+        if size(seenTy) > 0 { dPop = seenTy.pop(); };
+        return okT;
     };
     if x.kind = TyKind::Named {
         if size(&x.args) = 0 { return true; };
+        seenTy.push(r);
+        okN = true;
         for i in 0..size(&x.args) {
-            ai = get(&x.args, i);
-            if mentionsLifetimeParam(st, ai, ltName, 0) {
-                if !isLifetime(st, ai) { return false; };
-                if !namedCovariantInLifetimeIdx(st, &x.name, i, depth +| 1) { return false; };
+            if okN {
+                ai = get(&x.args, i);
+                if mentionsLifetimeParam(st, ai, ltName) {
+                    if !isLifetime(st, ai) { okN = false; }
+                    else if !namedCovariantInLifetimeIdxIn(st, &x.name, i, seenTy, seenNamed) { okN = false; };
+                };
             };
         };
-        return true;
+        if size(seenTy) > 0 { dPop = seenTy.pop(); };
+        return okN;
     };
     return false;
 };
-fn namedCovariantInLifetimeIdx(st: &St, baseName: &String, ltIdx: Int, depth: Int) -> Bool ~ {
-    if depth > 16 || ltIdx < 0 { return false; };
+@noinline
+fn namedCovariantInLifetimeIdxIn(st: &St, baseName: &String, ltIdx: Int, seenTy: &mut List<Int>, seenNamed: &mut List<String>) -> Bool writes(seenTy, seenNamed) ~ {
+    if ltIdx < 0 { return false; };
     gIdx = st.generics.lookupIndex(baseName);
     if gIdx < 0 { return false; };
     g = st.generics.valueRefAt(gIdx);
     if ltIdx >= size(&(*g).params) { return false; };
     ltName = clone(get(&(*g).params, ltIdx));
     if !isLifetimeParamName(&ltName) { return false; };
+    key = cat3S(*baseName, "#", intText(ltIdx));
+    if hasStrIn(seenNamed, &key) { return false; };
+    seenNamed.push(key);
+    ok = true;
     if (*g).isEnum {
         for vfts in &(*g).variantFieldTypes {
             for ft in vfts {
-                if !tyCovariantInLt(st, ft, &ltName, depth +| 1) { return false; };
+                if ok && !tyCovariantInLtIn(st, ft, &ltName, seenTy, seenNamed) { ok = false; };
             };
         };
-        return true;
+    } else {
+        for ft in &(*g).types {
+            if ok && !tyCovariantInLtIn(st, ft, &ltName, seenTy, seenNamed) { ok = false; };
+        };
     };
-    for ft in &(*g).types {
-        if !tyCovariantInLt(st, ft, &ltName, depth +| 1) { return false; };
-    };
-    return true;
+    if size(seenNamed) > 0 { dPop = seenNamed.pop(); };
+    return ok;
+};
+fn namedCovariantInLifetimeIdx(st: &St, baseName: &String, ltIdx: Int) -> Bool ~ {
+    let seenTy: List<Int> = [];
+    let seenNamed: List<String> = [];
+    return namedCovariantInLifetimeIdxIn(st, baseName, ltIdx, &mut seenTy, &mut seenNamed);
 };
 fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
     ex = exprOf(st, arg.node);
@@ -1430,11 +1921,16 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
         aLt = refLifetimeOf(&st, a);
         sameLt10 = (wLt < 0 && aLt < 0) || (wLt >= 0 && aLt >= 0 && sameTy(&st, wLt, aLt));
         if !sameLt10 && lifetimeOutlives(&st, aLt, wLt) {
+            wInner = nth(&wx.args, 0);
+            aInner = nth(&ax.args, 0);
+            st = canIgnoreRegionsRef(st, wInner, aInner);
+            if st.status != 0 { return st; };
+            canIgn = st.ok;
             savedNext = st.next;
             st = beginTry(st);
             prev = st.ignoreRegions;
-            st.ignoreRegions = true;
-            st = unify(st, nth(&wx.args, 0), nth(&ax.args, 0));
+            if canIgn { st.ignoreRegions = true; };
+            st = unify(st, wInner, aInner);
             st.ignoreRegions = prev;
             if st.ok { st = endTry(st); res = withResultType(&st, &arg, w); st.te = res; return st; };
             st = undoTry(st, savedNext);
@@ -1462,7 +1958,7 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
             aa = resolve(&st, get(&ax.args, ci0));
             if isLifetime(&st, wa) && isLifetime(&st, aa) && !sameTy(&st, wa, aa) && kindOf(&st, wa) != TyKind::LifetimeVar && kindOf(&st, aa) != TyKind::LifetimeVar {
                 hasLtDiff = true;
-                if !namedCovariantInLifetimeIdx(&st, &wx.name, ci0, 0) || !lifetimeOutlives(&st, aa, wa) {
+                if !namedCovariantInLifetimeIdx(&st, &wx.name, ci0) || !lifetimeOutlives(&st, aa, wa) {
                     canShortenAll = false;
                 };
             };
@@ -1493,21 +1989,56 @@ fn coerceCore(st: St, wanted: Int, arg: TE) -> St ~ {
     st.te = arg;
     return st;
 };
-fn teHead(te: &TE) -> Int ~ {
+fn teHead(te: &TE) -> Int
+    [{}]
+    [{
+        affirm size(te.types) = 0 => return = 0 - 1;
+        affirm size(te.types) > 0 => return = get(te.types, 0);
+    }]
+{
     return head(&te.types);
 };
-fn head(xs: &List<Int>) -> Int ~ {
+fn head(xs: &List<Int>) -> Int
+    [{}]
+    [{ affirm size(xs) = 0 => return = 0 - 1; affirm size(xs) > 0 => return = get(xs, 0); }]
+{
     if size(xs) = 0 { return 0 - 1; };
-    return nth(xs, 0);
+    return get(xs, 0);
 };
-fn prepend(t: Int, xs: &List<Int>) -> List<Int> ~ {
+fn prepend(t: Int, xs: &List<Int>) -> List<Int>
+    [{}]
+    [{ affirm size(return) = size(xs) + 1; affirm get(return, 0) = t; }]
+{
     out = [t];
-    for x in xs { out.push(x); };
+    i = 0;
+    n = size(xs);
+    while i < n
+        [{
+            affirm i >= 0;
+            affirm i <= n;
+            affirm n = size(xs);
+            affirm size(out) = i + 1;
+            affirm get(out, 0) = t;
+        }]
+        shrinks n - i
+    {
+        out.push(get(xs, i));
+        i = i + 1;
+    };
     return out;
 };
 
 // The typed expression with another type at its head (TExpr with another type)
-fn withType(te: &TE, t: Int) -> TE ~ {
+fn withType(te: &TE, t: Int) -> TE
+    [{}]
+    [{
+        affirm return.node = te.node;
+        affirm size(return.types) >= 1;
+        affirm get(return.types, 0) = t;
+        affirm size(te.types) = 0 => size(return.types) = 1;
+        affirm size(te.types) > 0 => size(return.types) = size(te.types);
+    }]
+{
     types = clone(te.types);
     if size(types) = 0 { return TE { node: te.node, types: [t] }; };
     p4t2 = types; p4t2.set(0, t);

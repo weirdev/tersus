@@ -34,9 +34,12 @@ import elaborate::calls {
     argsOfFn,
     bodyFunction,
     builtinHead,
+    canIgnoreRegionsRef,
     checkCall,
     coerce,
     emitIntValue,
+    hasIntIn,
+    hasStrIn,
     head,
     instantiateGenerics,
     intLiteral,
@@ -461,20 +464,26 @@ fn isExpectedTraitMethod(st: &St, e: Int) -> Bool ~ {
     };
     return false;
 };
-// `truncated`: the type nests past the depth both this scan and collectLifetimesInTy stop at, so the parameters and
-// lifetimes found may be short of the ones in it.
+// `truncated`: a cyclic type-arena edge was encountered, so the parameters and lifetimes found may be incomplete.
 struct TyParamScan {
     pub params: List<String>,
+    pub lifetimes: List<String>,
     pub hasProj: Bool,
     pub truncated: Bool
 };
 impl Clone for TyParamScan { };
 
-fn collectTyParamsAndProjInTy(st: &St, t: Int, acc0: TyParamScan, depth: Int) -> TyParamScan ~ {
+@noinline
+fn collectTyParamsAndProjInTyIn(st: &St, t: Int, acc0: TyParamScan, seen: &mut List<Int>) -> TyParamScan writes(seen) ~ {
     acc = acc0;
-    if depth > 16 { acc.truncated = true; return acc; };
+    if t < 0 { return acc; };
     r = resolve(st, t);
+    if hasIntIn(seen, r) { acc.truncated = true; return acc; };
     x = tyAt(st, r);
+    if x.kind = TyKind::LifetimeParam && size(&x.name.bytes) > 0 {
+        if indexIn(&acc.lifetimes, &x.name) < 0 { acc.lifetimes.push(clone(x.name)); };
+        return acc;
+    };
     if x.kind = TyKind::Proj {
         acc.hasProj = true;
         return acc;
@@ -487,13 +496,20 @@ fn collectTyParamsAndProjInTy(st: &St, t: Int, acc0: TyParamScan, depth: Int) ->
         if indexIn(&acc.params, &x.name) < 0 { acc.params.push(clone(x.name)); };
         return acc;
     };
-    if depth = 16 && size(&x.args) > 0 { acc.truncated = true; return acc; };
+    if size(&x.args) = 0 { return acc; };
+    seen.push(r);
     for a in &x.args {
-        if !isNonTypeKind(kindOf(st, a)) {
-            acc = collectTyParamsAndProjInTy(st, a, acc, depth +| 1);
+        ak = kindOf(st, a);
+        if ak = TyKind::LifetimeParam || !isNonTypeKind(ak) {
+            acc = collectTyParamsAndProjInTyIn(st, a, acc, seen);
         };
     };
+    if size(seen) > 0 { dPop = seen.pop(); };
     return acc;
+};
+fn collectTyParamsAndProjInTy(st: &St, t: Int) -> TyParamScan ~ {
+    let seen: List<Int> = [];
+    return collectTyParamsAndProjInTyIn(st, t, TyParamScan { params: [], lifetimes: [], hasProj: false, truncated: false }, &mut seen);
 };
 
 fn wrapCallWithLtPreconditions(
@@ -602,8 +618,8 @@ fn wrapCallWithLtPreconditions(
                         dVsT2 = emitIn(&mut st, AstNode::Statement { value: AstStatement::ValidationStatement { v: vIdT2 } });
                         valStmts.push(st.nid);
                     } else {
-                        carriedLts = collectLifetimesInTy(&st, actTy, [], 0);
-                        tpScan = collectTyParamsAndProjInTy(&st, actTy, TyParamScan { params: [], hasProj: false, truncated: false }, 0);
+                        tpScan = collectTyParamsAndProjInTy(&st, actTy);
+                        carriedLts = tpScan.lifetimes;
                         if tpScan.truncated {
                             return typeError(st, catStrings(catStrS("call to ", clone(*calleeName)), catStrS(" requires a type that nests too deeply to check its lifetimes: ", render(&st, actTy))));
                         };
@@ -1207,7 +1223,9 @@ fn coerceArguments(st: St, ft: Int, inferred: &List<TE>) -> St ~ {
             prevIr = st.ignoreRegions;
             p0r = argAt(st, ptz, 0);
             a0r = argAt(st, atz, 0);
-            st.ignoreRegions = true;
+            st = canIgnoreRegionsRef(st, p0r, a0r);
+            if st.status != 0 { return st; };
+            if st.ok { st.ignoreRegions = true; };
             st = expectStr(st, "reference argument", p0r, a0r);
             st.ignoreRegions = prevIr;
             if st.status != 0 { return st; };
@@ -1225,6 +1243,7 @@ fn coerceArguments(st: St, ft: Int, inferred: &List<TE>) -> St ~ {
                 errMsgC11 = catStrings(catStrS("reference argument: expected ", render(&st, ptz)), catStrS(", got ", render(&st, atz)));
                 caLtCs.push(OuterLtConstraint { pLt: pLtC11, aLt: aLtC11, mutToStatic: false, msg: errMsgC11 });
                 st = checkCallWrites(st, arg.node);
+                if st.status != 0 { return st; };
                 arg = withResultType(st, &arg, ptz);
             } else {
                 if pk = TyKind::MutRef && ak = TyKind::Ref {
@@ -1238,6 +1257,7 @@ fn coerceArguments(st: St, ft: Int, inferred: &List<TE>) -> St ~ {
                         return failStr(st, "Type error: an update reference (&mut T) is not lent silently: write &mut and the place, as in &mut x");
                     };
                     st = checkCallWrites(st, arg.node);
+                    if st.status != 0 { return st; };
                     tLtM = refLifetimeOf(&st, ptz);
                     pLtM = 0 - 1;
                     pLtMIdx = st.paramLifetimes.lookupIndex(&argName);
@@ -1349,6 +1369,66 @@ fn arrayCall(st: St, op: AstPrim, name: &String, boxed: Bool, sz: Int, ats: &Lis
     return checkCall(st, name, st.ty, ats);
 };
 
+@noinline
+fn holdsUninitIn(st: &St, t0: Int, seenTy: &mut List<Int>, seenNames: &mut List<String>) -> Bool writes(seenTy, seenNames) ~ {
+    if t0 < 0 { return false; };
+    r = resolve(st, t0);
+    if hasIntIn(seenTy, r) { return false; };
+    x = tyAt(st, r);
+    if x.kind = TyKind::Uninit { return true; };
+    if x.kind = TyKind::Int || x.kind = TyKind::Byte || x.kind = TyKind::Bool || x.kind = TyKind::Word
+        || x.kind = TyKind::Float || x.kind = TyKind::Addr || x.kind = TyKind::Fn || x.kind = TyKind::Closure
+        || x.kind = TyKind::Param || isNonTypeKind(x.kind) {
+        return false;
+    };
+    seenTy.push(r);
+    found = false;
+    for a in &x.args {
+        if !found && !isNonTypeKind(kindOf(st, a)) && holdsUninitIn(st, a, seenTy, seenNames) { found = true; };
+    };
+    if !found && x.kind = TyKind::Variant {
+        if !hasStrIn(seenNames, &x.name) {
+            seenNames.push(clone(x.name));
+            cr = ctorInfoRef(st, &x.name);
+            if cr is Option::Some {
+                for ft in &(*(cr as Option::Some).value).types {
+                    if !found && holdsUninitIn(st, ft, seenTy, seenNames) { found = true; };
+                };
+            };
+            if size(seenNames) > 0 { dPopN = seenNames.pop(); };
+        };
+    } else if !found && x.kind = TyKind::Named {
+        inst = instanceName(st, r);
+        if !hasStrIn(seenNames, &inst) {
+            seenNames.push(clone(inst));
+            tIdx = st.types.lookupIndex(&inst);
+            if tIdx < 0 { tIdx = st.types.lookupIndex(&x.name); };
+            if tIdx >= 0 {
+                cs = st.types.valueRefAt(tIdx);
+                for ci in 0..size(cs) {
+                    if !found && ci < size(cs) {
+                        cIdx = st.ctors.lookupIndex(&get(*cs, ci));
+                        if cIdx >= 0 {
+                            for ft in &(*st.ctors.valueRefAt(cIdx)).types {
+                                if !found && holdsUninitIn(st, ft, seenTy, seenNames) { found = true; };
+                            };
+                        };
+                    };
+                };
+            };
+            if size(seenNames) > 0 { dPopN = seenNames.pop(); };
+        };
+    };
+    if size(seenTy) > 0 { dPopT = seenTy.pop(); };
+    return found;
+};
+@noinline
+fn holdsUninit(st: &St, t0: Int) -> Bool ~ {
+    let seenTy: List<Int> = [];
+    let seenNames: List<String> = [];
+    return holdsUninitIn(st, t0, &mut seenTy, &mut seenNames);
+};
+
 // Equality is structural, which functions do not have (comparing): only the first argument of = and != is looked at
 fn comparing(st: St, funct: Int, ats: &List<Int>) -> St ~ {
     if st.status != 0 { return st; };
@@ -1359,8 +1439,8 @@ fn comparing(st: St, funct: Int, ats: &List<Int>) -> St ~ {
     mzD5544x1 = zonk(&mut st, nth(ats, 0));
     t = st.ty;
     k = kindOf(st, t);
-    if k = TyKind::Fn { return failStr(st, "Type error: functions cannot be compared"); };
-    if k = TyKind::Uninit { return failStr(st, "Type error: an Uninit cannot be compared, since it may hold nothing: what it holds is compared, as in Uninit::get(a) === Uninit::get(b)"); };
+    if k = TyKind::Fn || hasFunction(&st, t) { return failStr(st, "Type error: functions cannot be compared"); };
+    if k = TyKind::Uninit || holdsUninit(&st, t) { return failStr(st, "Type error: an Uninit cannot be compared, since it may hold nothing: what it holds is compared, as in Uninit::get(a) === Uninit::get(b)"); };
     st = holdsGhost(st, t);
     if st.ok {
         return typeError(st, catSStr(render(st, t), " holds a permission, which cannot be compared: what a permission says is compared, as in at(a, 0) === at(b, 0)"));
@@ -1420,41 +1500,119 @@ fn constantInt(st: &St, e: Int) -> Folded ~ {
 
 // One step of the arithmetic of a size, which has to stay in the Int range and not divide by zero, as when the
 // program runs (constantArithmetic)
-fn constantArithmetic(op: AstPrim, a: Int, c: Int) -> Folded ~ {
+fn constantArithmetic(op: AstPrim, a: Int, c: Int) -> Folded
+    [{}]
+    [{
+        affirm return.status >= 0;
+        affirm return.status <= 2;
+        affirm return.status != 1;
+        affirm op is AstPrim::Div => c = 0 => return.status = 2;
+        affirm op is AstPrim::Mod => c = 0 => return.status = 2;
+        affirm op is AstPrim::Div => c = 0 - 1 => a = -9223372036854775808 => return.status = 2;
+    }] ~
+{
     if op is AstPrim::Plus { return foldedPlus(a, c); };
     if op is AstPrim::Minus { return foldedMinus(a, c); };
     if op is AstPrim::Times { return foldedTimes(a, c); };
     if op is AstPrim::Div { return foldedDiv(a, c); };
     return foldedMod(a, c);
 };
-fn sizeOverflow() -> Folded ~ { return Folded { value: 0, status: 2, msg: String::fromStr("Type error: integer overflow in the size of an array (an Int is 64 bits)") }; };
+fn sizeOverflow() -> Folded
+    [{}]
+    [{ affirm return.status = 2; affirm return.value = 0; }]
+{
+    return Folded { value: 0, status: 2, msg: String::fromStr("Type error: integer overflow in the size of an array (an Int is 64 bits)") };
+};
 
 // (the bounds of an Int are written out: the validator sees a constant, where maxInt() says nothing of its result)
-fn foldedPlus(a: Int, c: Int) -> Folded ~ {
-    if c > 0 && a > 9223372036854775807 -| c { return sizeOverflow(); };
-    if c < 0 && a < -9223372036854775808 -| c { return sizeOverflow(); };
-    return Folded { value: a +| c, status: 0, msg: String::new() };
+fn foldedPlus(a: Int, c: Int) -> Folded
+    [{}]
+    [{
+        affirm return.status >= 0;
+        affirm return.status <= 2;
+        affirm return.status != 1;
+        affirm c > 0 => a > 9223372036854775807 - c => return.status = 2;
+        affirm c < 0 => a < -9223372036854775808 - c => return.status = 2;
+        affirm return.status = 0 => c > 0 => a <= 9223372036854775807 - c;
+        affirm return.status = 0 => c < 0 => a >= -9223372036854775808 - c;
+        affirm return.status = 0 => return.value = a + c;
+    }]
+{
+    if c > 0 {
+        if a > 9223372036854775807 - c { return sizeOverflow(); };
+        return Folded { value: a + c, status: 0, msg: String::new() };
+    };
+    if c < 0 {
+        if a < -9223372036854775808 - c { return sizeOverflow(); };
+        return Folded { value: a + c, status: 0, msg: String::new() };
+    };
+    return Folded { value: a, status: 0, msg: String::new() };
 };
-fn foldedMinus(a: Int, c: Int) -> Folded ~ {
-    if c > 0 && a < -9223372036854775808 +| c { return sizeOverflow(); };
-    if c < 0 && a > 9223372036854775807 +| c { return sizeOverflow(); };
-    return Folded { value: a -| c, status: 0, msg: String::new() };
+fn foldedMinus(a: Int, c: Int) -> Folded
+    [{}]
+    [{
+        affirm return.status >= 0;
+        affirm return.status <= 2;
+        affirm return.status != 1;
+        affirm c > 0 => a < -9223372036854775808 + c => return.status = 2;
+        affirm c < 0 => a > 9223372036854775807 + c => return.status = 2;
+        affirm return.status = 0 => c > 0 => a >= -9223372036854775808 + c;
+        affirm return.status = 0 => c < 0 => a <= 9223372036854775807 + c;
+        affirm return.status = 0 => return.value = a - c;
+    }]
+{
+    if c > 0 {
+        if a < -9223372036854775808 + c { return sizeOverflow(); };
+        return Folded { value: a - c, status: 0, msg: String::new() };
+    };
+    if c < 0 {
+        if a > 9223372036854775807 + c { return sizeOverflow(); };
+        return Folded { value: a - c, status: 0, msg: String::new() };
+    };
+    return Folded { value: a, status: 0, msg: String::new() };
 };
-fn foldedTimes(a: Int, c: Int) -> Folded ~ {
+fn foldedTimes(a: Int, c: Int) -> Folded
+    [{}]
+    [{
+        affirm return.status >= 0;
+        affirm return.status <= 2;
+        affirm return.status != 1;
+    }] ~
+{
     if !productFits(a, c) { return sizeOverflow(); };
     return Folded { value: a *| c, status: 0, msg: String::new() };
 };
-fn foldedDiv(a: Int, c: Int) -> Folded ~ {
+fn foldedDiv(a: Int, c: Int) -> Folded
+    [{}]
+    [{
+        affirm return.status >= 0;
+        affirm return.status <= 2;
+        affirm return.status != 1;
+        affirm c = 0 => return.status = 2;
+        affirm c = 0 - 1 => a = -9223372036854775808 => return.status = 2;
+        affirm return.status = 0 => c != 0;
+        affirm return.status = 0 => c = 0 - 1 => a > -9223372036854775808;
+    }]
+{
     if c = 0 { return Folded { value: 0, status: 2, msg: String::fromStr("Type error: division by zero in the size of an array") }; };
-    if c = -1 {
+    if c = 0 - 1 {
         if a = -9223372036854775808 { return sizeOverflow(); };
         return Folded { value: 0 - a, status: 0, msg: String::new() };
     };
     return Folded { value: a / c, status: 0, msg: String::new() };
 };
-fn foldedMod(a: Int, c: Int) -> Folded ~ {
+fn foldedMod(a: Int, c: Int) -> Folded
+    [{}]
+    [{
+        affirm return.status >= 0;
+        affirm return.status <= 2;
+        affirm return.status != 1;
+        affirm c = 0 => return.status = 2;
+        affirm return.status = 0 => c != 0;
+    }]
+{
     if c = 0 { return Folded { value: 0, status: 2, msg: String::fromStr("Type error: modulo by zero in the size of an array") }; };
-    if c = -1 { return Folded { value: 0, status: 0, msg: String::new() }; };
+    if c = 0 - 1 { return Folded { value: 0, status: 0, msg: String::new() }; };
     return Folded { value: a % c, status: 0, msg: String::new() };
 };
 
@@ -1504,7 +1662,9 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
                 prevIg = st.ignoreRegions;
                 p0 = argAt(st, ptz, 0);
                 a0 = argAt(st, atz, 0);
-                st.ignoreRegions = true;
+                st = canIgnoreRegionsRef(st, p0, a0);
+                if st.status != 0 { return st; };
+                if st.ok { st.ignoreRegions = true; };
                 st = expectArg(st, &name, i + 1, p0, a0);
                 st.ignoreRegions = prevIg;
             } else {
@@ -1522,7 +1682,10 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
             aLtG11 = refLifetimeOf(&st, atz);
             errMsgG11 = cat3S(argContext(&name, i +| 1), ": expected ", catStrings(render(&st, ptz), catStrS(", got ", render(&st, atz))));
             genLtCs.push(OuterLtConstraint { pLt: pLtG11, aLt: aLtG11, mutToStatic: false, msg: errMsgG11 });
-            if pk = TyKind::MutRef { st = checkCallWrites(st, arg.node); };
+            if pk = TyKind::MutRef {
+                st = checkCallWrites(st, arg.node);
+                if st.status != 0 { return st; };
+            };
         } else {
             if pk = TyKind::MutRef && ak = TyKind::Ref {
                 return failStr(st, "Type error: a read reference (&T) cannot be given where an update reference (&mut T) is wanted: borrow the place for updating, as in &mut x");
@@ -1541,6 +1704,7 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
                 errMsgGM = cat3S(argContext(&name, i +| 1), ": expected ", catStrings(render(&st, ptz), catStrS(", got ", argName)));
                 genLtCs.push(OuterLtConstraint { pLt: tLtGM, aLt: pLtGM, mutToStatic: false, msg: errMsgGM });
                 st = checkCallWrites(st, arg.node);
+                if st.status != 0 { return st; };
                 child = clone(arg);
                 sourceNode = child.node;
                 bArgs = [child.node];
@@ -1552,7 +1716,9 @@ fn genericCall(st: St, name: String, names: &List<String>, types: &List<String>,
             } else if pk = TyKind::Ref && !preserveRefReg {
                 prevIg = st.ignoreRegions;
                 pu = unrefOf(st, ptz);
-                st.ignoreRegions = true;
+                st = canIgnoreRegionsRef(st, pu, atz);
+                if st.status != 0 { return st; };
+                if st.ok { st.ignoreRegions = true; };
                 st = expectArg(st, &name, i + 1, pu, atz);
                 st.ignoreRegions = prevIg;
                 if st.status != 0 { return st; };
