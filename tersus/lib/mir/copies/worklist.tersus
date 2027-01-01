@@ -12,6 +12,7 @@ import data::codec::codec {
     stripImplicitRegionArgsStringCow
 };
 import data::defs::defs {
+    DefEntry,
     DefKind,
     LangItem,
     defAt,
@@ -52,8 +53,9 @@ import mir::copies::keys {
     instanceListIndexMap,
     nameOf,
     renderCopyType,
+    packBoundCallDefs,
+    pushCopyKeyTypeTokens,
     typeBigness,
-    withPackBoundCallDefs,
     CopiesResult,
     CopyAncestor,
     CopyCx,
@@ -68,6 +70,7 @@ import mir::copies::keys {
     CopySources
 };
 import mir::copies::packexpand {
+    CopyBody,
     copyNamesAt,
     boundedLifted,
     copyTypeParams,
@@ -815,6 +818,49 @@ fn copyOneElided(
     ghostCx = CopyCx { sh: &ghostSh, types: ph.types, sizes: sizeArgs, lifted: HashMap::new(), copy: copy, chain: chain, blockTypes: HashMap::new(), localTypes: HashMap::new() };
     return copyOneElidedWithCx(program, library, sources, elideInfo, generic, key, lifted, &ghostCx, ph.headerChanged, ph.header, arena);
 };
+// The pack bound calls of `pack` that a function with bounds and the functions lifted out of it name, as ascending
+// BoundCall def indices.
+fn packBoundCallUses(program: &FullProgram, sources: &CopySources, generic: &String, lifted: &List<String>, arena: &List<AstNode>, pack: &String) -> List<Int> ~ {
+    prefix = clone(pack).concatStr("@");
+    let found: HashSet<Int> = HashSet::new();
+    names = [clone(generic)];
+    for n in lifted { names.push(clone(n)); };
+    for fnName in &names {
+        fi = HashMap::lookup(&sources.functions, fnName, -1);
+        if fi >= 0 && fi < size(&program.functions) {
+            fun = &get(program.functions, fi);
+            for n in usedNames(fun, arena) { dUse = addPackBoundCallUse(program, sources, &prefix, &n, &mut found); };
+            // NameMode::Used skips the operands of refl/checkGtZero/checkRel rewrites, which pack expansion renames too.
+            specNames = payloadNames(&(*fun).spec, arena, NameMode::Rename);
+            dSpec = addPackBoundCallUses(program, sources, &prefix, &specNames, &mut found);
+            for lp in &(*fun).loops {
+                loopNames = payloadNames(&lp.tokens, arena, NameMode::Rename);
+                dLoop = addPackBoundCallUses(program, sources, &prefix, &loopNames, &mut found);
+            };
+            for block in &(*fun).blocks {
+                for row in &block.lines {
+                    rowNames = payloadNames(row, arena, NameMode::Rename);
+                    dRow = addPackBoundCallUses(program, sources, &prefix, &rowNames, &mut found);
+                };
+            };
+        };
+    };
+    out = [];
+    for i in 0..found.size() { out.push(*found.elementRef(i)); };
+    d = sortIntsInPlace(&mut out);
+    return out;
+};
+fn addPackBoundCallUses(program: &FullProgram, sources: &CopySources, prefix: &String, names: &HashSet<String>, found: &mut HashSet<Int>) -> Int writes(found) ~ {
+    for i in 0..names.size() { d = addPackBoundCallUse(program, sources, prefix, names.elementRef(i), found); };
+    return 0;
+};
+fn addPackBoundCallUse(program: &FullProgram, sources: &CopySources, prefix: &String, n: &String, found: &mut HashSet<Int>) -> Int writes(found) ~ {
+    bi = sources.boundCalls.lookupIndex(n);
+    if bi < 0 { return 0; };
+    di = *sources.boundCalls.valueRefAt(bi);
+    if di >= 0 && di < size(&program.defs) && get(&program.defs, di).pkg.startsWith(prefix.asStr()) { found.insert(di); };
+    return 0;
+};
 fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySources, named: &HashMap<String, String>, instMap: &HashMap<String, Int>, retainedSet: &HashSet<String>, invGenerics: &HashSet<String>, need: &CopyNeed, arena: List<AstNode>, elideCache: &mut HashMap<String, GhostElideInfo>, ngCache: &mut HashSet<String>) -> CopyStep ~ {
     key = clone(need.key); f = &key.function; copy = nameOf(named, &key);
     gi = HashMap::lookup(&sources.functions, f, -1); bi = HashMap::lookup(&sources.bounded, f, -1);
@@ -853,6 +899,7 @@ fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySourc
             return copyOneElided(program, library, sources, named, instMap, elideCache.valueRefAt(eIdx), generic, &params, &key, &lifted, sizeArgs, copy, chain, arena);
         };
     };
+    packUses = if size(packs) >= 1 { packBoundCallUses(program, sources, f, &lifted, &arena, get(&packs, 0)) } else { [] };
     body = if size(packs) >= 1 {
         packCopyBody(program, &sources.regArity, bounded, clone(generic), &fixed, &packs, &key, arena)
     } else {
@@ -881,20 +928,45 @@ fn copyOne(program: &FullProgram, library: &HashSet<String>, sources: &CopySourc
         cx = CopyCx { sh: &sh, types: body.types, sizes: sizeArgs, lifted: liftedNames, copy: copy, chain: chain, blockTypes: body.blocks, localTypes: body.locals };
         return transformCopyFamily(program, program, sources, &cx, &key, &lifted, body.fun, body.arena);
     };
-    extraDefs = withPackBoundCallDefs(&program.defs, get(&packs, 0), size(key.types) -| size(fixed));
+    packDefs = packBoundCallDefs(&program.defs, &sources.boundCalls, &packUses, get(&packs, 0), (size(key.types) -| size(fixed)) / size(packs));
+    if size(&packDefs) = 0 {
+        return transformPackCopy(program, sources, named, &program.defs, &sources.boundCalls, body, &key, &lifted, liftedNames, sizeArgs, copy, chain);
+    };
+    extraBoundCalls = clone(sources.boundCalls);
+    extraDefs = clone(program.defs);
+    for pi in 0..size(&packDefs) {
+        pd = &get(packDefs, pi);
+        extraBoundCalls.insert(clone((*pd).canonicalName), (*pd).id);
+        extraDefs.push(clone(*pd));
+    };
+    return transformPackCopy(program, sources, named, &extraDefs, &extraBoundCalls, body, &key, &lifted, liftedNames, sizeArgs, copy, chain);
+};
+fn transformPackCopy(
+    program: &FullProgram,
+    sources: &CopySources,
+    named: &HashMap<String, String>,
+    defs: &List<DefEntry>,
+    boundCalls: &HashMap<String, Int>,
+    body: CopyBody,
+    key: &CopyKey,
+    lifted: &List<String>,
+    liftedNames: HashMap<String, String>,
+    sizeArgs: List<CopyBinding>,
+    copy: String,
+    chain: List<CopyAncestor>
+) -> CopyStep ~ {
     expInstList = mergePackInstances(&program.instances, body.spreads);
     expInstances = instanceListIndexMap(&expInstList);
-    expBoundCalls = defBoundCallMap(&extraDefs);
     expSh = CopyShared {
-        named: &*named, defs: &extraDefs, instList: &expInstList,
-        instances: &expInstances, boundCalls: &expBoundCalls,
+        named: &*named, defs: &*defs, instList: &expInstList,
+        instances: &expInstances, boundCalls: &*boundCalls,
         checkForImpl: &sources.checkForImpl, fnDefs: &sources.fnDefs,
         functions: &sources.functions, bounded: &sources.bounded,
         traitImplFns: &sources.traitImplFns, traitDefs: &sources.traitDefs, typeDefs: &sources.typeDefs, blanketFns: &sources.blanketFns,
         sysAlloc: &sources.sysAlloc, boxName: &sources.boxName, regArity: &sources.regArity, cloneBoundFns: &sources.cloneBoundFns, ownershipClone: &sources.ownershipClone, variantOwners: &sources.variantOwners, fnSigTypes: &sources.fnSigTypes, cloneProvider: &sources.cloneProvider
     };
     cx = CopyCx { sh: &expSh, types: body.types, sizes: sizeArgs, lifted: liftedNames, copy: copy, chain: chain, blockTypes: body.blocks, localTypes: body.locals };
-    return transformCopyFamily(program, program, sources, &cx, &key, &lifted, body.fun, body.arena);
+    return transformCopyFamily(program, program, sources, &cx, key, lifted, body.fun, body.arena);
 };
 struct LiftedCopies { pub funs: List<FullFunction>, pub originals: List<Int>, pub needs: List<CopyNeed>, pub dispatch: List<DispatchEdge>, pub arena: List<AstNode>, pub error: String };
 fn transformLiftedCopies(program: &FullProgram, expanded: &FullProgram, sources: &CopySources, cx: &CopyCx, generic: &String, lifted: &List<String>, arena: List<AstNode>, needs: List<CopyNeed>) -> LiftedCopies
@@ -1446,10 +1518,9 @@ fn structInvRenamesFromField(
     fToks: &List<Token>,
     cx: &CopyCx,
     renamesIn: HashMap<String, String>,
-    depth: Int
-) -> HashMap<String, String> ~ {
+    active: &mut HashSet<String>
+) -> HashMap<String, String> writes(active) ~ {
     renames = collectRenames(program, fToks, cx, renamesIn);
-    if depth >= 2 { return renames; };
     if size(fToks) < 2 || !wordIs(fToks, 0, "named") { return renames; };
     fBase = textStrAt(fToks, 1);
     subGenIdx = genericByName.lookupIndex(&fBase);
@@ -1466,17 +1537,21 @@ fn structInvRenamesFromField(
     subBodyAt = 3 +| 2 *| subGCount;
     subFc = numberAt(&(*subGRow).tokens, subBodyAt);
     subP = subBodyAt +| 1;
+    fieldKey = String::new();
+    dKey = pushCopyKeyTypeTokens(&mut fieldKey, fToks);
+    if !active.insertBorrowed(&fieldKey) { return renames; };
     if subFc > 0 {
         for sj in 0..subFc {
             subEnd = typeEnd(&(*subGRow).tokens, subP +| 1);
             if subEnd > subP +| 1 {
                 rawSubField = sliceTokens(&(*subGRow).tokens, subP +| 1, subEnd);
                 instSubField = substituteType(&rawSubField, &subSizes, &subTypes);
-                renames = structInvRenamesFromField(program, genericByName, &instSubField, cx, renames, depth + 1);
+                renames = structInvRenamesFromField(program, genericByName, &instSubField, cx, renames, active);
                 subP = subEnd;
             };
         };
     };
+    dActive = active.remove(&fieldKey);
     return renames;
 };
 fn structInvRenames(program: &FullProgram, genericByName: &HashMap<String, FullRecord>, gRow: &FullRecord, cx: &CopyCx) -> HashMap<String, String> ~ {
@@ -1493,7 +1568,8 @@ fn structInvRenames(program: &FullProgram, genericByName: &HashMap<String, FullR
                 end = typeEnd(&gRow.tokens, p +| 1);
                 if end > p +| 1 {
                     fToks = sliceTokens(&gRow.tokens, p +| 1, end);
-                    renames = structInvRenamesFromField(program, genericByName, &fToks, cx, renames, 0);
+                    let active: HashSet<String> = HashSet::new();
+                    renames = structInvRenamesFromField(program, genericByName, &fToks, cx, renames, &mut active);
                     p = end;
                 };
             };

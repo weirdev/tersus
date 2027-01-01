@@ -30,12 +30,13 @@ import data::defs::defs {
     langItemAttrName,
     langItemFromAttrName,
     langItemFromRoleName,
+    langItemFromTag,
     langItemIsEnum,
     langItemIsType,
     langItemRoleName,
+    langItemTag,
     modelKindFromWord,
-    modelKindIsStruct,
-    wireOwnershipRole
+    modelKindIsStruct
 };
 import data::reader::reader {
     OwnershipFacts,
@@ -110,7 +111,7 @@ import elaborate::traits {
 };
 import elaborate::transfer { transferDeclAttr };
 
-fn wireProviderVisible(iface: &AstProgram, baseId: Int, role: &String, provider: &String) -> (Bool, String) ~ {
+fn wireProviderVisible(iface: &AstProgram, baseId: Int, role: LangItem, provider: &String) -> (Bool, String) ~ {
     base = nodeIn(&iface.nodes, baseId);
     if !(base is AstNode::Interface) { return (false, String::fromStr("ownership transport has no interface")); };
     baseVal = (base as AstNode::Interface).value;
@@ -122,8 +123,7 @@ fn wireProviderVisible(iface: &AstProgram, baseId: Int, role: &String, provider:
         if !(traitValue is AstEntry::TraitEntry) { return (false, String::fromStr("protocol provider has the wrong entry kind")); };
         if nameText(&iface.nodes, (traitValue as AstEntry::TraitEntry).n) = *provider { visible = true; };
     };
-    liRole = langItemFromRoleName(role);
-    if liRole is Option::Some && langItemIsType((liRole as Option::Some).value) {
+    if langItemIsType(role) {
         candidates = listItems(&iface.nodes, baseVal.types);
         for e in listItems(&iface.nodes, baseVal.generics) { candidates.push(e); };
         for e in &candidates {
@@ -143,16 +143,19 @@ fn wireLoadOneProtocol(st: St, iface: &AstProgram, baseId: Int, e: Int) -> St ~ 
     if !(entryValue is AstEntry::NamesEntry) { return notModelledStr(st, "ownership transport has the wrong entry kind"); };
     entry = entryValue as AstEntry::NamesEntry;
     role = nameText(&iface.nodes, entry.n);
-    if langItemFromRoleName(&role) is Option::None { return notModelled(st, catStrS("ownership transport names an unknown protocol role: ", &role)); };
+    let Option::Some { value: roleItem } = langItemFromRoleName(&role) else {
+        return notModelled(st, catStrS("ownership transport names an unknown protocol role: ", &role));
+    };
+    roleKey = langItemTag(roleItem);
     providers = transportNames(&iface.nodes, entry.ns);
-    wpIdx0 = st.wireProtocols.lookupIndex(&role);
+    wpIdx0 = st.wireProtocols.lookupIndex(&roleKey);
     previous = if wpIdx0 >= 0 { clone(*st.wireProtocols.valueRefAt(wpIdx0)) } else { [] };
     for provider in &providers {
-        (visible, verr) = wireProviderVisible(iface, baseId, &role, provider);
+        (visible, verr) = wireProviderVisible(iface, baseId, roleItem, provider);
         if size(&verr.bytes) > 0 { return notModelled(st, verr); };
         if visible && indexIn(&previous, provider) < 0 { previous.push(clone(provider)); };
     };
-    if size(previous) > 0 { st.wireProtocols.insert(role, sortTexts(previous)); };
+    if size(previous) > 0 { st.wireProtocols.insert(roleKey, sortTexts(previous)); };
     return st;
 };
 fn wireLoadOneOwnership(st: St, iface: &AstProgram, e: Int) -> St ~ {
@@ -203,9 +206,9 @@ fn wireResolveLangTraitRefs(st: St, stmts: &List<Int>) -> St ~ {
                 lref = nameText(&st.nodes, n);
                 liOpt = langTraitRefItem(&lref);
                 if liOpt is Option::Some {
-                    role = langItemRoleName((liOpt as Option::Some).value);
-                    provider = protocolName(&st, role);
-                    roleText = role.toString();
+                    li = (liOpt as Option::Some).value;
+                    provider = protocolName(&st, li);
+                    roleText = langItemRoleName(li).toString();
                     if size(&provider.bytes) = 0 { return typeError(st, catSStr(catStrS("a lowered invariant implements the lang item ", &roleText), ", which has no single provider")); };
                     owner = nameText(&st.nodes, imp.n);
                     for item in listItems(&st.nodes, imp.xs) {
@@ -239,13 +242,12 @@ fn wireValidateBindings(st: St) -> St ~ {
     for wi in 0..st.wireProtocols.size() {
         e = st.wireProtocols.entryRef(wi);
         if size(&(*e).value) > 1 && size(&err.bytes) = 0 {
-            li = langItemFromRoleName(&(*e).key);
-            if li is Option::Some {
-                aname = langItemAttrName((li as Option::Some).value).toString();
-                err = catStrings(catSStr(catStrings(catSStr(catStrS("conflicting ", &(*e).key), " providers (duplicate @lang(\""), &aname), "\")): "), joinWith(&(*e).value, ", "));
-            } else {
-                err = cat3S(catStrS("conflicting ", &(*e).key), " providers: ", joinWith(&(*e).value, ", "));
+            let Option::Some { value: li } = langItemFromTag((*e).key) else {
+                return notModelled(st, String::fromStr("protocol providers name an unknown lang item"));
             };
+            role = langItemRoleName(li).toString();
+            aname = langItemAttrName(li).toString();
+            err = catStrings(catSStr(catStrings(catSStr(catStrS("conflicting ", &role), " providers (duplicate @lang(\""), &aname), "\")): "), joinWith(&(*e).value, ", "));
         };
     };
     if size(&err.bytes) > 0 { return typeError(st, err); };
@@ -262,7 +264,11 @@ fn wireOwnerBindings(st: St, iface: &AstProgram) -> St ~ {
         entry = (node as AstNode::Entry).value;
         if !(entry is AstEntry::NamesEntry) { return notModelledStr(st, "defining protocol has the wrong entry kind"); };
         pair = entry as AstEntry::NamesEntry;
-        bindings.insert(nameText(&iface.nodes, pair.n), transportNames(&iface.nodes, pair.ns));
+        role = nameText(&iface.nodes, pair.n);
+        let Option::Some { value: roleItem } = langItemFromRoleName(&role) else {
+            return notModelled(st, catStrS("defining protocol names an unknown protocol role: ", &role));
+        };
+        bindings.insert(langItemTag(roleItem), transportNames(&iface.nodes, pair.ns));
     };
     st.wireProtocols = bindings;
     return wireValidateBindings(st);
@@ -563,8 +569,8 @@ fn wireOwnLangBindings(st: St, stmts: &List<Int>) -> St ~ {
                         };
                         target = nameText(&st.nodes, (stmt as AstStatement::TraitDef).n);
                     };
-                    role = langItemRoleName(li).toString();
-                    wpIdx1 = findEntryMap(&st.wireProtocols, &role);
+                    roleKey = langItemTag(li);
+                    wpIdx1 = findEntryMap(&st.wireProtocols, &roleKey);
                     if wpIdx1 >= 0 {
                         prevMut = st.wireProtocols.valueMutAt(wpIdx1);
                         if indexIn(prevMut, &target) < 0 {
@@ -572,7 +578,7 @@ fn wireOwnLangBindings(st: St, stmts: &List<Int>) -> St ~ {
                             dSort = sortStringsInPlace(prevMut);
                         };
                     } else {
-                        st.wireProtocols.insertAbsent(role, [target]);
+                        st.wireProtocols.insertAbsent(roleKey, [target]);
                     };
                 } else if a.name.eqStr("model") {
                     if a.argKind = 0 {
@@ -636,7 +642,7 @@ fn wireOwnLangBindings(st: St, stmts: &List<Int>) -> St ~ {
     };
     return st;
 };
-fn wireCandidateFact<'a>(st: &St, owner: &String, role: Str<'a>, method: Str<'a>) -> RoleFact ~ {
+fn wireCandidateFact<'a>(st: &St, owner: &String, role: LangItem, method: Str<'a>) -> RoleFact ~ {
     provider = protocolName(st, role);
     specs = implSpecsOf(st, &provider, owner);
     if size(provider.bytes) = 0 || size(&specs) = 0 { return noRoleFact(); };
@@ -645,13 +651,13 @@ fn wireCandidateFact<'a>(st: &St, owner: &String, role: Str<'a>, method: Str<'a>
     return RoleFact { provider: provider, callee: callee };
 };
 fn wireBaseFacts(st: &St, owner: &String) -> OwnershipFacts ~ {
-    copyV = protocolStr(st, "Copy");
+    copyV = protocolStr(st, LangItem::Copy);
     copy = if !copyV.isEmpty() && st.impls.contains(StrPair { a: copyV.sub(0, copyV.bytes.len), b: owner.asStr() }) { copyV.toString() } else { String::new() };
     return OwnershipFacts {
         copyProvider: copy,
-        dropFact: wireCandidateFact(st, owner, "Drop", "drop"),
-        cloneFact: wireCandidateFact(st, owner, "Clone", "clone"),
-        derefFact: wireCandidateFact(st, owner, "Deref", "deref")
+        dropFact: wireCandidateFact(st, owner, LangItem::Drop, "drop"),
+        cloneFact: wireCandidateFact(st, owner, LangItem::Clone, "clone"),
+        derefFact: wireCandidateFact(st, owner, LangItem::Deref, "deref")
     };
 };
 // The impl a role's checked fact selects for type t: the fact itself, or none when its callee is not made for t
@@ -698,10 +704,10 @@ fn wireSelect(st: St, t: Int, fact: &RoleFact) -> (St, RoleFact) ~ {
 // does not import is selected for as its module sees its own providers
 fn wireFactRoles(st: St, facts: &OwnershipFacts) -> St ~ {
     roles = clone(st.wireProtocols);
-    if size(facts.copyProvider.bytes) > 0 { roles.insert(String::fromStr("Copy"), [clone(facts.copyProvider)]); };
-    if size(facts.dropFact.provider.bytes) > 0 { roles.insert(String::fromStr("Drop"), [clone(facts.dropFact.provider)]); };
-    if size(facts.cloneFact.provider.bytes) > 0 { roles.insert(String::fromStr("Clone"), [clone(facts.cloneFact.provider)]); };
-    if size(facts.derefFact.provider.bytes) > 0 { roles.insert(String::fromStr("Deref"), [clone(facts.derefFact.provider)]); };
+    if size(facts.copyProvider.bytes) > 0 { roles.insert(langItemTag(LangItem::Copy), [clone(facts.copyProvider)]); };
+    if size(facts.dropFact.provider.bytes) > 0 { roles.insert(langItemTag(LangItem::Drop), [clone(facts.dropFact.provider)]); };
+    if size(facts.cloneFact.provider.bytes) > 0 { roles.insert(langItemTag(LangItem::Clone), [clone(facts.cloneFact.provider)]); };
+    if size(facts.derefFact.provider.bytes) > 0 { roles.insert(langItemTag(LangItem::Deref), [clone(facts.derefFact.provider)]); };
     st.wireProtocols = roles;
     return st;
 };
@@ -1125,6 +1131,17 @@ fn wireUnknownIn(st: &St, t: Int) -> Bool ~ {
     for a in &ty.args { if wireUnknownIn(st, a) { return true; }; };
     return false;
 };
+// Emits the protocol providers under their transport role names.
+fn wireProtocolEntries(st: St, protocols: &HashMap<Int, List<String>>) -> St ~ {
+    roles = HashMap::withCapacity(protocols.size());
+    for i in 0..protocols.size() {
+        e = protocols.entryRef(i);
+        li = langItemFromTag((*e).key);
+        if li is Option::None { return notModelled(st, String::fromStr("protocol providers name an unknown lang item")); };
+        roles.insert(langItemRoleName((li as Option::Some).value).toString(), clone((*e).value));
+    };
+    return wireEntries(st, &roles);
+};
 fn wireEntries(st: St, values: &HashMap<String, List<String>>) -> St ~ {
     keys = [];
     for vi in 0..values.size() { keys.push(clone((*values.entryRef(vi)).key)); };
@@ -1183,7 +1200,8 @@ fn wireWrapInterface(st: St, base: Int) -> St ~ {
         if size(keys) = 1 { owners.push(clone(get(keys, 0))); };
     };
     roles = clone(st.wireProtocols);
-    st = wireEntries(st, &roles);
+    st = wireProtocolEntries(st, &roles);
+    if st.status != 0 { return st; };
     protocols = st.nid;
     facts = HashMap::withCapacity(size(&owners));
     for owner in &owners {
