@@ -146,7 +146,7 @@ class ManifestTest(unittest.TestCase):
         patterns_a = buckets['integration-patterns-a']
         self.assertEqual([s.name for s in patterns_a.lanes[0].suites], [
             'flat-patterns-a', 'impl-headers', 'd2a_partition_stripe:checked',
-            'native_threads:checked', 'native_threads:fast',
+            'native_threads:checked', 'native_threads:fast', 'native_abi_widening:fast',
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in patterns_b2.lanes], [
             ['flat-patterns-b2b'], ['check_max_flow_certificate', 'source_fixtures'],
@@ -269,10 +269,10 @@ class ManifestTest(unittest.TestCase):
             'process_freestanding', 'timers_freestanding', 'env_time_freestanding',
             'os_threads', 'io_pool_teardown_posix', 'native_threads',
         })
-        self.assertEqual(fast - checked, {'native_interfaces', 'selected_imports', 'native_lib_build', 'native_consumer', 'os_threads_posix'})
+        self.assertEqual(fast - checked, {'native_interfaces', 'selected_imports', 'native_lib_build', 'native_consumer', 'native_abi_widening', 'os_threads_posix'})
         for suite in native:
             self.assertEqual('-O1' in suite.argv,
-                             suite.name.endswith(':checked') or suite.name in ('native_interfaces:fast', 'selected_imports:fast', 'native_lib_build:fast', 'native_consumer:fast'))
+                             suite.name.endswith(':checked') or suite.name in ('native_interfaces:fast', 'selected_imports:fast', 'native_lib_build:fast', 'native_consumer:fast', 'native_abi_widening:fast'))
 
     def test_result_contract_matches_each_fixture_entry(self):
         for suite in self.suites:
