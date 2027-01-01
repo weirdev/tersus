@@ -135,7 +135,7 @@ class ManifestTest(unittest.TestCase):
         ])
         self.assertEqual([s.name for s in proof_helper.lanes[1].suites], [
             'proof_entry_provenance', 'proof_helper', 'elf_audit_test:checked',
-            'direct_loop_guards', 'clone_elision', 'owned_row_keys', 'worker_wire',
+            'direct_loop_guards', 'clone_elision', 'owned_row_keys', 'static_evidence', 'worker_wire',
         ])
         self.assertEqual([[s.name for s in lane.suites] for lane in proof_cache.lanes], [
             ['proof_program_cache', 'ghost_validation_modes', 'validation_state_local_laws',
@@ -317,7 +317,7 @@ class ManifestTest(unittest.TestCase):
             ('validation_sites', '1', False), ('proof_entry_provenance', '1', False),
             ('proof_helper', '1', False), ('-O1', '1', False),
             ('direct_loop_guards', '1', False), ('clone_elision', '1', False),
-            ('owned_row_keys', '1', False), ('worker_wire', '1', False), ('--part=c', '4', False),
+            ('owned_row_keys', '1', False), ('static_evidence', '1', False), ('worker_wire', '1', False), ('--part=c', '4', False),
         ])
         self.assertLess(log.index(b'FAILED: validation_sites'), log.index(b'proof_entry_provenance'))
         self.assertLess(log.index(b'proof_helper'), log.index(b'--part=c'))
