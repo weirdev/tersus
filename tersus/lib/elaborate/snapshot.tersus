@@ -1,4 +1,8 @@
+import std::core::types { Option };
+
+import data::ast::ast { AstProgram };
 import data::codec::codec { catStrS, catSStr, catStrings, pushIntDigits };
+import data::reader::reader { parseAstLines, readRecords };
 
 import elaborate::resolve { Line, countAt, quotedAt, readLine, textAt, wordIs };
 import elaborate::state { intText, joinWith };
@@ -11,15 +15,55 @@ impl Clone for Dir { };
 struct Source { pub name: String, pub native: Bool, pub text: String };
 impl Clone for Source { };
 
+struct NativeReexport {
+    pub localName: String,
+    pub originPkg: String,
+    pub hasOriginMod: Bool,
+    pub originMod: String,
+    pub originFile: String,
+    pub originName: String
+};
+impl Clone for NativeReexport { };
+
+struct NativeFile {
+    pub stem: String,
+    pub decls: List<String>,
+    pub reexports: List<NativeReexport>
+};
+impl Clone for NativeFile { };
+
+struct NativeMod {
+    pub hasMod: Bool,
+    pub modu: String,
+    pub collapsed: Bool,
+    pub collapsedStem: String,
+    pub files: List<NativeFile>,
+    pub iface: AstProgram
+};
+impl Clone for NativeMod { };
+
+struct NativePkg {
+    pub name: String,
+    pub noPrelude: Bool,
+    pub coreModules: List<String>,
+    pub rootFiles: List<String>,
+    pub modNames: List<String>,
+    pub modules: List<NativeMod>
+};
+impl Clone for NativePkg { };
+
+struct NativePkgRead { pub ok: Bool, pub pkgs: List<NativePkg> };
+
 struct Snap {
     pub ok: Bool, pub kind: String, pub noPrelude: Bool, pub reserving: Bool, pub profileCwd: String, pub profileStd: String,
     pub rootNames: List<String>, pub rootPaths: List<String>, pub hasStd: Bool, pub std: String,
     pub hasEntry: Bool, pub entry: String, pub fromSource: Bool,
-    pub canonical: HashMap<String, String>, pub dirs: HashMap<String, Dir>, pub files: HashMap<String, String>, pub sources: List<Source>
+    pub canonical: HashMap<String, String>, pub dirs: HashMap<String, Dir>, pub files: HashMap<String, String>, pub sources: List<Source>,
+    pub nativePkgs: List<NativePkg>
 };
 fn emptySnap() -> Snap ~ {
     return Snap { ok: false, kind: String::new(), noPrelude: false, reserving: false, profileCwd: String::new(), profileStd: String::new(), rootNames: [], rootPaths: [], hasStd: false, std: String::new(),
-        hasEntry: false, entry: String::new(), fromSource: false, canonical: HashMap::new(), dirs: HashMap::new(), files: HashMap::new(), sources: [] };
+        hasEntry: false, entry: String::new(), fromSource: false, canonical: HashMap::new(), dirs: HashMap::new(), files: HashMap::new(), sources: [], nativePkgs: [] };
 };
 
 // Haskell's `show` of a string, which the loader's messages quote names with
@@ -296,4 +340,126 @@ fn readSources(s: Snap) -> Snap ~ {
     };
     s.ok = true; s.sources = sources;
     return s;
+};
+
+fn findNativePkgIndex(snap: &Snap, pkg: &String) -> Int ~ {
+    for i in 0..size(&snap.nativePkgs) {
+        if get(&snap.nativePkgs, i).name = *pkg { return i; };
+    };
+    return 0 - 1;
+};
+
+fn findNativeModIndex(np: &NativePkg, hasMod: Bool, modu: &String) -> Int ~ {
+    for i in 0..size(&np.modules) {
+        m = &get(np.modules, i);
+        if (*m).hasMod = hasMod && (!hasMod || (*m).modu = *modu) { return i; };
+    };
+    return 0 - 1;
+};
+
+fn readNativePackages(header: &Line) -> NativePkgRead ~ {
+    bad = NativePkgRead { ok: false, pkgs: [] };
+    nPkgs = countAt(header, 1);
+    if !wordIs(header, 0, "native-packages") || size(header.words) != 2 || nPkgs < 0 || nPkgs > 256 {
+        return bad;
+    };
+    let pkgs: List<NativePkg> = List::withCapacity(nPkgs);
+    for pi in 0..nPkgs {
+        pLine = readLine();
+        if !wordIs(&pLine, 0, "native-pkg") || size(pLine.words) < 7 || !quotedAt(&pLine, 1) { return bad; };
+        pName = textAt(&pLine, 1);
+        noPreInt = boolWord(&pLine, 2);
+        if noPreInt < 0 { return bad; };
+        nCore = countAt(&pLine, 3);
+        if nCore < 0 || nCore > 1024 || 4 +| nCore >= size(pLine.words) || !allQuoted(&pLine, 4, nCore) { return bad; };
+        coreMods = quotedTexts(&pLine, 4, nCore);
+        at1 = 4 +| nCore;
+        nRf = countAt(&pLine, at1);
+        if nRf < 0 || nRf > 1024 || at1 +| 1 +| nRf >= size(pLine.words) || !allQuoted(&pLine, at1 +| 1, nRf) { return bad; };
+        rootFiles = quotedTexts(&pLine, at1 +| 1, nRf);
+        at2 = at1 +| 1 +| nRf;
+        nMn = countAt(&pLine, at2);
+        if nMn < 0 || nMn > 2048 || at2 +| 1 +| nMn >= size(pLine.words) || !allQuoted(&pLine, at2 +| 1, nMn) { return bad; };
+        modNames = quotedTexts(&pLine, at2 +| 1, nMn);
+        at3 = at2 +| 1 +| nMn;
+        nMods = countAt(&pLine, at3);
+        if nMods < 0 || nMods > 2048 || at3 +| 1 != size(pLine.words) { return bad; };
+
+        let mods: List<NativeMod> = List::withCapacity(nMods);
+        for mi in 0..nMods {
+            mLine = readLine();
+            if !wordIs(&mLine, 0, "native-mod") || size(mLine.words) != 5 { return bad; };
+            hasMod = quotedAt(&mLine, 1);
+            if !hasMod && !wordIs(&mLine, 1, "none") { return bad; };
+            modu = if hasMod { textAt(&mLine, 1) } else { String::new() };
+            colInt = boolWord(&mLine, 2);
+            if colInt < 0 { return bad; };
+            hasColStem = quotedAt(&mLine, 3);
+            if !hasColStem && !wordIs(&mLine, 3, "none") { return bad; };
+            colStem = if hasColStem { textAt(&mLine, 3) } else { String::new() };
+            nFiles = countAt(&mLine, 4);
+            if nFiles < 0 || nFiles > 1024 { return bad; };
+
+            let files: List<NativeFile> = List::withCapacity(nFiles);
+            for fi in 0..nFiles {
+                fLine = readLine();
+                if !wordIs(&fLine, 0, "native-file") || size(fLine.words) < 4 || !quotedAt(&fLine, 1) { return bad; };
+                fStem = textAt(&fLine, 1);
+                nDecls = countAt(&fLine, 2);
+                if nDecls < 0 || nDecls > 4096 || 3 +| nDecls >= size(fLine.words) || !allQuoted(&fLine, 3, nDecls) { return bad; };
+                decls = quotedTexts(&fLine, 3, nDecls);
+                nRe = countAt(&fLine, 3 +| nDecls);
+                if nRe < 0 || nRe > 4096 || 4 +| nDecls != size(fLine.words) { return bad; };
+
+                let reexports: List<NativeReexport> = List::withCapacity(nRe);
+                for ri in 0..nRe {
+                    rLine = readLine();
+                    if !wordIs(&rLine, 0, "native-reexport") || size(rLine.words) != 6
+                        || !quotedAt(&rLine, 1) || !quotedAt(&rLine, 2) || !quotedAt(&rLine, 4) || !quotedAt(&rLine, 5) {
+                        return bad;
+                    };
+                    oHas = quotedAt(&rLine, 3);
+                    if !oHas && !wordIs(&rLine, 3, "none") { return bad; };
+                    oMod = if oHas { textAt(&rLine, 3) } else { String::new() };
+                    reexports.push(NativeReexport {
+                        localName: textAt(&rLine, 1),
+                        originPkg: textAt(&rLine, 2),
+                        hasOriginMod: oHas,
+                        originMod: oMod,
+                        originFile: textAt(&rLine, 4),
+                        originName: textAt(&rLine, 5)
+                    });
+                };
+                files.push(NativeFile { stem: fStem, decls: decls, reexports: reexports });
+            };
+
+            dataLine = readLine();
+            dCount = countAt(&dataLine, 1);
+            if !wordIs(&dataLine, 0, "data") || size(dataLine.words) != 2 || dCount < 2 { return bad; };
+            recs = readRecords(dCount);
+            if recs.out is Option::None { return bad; };
+            recLines = (recs.out as Option::Some).value;
+            parsedIface = parseAstLines(&recLines);
+            if parsedIface.out is Option::None { return bad; };
+            mods.push(NativeMod {
+                hasMod: hasMod,
+                modu: modu,
+                collapsed: colInt = 1,
+                collapsedStem: colStem,
+                files: files,
+                iface: (parsedIface.out as Option::Some).value
+            });
+        };
+        pkgs.push(NativePkg {
+            name: pName,
+            noPrelude: noPreInt = 1,
+            coreModules: coreMods,
+            rootFiles: rootFiles,
+            modNames: modNames,
+            modules: mods
+        });
+    };
+    endLine = readLine();
+    if !wordIs(&endLine, 0, "end-native-packages") || size(endLine.words) != 1 { return bad; };
+    return NativePkgRead { ok: true, pkgs: pkgs };
 };

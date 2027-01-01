@@ -87,6 +87,7 @@ def manifest(compiler):
             ]),
             Lane(2, [
                 native('selected_imports', mir, checked=False, entry_finish=True),
+                native('native_consumer', mir, checked=False, entry_finish=True),
             ]),
         ]),
         Bucket('integration-heavy-b2', [

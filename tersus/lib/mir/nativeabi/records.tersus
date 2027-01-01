@@ -1,7 +1,23 @@
 import std::core::storage { listByteSlicePtr };
+import std::core::types { Result };
+import std::set::set { HashSet };
 import std::sys::sha256 { sha256FinalHexWith, sha256Init, sha256UpdateRawWith };
 
-import data::codec::codec { pushIntDigits };
+import data::ast::ast {
+    AstExpression,
+    AstNode,
+    AstOptTermination,
+    AstStatement,
+    AstStatements,
+    AstTermination,
+    AstValidations,
+    AstValue,
+    pushNode
+};
+import data::codec::codec { Type, pushIntDigits, wordKindWire };
+
+import mir::abi::nativecalls { NativeMode };
+import mir::abi::selected { SelectedImport, SelectedParam, SelectedParamBinding };
 
 fn atom<'a>(out: &mut String, text: Str<'a>) -> () writes(out) ~ {
     d0 = pushIntDigits(out, text.bytes.len);
@@ -56,5 +72,207 @@ fn sha256HexString(data: &String) -> String ~ {
     rc = sha256FinalHexWith(st, blockAddr, schedAddr, hexAddr);
     out = if rc = 0 { bufToString(hexAddr, 64) } else { String::new() };
     d1 = Addr::free(sAddr, sBlk);
+    return out;
+};
+
+struct CheckedInterface {
+    pub declaration: String,
+    pub params: List<SelectedParam>,
+    pub result: Type,
+    pub from: List<Int>,
+    pub writes: List<Int>,
+    pub bindings: List<SelectedParamBinding>,
+    pub arena: List<AstNode>,
+    pub requiresNode: Int,
+    pub ensuresNode: Int,
+    pub terminationNode: Int,
+    pub readsWorld: Bool,
+    pub readsInput: Bool,
+};
+
+struct ImportExpectation {
+    pub declaration: String,
+    pub contractFingerprint: String,
+    pub nativeFingerprint: String
+};
+
+fn toSelectedImport(c: &CheckedInterface) -> SelectedImport ~ {
+    return SelectedImport {
+        declaration: clone(c.declaration),
+        params: clone(c.params),
+        result: clone(c.result),
+        from: clone(c.from),
+        writes: clone(c.writes),
+        bindings: clone(c.bindings),
+        arena: clone(c.arena),
+        requiresNode: c.requiresNode,
+        ensuresNode: c.ensuresNode,
+        terminationNode: c.terminationNode,
+        readsWorld: c.readsWorld,
+        readsInput: c.readsInput
+    };
+};
+
+fn recordContractErr<T>(msg: Str<'static>) -> Result<T, String> ~ {
+    return Result::Err { error: "native contract: ".toString().concatStr(msg) };
+};
+
+fn strictBlockClauses(arena: &List<AstNode>, root: Int) -> Result<List<Int>, String> ~ {
+    if root < 0 || root >= size(arena) { return recordContractErr("contract root out of range"); };
+    rootNode = get(arena, root);
+    if !(rootNode is AstNode::Statement) || !((rootNode as AstNode::Statement).value is AstStatement::Block) {
+        return recordContractErr("expected contract Block statement");
+    };
+    out = [];
+    id = ((rootNode as AstNode::Statement).value as AstStatement::Block).xs;
+    let seen: HashSet<Int> = HashSet::new();
+    while id >= 0 && id < size(arena) ~ {
+        if seen.contains(&id) { return recordContractErr("cyclic statement chain in contract"); };
+        seen.insert(id);
+        node = get(arena, id);
+        if !(node is AstNode::Statements) { return recordContractErr("expected AstStatements node in contract"); };
+        stmts = (node as AstNode::Statements).value;
+        if stmts is AstStatements::End { return Result::Ok { value: out }; };
+        cell = stmts as AstStatements::Cons;
+        if size(&out) >= 128 { return recordContractErr("contract clause count exceeds limit"); };
+        if cell.head < 0 || cell.head >= size(arena) { return recordContractErr("contract statement index out of range"); };
+        stmtNode = get(arena, cell.head);
+        if !(stmtNode is AstNode::Statement) || !((stmtNode as AstNode::Statement).value is AstStatement::ValidationStatement) {
+            return recordContractErr("expected ValidationStatement in contract block");
+        };
+        vid = ((stmtNode as AstNode::Statement).value as AstStatement::ValidationStatement).v;
+        if vid < 0 || vid >= size(arena) || !(get(arena, vid) is AstNode::Validation) {
+            return recordContractErr("invalid Validation node in contract");
+        };
+        out.push(vid);
+        id = cell.tail;
+    };
+    return recordContractErr("unterminated or out-of-range contract statement chain");
+};
+
+fn strictSourceTermination(arena: &List<AstNode>, optTermNode: Int) -> Result<Bool, String> ~ {
+    if optTermNode < 0 || optTermNode >= size(arena) { return recordContractErr("source termination index out of range"); };
+    optNode = get(arena, optTermNode);
+    if !(optNode is AstNode::OptTermination) { return recordContractErr("expected AstOptTermination node"); };
+    opt = (optNode as AstNode::OptTermination).value;
+    if opt is AstOptTermination::NoTermination { return Result::Ok { value: false }; };
+    tid = (opt as AstOptTermination::SomeTermination).t;
+    if tid < 0 || tid >= size(arena) { return recordContractErr("termination target out of range"); };
+    tNode = get(arena, tid);
+    if !(tNode is AstNode::Termination) { return recordContractErr("expected AstTermination node"); };
+    if !((tNode as AstNode::Termination).value is AstTermination::MayDiverge) {
+        return recordContractErr("unsupported termination mode");
+    };
+    return Result::Ok { value: true };
+};
+
+fn strictTerminationPayload(arena: &List<AstNode>, termNode: Int) -> Result<Bool, String> ~ {
+    if termNode = -1 { return Result::Ok { value: false }; };
+    if termNode < 0 || termNode >= size(arena) { return recordContractErr("termination payload root out of range"); };
+    node = get(arena, termNode);
+    if !(node is AstNode::Statement) || !((node as AstNode::Statement).value is AstStatement::While) {
+        return recordContractErr("expected While wrapper for termination payload");
+    };
+    w = (node as AstNode::Statement).value as AstStatement::While;
+    if w.e < 0 || w.e >= size(arena) { return recordContractErr("invalid termination wrapper condition"); };
+    eNode = get(arena, w.e);
+    if !(eNode is AstNode::Expression) || !((eNode as AstNode::Expression).value is AstExpression::Val) {
+        return recordContractErr("invalid termination wrapper condition");
+    };
+    vid = ((eNode as AstNode::Expression).value as AstExpression::Val).v;
+    if vid < 0 || vid >= size(arena) { return recordContractErr("invalid termination wrapper value"); };
+    vNode = get(arena, vid);
+    if !(vNode is AstNode::Value)
+        || !((vNode as AstNode::Value).value is AstValue::VBool)
+        || !(((vNode as AstNode::Value).value as AstValue::VBool).b)
+        || w.vs < 0
+        || w.vs >= size(arena)
+        || !(get(arena, w.vs) is AstNode::Validations)
+        || !((get(arena, w.vs) as AstNode::Validations).value is AstValidations::End)
+        || w.xs < 0
+        || w.xs >= size(arena)
+        || !(get(arena, w.xs) is AstNode::Statements)
+        || !((get(arena, w.xs) as AstNode::Statements).value is AstStatements::End) {
+        return recordContractErr("invalid termination wrapper payload");
+    };
+    res = strictSourceTermination(arena, w.t);
+    if res is Result::Err { return res; };
+    if !(res as Result::Ok).value { return recordContractErr("termination payload missing MayDiverge"); };
+    return Result::Ok { value: true };
+};
+
+fn serializeScalarTypeTag(ty: &Type) -> String ~ {
+    if (*ty) is Type::TInt { return String::fromStr("int"); };
+    if (*ty) is Type::TBool { return String::fromStr("bool"); };
+    if (*ty) is Type::TByte { return String::fromStr("byte"); };
+    if (*ty) is Type::TWord { return wordKindWire(((*ty) as Type::TWord).kind).toString(); };
+    return String::new();
+};
+
+fn serializeResultTypeTag(ty: &Type) -> String ~ {
+    if (*ty) is Type::TRef {
+        inner = Box::unbox(((*ty) as Type::TRef).inner);
+        innerTag = serializeScalarTypeTag(inner);
+        return "ref:".concatString(&innerTag);
+    };
+    if (*ty) is Type::TMutRef {
+        inner = Box::unbox(((*ty) as Type::TMutRef).inner);
+        innerTag = serializeScalarTypeTag(inner);
+        return "mutref:".concatString(&innerTag);
+    };
+    return serializeScalarTypeTag(ty);
+};
+
+fn serializeNativeModeTag(m: &NativeMode) -> Str<'static> ~ {
+    if (*m) is NativeMode::Shared { return "shared"; };
+    if (*m) is NativeMode::Update { return "update"; };
+    return "owned";
+};
+
+fn serializeCheckedExportFields(
+    c: &CheckedInterface,
+    symbol: &String,
+    contractFp: &String,
+    nativeFp: &String
+) -> String ~ {
+    out = String { bytes: List::withCapacity(1024) };
+    atom(&mut out, "tersus-checked-export-v1");
+    atom(&mut out, (*c).declaration.asStr());
+    atom(&mut out, (*symbol).asStr());
+    atom(&mut out, (*contractFp).asStr());
+    atom(&mut out, (*nativeFp).asStr());
+    integer(&mut out, if (*c).readsWorld { 1 } else { 0 });
+    integer(&mut out, if (*c).readsInput { 1 } else { 0 });
+    integer(&mut out, size(&(*c).params));
+    for p in &(*c).params {
+        integer(&mut out, p.local);
+        atom(&mut out, p.name.asStr());
+        tTag = serializeScalarTypeTag(&p.ty);
+        atom(&mut out, tTag.asStr());
+        mTag = serializeNativeModeTag(&p.mode);
+        atom(&mut out, mTag);
+    };
+    rTag = serializeResultTypeTag(&(*c).result);
+    atom(&mut out, rTag.asStr());
+    integer(&mut out, size(&(*c).from));
+    for f in &(*c).from { integer(&mut out, f); };
+    integer(&mut out, size(&(*c).writes));
+    for w in &(*c).writes { integer(&mut out, w); };
+    integer(&mut out, size(&(*c).bindings));
+    for b in &(*c).bindings {
+        atom(&mut out, b.name.asStr());
+        integer(&mut out, b.param);
+    };
+    integer(&mut out, (*c).requiresNode);
+    integer(&mut out, (*c).ensuresNode);
+    integer(&mut out, (*c).terminationNode);
+    integer(&mut out, size(&(*c).arena));
+    for nd in &(*c).arena {
+        nb = String::new();
+        dN = pushNode(&mut nb, nd);
+        nLen = size(&nb.bytes);
+        trimmed = if nLen > 0 && toInt(get(&nb.bytes, nLen - 1)) = 10 { nb.sub(0, nLen - 1) } else { nb.asStr() };
+        atom(&mut out, trimmed);
+    };
     return out;
 };

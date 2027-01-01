@@ -23,6 +23,7 @@ import data::meta::meta {
 };
 import data::prof::prof { profIsEnabled, profStart, profEnd };
 
+import mir::abi::selected { SelectedBinding };
 import mir::emit::debug {
     DebugInfo,
     debugEntryWrapper,
@@ -36,6 +37,7 @@ import mir::emit::helpers { dropOnlyFunctions, dropRangeFunctions, printFunction
 import mir::emit::types {
     Ctx,
     Gen,
+    addNativeImportSigs,
     allocaAlign,
     bytesIn,
     closeTypes,
@@ -73,7 +75,16 @@ import mir::emit::values {
     appendDebugLocation
 };
 import mir::opt::opt { optimizeProgram, optimizeProgramWithLocations, optimizeProgramWithRoots };
-import mir::reader::reader { Constant, Operand, TypeDecl, Function, Program, Statement, Rvalue };
+import mir::reader::reader {
+    Constant,
+    Operand,
+    TypeDecl,
+    Function,
+    Program,
+    Statement,
+    Rvalue,
+    Terminator
+};
 import mir::support::support {
     noStrings,
     showInt,
@@ -847,8 +858,35 @@ fn irWithOpts(program: &Program, opts: &EmitOpts) -> EmitResult ~ {
     return assembleOwnedIr(&optimized, opts);
 };
 
+fn collectDirectCalledNamesFn(f: &Function, out: &mut HashSet<String>) -> Int writes(out) ~ {
+    for b in &f.blocks {
+        if b.term is Terminator::Call {
+            c = b.term as Terminator::Call;
+            if c.callee is Operand::Const && (c.callee as Operand::Const).value is Constant::CFn {
+                out.insert(clone(((c.callee as Operand::Const).value as Constant::CFn).name));
+            };
+        };
+    };
+    return 0;
+};
+
+fn collectDirectCalledNames(p: &Program) -> HashSet<String> ~ {
+    let out: HashSet<String> = HashSet::new();
+    d0 = collectDirectCalledNamesFn(&p.entry, &mut out);
+    for fi in 0..size(&p.functions) {
+        d1 = collectDirectCalledNamesFn(&get(p.functions, fi), &mut out);
+    };
+    return out;
+};
+
 // The whole IR of a prepared program, in original function order.
-fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
+fn assembleOwnedIrCore(
+    opt: &Program,
+    opts: &EmitOpts,
+    selected: &List<SelectedBinding>,
+    nativeImportDecls: &List<String>,
+    nativeImportSyms: &List<String>
+) -> EmitResult ~ {
     let nativeExports: HashMap<String, String> = HashMap::new();
     if opts.libraryMode {
         nEx = size(&opts.nativeExportDecls);
@@ -889,6 +927,20 @@ fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
     cx = contextOfWithNativeExports(opt, &opts.symbolPrefix, opts.runtimeUnit || opts.libraryMode, opts.libraryMode, nativeExports);
     declLines = declarationsFor(opt, opts);
     externDeclLines = noStrings();
+    if size(selected) > 0 {
+        nImp = size(nativeImportDecls);
+        if nImp != size(nativeImportSyms) {
+            return failedEntry(String::fromStr("native consumer emit: mismatched import declaration and symbol lists"));
+        };
+        let importSymMap: HashMap<String, String> = HashMap::new();
+        for ii in 0..nImp {
+            importSymMap.insert(clone(get(*nativeImportDecls, ii)), clone(get(*nativeImportSyms, ii)));
+        };
+        calledFns = collectDirectCalledNames(opt);
+        impRes = addNativeImportSigs(&mut cx, selected, &calledFns, &importSymMap);
+        if impRes is Result::Err { return failedEntry(&(impRes as Result::Err).error); };
+        for l in &(impRes as Result::Ok).value { externDeclLines.push(clone(l)); };
+    };
     dpCtx = profEnd(String::fromStr("PROF:E0"), String::fromStr("ir_ctx"), &spCtx);
     spFns = profStart(prof);
     fnLines = noStrings();
@@ -1034,6 +1086,22 @@ fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
     };
     dpHelp = profEnd(String::fromStr("PROF:E0"), String::fromStr("ir_helpers"), &spHelp);
     return EmitResult { ok: true, error: String::new(), hosted: hosted, lines: lines, types: closed };
+};
+fn assembleOwnedIr(opt: &Program, opts: &EmitOpts) -> EmitResult ~ {
+    let emptySel: List<SelectedBinding> = [];
+    let emptyDecls: List<String> = [];
+    let emptySyms: List<String> = [];
+    return assembleOwnedIrCore(opt, opts, &emptySel, &emptyDecls, &emptySyms);
+};
+fn irWithConsumerNative(
+    programIn: &Program,
+    opts: &EmitOpts,
+    selected: &List<SelectedBinding>,
+    nativeImportDecls: &List<String>,
+    nativeImportSyms: &List<String>
+) -> EmitResult ~ {
+    optimized = optimizeOwnedForEmit(programIn);
+    return assembleOwnedIrCore(&optimized, opts, selected, nativeImportDecls, nativeImportSyms);
 };
 fn ir(programIn: &Program) -> EmitResult ~ {
     opts = defaultEmitOpts();
