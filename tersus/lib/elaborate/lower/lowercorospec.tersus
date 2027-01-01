@@ -104,10 +104,20 @@ fn lsNodeAt(ls: &LowSt, src: &List<AstNode>, id: Int) -> AstNode ~ {
     return AstNode::Name { value: AstName::End };
 };
 
-fn lsNodeIdValid(ls: &LowSt, src: &List<AstNode>, id: Int) -> Bool ~ {
-    if id >= 0 && id < ls.pbase && id < size(src) { return true; };
+fn lsNodeIdValid(ls: &LowSt, src: &List<AstNode>, id: Int) -> Bool
+    [{}]
+    [{ affirm id < 0 => return = false; }]
+{
+    if id < 0 { return false; };
+    if id < ls.pbase && id < size(src) { return true; };
     pi = id -| ls.pbase;
     return pi >= 0 && pi < size(&ls.pn);
+};
+ghost fn coroNodeIdValidNegative(ls: &LowSt, src: &List<AstNode>, id: Int) -> Int
+    [{ affirm id < 0; }]
+    [{ affirm lsNodeIdValid(ls, src, id) = false; }]
+{
+    return 0;
 };
 
 enum LsListKind { Proofs, Validations, Statements, NameParts, Names };
@@ -1247,15 +1257,14 @@ fn resolveBorrowOrigin(cidx: &CoroCallIndex, local: Int) -> Int ~ {
 };
 
 fn resolveUseOrigin(cidx: &CoroCallIndex, local: Int) -> Int ~ {
+    let seen: BitSet = BitSet::new();
     cur = local;
-    step = 0;
-    while step < 8 [{ affirm step >= 0; }] shrinks 8 - step {
+    while cur >= 0 && seen.insert(cur) ~ {
         ui = cidx.useOrigins.lookupIndex(&cur);
         if ui < 0 { return cur; };
         nxt = *cidx.useOrigins.valueRefAt(ui);
         if nxt < 0 || nxt = cur { return cur; };
         cur = nxt;
-        step = step + 1;
     };
     return cur;
 };
@@ -1539,15 +1548,14 @@ fn coroIsRegionLTy(ls: &LowSt, t: Int) -> Bool ~ {
     return k = TyKind::RegionSystem || k = TyKind::RegionParam || k = TyKind::RegionLocal || k = TyKind::RegionVar || k = TyKind::RegionKind;
 };
 
-fn coroUnifyLTy(ls: &LowSt, formal: Int, actual: Int, tySubst: &mut HashMap<String, Int>, strict: Bool, depth: Int) -> Bool ~ {
-    if formal < 0 || actual < 0 || depth > 16 { return !strict; };
+@noinline
+fn coroUnifyLTyBody(ls: &LowSt, formal: Int, actual: Int, tySubst: &mut HashMap<String, Int>, strict: Bool, seen: &mut BitSet) -> Bool writes(tySubst, seen) ~ {
     ft = tyOf(ls, formal);
     at = tyOf(ls, actual);
     if ft.kind = TyKind::Param {
         exIdx = (*tySubst).lookupIndex(&ft.name);
         if exIdx >= 0 {
-            if strict { return *(*tySubst).valueRefAt(exIdx) = actual; };
-            return true;
+            return if strict { *(*tySubst).valueRefAt(exIdx) = actual } else { true };
         };
         (*tySubst).insert(clone(ft.name), actual);
         return true;
@@ -1573,7 +1581,7 @@ fn coroUnifyLTy(ls: &LowSt, formal: Int, actual: Int, tySubst: &mut HashMap<Stri
         if strict && nfNonReg != naNonReg { return false; };
         lim = if nfNonReg < naNonReg { nfNonReg } else { naNonReg };
         for i in 0..lim {
-            if !coroUnifyLTy(ls, get(&ft.args, i), get(&at.args, i), tySubst, strict, depth + 1) { return false; };
+            if !coroUnifyLTyGo(ls, get(&ft.args, i), get(&at.args, i), tySubst, strict, seen) { return false; };
         };
         return true;
     };
@@ -1581,20 +1589,20 @@ fn coroUnifyLTy(ls: &LowSt, formal: Int, actual: Int, tySubst: &mut HashMap<Stri
         if strict && size(&ft.args) != size(&at.args) { return false; };
         lim = if size(&ft.args) < size(&at.args) { size(&ft.args) } else { size(&at.args) };
         for i in 0..lim {
-            if !coroUnifyLTy(ls, get(&ft.args, i), get(&at.args, i), tySubst, strict, depth + 1) { return false; };
+            if !coroUnifyLTyGo(ls, get(&ft.args, i), get(&at.args, i), tySubst, strict, seen) { return false; };
         };
         return true;
     };
     if ft.kind = TyKind::Ref || ft.kind = TyKind::MutRef || ft.kind = TyKind::Addr || ft.kind = TyKind::Block || ft.kind = TyKind::Uninit {
         if size(&ft.args) >= 1 && size(&at.args) >= 1 {
-            return coroUnifyLTy(ls, get(&ft.args, 0), get(&at.args, 0), tySubst, strict, depth + 1);
+            return coroUnifyLTyGo(ls, get(&ft.args, 0), get(&at.args, 0), tySubst, strict, seen);
         };
         return !strict;
     };
     if ft.kind = TyKind::Array {
         if strict && !(ft.size = at.size) { return false; };
         if size(&ft.args) >= 1 && size(&at.args) >= 1 {
-            return coroUnifyLTy(ls, get(&ft.args, 0), get(&at.args, 0), tySubst, strict, depth + 1);
+            return coroUnifyLTyGo(ls, get(&ft.args, 0), get(&at.args, 0), tySubst, strict, seen);
         };
         return !strict;
     };
@@ -1606,14 +1614,24 @@ fn coroUnifyLTy(ls: &LowSt, formal: Int, actual: Int, tySubst: &mut HashMap<Stri
     };
     return true;
 };
+fn coroUnifyLTyGo(ls: &LowSt, formal: Int, actual: Int, tySubst: &mut HashMap<String, Int>, strict: Bool, seen: &mut BitSet) -> Bool writes(tySubst, seen) ~ {
+    if formal < 0 || actual < 0 { return !strict; };
+    if !seen.insert(formal) { return !strict; };
+    ok = coroUnifyLTyBody(ls, formal, actual, tySubst, strict, seen);
+    seen.remove(formal);
+    return ok;
+};
+fn coroUnifyLTy(ls: &LowSt, formal: Int, actual: Int, tySubst: &mut HashMap<String, Int>, strict: Bool) -> Bool writes(tySubst) ~ {
+    let seen: BitSet = BitSet::new();
+    return coroUnifyLTyGo(ls, formal, actual, tySubst, strict, &mut seen);
+};
 
-fn coroSubstLTy(ls: &mut LowSt, rules: &CoroAssocRules, ty: Int, tySubst: &HashMap<String, Int>, depth: Int) -> Int ~ {
-    if ty < 0 || depth > 12 { return 0 - 1; };
+@noinline
+fn coroSubstLTyBody(ls: &mut LowSt, rules: &CoroAssocRules, ty: Int, tySubst: &HashMap<String, Int>, seenTy: &mut BitSet, seenAssoc: &mut HashSet<String>) -> Int writes(ls, seenTy, seenAssoc) ~ {
     t = tyOf(ls, ty);
     if t.kind = TyKind::Param {
         idx = tySubst.lookupIndex(&t.name);
-        if idx >= 0 { return *tySubst.valueRefAt(idx); };
-        return ty;
+        return if idx >= 0 { *tySubst.valueRefAt(idx) } else { ty };
     };
     if t.kind = TyKind::Named {
         newArgs = [];
@@ -1622,7 +1640,7 @@ fn coroSubstLTy(ls: &mut LowSt, rules: &CoroAssocRules, ty: Int, tySubst: &HashM
             if coroIsRegionLTy(ls, a) {
                 newArgs.push(a);
             } else {
-                na = coroSubstLTy(ls, rules, a, tySubst, depth + 1);
+                na = coroSubstLTy(ls, rules, a, tySubst, seenTy, seenAssoc);
                 if na < 0 { return 0 - 1; };
                 newArgs.push(na);
             };
@@ -1632,7 +1650,7 @@ fn coroSubstLTy(ls: &mut LowSt, rules: &CoroAssocRules, ty: Int, tySubst: &HashM
     if t.kind = TyKind::Tuple {
         elems = [];
         for i in 0..size(&t.args) {
-            ne = coroSubstLTy(ls, rules, get(&t.args, i), tySubst, depth + 1);
+            ne = coroSubstLTy(ls, rules, get(&t.args, i), tySubst, seenTy, seenAssoc);
             if ne < 0 { return 0 - 1; };
             elems.push(ne);
         };
@@ -1640,7 +1658,7 @@ fn coroSubstLTy(ls: &mut LowSt, rules: &CoroAssocRules, ty: Int, tySubst: &HashM
     };
     if t.kind = TyKind::Ref || t.kind = TyKind::MutRef || t.kind = TyKind::Addr || t.kind = TyKind::Block || t.kind = TyKind::Uninit {
         if size(&t.args) >= 1 {
-            ni = coroSubstLTy(ls, rules, get(&t.args, 0), tySubst, depth + 1);
+            ni = coroSubstLTy(ls, rules, get(&t.args, 0), tySubst, seenTy, seenAssoc);
             if ni < 0 { return 0 - 1; };
             return wrapTypeIn(ls, t.kind, ni);
         };
@@ -1648,7 +1666,7 @@ fn coroSubstLTy(ls: &mut LowSt, rules: &CoroAssocRules, ty: Int, tySubst: &HashM
     };
     if t.kind = TyKind::Array {
         if size(&t.args) >= 1 {
-            ni = coroSubstLTy(ls, rules, get(&t.args, 0), tySubst, depth + 1);
+            ni = coroSubstLTy(ls, rules, get(&t.args, 0), tySubst, seenTy, seenAssoc);
             if ni < 0 { return 0 - 1; };
             return arrayTypeIn(ls, ni, clone(t.size));
         };
@@ -1656,10 +1674,10 @@ fn coroSubstLTy(ls: &mut LowSt, rules: &CoroAssocRules, ty: Int, tySubst: &HashM
     };
     if t.kind = TyKind::Proj {
         if size(&t.args) >= 1 {
-            subj = coroSubstLTy(ls, rules, get(&t.args, 0), tySubst, depth + 1);
+            subj = coroSubstLTy(ls, rules, get(&t.args, 0), tySubst, seenTy, seenAssoc);
             if subj < 0 { return 0 - 1; };
             trName = if size(&t.types) > 0 { clone(get(&t.types, 0)) } else { String::new() };
-            res = coroResolveAssocTy(ls, rules, &trName, &t.name, subj, depth + 1);
+            res = coroResolveAssocTyGo(ls, rules, &trName, &t.name, subj, seenTy, seenAssoc);
             if res >= 0 { return res; };
             return 0 - 1;
         };
@@ -1667,22 +1685,36 @@ fn coroSubstLTy(ls: &mut LowSt, rules: &CoroAssocRules, ty: Int, tySubst: &HashM
     };
     return ty;
 };
+fn coroSubstLTy(ls: &mut LowSt, rules: &CoroAssocRules, ty: Int, tySubst: &HashMap<String, Int>, seenTy: &mut BitSet, seenAssoc: &mut HashSet<String>) -> Int writes(ls, seenTy, seenAssoc) ~ {
+    if ty < 0 || !seenTy.insert(ty) { return 0 - 1; };
+    res = coroSubstLTyBody(ls, rules, ty, tySubst, seenTy, seenAssoc);
+    seenTy.remove(ty);
+    return res;
+};
 
-fn coroResolveAssocTy(ls: &mut LowSt, rules: &CoroAssocRules, traitSpec: &String, assocName: &String, subjTy: Int, depth: Int) -> Int ~ {
-    if subjTy < 0 || depth > 10 { return 0 - 1; };
+fn coroResolveAssocTyGo(ls: &mut LowSt, rules: &CoroAssocRules, traitSpec: &String, assocName: &String, subjTy: Int, seenTy: &mut BitSet, seenAssoc: &mut HashSet<String>) -> Int writes(ls, seenTy, seenAssoc) ~ {
+    if subjTy < 0 { return 0 - 1; };
+    key = lwCat3(lwCat3(clone(*traitSpec), String::fromStr("::"), assocName), String::fromStr("@"), intText(subjTy));
+    if !seenAssoc.insertBorrowed(&key) { return 0 - 1; };
     nRules = size(&rules.assocNames);
     for ri in 0..nRules {
         if ri < size(&rules.assocNames) && ri < size(&rules.traitSpecs) && ri < size(&rules.selfPatTys) && ri < size(&rules.rhsTys) {
             if get(&rules.assocNames, ri) = *assocName && (size(&(*traitSpec).bytes) = 0 || get(&rules.traitSpecs, ri) = *traitSpec) {
                 let localSubst: HashMap<String, Int> = HashMap::new();
-                if coroUnifyLTy(ls, get(&rules.selfPatTys, ri), subjTy, &mut localSubst, true, 0) {
-                    res = coroSubstLTy(ls, rules, get(&rules.rhsTys, ri), &localSubst, depth + 1);
-                    if res >= 0 { return res; };
+                if coroUnifyLTy(ls, get(&rules.selfPatTys, ri), subjTy, &mut localSubst, true) {
+                    res = coroSubstLTy(ls, rules, get(&rules.rhsTys, ri), &localSubst, seenTy, seenAssoc);
+                    if res >= 0 { dRm1 = seenAssoc.remove(&key); return res; };
                 };
             };
         };
     };
+    dRm2 = seenAssoc.remove(&key);
     return 0 - 1;
+};
+fn coroResolveAssocTy(ls: &mut LowSt, rules: &CoroAssocRules, traitSpec: &String, assocName: &String, subjTy: Int) -> Int writes(ls) ~ {
+    let seenTy: BitSet = BitSet::new();
+    let seenAssoc: HashSet<String> = HashSet::new();
+    return coroResolveAssocTyGo(ls, rules, traitSpec, assocName, subjTy, &mut seenTy, &mut seenAssoc);
 };
 
 fn coroFindMatchingAngle(s: &String, start: Int) -> Int ~ {
@@ -1755,27 +1787,23 @@ fn coroNameHasUnsubstParam(s: &String, calleeTypeParams: &List<String>, callerTy
     return false;
 };
 
-fn coroSubstTypeName(ls: &mut LowSt, rules: &CoroAssocRules, futureProto: &String, raw: &String, tySubst: &HashMap<String, Int>, calleeTypeParams: &List<String>, callerTypeParams: &List<String>, depth: Int) -> SubstStrRes ~ {
-    if depth > 16 { return substFail(); };
-    s = coroTrimSpaces(raw);
-    n = size(&s.bytes);
-    if n = 0 { return SubstStrRes { ok: true, text: s }; };
-    if s.findStr("<$param ", 0) >= 0 || s.findStr(" for $Self::", 0) >= 0 {
-        return substFail();
-    };
+@noinline
+fn coroSubstTypeNameBody(ls: &mut LowSt, rules: &CoroAssocRules, futureProto: &String, s: &String, tySubst: &HashMap<String, Int>, calleeTypeParams: &List<String>, callerTypeParams: &List<String>, seenNames: &mut HashSet<String>) -> SubstStrRes writes(ls, seenNames) ~ {
+    n = size(&(*s).bytes);
+    if n = 0 { return SubstStrRes { ok: true, text: String::new() }; };
     // Form A: `<subj as trait>::Assoc`
-    if toInt(get(&s.bytes, 0)) = 60 {
-        gt = coroFindMatchingAngle(&s, 0);
-        if gt > 0 && n >= 3 && gt < n - 2 && toInt(get(&s.bytes, gt + 1)) = 58 && toInt(get(&s.bytes, gt + 2)) = 58 {
-            inner = s.slice(1, gt);
-            assocNm = s.slice(gt + 3, n);
+    if toInt(get(&(*s).bytes, 0)) = 60 {
+        gt = coroFindMatchingAngle(s, 0);
+        if gt > 0 && n >= 3 && gt < n - 2 && toInt(get(&(*s).bytes, gt + 1)) = 58 && toInt(get(&(*s).bytes, gt + 2)) = 58 {
+            inner = (*s).slice(1, gt);
+            assocNm = (*s).slice(gt + 3, n);
             asPos = inner.findStr(" as ", 0);
             if asPos > 0 && size(&inner.bytes) >= 4 && asPos <= size(&inner.bytes) - 4 {
                 subjRaw = inner.slice(0, asPos);
                 subjTrim = coroTrimSpaces(&subjRaw);
                 traitRaw = inner.slice(asPos + 4, size(&inner.bytes));
                 traitTrim = coroTrimSpaces(&traitRaw);
-                traitSub = coroSubstTypeName(ls, rules, futureProto, &traitTrim, tySubst, calleeTypeParams, callerTypeParams, depth + 1);
+                traitSub = coroSubstTypeNameGo(ls, rules, futureProto, &traitTrim, tySubst, calleeTypeParams, callerTypeParams, seenNames);
                 if !traitSub.ok { return substFail(); };
                 traitFinal = traitSub.text;
                 let noCallerA: List<String> = [];
@@ -1786,7 +1814,7 @@ fn coroSubstTypeName(ls: &mut LowSt, rules: &CoroAssocRules, futureProto: &Strin
                 subIdx = tySubst.lookupIndex(&subjParam);
                 if subIdx >= 0 {
                     subjTy = *tySubst.valueRefAt(subIdx);
-                    resTy = coroResolveAssocTy(ls, rules, &traitFinal, &assocNm, subjTy, 0);
+                    resTy = coroResolveAssocTy(ls, rules, &traitFinal, &assocNm, subjTy);
                     if resTy >= 0 {
                         return SubstStrRes { ok: true, text: forNameOf(ls, resTy) };
                     };
@@ -1808,16 +1836,16 @@ fn coroSubstTypeName(ls: &mut LowSt, rules: &CoroAssocRules, futureProto: &Strin
         return substFail();
     };
     // Form B & C: `'Param::Assoc` or bare `'Param`
-    if toInt(get(&s.bytes, 0)) = 39 {
-        cc = s.findStr("::", 1);
+    if toInt(get(&(*s).bytes, 0)) = 39 {
+        cc = (*s).findStr("::", 1);
         if cc > 1 && n >= 2 && cc <= n - 2 {
-            pnm = s.slice(1, cc);
-            assocNm = s.slice(cc + 2, n);
+            pnm = (*s).slice(1, cc);
+            assocNm = (*s).slice(cc + 2, n);
             subIdx = tySubst.lookupIndex(&pnm);
             if subIdx >= 0 {
                 subjTy = *tySubst.valueRefAt(subIdx);
                 trQuery = if assocNm.eqStr("Spec") || assocNm.eqStr("Output") { clone(*futureProto) } else { String::new() };
-                resTy = coroResolveAssocTy(ls, rules, &trQuery, &assocNm, subjTy, 0);
+                resTy = coroResolveAssocTy(ls, rules, &trQuery, &assocNm, subjTy);
                 if resTy >= 0 {
                     return SubstStrRes { ok: true, text: forNameOf(ls, resTy) };
                 };
@@ -1831,11 +1859,11 @@ fn coroSubstTypeName(ls: &mut LowSt, rules: &CoroAssocRules, futureProto: &Strin
                 return substFail();
             };
             if hasText(callerTypeParams, &pnm) {
-                return SubstStrRes { ok: true, text: s };
+                return SubstStrRes { ok: true, text: clone(*s) };
             };
             return substFail();
         };
-        pnm = s.slice(1, n);
+        pnm = (*s).slice(1, n);
         if coroIsIdentStr(&pnm) {
             subIdx = tySubst.lookupIndex(&pnm);
             if subIdx >= 0 {
@@ -1844,23 +1872,23 @@ fn coroSubstTypeName(ls: &mut LowSt, rules: &CoroAssocRules, futureProto: &Strin
             if hasText(calleeTypeParams, &pnm) {
                 return substFail();
             };
-            return SubstStrRes { ok: true, text: s };
+            return SubstStrRes { ok: true, text: clone(*s) };
         };
     };
     // Form D: Tuple `(T1, T2, ...)`
-    if n >= 2 && toInt(get(&s.bytes, 0)) = 40 && toInt(get(&s.bytes, n - 1)) = 41 {
-        inner = s.slice(1, n - 1);
-        if size(&inner.bytes) = 0 { return SubstStrRes { ok: true, text: s }; };
+    if n >= 2 && toInt(get(&(*s).bytes, 0)) = 40 && toInt(get(&(*s).bytes, n - 1)) = 41 {
+        inner = (*s).slice(1, n - 1);
+        if size(&inner.bytes) = 0 { return SubstStrRes { ok: true, text: clone(*s) }; };
         parts = coroSplitTopCommas(&inner);
         if size(&parts) = 2 && size(&(*(&get(parts, 1))).bytes) = 0 {
-            pr0 = coroSubstTypeName(ls, rules, futureProto, &get(parts, 0), tySubst, calleeTypeParams, callerTypeParams, depth + 1);
+            pr0 = coroSubstTypeNameGo(ls, rules, futureProto, &get(parts, 0), tySubst, calleeTypeParams, callerTypeParams, seenNames);
             if !pr0.ok { return pr0; };
             return SubstStrRes { ok: true, text: lwCat3(String::fromStr("("), &pr0.text, String::fromStr(",)")) };
         };
         out = String::fromStr("(");
         for pi in 0..size(&parts) {
             if pi > 0 { d0 = out.pushStrView(", "); };
-            pr = coroSubstTypeName(ls, rules, futureProto, &get(parts, pi), tySubst, calleeTypeParams, callerTypeParams, depth + 1);
+            pr = coroSubstTypeNameGo(ls, rules, futureProto, &get(parts, pi), tySubst, calleeTypeParams, callerTypeParams, seenNames);
             if !pr.ok { return pr; };
             d1 = out.pushStr(&pr.text);
         };
@@ -1868,45 +1896,45 @@ fn coroSubstTypeName(ls: &mut LowSt, rules: &CoroAssocRules, futureProto: &Strin
         return SubstStrRes { ok: true, text: out };
     };
     // Reference prefix `&mut ` or `&`
-    if s.startsWith("&mut ") && n >= 5 {
-        inner = s.slice(5, n);
-        ir = coroSubstTypeName(ls, rules, futureProto, &inner, tySubst, calleeTypeParams, callerTypeParams, depth + 1);
+    if (*s).startsWith("&mut ") && n >= 5 {
+        inner = (*s).slice(5, n);
+        ir = coroSubstTypeNameGo(ls, rules, futureProto, &inner, tySubst, calleeTypeParams, callerTypeParams, seenNames);
         if !ir.ok { return ir; };
         return SubstStrRes { ok: true, text: lwCat(String::fromStr("&mut "), &ir.text) };
     };
-    if toInt(get(&s.bytes, 0)) = 38 {
-        inner = s.slice(1, n);
-        ir = coroSubstTypeName(ls, rules, futureProto, &inner, tySubst, calleeTypeParams, callerTypeParams, depth + 1);
+    if toInt(get(&(*s).bytes, 0)) = 38 {
+        inner = (*s).slice(1, n);
+        ir = coroSubstTypeNameGo(ls, rules, futureProto, &inner, tySubst, calleeTypeParams, callerTypeParams, seenNames);
         if !ir.ok { return ir; };
         return SubstStrRes { ok: true, text: lwCat(String::fromStr("&"), &ir.text) };
     };
     // Form E: `Base<Arg1, ...>::Variant` or `Base<Arg1, ...>` or `Base`
     ltPos = 0 - 1;
     for i in 0..n {
-        if toInt(get(&s.bytes, i)) = 60 { ltPos = i; break; };
+        if toInt(get(&(*s).bytes, i)) = 60 { ltPos = i; break; };
     };
     if ltPos < 0 || ltPos >= n {
-        subIdx = tySubst.lookupIndex(&s);
+        subIdx = tySubst.lookupIndex(s);
         if subIdx >= 0 {
             return SubstStrRes { ok: true, text: forNameOf(ls, *tySubst.valueRefAt(subIdx)) };
         };
-        if hasText(calleeTypeParams, &s) {
+        if hasText(calleeTypeParams, s) {
             return substFail();
         };
-        return SubstStrRes { ok: true, text: s };
+        return SubstStrRes { ok: true, text: clone(*s) };
     };
-    gtPos = coroFindMatchingAngle(&s, ltPos);
+    gtPos = coroFindMatchingAngle(s, ltPos);
     if gtPos <= ltPos || gtPos >= n { return substFail(); };
-    prefix = s.slice(0, ltPos);
-    argsStr = s.slice(ltPos + 1, gtPos);
-    suffix = s.slice(gtPos + 1, n);
+    prefix = (*s).slice(0, ltPos);
+    argsStr = (*s).slice(ltPos + 1, gtPos);
+    suffix = (*s).slice(gtPos + 1, n);
     let noCallerE: List<String> = [];
     if coroNameHasUnsubstParam(&prefix, calleeTypeParams, &noCallerE) {
         return substFail();
     };
     if size(&suffix.bytes) > 0 {
         if suffix.findStr("<", 0) >= 0 {
-            sr = coroSubstTypeName(ls, rules, futureProto, &suffix, tySubst, calleeTypeParams, callerTypeParams, depth + 1);
+            sr = coroSubstTypeNameGo(ls, rules, futureProto, &suffix, tySubst, calleeTypeParams, callerTypeParams, seenNames);
             if !sr.ok { return sr; };
             suffix = sr.text;
         } else if coroNameHasUnsubstParam(&suffix, calleeTypeParams, &noCallerE) {
@@ -1917,7 +1945,7 @@ fn coroSubstTypeName(ls: &mut LowSt, rules: &CoroAssocRules, futureProto: &Strin
     out = lwCat(prefix, String::fromStr("<"));
     for ai in 0..size(&argParts) {
         if ai > 0 { d0 = out.pushStrView(", "); };
-        ar = coroSubstTypeName(ls, rules, futureProto, &get(argParts, ai), tySubst, calleeTypeParams, callerTypeParams, depth + 1);
+        ar = coroSubstTypeNameGo(ls, rules, futureProto, &get(argParts, ai), tySubst, calleeTypeParams, callerTypeParams, seenNames);
         if !ar.ok { return ar; };
         d1 = out.pushStr(&ar.text);
     };
@@ -1927,6 +1955,21 @@ fn coroSubstTypeName(ls: &mut LowSt, rules: &CoroAssocRules, futureProto: &Strin
         return substFail();
     };
     return SubstStrRes { ok: true, text: out };
+};
+fn coroSubstTypeNameGo(ls: &mut LowSt, rules: &CoroAssocRules, futureProto: &String, raw: &String, tySubst: &HashMap<String, Int>, calleeTypeParams: &List<String>, callerTypeParams: &List<String>, seenNames: &mut HashSet<String>) -> SubstStrRes writes(ls, seenNames) ~ {
+    s = coroTrimSpaces(raw);
+    if size(&s.bytes) = 0 { return SubstStrRes { ok: true, text: s }; };
+    if s.findStr("<$param ", 0) >= 0 || s.findStr(" for $Self::", 0) >= 0 {
+        return substFail();
+    };
+    if !seenNames.insertBorrowed(&s) { return substFail(); };
+    res = coroSubstTypeNameBody(ls, rules, futureProto, &s, tySubst, calleeTypeParams, callerTypeParams, seenNames);
+    dRm = seenNames.remove(&s);
+    return res;
+};
+fn coroSubstTypeName(ls: &mut LowSt, rules: &CoroAssocRules, futureProto: &String, raw: &String, tySubst: &HashMap<String, Int>, calleeTypeParams: &List<String>, callerTypeParams: &List<String>) -> SubstStrRes writes(ls) ~ {
+    let seenNames: HashSet<String> = HashSet::new();
+    return coroSubstTypeNameGo(ls, rules, futureProto, raw, tySubst, calleeTypeParams, callerTypeParams, &mut seenNames);
 };
 
 fn coroDeriveCallerSpecFn(ls: &mut LowSt, siteCallee: &String, futureProto: &String) -> String ~ {
@@ -2074,30 +2117,40 @@ fn coroExtractFutSpecClause(ls: &mut LowSt, src: &List<AstNode>, pId: Int, futur
     return none;
 };
 
-fn coroProofHasForallOrImplies(ls: &mut LowSt, src: &List<AstNode>, p: Int, depth: Int) -> Bool writes(ls) ~ {
-    if depth > 24 || p < 0 { return false; };
-    nd = lsNodeAt(ls, src, p);
-    if !(nd is AstNode::Proof) { return false; };
-    pr = (nd as AstNode::Proof).value;
-    match pr {
-        AstProof::Forall { n: n, gs: gs, b: b } => { return true; },
-        AstProof::Implies { lhs: lhs, rhs: rhs } => { return true; },
-        AstProof::FApp { f: f, xs: xs } => {
-            if coroProofHasForallOrImplies(ls, src, f, depth + 1) { return true; };
-            args = lsProofListIds(ls, src, xs);
-            for i in 0..size(&args) {
-                if coroProofHasForallOrImplies(ls, src, get(&args, i), depth + 1) { return true; };
+fn coroProofHasForallOrImplies(ls: &mut LowSt, src: &List<AstNode>, root: Int) -> Bool writes(ls) ~ {
+    if root < 0 { return false; };
+    let seen: BitSet = BitSet::new();
+    let work: List<Int> = [];
+    if seen.insert(root) { work.push(root); };
+    while size(&work) > 0 ~ {
+        p = get(&work, size(&work) - 1);
+        dPop = work.pop();
+        if p >= 0 {
+            nd = lsNodeAt(ls, src, p);
+            if nd is AstNode::Proof {
+                pr = (nd as AstNode::Proof).value;
+                match pr {
+                    AstProof::Forall { n: n, gs: gs, b: b } => { return true; },
+                    AstProof::Implies { lhs: lhs, rhs: rhs } => { return true; },
+                    AstProof::FApp { f: f, xs: xs } => {
+                        if f >= 0 && seen.insert(f) { work.push(f); };
+                        args = lsProofListIds(ls, src, xs);
+                        for i in 0..size(&args) {
+                            a = get(&args, i);
+                            if a >= 0 && seen.insert(a) { work.push(a); };
+                        };
+                    },
+                    AstProof::TupleIndex { target: target, index: index } => {
+                        if target >= 0 && seen.insert(target) { work.push(target); };
+                    },
+                    AstProof::ATerm { n: n } => { },
+                    AstProof::CTerm { v: v } => { },
+                    AstProof::StringLit { v: v } => { },
+                    AstProof::BVar { n: n } => { },
+                    AstProof::OldTerm { n: n } => { },
+                };
             };
-            return false;
-        },
-        AstProof::TupleIndex { target: target, index: index } => {
-            return coroProofHasForallOrImplies(ls, src, target, depth + 1);
-        },
-        AstProof::ATerm { n: n } => { return false; },
-        AstProof::CTerm { v: v } => { return false; },
-        AstProof::StringLit { v: v } => { return false; },
-        AstProof::BVar { n: n } => { return false; },
-        AstProof::OldTerm { n: n } => { return false; },
+        };
     };
     return false;
 };
@@ -2105,13 +2158,13 @@ fn coroProofHasForallOrImplies(ls: &mut LowSt, src: &List<AstNode>, p: Int, dept
 fn coroBuildRegFutTySubst(ls: &LowSt, f: &LFn, entry: &RegFutSpecLookup, cinfo: &AwaitCalleeCall, actualRetTy: Int) -> HashMap<String, Int> ~ {
     let tySubst: HashMap<String, Int> = HashMap::new();
     if entry.rty >= 0 && actualRetTy >= 0 {
-        d0 = coroUnifyLTy(ls, entry.rty, actualRetTy, &mut tySubst, false, 0);
+        d0 = coroUnifyLTy(ls, entry.rty, actualRetTy, &mut tySubst, false);
     };
     for pi in 0..size(&entry.ptys) {
         if pi < size(&cinfo.argLocals) {
             al = get(&cinfo.argLocals, pi);
             if al >= 0 && localPresentAt(&f.locals, al) {
-                d1 = coroUnifyLTy(ls, get(&entry.ptys, pi), localTyAt(&f.locals, al), &mut tySubst, false, 0);
+                d1 = coroUnifyLTy(ls, get(&entry.ptys, pi), localTyAt(&f.locals, al), &mut tySubst, false);
             };
         };
     };
@@ -2209,7 +2262,7 @@ fn coroRewriteRegFutBuiltinProof(ls: LowSt, src: &List<AstNode>, rules: &CoroAss
     match bi {
         AstBuiltin::Ctor { n: n, args: args, fs: fs } => {
             oldName = lsNameText(&mut ls, src, n);
-            sub = coroSubstTypeName(&mut ls, rules, futureProto, &oldName, tySubst, calleeTypeParams, callerTypeParams, 0);
+            sub = coroSubstTypeName(&mut ls, rules, futureProto, &oldName, tySubst, calleeTypeParams, callerTypeParams);
             if !sub.ok { ls.id = 0 - 1; return ls; };
             fnames = lsNameListTexts(&mut ls, src, fs);
             lsD = lsAddName(&mut ls, &sub.text);
@@ -2223,7 +2276,7 @@ fn coroRewriteRegFutBuiltinProof(ls: LowSt, src: &List<AstNode>, rules: &CoroAss
         },
         AstBuiltin::Is { n: n } => {
             oldName = lsNameText(&mut ls, src, n);
-            sub = coroSubstTypeName(&mut ls, rules, futureProto, &oldName, tySubst, calleeTypeParams, callerTypeParams, 0);
+            sub = coroSubstTypeName(&mut ls, rules, futureProto, &oldName, tySubst, calleeTypeParams, callerTypeParams);
             if !sub.ok { ls.id = 0 - 1; return ls; };
             lsD = lsAddName(&mut ls, &sub.text);
             lsP = ls.id; lsD = lsBuiltinProof(&mut ls, AstBuiltin::Is { n: lsP });
@@ -2231,7 +2284,7 @@ fn coroRewriteRegFutBuiltinProof(ls: LowSt, src: &List<AstNode>, rules: &CoroAss
         },
         AstBuiltin::Cast { n: n } => {
             oldName = lsNameText(&mut ls, src, n);
-            sub = coroSubstTypeName(&mut ls, rules, futureProto, &oldName, tySubst, calleeTypeParams, callerTypeParams, 0);
+            sub = coroSubstTypeName(&mut ls, rules, futureProto, &oldName, tySubst, calleeTypeParams, callerTypeParams);
             if !sub.ok { ls.id = 0 - 1; return ls; };
             lsD = lsAddName(&mut ls, &sub.text);
             lsP = ls.id; lsD = lsBuiltinProof(&mut ls, AstBuiltin::Cast { n: lsP });
@@ -2239,7 +2292,7 @@ fn coroRewriteRegFutBuiltinProof(ls: LowSt, src: &List<AstNode>, rules: &CoroAss
         },
         AstBuiltin::Project { n: n, f: f } => {
             oldName = lsNameText(&mut ls, src, n);
-            sub = coroSubstTypeName(&mut ls, rules, futureProto, &oldName, tySubst, calleeTypeParams, callerTypeParams, 0);
+            sub = coroSubstTypeName(&mut ls, rules, futureProto, &oldName, tySubst, calleeTypeParams, callerTypeParams);
             if !sub.ok { ls.id = 0 - 1; return ls; };
             fname = lsNameText(&mut ls, src, f);
             lsD = lsAddName(&mut ls, &sub.text);
@@ -2255,7 +2308,7 @@ fn coroRewriteRegFutBuiltinProof(ls: LowSt, src: &List<AstNode>, rules: &CoroAss
             ownerOpt = 0 - 1;
             if ond is AstNode::OptName && (ond as AstNode::OptName).value is AstOptName::SomeName {
                 oldOwner = lsNameText(&mut ls, src, ((ond as AstNode::OptName).value as AstOptName::SomeName).n);
-                sub = coroSubstTypeName(&mut ls, rules, futureProto, &oldOwner, tySubst, calleeTypeParams, callerTypeParams, 0);
+                sub = coroSubstTypeName(&mut ls, rules, futureProto, &oldOwner, tySubst, calleeTypeParams, callerTypeParams);
                 if !sub.ok { ls.id = 0 - 1; return ls; };
                 lsD = lsAddName(&mut ls, &sub.text);
                 lsP = ls.id; lsD = lsAddNode(&mut ls, AstNode::OptName { value: AstOptName::SomeName { n: lsP } });
@@ -2298,11 +2351,11 @@ fn coroRewriteRegFutRhs(
     specParams: &List<Int>,
     unmod: &List<Int>,
     refParams: &List<Int>,
-    depth: Int
-) -> LowSt ~ {
+    seenCalls: &mut BitSet
+) -> LowSt writes(seenCalls) ~ {
     lsD = 0;
     lsP = 0;
-    if depth > 4 || p < 0 { ls.id = 0 - 1; return ls; };
+    if p < 0 { ls.id = 0 - 1; return ls; };
     nd = lsNodeAt(&ls, src, p);
     if !(nd is AstNode::Proof) { ls.id = 0 - 1; return ls; };
     pr = (nd as AstNode::Proof).value;
@@ -2350,16 +2403,16 @@ fn coroRewriteRegFutRhs(
         AstProof::BVar { n: n } => { ls.id = p; return ls; },
         AstProof::OldTerm { n: n } => { ls.id = 0 - 1; return ls; },
         AstProof::TupleIndex { target: target, index: index } => {
-            ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, target, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, depth);
+            ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, target, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, seenCalls);
             if ls.id < 0 { return ls; };
             lsP = ls.id; lsD = lsAddNode(&mut ls, AstNode::Proof { value: AstProof::TupleIndex { target: lsP, index: index } });
             return ls;
         },
         AstProof::Implies { lhs: lhs, rhs: rhs } => {
-            ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, lhs, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, depth);
+            ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, lhs, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, seenCalls);
             if ls.id < 0 { return ls; };
             ln = ls.id;
-            ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, rhs, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, depth);
+            ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, rhs, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, seenCalls);
             if ls.id < 0 { return ls; };
             lsP = ls.id; lsD = lsImplies(&mut ls, ln, lsP);
             return ls;
@@ -2368,13 +2421,13 @@ fn coroRewriteRegFutRhs(
             gIds = [];
             gsIn = lsProofListIds(&mut ls, src, gs);
             for gid in &gsIn {
-                ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, gid, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, depth);
+                ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, gid, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, seenCalls);
                 if ls.id < 0 { return ls; };
                 gIds.push(ls.id);
             };
             lsD = lsProofsList(&mut ls, &gIds);
             ngs = ls.id;
-            ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, b, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, depth);
+            ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, b, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, seenCalls);
             if ls.id < 0 { return ls; };
             bnm = lsNameText(&mut ls, src, n);
             bodyId = ls.id;
@@ -2406,17 +2459,17 @@ fn coroRewriteRegFutRhs(
                         };
                     };
                     pi = if size(&argParamName.bytes) > 0 { coroIndexOfText(&entry.params, &argParamName) } else { 0 - 1 };
-                    if pi >= 0 && pi < size(&cinfo.argLocals) && depth < 4 {
+                    if pi >= 0 && pi < size(&cinfo.argLocals) {
                         alRaw = get(&cinfo.argLocals, pi);
                         alOrig = resolveUseOrigin(callIdx, alRaw);
-                        if alOrig >= 0 && callIdx.singleDef.contains(alOrig) {
+                        if alOrig >= 0 && callIdx.singleDef.contains(alOrig) && seenCalls.insert(alOrig) {
                             innerCi = callIdx.callByDest.lookupIndex(&alOrig);
                             if innerCi >= 0 && innerCi < callIdx.callByDest.size() {
                                 innerCinfo = coroCallAt(callIdx, *callIdx.callByDest.valueRefAt(innerCi));
                                 innerFutTy = localTyAt(&f.locals, alOrig);
                                 // Try async `$Future` inner call first
                                 ls = coroExpandAsyncCalleeSpecForArg(ls, f, callIdx, &innerCinfo, innerFutTy, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams);
-                                if ls.id >= 0 { return ls; };
+                                if ls.id >= 0 { seenCalls.remove(alOrig); return ls; };
                                 // Try regular-fn Future constructor inner call
                                 innerEntry = coroLookupRegFutSpecFn(&mut ls, src, importedCoro, &innerCinfo.callee);
                                 if innerEntry.found && size(&innerEntry.params) = size(&innerCinfo.argLocals) {
@@ -2427,13 +2480,14 @@ fn coroRewriteRegFutRhs(
                                             ipId = ((vnd as AstNode::Validation).value as AstValidation::ProofAssert).p;
                                             icl = coroExtractFutSpecClause(&mut ls, src, ipId, futureProto);
                                             if icl.kind = 1 && icl.rhsId >= 0 {
-                                                ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, &innerEntry, &innerCinfo, &innerTySubst, icl.rhsId, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, depth + 1);
-                                                if ls.id >= 0 { return ls; };
+                                                ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, &innerEntry, &innerCinfo, &innerTySubst, icl.rhsId, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, seenCalls);
+                                                if ls.id >= 0 { seenCalls.remove(alOrig); return ls; };
                                             };
                                         };
                                     };
                                 };
                             };
+                            seenCalls.remove(alOrig);
                         };
                     };
                     // Fail closed if nested Future::spec(arg) could not be expanded cleanly
@@ -2459,12 +2513,12 @@ fn coroRewriteRegFutRhs(
                 };
             };
             // Case 3/4: Rewrite head and arguments recursively
-            ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, head, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, depth);
+            ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, head, futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, seenCalls);
             if ls.id < 0 { return ls; };
             nhead = ls.id;
             newArgs = [];
             for ai in 0..size(&args) {
-                ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, get(&args, ai), futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, depth);
+                ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, entry, cinfo, tySubst, get(&args, ai), futureProto, optionName, futInstName, specInstName, hasSpec, forPrePoll, specParams, unmod, refParams, seenCalls);
                 if ls.id < 0 { return ls; };
                 newArgs.push(ls.id);
             };
@@ -2489,16 +2543,22 @@ fn coroExtractOptionSomeInner(ls: &mut LowSt, src: &List<AstNode>, pId: Int) -> 
     return 0 - 1;
 };
 
-fn coroTyHasNonSysRegion(ls: &LowSt, ty: Int, depth: Int) -> Bool ~ {
-    if ty < 0 || depth > 16 { return true; };
+fn coroTyHasNonSysRegionGo(ls: &LowSt, ty: Int, seen: &mut BitSet) -> Bool writes(seen) ~ {
+    if ty < 0 { return true; };
+    if !seen.insert(ty) { return false; };
     t = tyOf(ls, ty);
-    if t.kind = TyKind::RegionParam || t.kind = TyKind::RegionLocal || t.kind = TyKind::RegionVar || t.kind = TyKind::RegionKind {
-        return true;
+    found = t.kind = TyKind::RegionParam || t.kind = TyKind::RegionLocal || t.kind = TyKind::RegionVar || t.kind = TyKind::RegionKind;
+    if !found {
+        for i in 0..size(&t.args) {
+            if !found && coroTyHasNonSysRegionGo(ls, get(&t.args, i), seen) { found = true; };
+        };
     };
-    for i in 0..size(&t.args) {
-        if coroTyHasNonSysRegion(ls, get(&t.args, i), depth + 1) { return true; };
-    };
-    return false;
+    seen.remove(ty);
+    return found;
+};
+fn coroTyHasNonSysRegion(ls: &LowSt, ty: Int) -> Bool ~ {
+    let seen: BitSet = BitSet::new();
+    return coroTyHasNonSysRegionGo(ls, ty, &mut seen);
 };
 
 fn coroHoldsFnMatchesSpecBase(fnName: &String, specBase: &String) -> Bool ~ {
@@ -2527,7 +2587,7 @@ fn coroMatchSpecPredHoldsCandidate(
             sp = &get(*hSizes, si);
             if !(*sp).eqStr("@ctx") { return String::new(); };
         };
-        if coroTyHasNonSysRegion(ls, siteOutTy, 0) || coroTyHasNonSysRegion(ls, specTy, 0) {
+        if coroTyHasNonSysRegion(ls, siteOutTy) || coroTyHasNonSysRegion(ls, specTy) {
             return String::new();
         };
     };
@@ -2538,8 +2598,8 @@ fn coroMatchSpecPredHoldsCandidate(
     };
     p1 = get(hPtys, 1);
     let hSubst: HashMap<String, Int> = HashMap::new();
-    if !coroUnifyLTy(ls, p0, specTy, &mut hSubst, true, 0) { return String::new(); };
-    if !coroUnifyLTy(ls, p1, siteOutTy, &mut hSubst, true, 0) { return String::new(); };
+    if !coroUnifyLTy(ls, p0, specTy, &mut hSubst, true) { return String::new(); };
+    if !coroUnifyLTy(ls, p1, siteOutTy, &mut hSubst, true) { return String::new(); };
     if !isTmpl || size(hTypeParams) = 0 {
         if hSubst.size() != 0 { return String::new(); };
         return clone(*holdsBase);
@@ -2574,7 +2634,7 @@ fn coroResolveSpecPredHoldsCall(
 ) -> String ~ {
     if siteFutTy < 0 || siteOutTy < 0 { return String::new(); };
     specNameStr = String::fromStr("Spec");
-    specTy = coroResolveAssocTy(ls, rules, futureProto, &specNameStr, siteFutTy, 0);
+    specTy = coroResolveAssocTy(ls, rules, futureProto, &specNameStr, siteFutTy);
     if specTy < 0 { return String::new(); };
     st = tyOf(ls, specTy);
     if st.kind != TyKind::Named { return String::new(); };
@@ -2677,13 +2737,15 @@ fn coroEmitRegFutAwaitInvs(
             pId = ((vnd as AstNode::Validation).value as AstValidation::ProofAssert).p;
             cl = coroExtractFutSpecClause(&mut ls, src, pId, futureProto);
             if cl.kind = 1 && cl.rhsId >= 0 {
-                ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, &entry, cinfo, &tySubst, cl.rhsId, futureProto, optionName, futInstName, specInstName, hasSpec, false, specParams, unmod, refParams, 0);
+                let seenInvCalls: BitSet = BitSet::new();
+                ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, &entry, cinfo, &tySubst, cl.rhsId, futureProto, optionName, futInstName, specInstName, hasSpec, false, specParams, unmod, refParams, &mut seenInvCalls);
                 invRhs = ls.id;
                 if invRhs >= 0 {
-                    ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, &entry, cinfo, &tySubst, cl.rhsId, futureProto, optionName, futInstName, specInstName, hasSpec, true, specParams, unmod, refParams, 0);
+                    let seenPreCalls: BitSet = BitSet::new();
+                    ls = coroRewriteRegFutRhs(ls, src, rules, importedCoro, f, callIdx, &entry, cinfo, &tySubst, cl.rhsId, futureProto, optionName, futInstName, specInstName, hasSpec, true, specParams, unmod, refParams, &mut seenPreCalls);
                     preRhs = ls.id;
                     if preRhs >= 0 {
-                        if coroProofHasForallOrImplies(&mut ls, src, invRhs, 0) {
+                        if coroProofHasForallOrImplies(&mut ls, src, invRhs) {
                             forallAwaitSites.insert(curAwaitIdx);
                         };
                         // AwaitK struct invariant: state is AwaitK => callerSpecFn((state as AwaitK).fut) === invRhs
@@ -2730,7 +2792,7 @@ fn coroEmitRegFutAwaitInvs(
                     };
                 };
             } else if cl.kind = 2 && size(&cl.variantName.bytes) > 0 {
-                subV = coroSubstTypeName(&mut ls, rules, futureProto, &cl.variantName, &tySubst, &entry.typeParams, &f.typeParams, 0);
+                subV = coroSubstTypeName(&mut ls, rules, futureProto, &cl.variantName, &tySubst, &entry.typeParams, &f.typeParams);
                 if subV.ok {
                     // AwaitK struct invariant: state is AwaitK => (callerSpecFn((state as AwaitK).fut) is Variant) = true
                     lsD = lsATerm(&mut ls, String::fromStr("state"));

@@ -1,3 +1,4 @@
+import std::bitset::bitset { BitSet };
 import std::core::types { Option };
 import std::map { findEntryMap };
 
@@ -22,7 +23,7 @@ import data::intrinsics::intrinsics { AstPrim, sameAstPrim };
 
 import elaborate::asyncfn { preRegisterAsyncFn };
 import elaborate::builtins { builtinOfValue, builtinIndexOf };
-import elaborate::calls { emitIntValue, intLiteral, scopeLookup };
+import elaborate::calls { emitIntValue, intLiteral, scopeIsDefine, scopeLookup };
 import elaborate::check { checkFunction };
 import elaborate::common::common { DeclAttr, TyKind };
 import elaborate::core { unrefOf };
@@ -96,27 +97,32 @@ fn altSimple(kind: TyKind, owner: String, isSeq: Bool) -> AsyncLocalType ~ {
 fn noAsyncLocalType() -> AsyncLocalType ~ {
     return altSimple(TyKind::Invalid, String::new(), false);
 };
-fn asyncLocalTypeFromTyDepth(st: &St, t0: Int, depth: Int) -> AsyncLocalType ~ {
-    if t0 < 0 || depth > 8 { return noAsyncLocalType(); };
+fn asyncLocalTypeFromTySeen(st: &St, t0: Int, seen: &mut BitSet) -> AsyncLocalType writes(seen) ~ {
+    if t0 < 0 { return noAsyncLocalType(); };
     baseTy = unrefOf(st, resolve(st, t0));
+    if baseTy < 0 || !seen.insert(baseTy) { return noAsyncLocalType(); };
     bx = tyAt(st, baseTy);
+    res = noAsyncLocalType();
     if bx.kind = TyKind::Tuple {
         let es: List<AsyncLocalType> = [];
-        for a in &bx.args { es.push(asyncLocalTypeFromTyDepth(st, a, depth +| 1)); };
-        return AsyncLocalType { kind: TyKind::Tuple, owner: String::new(), isSeq: false, elems: es };
+        for a in &bx.args { es.push(asyncLocalTypeFromTySeen(st, a, seen)); };
+        res = AsyncLocalType { kind: TyKind::Tuple, owner: String::new(), isSeq: false, elems: es };
+    } else {
+        sh = storageShape(st, baseTy);
+        isSeq = sh.isList || bx.kind = TyKind::Array || (sh.isBox && kindOf(st, sh.elem) = TyKind::Array);
+        owner = if bx.kind = TyKind::Named { clone(bx.name) } else if bx.kind = TyKind::Array { String::fromStr("Array") } else { String::new() };
+        res = altSimple(bx.kind, owner, isSeq);
     };
-    sh = storageShape(st, baseTy);
-    isSeq = sh.isList || bx.kind = TyKind::Array || (sh.isBox && kindOf(st, sh.elem) = TyKind::Array);
-    owner = if bx.kind = TyKind::Named { clone(bx.name) } else if bx.kind = TyKind::Array { String::fromStr("Array") } else { String::new() };
-    return altSimple(bx.kind, owner, isSeq);
+    seen.remove(baseTy);
+    return res;
 };
 fn asyncLocalTypeFromTy(st: &St, t0: Int) -> AsyncLocalType ~ {
-    return asyncLocalTypeFromTyDepth(st, t0, 0);
+    let seen: BitSet = BitSet::new();
+    return asyncLocalTypeFromTySeen(st, t0, &mut seen);
 };
-fn asyncLocalTypeFromCodecDepth(st: &St, t: &Type, depth: Int) -> AsyncLocalType ~ {
-    if depth > 8 { return noAsyncLocalType(); };
-    if t is Type::TRef { tr = t as Type::TRef; return asyncLocalTypeFromCodecDepth(st, &*tr.inner, depth +| 1); };
-    if t is Type::TMutRef { tm = t as Type::TMutRef; return asyncLocalTypeFromCodecDepth(st, &*tm.inner, depth +| 1); };
+fn asyncLocalTypeFromCodec(st: &St, t: &Type) -> AsyncLocalType ~ {
+    if t is Type::TRef { tr = t as Type::TRef; return asyncLocalTypeFromCodec(st, &*tr.inner); };
+    if t is Type::TMutRef { tm = t as Type::TMutRef; return asyncLocalTypeFromCodec(st, &*tm.inner); };
     if t is Type::TInt { return altSimple(TyKind::Int, String::new(), false); };
     if t is Type::TByte { return altSimple(TyKind::Byte, String::new(), false); };
     if t is Type::TBool { return altSimple(TyKind::Bool, String::new(), false); };
@@ -127,7 +133,7 @@ fn asyncLocalTypeFromCodecDepth(st: &St, t: &Type, depth: Int) -> AsyncLocalType
         tup = t as Type::TTuple;
         let es: List<AsyncLocalType> = [];
         for i in 0..size(&tup.elems) {
-            if i < size(&tup.elems) { es.push(asyncLocalTypeFromCodecDepth(st, &get(tup.elems, i), depth +| 1)); };
+            if i < size(&tup.elems) { es.push(asyncLocalTypeFromCodec(st, &get(tup.elems, i))); };
         };
         return AsyncLocalType { kind: TyKind::Tuple, owner: String::new(), isSeq: false, elems: es };
     };
@@ -138,9 +144,6 @@ fn asyncLocalTypeFromCodecDepth(st: &St, t: &Type, depth: Int) -> AsyncLocalType
         return altSimple(TyKind::Named, clone(tn.base), isSeq);
     };
     return noAsyncLocalType();
-};
-fn asyncLocalTypeFromCodec(st: &St, t: &Type) -> AsyncLocalType ~ {
-    return asyncLocalTypeFromCodecDepth(st, t, 0);
 };
 fn asyncFnReturnTy(st: &St, fname: &String) -> Int ~ {
     tmIdx = st.templates.lookupIndex(fname);
@@ -199,7 +202,7 @@ fn asyncFieldLocalType(st: &St, owner: &String, fname: &String) -> AsyncLocalTyp
     };
     return noAsyncLocalType();
 };
-fn asyncTyParamMode(st: &St, t: Int) -> Int ~ {
+fn asyncTyParamMode(st: &St, t: Int) -> Int [{}] [{ affirm return >= 0; affirm return <= 2; }] ~ {
     k = kindOf(st, resolve(st, t));
     if k = TyKind::Ref { return 0; };
     if k = TyKind::MutRef { return 2; };
@@ -239,9 +242,7 @@ fn asyncFnParamMode(st: &St, fname: &String, argIdx: Int) -> Int ~ {
     if argIdx >= 0 && argIdx < size(&pts) { return asyncTyParamMode(st, get(&pts, argIdx)); };
     return 0;
 };
-fn asyncTyMatchesArg(st: &St, paramTy0: Int, argT: &AsyncLocalType, depth: Int) -> Bool ~ {
-    if depth > 8 || (*argT).kind = TyKind::Invalid { return true; };
-    pt = unrefOf(st, resolve(st, paramTy0));
+fn asyncTyMatchesArgBody(st: &St, pt: Int, argT: &AsyncLocalType, seen: &mut BitSet) -> Bool writes(seen) ~ {
     px = tyAt(st, pt);
     if px.kind = TyKind::Param || px.kind = TyKind::Var { return true; };
     if px.kind != (*argT).kind { return false; };
@@ -250,44 +251,88 @@ fn asyncTyMatchesArg(st: &St, paramTy0: Int, argT: &AsyncLocalType, depth: Int) 
         if size(&px.args) != size(&(*argT).elems) { return false; };
         for k in 0..size(&px.args) {
             if k < size(&px.args) && k < size(&(*argT).elems) {
-                if !asyncTyMatchesArg(st, get(&px.args, k), &get((*argT).elems, k), depth +| 1) { return false; };
+                if !asyncTyMatchesArgSeen(st, get(&px.args, k), &get((*argT).elems, k), seen) { return false; };
             };
         };
     };
     return true;
 };
+fn asyncTyMatchesArgSeen(st: &St, paramTy0: Int, argT: &AsyncLocalType, seen: &mut BitSet) -> Bool writes(seen) ~ {
+    if (*argT).kind = TyKind::Invalid { return true; };
+    pt = unrefOf(st, resolve(st, paramTy0));
+    if pt < 0 || !seen.insert(pt) { return true; };
+    ok = asyncTyMatchesArgBody(st, pt, argT, seen);
+    seen.remove(pt);
+    return ok;
+};
 fn asyncCandidateCompatible(st: &St, pts: &List<Int>, argTys: &List<AsyncLocalType>) -> Bool ~ {
     if size(pts) != size(argTys) { return false; };
+    let seen: BitSet = BitSet::new();
     for j in 0..size(argTys) {
         if j < size(argTys) && j < size(pts) {
-            if !asyncTyMatchesArg(st, get(pts, j), &get(*argTys, j), 0) { return false; };
+            if !asyncTyMatchesArgSeen(st, get(pts, j), &get(*argTys, j), &mut seen) { return false; };
         };
     };
     return true;
 };
-fn combineCapMode(cur: Int, next: Int) -> Int ~ {
+fn combineCapMode(cur: Int, next: Int) -> Int
+    [{ affirm cur >= 0 - 1; affirm cur <= 2; affirm next >= 0 - 1; affirm next <= 2; }]
+    [{
+        affirm return >= 0 - 1;
+        affirm return <= 2;
+        affirm return >= cur;
+        affirm return >= next;
+        affirm cur = 2 => return = 2;
+        affirm next = 2 => return = 2;
+        affirm cur < 2 => next < 2 => cur = 1 => return = 1;
+        affirm cur < 2 => next < 2 => next = 1 => return = 1;
+        affirm cur < 1 => next < 1 => cur = 0 => return = 0;
+        affirm cur < 1 => next < 1 => next = 0 => return = 0;
+        affirm cur = 0 - 1 => next = 0 - 1 => return = 0 - 1;
+    }]
+{
     if next = 2 || cur = 2 { return 2; };
     if next = 1 || cur = 1 { return 1; };
     if next = 0 || cur = 0 { return 0; };
     return 0 - 1;
 };
+ghost fn capModeJoinLaws(a: Int, b: Int) -> Int
+    [{ affirm a >= 0 - 1; affirm a <= 2; affirm b >= 0 - 1; affirm b <= 2; }]
+    [{
+        affirm combineCapMode(a, a) = a;
+        affirm combineCapMode(a, b) = combineCapMode(b, a);
+        affirm combineCapMode(a, 2) = 2;
+        affirm combineCapMode(0, 1) = 1;
+    }]
+{
+    return 0;
+};
 fn asyncAssocOriginsMode(st: &St, owner: &String, origins: &List<String>, method: &String, argTys: &List<AsyncLocalType>, argIdx: Int) -> (Int, Int) ~ {
     compatMode = 0 - 1;
     arityMode = 0 - 1;
-    for i in 0..size(origins) {
-        if i < size(origins) {
-            cand = implFunctionName(owner, &get(*origins, i), method);
-            (ok, pts) = asyncFnParamTys(st, &cand);
-            if ok && argIdx >= 0 && argIdx < size(&pts) {
-                m = asyncTyParamMode(st, get(&pts, argIdx));
-                if size(&pts) = size(argTys) {
-                    arityMode = combineCapMode(arityMode, m);
-                    if asyncCandidateCompatible(st, &pts, argTys) {
-                        compatMode = combineCapMode(compatMode, m);
-                    };
+    i = 0;
+    while i < size(origins)
+        [{
+            affirm i >= 0;
+            affirm arityMode >= 0 - 1;
+            affirm arityMode <= 2;
+            affirm compatMode >= 0 - 1;
+            affirm compatMode <= 2;
+        }]
+        shrinks size(origins) - i
+    {
+        cand = implFunctionName(owner, &get(*origins, i), method);
+        (ok, pts) = asyncFnParamTys(st, &cand);
+        if ok && argIdx >= 0 && argIdx < size(&pts) {
+            m = asyncTyParamMode(st, get(&pts, argIdx));
+            if size(&pts) = size(argTys) {
+                arityMode = combineCapMode(arityMode, m);
+                if asyncCandidateCompatible(st, &pts, argTys) {
+                    compatMode = combineCapMode(compatMode, m);
                 };
             };
         };
+        i = i + 1;
     };
     return (compatMode, arityMode);
 };
@@ -396,12 +441,15 @@ fn asyncMethodArgMode(st: &St, rec: &AsyncLocalType, method: &String, argTys: &L
     return 0;
 };
 fn recordCapMode(modes: &mut HashMap<String, Int>, nm: String, m: Int) -> Int writes(modes) ~ {
-    if m <= 0 { return 0; };
+    if m <= 0 || m > 2 { return 0; };
     idx = findEntryMap(modes, &nm);
     if idx >= 0 {
         slot = modes.valueMutAt(idx);
-        next = combineCapMode(*slot, m);
-        if next != *slot { *slot = next; };
+        curV = *slot;
+        if curV >= 0 - 1 && curV <= 2 {
+            next = combineCapMode(curV, m);
+            if next != curV { *slot = next; };
+        };
     } else {
         modes.insertAbsent(nm, m);
     };
@@ -833,6 +881,9 @@ fn synthesizeAsyncBlock(st: St, blockNode: Int) -> St ~ {
         if size(nm.bytes) > 0 && indexIn(&bound, &nm) < 0 && indexIn(&capNames, &nm) < 0 {
             locTy = scopeLookup(&st, &nm);
             if locTy >= 0 {
+                if scopeIsDefine(&st, &nm) {
+                    return typeErrorSStr(st, catStrS("async block cannot capture define snapshot '", nm), "'");
+                };
                 dP4v14 = zonk(&mut st, locTy);
                 vty = st.ty;
                 vk = kindOf(&st, vty);

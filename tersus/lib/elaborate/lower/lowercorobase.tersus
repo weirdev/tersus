@@ -7,6 +7,7 @@ import elaborate::lower::lowerbuild { emptyBlockPayload };
 import elaborate::lower::lowerstate {
     LDecl,
     LFn,
+    LoopRec,
     LowSt,
     Stmt,
     Term,
@@ -319,7 +320,7 @@ fn isLinearLTyGo(ls: &LowSt, t: Int, seen: HashSet<String>) -> LinearCheck ~ {
 fn isLinearLTy(ls: &LowSt, t: Int) -> Bool ~ {
     return isLinearLTyGo(ls, t, HashSet::new()).found;
 };
-fn isNonTypeTyKind(k: TyKind) -> Bool ~ {
+fn isNonTypeTyKind(k: TyKind) -> Bool [{}] [{}] {
     match k {
         TyKind::SizeConst | TyKind::SizeParam | TyKind::SizeVar | TyKind::SizeAssoc
         | TyKind::RegionSystem | TyKind::RegionParam | TyKind::RegionLocal | TyKind::RegionVar | TyKind::RegionKind
@@ -327,18 +328,18 @@ fn isNonTypeTyKind(k: TyKind) -> Bool ~ {
         _ => { return false; },
     };
 };
-fn isScalarNonDropKind(k: TyKind) -> Bool ~ {
-    match k {
-        TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word
-        | TyKind::Addr | TyKind::Block | TyKind::Ref | TyKind::MutRef
-        | TyKind::Forall | TyKind::Fn | TyKind::Float | TyKind::ValueError
-        | TyKind::SizeConst | TyKind::SizeParam | TyKind::SizeVar | TyKind::SizeAssoc
-        | TyKind::RegionSystem | TyKind::RegionParam | TyKind::RegionLocal | TyKind::RegionVar | TyKind::RegionKind
-        | TyKind::LifetimeScoped | TyKind::LifetimeStatic | TyKind::LifetimeParam | TyKind::LifetimeVar => { return true; },
-        _ => { return false; },
-    };
-};
-fn isScalarNonRefKind(k: TyKind) -> Bool ~ {
+fn isScalarNonRefKind(k: TyKind) -> Bool
+    [{}]
+    [{
+        affirm k = TyKind::Ref => return = false;
+        affirm k = TyKind::MutRef => return = false;
+        affirm k = TyKind::Block => return = false;
+        affirm k = TyKind::Uninit => return = false;
+        affirm k = TyKind::Named => return = false;
+        affirm k = TyKind::Tuple => return = false;
+        affirm k = TyKind::Array => return = false;
+    }]
+{
     match k {
         TyKind::Int | TyKind::Byte | TyKind::Bool | TyKind::Word
         | TyKind::Addr | TyKind::Forall | TyKind::Fn | TyKind::Float | TyKind::ValueError
@@ -347,6 +348,32 @@ fn isScalarNonRefKind(k: TyKind) -> Bool ~ {
         | TyKind::LifetimeScoped | TyKind::LifetimeStatic | TyKind::LifetimeParam | TyKind::LifetimeVar => { return true; },
         _ => { return false; },
     };
+};
+fn isScalarNonDropKind(k: TyKind) -> Bool
+    [{}]
+    [{
+        affirm isScalarNonRefKind(k) = true => return = true;
+        affirm k = TyKind::Uninit => return = false;
+        affirm k = TyKind::Named => return = false;
+        affirm k = TyKind::Tuple => return = false;
+        affirm k = TyKind::Array => return = false;
+    }]
+{
+    if k = TyKind::Block || k = TyKind::Ref || k = TyKind::MutRef { return true; };
+    return isScalarNonRefKind(k);
+};
+ghost fn coroScalarKindSoundness(k: TyKind) -> Int
+    [{}]
+    [{
+        affirm isScalarNonRefKind(k) = true => isScalarNonDropKind(k) = true;
+        affirm isScalarNonRefKind(TyKind::Ref) = false;
+        affirm isScalarNonRefKind(TyKind::MutRef) = false;
+        affirm isScalarNonRefKind(TyKind::Block) = false;
+        affirm isScalarNonRefKind(TyKind::Uninit) = false;
+        affirm isScalarNonDropKind(TyKind::Uninit) = false;
+    }]
+{
+    return 0;
 };
 fn enumOwnerName(vname: &String) -> String ~ {
     n = size(&vname.bytes);
@@ -695,6 +722,16 @@ fn soleUserDropFieldCount(ls: &LowSt, rootTy: Int, ctorName: &String) -> Int ~ {
     };
     return 2;
 };
+fn mentionsFutureFieldList(ls: &LowSt, fts: &List<Int>, futName: &String, seen: HashSet<String>) -> LinearCheck ~ {
+    for i in 0..size(fts) {
+        if i < size(fts) {
+            r = mentionsFutureGo(ls, get(fts, i), futName, seen);
+            seen = r.seen;
+            if r.found { return LinearCheck { found: true, seen: seen }; };
+        };
+    };
+    return LinearCheck { found: false, seen: seen };
+};
 fn mentionsFutureGo(ls: &LowSt, t: Int, futName: &String, seen: HashSet<String>) -> LinearCheck ~ {
     if t < 0 || t >= size(ls.tys) { return LinearCheck { found: false, seen: seen }; };
     k = lwKind(ls, t);
@@ -710,12 +747,24 @@ fn mentionsFutureGo(ls: &LowSt, t: Int, futName: &String, seen: HashSet<String>)
             x = (xr as Option::Some).value;
             for i in 0..size(&(*x).args) {
                 a = intAt(&(*x).args, i);
-                if lwKind(ls, a) != TyKind::SizeConst {
+                if !isNonTypeTyKind(lwKind(ls, a)) {
                     r = mentionsFutureGo(ls, a, futName, seen);
                     seen = r.seen;
                     if r.found { return LinearCheck { found: true, seen: seen }; };
                 };
             };
+        };
+        tfIdx = ls.typeFields.lookupIndex(&nm);
+        if tfIdx >= 0 {
+            rf = mentionsFutureFieldList(ls, ls.typeFields.valueRefAt(tfIdx), futName, seen);
+            seen = rf.seen;
+            if rf.found { return LinearCheck { found: true, seen: seen }; };
+        };
+        gfIdx = ls.genericFields.lookupIndex(&base);
+        if gfIdx >= 0 {
+            rg = mentionsFutureFieldList(ls, ls.genericFields.valueRefAt(gfIdx), futName, seen);
+            seen = rg.seen;
+            if rg.found { return LinearCheck { found: true, seen: seen }; };
         };
     };
     if k = TyKind::Array {
@@ -723,6 +772,41 @@ fn mentionsFutureGo(ls: &LowSt, t: Int, futName: &String, seen: HashSet<String>)
         if xr is Option::Some {
             x = (xr as Option::Some).value;
             if size(&(*x).args) > 0 { return mentionsFutureGo(ls, intAt(&(*x).args, 0), futName, seen); };
+        };
+    };
+    if k = TyKind::Tuple {
+        xr = ltyRef(ls, t);
+        if xr is Option::Some {
+            x = (xr as Option::Some).value;
+            for i in 0..size(&(*x).args) {
+                r = mentionsFutureGo(ls, intAt(&(*x).args, i), futName, seen);
+                seen = r.seen;
+                if r.found { return LinearCheck { found: true, seen: seen }; };
+            };
+        };
+    };
+    if k = TyKind::Variant {
+        xr = ltyRef(ls, t);
+        if xr is Option::Some {
+            x = (xr as Option::Some).value;
+            nm = clone((*x).forName);
+            if !HashSet::contains(&seen, &nm) {
+                seen.insert(clone(nm));
+                for i in 0..size(&(*x).args) {
+                    a = intAt(&(*x).args, i);
+                    if !isNonTypeTyKind(lwKind(ls, a)) {
+                        r = mentionsFutureGo(ls, a, futName, seen);
+                        seen = r.seen;
+                        if r.found { return LinearCheck { found: true, seen: seen }; };
+                    };
+                };
+                vfIdx = ls.variantFields.lookupIndex(&nm);
+                if vfIdx >= 0 {
+                    rv = mentionsFutureFieldList(ls, ls.variantFields.valueRefAt(vfIdx), futName, seen);
+                    seen = rv.seen;
+                    if rv.found { return LinearCheck { found: true, seen: seen }; };
+                };
+            };
         };
     };
     return LinearCheck { found: false, seen: seen };
@@ -890,24 +974,10 @@ fn stmtAssignedLocal(st: &Stmt) -> Int ~ {
     };
     return 0 - 1;
 };
-fn coroComputeInitRank(ls: &LowSt, f: &LFn) -> List<Int> ~ {
-    nLoc = size(&f.locals);
-    let initRank: List<Int> = List::withCapacity(nLoc);
-    for i in 0..nLoc { initRank.push(0 - 1); };
-    nextRank = 0;
-    for p in &f.params {
-        if p >= 0 && p < size(&initRank) && get(&initRank, p) < 0 {
-            initRank.set(p, nextRank);
-            nextRank = nextRank +| 1;
-        };
-    };
+fn coroBuildPreds(f: &LFn) -> List<List<Int>> ~ {
     nBlk = size(&f.blocks);
-    let loopDepth: List<Int> = List::withCapacity(nBlk);
     let preds: List<List<Int>> = List::withCapacity(nBlk);
-    for bi in 0..nBlk {
-        loopDepth.push(0);
-        preds.push([]);
-    };
+    for bi in 0..nBlk { preds.push([]); };
     for b in 0..nBlk {
         blk = get(&f.blocks, b);
         if blk.present {
@@ -924,62 +994,94 @@ fn coroComputeInitRank(ls: &LowSt, f: &LFn) -> List<Int> ~ {
             };
         };
     };
+    return preds;
+};
+fn coroLoopBlocks(f: &LFn, lp: &LoopRec, preds: &List<List<Int>>) -> BitSet ~ {
+    nBlk = size(&f.blocks);
+    let inLoop: BitSet = BitSet::withCapacity(nBlk);
+    if (*lp).header < 0 || (*lp).header >= nBlk || (*lp).body < 0 || (*lp).body >= nBlk { return inLoop; };
+    let reachB: BitSet = BitSet::withCapacity(nBlk);
+    let fWork: List<Int> = [(*lp).body];
+    reachB.insert((*lp).body);
+    fi = 0;
+    while fi < size(&fWork) [{ affirm fi >= 0; }] ~ {
+        u = get(&fWork, fi);
+        fi = fi + 1;
+        if u >= 0 && u < size(&f.blocks) {
+            tu = get(&f.blocks, u).term;
+            if tu.k = 0 || tu.k = 1 || tu.k = 2 || tu.k = 5 {
+                if tu.x >= 0 && tu.x < nBlk && tu.x != (*lp).header && reachB.insert(tu.x) {
+                    fWork.push(tu.x);
+                };
+            };
+            if tu.k = 1 && tu.y >= 0 && tu.y < nBlk && tu.y != (*lp).header && reachB.insert(tu.y) {
+                fWork.push(tu.y);
+            };
+        };
+    };
+    inLoop.insert((*lp).header);
+    let rWork: List<Int> = [];
+    if inLoop.insert((*lp).body) {
+        rWork.push((*lp).body);
+    };
+    if (*lp).header < size(preds) {
+        hPreds = &get(*preds, (*lp).header);
+        for pi in 0..size(*hPreds) {
+            p = get(*hPreds, pi);
+            if p >= 0 && p < nBlk && reachB.contains(p) && inLoop.insert(p) {
+                rWork.push(p);
+            };
+        };
+    };
+    rwi = 0;
+    while rwi < size(&rWork) [{ affirm rwi >= 0; }] ~ {
+        u = get(&rWork, rwi);
+        rwi = rwi + 1;
+        if u >= 0 && u < size(preds) {
+            uPreds = &get(*preds, u);
+            for pi in 0..size(*uPreds) {
+                p = get(*uPreds, pi);
+                if p >= 0 && p < nBlk && inLoop.insert(p) {
+                    rWork.push(p);
+                };
+            };
+        };
+    };
+    return inLoop;
+};
+fn coroLoopContainsAwait(f: &LFn, lp: &LoopRec, preds: &List<List<Int>>) -> Bool ~ {
+    inLoop = coroLoopBlocks(f, lp, preds);
+    nBlk = size(&f.blocks);
+    for b in 0..nBlk {
+        if inLoop.contains(b) {
+            blk = &get(f.blocks, b);
+            if (*blk).present && (*blk).term.k = 5 { return true; };
+        };
+    };
+    return false;
+};
+fn coroComputeInitRank(ls: &LowSt, f: &LFn) -> List<Int> ~ {
+    nLoc = size(&f.locals);
+    let initRank: List<Int> = List::withCapacity(nLoc);
+    for i in 0..nLoc { initRank.push(0 - 1); };
+    nextRank = 0;
+    for p in &f.params {
+        if p >= 0 && p < size(&initRank) && get(&initRank, p) < 0 {
+            initRank.set(p, nextRank);
+            nextRank = nextRank +| 1;
+        };
+    };
+    nBlk = size(&f.blocks);
+    let loopDepth: List<Int> = List::withCapacity(nBlk);
+    for bi in 0..nBlk { loopDepth.push(0); };
+    preds = coroBuildPreds(f);
     for lpi in 0..size(&f.loops) {
         lp = get(&f.loops, lpi);
-        if lp.header >= 0 && lp.header < nBlk && lp.body >= 0 && lp.body < nBlk {
-            let reachB: BitSet = BitSet::withCapacity(nBlk);
-            let fWork: List<Int> = [lp.body];
-            reachB.insert(lp.body);
-            fi = 0;
-            while fi < size(&fWork) [{ affirm fi >= 0; }] ~ {
-                u = get(&fWork, fi);
-                fi = fi + 1;
-                if u >= 0 && u < size(&f.blocks) {
-                    tu = get(&f.blocks, u).term;
-                    if tu.k = 0 || tu.k = 1 || tu.k = 2 || tu.k = 5 {
-                        if tu.x >= 0 && tu.x < nBlk && tu.x != lp.header && reachB.insert(tu.x) {
-                            fWork.push(tu.x);
-                        };
-                    };
-                    if tu.k = 1 && tu.y >= 0 && tu.y < nBlk && tu.y != lp.header && reachB.insert(tu.y) {
-                        fWork.push(tu.y);
-                    };
-                };
-            };
-            let inLoop: BitSet = BitSet::withCapacity(nBlk);
-            inLoop.insert(lp.header);
-            let rWork: List<Int> = [];
-            if inLoop.insert(lp.body) {
-                rWork.push(lp.body);
-            };
-            if lp.header < size(&preds) {
-                hPreds = &get(preds, lp.header);
-                for pi in 0..size(*hPreds) {
-                    p = get(*hPreds, pi);
-                    if p >= 0 && p < nBlk && reachB.contains(p) && inLoop.insert(p) {
-                        rWork.push(p);
-                    };
-                };
-            };
-            rwi = 0;
-            while rwi < size(&rWork) [{ affirm rwi >= 0; }] ~ {
-                u = get(&rWork, rwi);
-                rwi = rwi + 1;
-                if u >= 0 && u < size(&preds) {
-                    uPreds = &get(preds, u);
-                    for pi in 0..size(*uPreds) {
-                        p = get(*uPreds, pi);
-                        if p >= 0 && p < nBlk && inLoop.insert(p) {
-                            rWork.push(p);
-                        };
-                    };
-                };
-            };
-            for bi in 0..nBlk {
-                if bi < size(&loopDepth) && inLoop.contains(bi) {
-                    curD = get(&loopDepth, bi);
-                    loopDepth.set(bi, curD +| 1);
-                };
+        inLoop = coroLoopBlocks(f, &lp, &preds);
+        for bi in 0..nBlk {
+            if bi < size(&loopDepth) && inLoop.contains(bi) {
+                curD = get(&loopDepth, bi);
+                loopDepth.set(bi, curD +| 1);
             };
         };
     };
