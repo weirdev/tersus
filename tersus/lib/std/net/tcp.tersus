@@ -1,0 +1,148 @@
+import std::core::storage { listByteFillFrom, sliceBytePtr };
+import std::core::types { List, Result, Slice };
+import std::io::io { IoError, IoErrorKind, Read, Write };
+import std::net::abi {
+    SocketFd, socketAccept, socketAddr, socketBind, socketClose, socketFamily, socketOpen,
+    sockaddrBuffer, sockaddrEncode, sockaddrPtr, socketFdNumber
+};
+import std::net::addr { SocketAddr };
+import std::sys::linux { errIntr, sysRead };
+import std::word { Byte };
+
+struct TcpListener {
+    sock: SocketFd,
+};
+
+struct TcpStream {
+    sock: SocketFd,
+};
+
+impl TcpListener {
+    // Backlog 128, subject to the kernel limit.
+    fn bind(addr: SocketAddr) -> Result<Self, IoError> [{}] [{}] ~ {
+        sr = socketOpen(socketFamily(addr), 1);
+        if let Result::Err { error: e } = sr { return Result::Err { error: e }; };
+        sock = sr.unwrap();
+        bound = socketBind(&sock, addr);
+        if let Result::Err { error: e } = bound { return Result::Err { error: e }; };
+        rc = intrinsic::syscall2(50, socketFdNumber(&sock), 128);
+        if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+        return Result::Ok { value: Self { sock: sock } };
+    };
+
+    fn localAddr(self: &Self) -> Result<SocketAddr, IoError> [{}] [{}] ~ {
+        return socketAddr(&self.sock, false);
+    };
+
+    fn accept(self: &mut Self) -> Result<(TcpStream, SocketAddr), IoError> writes(self) [{}] [{}] ~ {
+        r = socketAccept(&self.sock);
+        if let Result::Err { error: e } = r { return Result::Err { error: e }; };
+        (sock, addr) = r.unwrap();
+        return Result::Ok { value: (TcpStream { sock: sock }, addr) };
+    };
+
+    fn close(self: Self) -> Result<Int, IoError> [{}] [{}] {
+        TcpListener { sock: sock } = self;
+        return socketClose(sock);
+    };
+};
+
+impl TcpStream {
+    fn connect(addr: SocketAddr) -> Result<Self, IoError> [{}] [{}] ~ {
+        sr = socketOpen(socketFamily(addr), 1);
+        if let Result::Err { error: e } = sr { return Result::Err { error: e }; };
+        sock = sr.unwrap();
+        br = sockaddrBuffer();
+        if let Result::Err { error: e } = br { return Result::Err { error: e }; };
+        b = br.unwrap();
+        n = sockaddrEncode(&mut b, addr);
+        // An interrupted connect can leave the socket in an ambiguous state.
+        rc = intrinsic::syscall3(42, socketFdNumber(&sock), sockaddrPtr(&b), n);
+        if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+        return Result::Ok { value: Self { sock: sock } };
+    };
+
+    fn localAddr(self: &Self) -> Result<SocketAddr, IoError> [{}] [{}] ~ {
+        return socketAddr(&self.sock, false);
+    };
+
+    fn peerAddr(self: &Self) -> Result<SocketAddr, IoError> [{}] [{}] ~ {
+        return socketAddr(&self.sock, true);
+    };
+
+    fn shutdownWrite(self: &mut Self) -> Result<Int, IoError> writes(self) [{}] [{}] {
+        rc = intrinsic::syscall2(48, socketFdNumber(&self.sock), 1);
+        if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+        return Result::Ok { value: 0 };
+    };
+
+    fn setNoDelay(self: &mut Self, enabled: Bool) -> Result<Int, IoError> writes(self) [{}] [{}] ~ {
+        br = sockaddrBuffer();
+        if let Result::Err { error: e } = br { return Result::Err { error: e }; };
+        b = br.unwrap();
+        p = sockaddrPtr(&b);
+        d = intrinsic::rawStoreInt(p, if enabled { 1 } else { 0 });
+        rc = intrinsic::syscall5(54, socketFdNumber(&self.sock), 6, 1, p, 4);
+        if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+        return Result::Ok { value: 0 };
+    };
+
+    fn close(self: Self) -> Result<Int, IoError> [{}] [{}] {
+        TcpStream { sock: sock } = self;
+        return socketClose(sock);
+    };
+};
+
+impl Read for TcpStream {
+    fn read(self: &mut Self, dst: &mut List<Byte>, maxBytes: Int) -> Result<Int, IoError>
+        writes(self, dst)
+            [{ affirm maxBytes >= 0; }]
+            [{
+                affirm size(*dst) >= old(size(*dst));
+                affirm size(*dst) <= old(size(*dst)) + maxBytes;
+                affirm return is Result::Ok
+                    => (return as Result::Ok).value = size(*dst) - old(size(*dst));
+                affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+                affirm return is Result::Ok => (return as Result::Ok).value <= maxBytes;
+            }] ~
+    {
+        if maxBytes = 0 { return Result::Ok { value: 0 }; };
+        fd = socketFdNumber(&self.sock);
+        startLen = size(dst);
+        let empty: List<Byte> = [];
+        cur = mem::replace(dst, empty);
+        (updated, got) = listByteFillFrom(cur, maxBytes, move fn(self, ptr: Int, cap: Int) -> Int ~ => if cap <= 0 { 0 } else { sysRead(fd, ptr, cap) });
+        d = mem::replace(dst, updated);
+        newLen = size(dst);
+        if got < 0 { return Result::Err { error: IoError::fromErrno(got) }; };
+        return Result::Ok { value: newLen - startLen };
+    };
+};
+
+impl Write for TcpStream {
+    fn write<'a>(self: &mut Self, src: Slice<'a, Byte>) -> Result<Int, IoError>
+        writes(self)
+            [{}]
+            [{
+                affirm return is Result::Ok => (return as Result::Ok).value >= 0;
+                affirm return is Result::Ok => (return as Result::Ok).value <= src.len;
+            }] ~
+    {
+        n = src.len;
+        if n = 0 { return Result::Ok { value: 0 }; };
+        fd = socketFdNumber(&self.sock);
+        p = sliceBytePtr(src);
+        // MSG_NOSIGNAL keeps a disconnected peer from killing the process.
+        got = intrinsic::syscall6(44, fd, p, n, 16384, 0, 0);
+        while got = errIntr() [{}] ~ {
+            got = intrinsic::syscall6(44, fd, p, n, 16384, 0, 0);
+        };
+        if got < 0 { return Result::Err { error: IoError::fromErrno(got) }; };
+        if got > n { return Result::Err { error: IoError::new(IoErrorKind::Other) }; };
+        return Result::Ok { value: got };
+    };
+
+    fn flush(self: &mut Self) -> Result<Int, IoError> writes(self) [{}] [{}] {
+        return Result::Ok { value: 0 };
+    };
+};

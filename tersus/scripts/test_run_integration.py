@@ -274,6 +274,7 @@ class ManifestTest(unittest.TestCase):
             'mt_alloc_cache', 'alloc_reclaim_freestanding', 'inproc_workers', 'os_linux_freestanding',
             'process_freestanding', 'timers_freestanding', 'env_time_freestanding',
             'os_threads', 'io_pool_teardown_posix', 'native_threads',
+            'tcp_freestanding', 'udp_freestanding',
         })
         self.assertEqual(fast - checked, {'native_interfaces', 'selected_imports', 'native_lib_build', 'os_threads_posix'})
         for suite in native:

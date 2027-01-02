@@ -1,0 +1,97 @@
+import std::fs { readDir };
+import std::io { IoErrorKind, Read, Write };
+import std::net { SocketAddr, SocketErrorKind, TcpListener, TcpStream, socketErrorKind };
+import std::net::abi { socketAddr, socketBind, socketFamily, socketOpen };
+
+fn countOpenFds() -> Int ~ {
+    r = readDir("/proc/self/fd");
+    if r is Result::Err { return -1; };
+    entries = r.unwrap();
+    return size(&entries);
+};
+
+fn socketPort(a: SocketAddr) -> U16 {
+    return match a {
+        SocketAddr::V4 { port: p } => p,
+        SocketAddr::V6 { port: p } => p,
+    };
+};
+
+fn connectRefused(bindTo: SocketAddr) -> Bool ~ {
+    // Reserve a TCP port without listening; the kernel must refuse a connection to it.
+    sr = socketOpen(socketFamily(bindTo), 1);
+    if sr is Result::Err { return false; };
+    reserve = sr.unwrap();
+    if socketBind(&reserve, bindTo) is Result::Err { return false; };
+    ar = socketAddr(&reserve, false);
+    if ar is Result::Err { return false; };
+    cr = TcpStream::connect(ar.unwrap());
+    if cr is Result::Ok { return false; };
+    e = (cr as Result::Err).error;
+    return socketErrorKind(e) = SocketErrorKind::ConnectionRefused && e.osCode = 111;
+};
+
+fn exchange(bindTo: SocketAddr) -> Int [{}] [{ affirm return >= 0; affirm return <= 25; }] ~ {
+    lr = TcpListener::bind(bindTo);
+    if lr is Result::Err { return 1; };
+    listener = lr.unwrap();
+    ar = listener.localAddr();
+    if ar is Result::Err { return 2; };
+    addr = ar.unwrap();
+    if socketPort(addr) = 0u16 { return 3; };
+    // A failed second bind must not leave an extra socket open.
+    again = TcpListener::bind(addr);
+    if again is Result::Ok { return 4; };
+    inUse = (again as Result::Err).error;
+    if socketErrorKind(inUse) != SocketErrorKind::AddrInUse || inUse.osCode != 98 { return 4; };
+    cr = TcpStream::connect(addr);
+    if cr is Result::Err { return 5; };
+    client = cr.unwrap();
+    accepted = listener.accept();
+    if accepted is Result::Err { return 6; };
+    (server, remote) = accepted.unwrap();
+    cl = client.localAddr();
+    cp = client.peerAddr();
+    sp = server.peerAddr();
+    if cl is Result::Err || cp is Result::Err || sp is Result::Err { return 7; };
+    if socketPort(cl.unwrap()) != socketPort(remote) || socketPort(sp.unwrap()) != socketPort(remote) { return 8; };
+    if socketPort(cp.unwrap()) != socketPort(addr) { return 9; };
+    if client.setNoDelay(true) is Result::Err { return 10; };
+
+    let request: List<Byte> = [65u8, 66u8, 67u8];
+    if client.writeAll(Slice::fromList(&request)) is Result::Err { return 11; };
+    if client.shutdownWrite() is Result::Err { return 12; };
+
+    let received: List<Byte> = [42u8];
+    if server.read(&mut received, 0).unwrapOr(-1) != 0 { return 13; };
+    if server.readExact(&mut received, 3).unwrapOr(-1) != 3 { return 14; };
+    if server.read(&mut received, 1).unwrapOr(-1) != 0 { return 15; };
+    if received != [42u8, 65u8, 66u8, 67u8] { return 16; };
+
+    let reply: List<Byte> = [79u8, 75u8];
+    if server.writeAll(Slice::fromList(&reply)) is Result::Err { return 17; };
+    if server.close() is Result::Err { return 18; };
+    let result: List<Byte> = [];
+    if client.readExact(&mut result, 2).unwrapOr(-1) != 2 { return 19; };
+    if result != reply { return 20; };
+    if client.read(&mut result, 1).unwrapOr(-1) != 0 { return 21; };
+
+    // A non-empty send on an already shut down write side yields EPIPE, not SIGPIPE.
+    broken = client.write(Slice::fromList(&request));
+    if broken is Result::Ok { return 22; };
+    brokenError = (broken as Result::Err).error;
+    if brokenError.kind != IoErrorKind::BrokenPipe || brokenError.osCode != 32 { return 23; };
+    if listener.close() is Result::Err { return 24; };
+    if !connectRefused(bindTo) { return 25; };
+    return 0;
+};
+
+before = countOpenFds();
+if before < 0 { return 100; };
+v4 = exchange(SocketAddr::loopbackV4(0u16));
+if v4 != 0 { return v4; };
+v6 = exchange(SocketAddr::loopbackV6(0u16));
+if v6 != 0 { return 30 + v6; };
+if countOpenFds() != before { return 101; };
+d = "TCP_FREESTANDING_OK\n".print();
+return 0;

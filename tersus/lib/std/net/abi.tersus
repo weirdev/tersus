@@ -1,0 +1,192 @@
+// Linux x86-64 sockaddr ABI. This buffer is never exposed as a Tersus address value.
+import std::core::ownership { Drop };
+import std::core::types { Result };
+import std::io::io { IoError, IoErrorKind };
+import std::net::addr { Ipv4Addr, Ipv6Addr, SocketAddr };
+import std::sys::alloc { rtAllocBytes, rtFreePtr };
+import std::sys::linux { errIntr, sysClose };
+import std::word { Byte, U16, U32, toByte, toInt };
+
+struct SocketFd {
+    fd: Int,
+} invariant [{ affirm fd >= 0; }];
+
+impl Drop for SocketFd {
+    fn drop(self: Self) -> Int {
+        return sysClose(self.fd);
+    };
+};
+
+fn socketAccept(owned: &SocketFd) -> Result<(SocketFd, SocketAddr), IoError> [{}] [{}] ~ {
+    br = sockaddrBuffer();
+    if let Result::Err { error: e } = br { return Result::Err { error: e }; };
+    b = br.unwrap();
+    p = b.ptr;
+    d0 = sockaddrInitLen(&mut b);
+    fd = intrinsic::syscall4(288, owned.fd, p, p +% 32, 524288);
+    while fd = errIntr() [{}] ~ {
+        d1 = sockaddrInitLen(&mut b);
+        fd = intrinsic::syscall4(288, owned.fd, p, p +% 32, 524288);
+    };
+    if fd < 0 { return Result::Err { error: IoError::fromErrno(fd) }; };
+    sock = SocketFd { fd: fd };
+    peer = sockaddrDecode(&b);
+    if let Result::Err { error: e } = peer { return Result::Err { error: e }; };
+    return Result::Ok { value: (sock, peer.unwrap()) };
+};
+
+fn socketFdNumber(owned: &SocketFd) -> Int [{}] [{ affirm return >= 0; }] {
+    return owned.fd;
+};
+
+fn socketClose(owned: SocketFd) -> Result<Int, IoError> [{}] [{}] {
+    SocketFd { fd: nr } = owned;
+    rc = sysClose(nr);
+    if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+    return Result::Ok { value: 0 };
+};
+
+fn socketFamily(addr: SocketAddr) -> Int [{}] [{ affirm return >= 2; affirm return <= 10; }] {
+    return match addr {
+        SocketAddr::V4 { port: _ } => 2,
+        SocketAddr::V6 { port: _ } => 10,
+    };
+};
+
+fn socketOpen(family: Int, flags: Int) -> Result<SocketFd, IoError> [{}] [{}] ~ {
+    // Linux reads a 32-bit family; reject other values before narrowing at the syscall.
+    if family != 2 && family != 10 { return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) }; };
+    // Acquire with SOCK_CLOEXEC, not with a later fcntl that could race an exec.
+    nr = intrinsic::syscall3(41, family, intrinsic::bitOr(524288, flags), 0);
+    if nr < 0 { return Result::Err { error: IoError::fromErrno(nr) }; };
+    sock = SocketFd { fd: nr };
+    if family = 10 {
+        br = sockaddrBuffer();
+        if let Result::Err { error: e } = br { return Result::Err { error: e }; };
+        b = br.unwrap();
+        d = intrinsic::rawStoreInt(b.ptr, 1);
+        // IPPROTO_IPV6 / IPV6_V6ONLY, before bind or connect.
+        rc = intrinsic::syscall5(54, nr, 41, 26, b.ptr, 4);
+        if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+    };
+    return Result::Ok { value: sock };
+};
+
+struct SockAddrBuf {
+    ptr: Int,
+} invariant [{ affirm ptr != 0; }];
+
+impl Drop for SockAddrBuf {
+    fn drop(self: Self) -> Int ~ {
+        return rtFreePtr(self.ptr);
+    };
+};
+
+fn sockaddrBuffer() -> Result<SockAddrBuf, IoError> [{}] [{}] ~ {
+    b = rtAllocBytes(40);
+    if b = 0 { return Result::Err { error: IoError::fromErrno(12) }; };
+    for i in 0..5 {
+        d = intrinsic::rawStoreInt(b +% (i * 8), 0);
+    };
+    return Result::Ok { value: SockAddrBuf { ptr: b } };
+};
+
+fn sockaddrEncode(buf: &mut SockAddrBuf, addr: SocketAddr) -> Int writes(buf) [{}] [{}] {
+    p = buf.ptr;
+    family = socketFamily(addr);
+    zero = intrinsic::rawStoreInt(p, 0);
+    d0 = intrinsic::rawStoreByte(p, toByte(family));
+    port = match addr {
+        SocketAddr::V4 { port: n } => n.toInt(),
+        SocketAddr::V6 { port: n } => n.toInt(),
+    };
+    d1 = intrinsic::rawStoreByte(p +% 2, toByte(port / 256));
+    d2 = intrinsic::rawStoreByte(p +% 3, toByte(port % 256));
+    match addr {
+        SocketAddr::V4 { ip: a } => {
+            zeroPad = intrinsic::rawStoreInt(p +% 8, 0);
+            for i in 0..4 {
+                d = intrinsic::rawStoreByte(p +% (4 + i), get(a.octets, i));
+            };
+            return 16;
+        },
+        SocketAddr::V6 { ip: a, scopeId: scope } => {
+            for i in 0..16 {
+                d = intrinsic::rawStoreByte(p +% (8 + i), get(a.octets, i));
+            };
+            // Native-endian scope ID; the high four bytes only touch scratch padding.
+            d = intrinsic::rawStoreInt(p +% 24, scope.toInt());
+            return 28;
+        },
+    };
+};
+
+fn sockaddrPtr(buf: &SockAddrBuf) -> Int [{}] [{ affirm return != 0; }] {
+    return buf.ptr;
+};
+
+fn sockaddrInitLen(buf: &mut SockAddrBuf) -> Int writes(buf) [{}] [{}] {
+    // socklen_t is 32 bits. Keep the high half of our scratch word zero.
+    return intrinsic::rawStoreInt(buf.ptr +% 32, 32);
+};
+
+fn sockaddrShapeValid(family: Int, high: Int, n: Int) -> Bool [{}] [{}] {
+    return high = 0 && ((n = 16 && family = 2) || (n = 28 && family = 10));
+};
+
+fn sockaddrDecode(buf: &SockAddrBuf) -> Result<SocketAddr, IoError> [{}] [{}] {
+    n = intrinsic::rawLoadInt(buf.ptr +% 32);
+    family = toInt(intrinsic::rawLoadByte(buf.ptr));
+    high = toInt(intrinsic::rawLoadByte(buf.ptr +% 1));
+    if !sockaddrShapeValid(family, high, n) {
+        return Result::Err { error: IoError::new(IoErrorKind::InvalidInput) };
+    };
+    return Result::Ok { value: sockaddrDecodeKnown(buf) };
+};
+
+// Only called after checking the family and length in this scratch buffer.
+fn sockaddrDecodeKnown(buf: &SockAddrBuf) -> SocketAddr [{}] [{}] {
+    p = buf.ptr;
+    n = intrinsic::rawLoadInt(p +% 32);
+    p0 = toInt(intrinsic::rawLoadByte(p +% 2));
+    p1 = toInt(intrinsic::rawLoadByte(p +% 3));
+    port = U16::from(p0 * 256 + p1);
+    if n = 16 {
+        let octets: Array<Byte, 4> = array(4, toByte(0));
+        for i in 0..4 {
+            octets.set(i, intrinsic::rawLoadByte(p +% (4 + i)));
+        };
+        return SocketAddr::V4 { ip: Ipv4Addr { octets: octets }, port: port };
+    };
+    let octets: Array<Byte, 16> = array(16, toByte(0));
+    for i in 0..16 {
+        octets.set(i, intrinsic::rawLoadByte(p +% (8 + i)));
+    };
+    a = toInt(intrinsic::rawLoadByte(p +% 24));
+    b = toInt(intrinsic::rawLoadByte(p +% 25));
+    c = toInt(intrinsic::rawLoadByte(p +% 26));
+    d = toInt(intrinsic::rawLoadByte(p +% 27));
+    scope = U32::from(a + b * 256 + c * 65536 + d * 16777216);
+    return SocketAddr::V6 { ip: Ipv6Addr { octets: octets }, port: port, scopeId: scope };
+};
+
+fn socketBind(owned: &SocketFd, addr: SocketAddr) -> Result<Int, IoError> [{}] [{}] ~ {
+    br = sockaddrBuffer();
+    if let Result::Err { error: e } = br { return Result::Err { error: e }; };
+    b = br.unwrap();
+    n = sockaddrEncode(&mut b, addr);
+    rc = intrinsic::syscall3(49, owned.fd, b.ptr, n);
+    if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+    return Result::Ok { value: 0 };
+};
+
+fn socketAddr(owned: &SocketFd, peer: Bool) -> Result<SocketAddr, IoError> [{}] [{}] ~ {
+    br = sockaddrBuffer();
+    if let Result::Err { error: e } = br { return Result::Err { error: e }; };
+    b = br.unwrap();
+    d = sockaddrInitLen(&mut b);
+    nr = if peer { 52 } else { 51 };
+    rc = intrinsic::syscall3(nr, owned.fd, b.ptr, b.ptr +% 32);
+    if rc < 0 { return Result::Err { error: IoError::fromErrno(rc) }; };
+    return sockaddrDecode(&b);
+};

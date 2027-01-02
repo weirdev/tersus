@@ -1,0 +1,136 @@
+import std::core::ownership { Drop };
+import std::core::storage { listByteFillFrom, sliceBytePtr };
+import std::core::types { List, Result, Slice };
+import std::io::io { IoError, IoErrorKind };
+import std::net::abi {
+    SocketFd, socketAddr, socketBind, socketClose, socketFamily, socketFdNumber, socketOpen,
+    sockaddrBuffer, sockaddrDecodeKnown, sockaddrEncode, sockaddrPtr, sockaddrShapeValid
+};
+import std::net::addr { SocketAddr };
+import std::sys::alloc { rtAllocBytes, rtFreePtr };
+import std::sys::linux { errIntr };
+import std::word { Byte, toInt };
+
+struct UdpSocket {
+    sock: SocketFd,
+};
+
+struct DatagramRead {
+    pub len: Int,
+    pub peer: SocketAddr,
+    pub truncated: Bool,
+} invariant [{ affirm len >= 0; }];
+
+struct RecvMsgBuf {
+    ptr: Int,
+} invariant [{ affirm ptr != 0; }];
+
+impl Drop for RecvMsgBuf {
+    fn drop(self: Self) -> Int ~ {
+        return rtFreePtr(self.ptr);
+    };
+};
+
+impl UdpSocket {
+    fn bind(addr: SocketAddr) -> Result<Self, IoError> [{}] [{}] ~ {
+        sr = socketOpen(socketFamily(addr), 2);
+        if let Result::Err { error: e } = sr { return Result::Err { error: e }; };
+        sock = sr.unwrap();
+        bound = socketBind(&sock, addr);
+        if let Result::Err { error: e } = bound { return Result::Err { error: e }; };
+        return Result::Ok { value: Self { sock: sock } };
+    };
+
+    fn localAddr(self: &Self) -> Result<SocketAddr, IoError> [{}] [{}] ~ {
+        return socketAddr(&self.sock, false);
+    };
+
+    fn sendTo<'a>(self: &mut Self, src: Slice<'a, Byte>, peer: SocketAddr) -> Result<Int, IoError>
+        writes(self)
+            [{}]
+            [{ affirm return is Result::Ok => (return as Result::Ok).value = src.len; }] ~
+    {
+        br = sockaddrBuffer();
+        if let Result::Err { error: e } = br { return Result::Err { error: e }; };
+        b = br.unwrap();
+        n = sockaddrEncode(&mut b, peer);
+        fd = socketFdNumber(&self.sock);
+        address = sockaddrPtr(&b);
+        // A zero-length slice is still a datagram; Linux need not read the payload pointer.
+        data = if src.len = 0 { 0 } else { sliceBytePtr(src) };
+        got = intrinsic::syscall6(44, fd, data, src.len, 16384, address, n);
+        while got = errIntr() [{}] ~ {
+            got = intrinsic::syscall6(44, fd, data, src.len, 16384, address, n);
+        };
+        if got < 0 { return Result::Err { error: IoError::fromErrno(got) }; };
+        if got != src.len { return Result::Err { error: IoError::new(IoErrorKind::Other) }; };
+        return Result::Ok { value: got };
+    };
+
+    fn recvFrom(self: &mut Self, dst: &mut List<Byte>, maxBytes: Int) -> Result<DatagramRead, IoError>
+        writes(self, dst)
+            [{ affirm maxBytes >= 0; }]
+            [{
+                affirm size(*dst) >= old(size(*dst));
+                affirm size(*dst) <= old(size(*dst)) + maxBytes;
+                affirm return is Result::Err => size(*dst) = old(size(*dst));
+                affirm return is Result::Ok
+                    => (return as Result::Ok).value.len = size(*dst) - old(size(*dst));
+                affirm return is Result::Ok => (return as Result::Ok).value.len <= maxBytes;
+            }] ~
+    {
+        br = sockaddrBuffer();
+        if let Result::Err { error: e } = br { return Result::Err { error: e }; };
+        b = br.unwrap();
+        rawMsg = rtAllocBytes(72);
+        if rawMsg = 0 { return Result::Err { error: IoError::fromErrno(12) }; };
+        storage = RecvMsgBuf { ptr: rawMsg };
+        msg = storage.ptr;
+        peer = sockaddrPtr(&b);
+        fd = socketFdNumber(&self.sock);
+        // Keep raw addresses scoped to the receive and its buffer owners.
+        let reader: ClosureOnce<fn(Int, Int) -> Int> = move fn(self, bytes: Int, cap: Int) -> Int ~ {
+            d0 = intrinsic::rawStoreInt(msg, bytes);
+            d1 = intrinsic::rawStoreInt(msg +% 8, cap);
+            d2 = intrinsic::rawStoreInt(msg +% 16, peer);
+            d3 = intrinsic::rawStoreInt(msg +% 32, msg);
+            d4 = intrinsic::rawStoreInt(msg +% 40, 1);
+            d5 = intrinsic::rawStoreInt(msg +% 48, 0);
+            d6 = intrinsic::rawStoreInt(msg +% 56, 0);
+            got = errIntr();
+            while got = errIntr() [{}] ~ {
+                d7 = intrinsic::rawStoreInt(msg +% 24, 32);
+                d8 = intrinsic::rawStoreInt(msg +% 64, 0);
+                got = intrinsic::syscall3(47, fd, msg +% 16, 0);
+            };
+            if got < 0 { return got; };
+            n = intrinsic::rawLoadInt(msg +% 24);
+            d9 = intrinsic::rawStoreInt(peer +% 32, n);
+            // Check metadata before listByteFillFrom commits the length.
+            family = toInt(intrinsic::rawLoadByte(peer));
+            high = toInt(intrinsic::rawLoadByte(peer +% 1));
+            if got > cap || !sockaddrShapeValid(family, high, n) { return -22; };
+            return got;
+        };
+        if maxBytes = 0 {
+            emptyGot = reader(0, 0);
+            if emptyGot < 0 { return Result::Err { error: IoError::fromErrno(emptyGot) }; };
+            emptyFlags = intrinsic::rawLoadInt(msg +% 64);
+            return Result::Ok { value: DatagramRead { len: 0, peer: sockaddrDecodeKnown(&b), truncated: intrinsic::bitAnd(emptyFlags, 32) != 0 } };
+        };
+        startLen = size(dst);
+        let empty: List<Byte> = [];
+        cur = mem::replace(dst, empty);
+        (updated, got) = listByteFillFrom(cur, maxBytes, reader);
+        d = mem::replace(dst, updated);
+        newLen = size(dst);
+        if got < 0 { return Result::Err { error: IoError::fromErrno(got) }; };
+        flags = intrinsic::rawLoadInt(msg +% 64);
+        return Result::Ok { value: DatagramRead { len: newLen - startLen, peer: sockaddrDecodeKnown(&b), truncated: intrinsic::bitAnd(flags, 32) != 0 } };
+    };
+
+    fn close(self: Self) -> Result<Int, IoError> [{}] [{}] {
+        UdpSocket { sock: sock } = self;
+        return socketClose(sock);
+    };
+};
