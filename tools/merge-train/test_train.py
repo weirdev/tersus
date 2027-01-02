@@ -12,6 +12,15 @@ import tempfile
 from pathlib import Path
 from unittest import mock
 
+# Temp git repos must not run background maintenance, which can make temp-dir cleanup
+# fail with "Directory not empty". Append to any GIT_CONFIG_* entries already present.
+_n = int(os.environ.get("GIT_CONFIG_COUNT", "0") or 0)
+for _key, _value in (("maintenance.auto", "false"), ("gc.auto", "0")):
+    os.environ[f"GIT_CONFIG_KEY_{_n}"] = _key
+    os.environ[f"GIT_CONFIG_VALUE_{_n}"] = _value
+    _n += 1
+os.environ["GIT_CONFIG_COUNT"] = str(_n)
+
 
 def run(args, cwd=None):
     return subprocess.run(args, cwd=cwd, check=True, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
